@@ -20,3 +20,6 @@ test_tokenizer
 
 # 本地草稿/演示产物，勿入库
 /outputs/
+
+# AI agent 本地记忆/工作目录，勿入库
+.workbuddy/
