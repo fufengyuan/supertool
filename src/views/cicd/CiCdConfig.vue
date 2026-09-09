@@ -47,45 +47,44 @@
             <button @click="createNewConfig" class="btn btn-primary btn-sm">创建第一个</button>
           </div>
 
-          <!-- Grouped config cards -->
+          <!-- Compact tree rows（与一键部署侧边栏对齐：单行紧凑，一屏看更多配置） -->
           <template v-for="[groupName, groupConfigs] in groupedConfigs" :key="groupName">
-            <div class="mb-1">
-              <div class="flex items-center gap-1.5 px-2 py-1.5 cursor-pointer rounded-lg transition-colors duration-150 select-none hover:bg-white/5" @click="toggleGroup(groupName)">
-                <SvgIcon name="chevronDown" :size="14" class="transition-transform duration-200" :class="{ '-rotate-90': !expandedGroups.has(groupName) }" />
-                <span class="text-xs font-semibold text-base-content/60 uppercase tracking-wider flex-1">{{ groupName }}</span>
-                <span class="text-xs text-base-content/60 opacity-60 bg-white/5 rounded-full px-1.5 py-0.5 min-w-[18px] text-center">{{ groupConfigs.length }}</span>
-                <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 group-hover:opacity-60 hover:!opacity-100 hover:bg-white/10" title="重命名分组">
+            <div class="border-b border-base-content/10 last:border-b-0">
+              <div class="flex items-center gap-1.5 px-2.5 py-2 cursor-pointer select-none text-xs font-semibold text-base-content bg-black/5 hover:bg-black/10 transition-colors duration-100" @click="toggleGroup(groupName)">
+                <SvgIcon name="chevronDown" :size="14" class="text-base-content/60 transition-transform duration-200 flex-shrink-0" :class="{ '-rotate-90': !expandedGroups.has(groupName) }" />
+                <span class="flex-1 truncate" :title="groupName">{{ groupName }}</span>
+                <span class="text-xs font-normal text-base-content/60 bg-black/5 px-1.5 py-0.5 rounded-full">{{ groupConfigs.length }}</span>
+                <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-white/10" title="重命名分组">
                   <SvgIcon name="pencil" :size="12" />
                 </button>
               </div>
-              <div :class="!expandedGroups.has(groupName) ? 'max-h-0 opacity-0 overflow-hidden transition-all duration-300' : 'max-h-[2000px] opacity-100 overflow-hidden transition-all duration-300'">
+              <div v-show="expandedGroups.has(groupName)">
                 <div
                   v-for="cfg in groupConfigs"
                   :key="cfg.id"
-                  class="px-4 py-3.5 rounded-xl cursor-pointer mb-1.5 border border-transparent transition-all duration-150 hover:bg-base-200 hover:border-base-content/10 group"
-                  :class="{ 'bg-primary/10 border-primary': selectedConfigId === cfg.id }"
+                  class="group/row flex items-center gap-2 px-2.5 py-1.5 pl-7 cursor-pointer transition-colors duration-100 text-xs hover:bg-primary/5"
+                  :class="{ 'bg-primary/10 text-primary': selectedConfigId === cfg.id }"
+                  :title="`${cfg.name || getGitRepoName(cfg.gitRepoId)} · ${getServerLabel(cfg)}`"
                   @click="openEditWizard(cfg.id)"
                 >
-                  <div class="flex items-center gap-1.5 mb-1.5">
-                    <span class="text-sm font-semibold text-base-content flex-1 min-w-0" :title="cfg.name || getGitRepoName(cfg.gitRepoId)">{{ cfg.name || getGitRepoName(cfg.gitRepoId) }}</span>
-                    <span class="text-xs px-2 py-0.5 rounded bg-base-200 text-base-content/60 whitespace-nowrap flex-shrink-0" :class="{ 'bg-white/20 text-primary': selectedConfigId === cfg.id }">{{ cfg.deployBranch || 'main' }}</span>
-                    <span v-if="cfg.requiresApproval" class="flex-shrink-0" title="需要审核确认"><SvgIcon name="lock" :size="12" class="inline-block align-text-bottom" /></span>
-                  </div>
-                  <div class="flex items-center justify-between mb-1.5">
-                    <span class="text-xs text-base-content/60 truncate">{{ getServerLabel(cfg) }}</span>
-                    <span class="text-sm flex-shrink-0">{{ getToolBadge(cfg.buildTool) }}</span>
-                  </div>
-                  <div class="flex items-center justify-between">
-                    <span class="text-xs text-base-content/60 opacity-60">{{ formatTime(cfg.updatedAt) }}</span>
-                    <div class="flex items-center gap-0.5">
-                      <button @click.stop="copyConfig(cfg.id)" class="bg-transparent border-none cursor-pointer p-1 rounded text-base-content/60 opacity-0 group-hover:opacity-60 transition-all duration-150 hover:!opacity-100 hover:text-primary hover:bg-primary/10" title="复制配置">
-                        <SvgIcon name="copy" :size="12" />
-                      </button>
-                      <button @click.stop="deleteConfig(cfg.id)" class="bg-transparent border-none cursor-pointer p-1 rounded text-base-content/60 opacity-0 group-hover:opacity-100 transition-all duration-150 hover:!opacity-100 hover:text-error hover:bg-error/10" title="删除">
-                        <SvgIcon name="trash" :size="12" />
-                      </button>
-                    </div>
-                  </div>
+                  <span class="flex-1 font-medium truncate min-w-0">
+                    {{ cfg.name || getGitRepoName(cfg.gitRepoId) }}
+                  </span>
+                  <span class="flex items-center gap-1 text-[11px] text-base-content/60 shrink-0">
+                    <span class="font-mono text-[10px] bg-black/5 px-1.5 py-0.5 rounded-sm" :class="{ 'bg-white/20 text-primary': selectedConfigId === cfg.id }">{{ cfg.deployBranch || 'main' }}</span>
+                    <span class="opacity-40">·</span>
+                    <span>{{ getServerCount(cfg) }}台</span>
+                  </span>
+                  <span v-if="cfg.lastDeployedAt" class="text-xs text-success font-bold shrink-0" title="最近部署过">✓</span>
+                  <span v-if="cfg.requiresApproval" class="shrink-0" title="需要审核确认"><SvgIcon name="lock" :size="12" class="inline-block align-text-bottom" /></span>
+                  <span class="hidden group-hover/row:flex items-center gap-0.5 shrink-0">
+                    <button @click.stop="copyConfig(cfg.id)" class="bg-transparent border-none cursor-pointer p-0.5 rounded text-base-content/60 hover:text-primary hover:bg-primary/10" title="复制配置">
+                      <SvgIcon name="copy" :size="12" />
+                    </button>
+                    <button @click.stop="deleteConfig(cfg.id)" class="bg-transparent border-none cursor-pointer p-0.5 rounded text-base-content/60 hover:text-error hover:bg-error/10" title="删除">
+                      <SvgIcon name="trash" :size="12" />
+                    </button>
+                  </span>
                 </div>
               </div>
             </div>
@@ -311,6 +310,14 @@ function openInFileManager(path: string) {
   import('../../utils/tauri-api').then(({ getTauriAPI }) => {
     getTauriAPI().openInFileManager(path).catch(() => {});
   });
+}
+
+// 服务器数量（紧凑行显示用：解析 servers JSON 计数）
+function getServerCount(cfg: Record<string, unknown>): number {
+  try {
+    const parsed = typeof cfg.servers === 'string' ? JSON.parse(cfg.servers || '[]') : (cfg.servers || []);
+    return Array.isArray(parsed) ? parsed.length : 0;
+  } catch { return 0; }
 }
 
 // Computed getter/setter for the dynamic `config.*Home` property based on buildTool
