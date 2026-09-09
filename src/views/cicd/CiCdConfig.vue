@@ -108,11 +108,13 @@
         <!-- Config Wizard: 新建 + 编辑共用 -->
         <div v-else class="flex-1 flex flex-col">
           <CicdConfigWizard
+            :key="isNewConfig ? 'new' : (selectedConfigId || 'none')"
             :git-repos="gitRepos"
             :groups="groups"
             :servers="servers"
             :server-groups="serverGroups"
             :build-tools="availableBuildTools"
+            :default-paths="defaultPaths"
             :initial="editWizardInitial"
             @complete="applyWizardPayload"
             @cancel="cancelWizard"

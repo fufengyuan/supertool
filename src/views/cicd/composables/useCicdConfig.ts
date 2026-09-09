@@ -1056,7 +1056,6 @@ export function useCicdConfig() {
   });
 
   let _cleanupDataChanged: (() => void) | undefined;
-  let _loadFirstConfigTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ─── Init ───
   // 页面立即渲染，不做任何阻塞式加载
@@ -1071,13 +1070,7 @@ export function useCicdConfig() {
         initExpandedGroups();
       }).catch(() => {});
       
-      // 如果有配置，自动选中第一个
-      if (configs.value.length > 0) {
-        selectedConfigId.value = configs.value[0].id;
-        isNewConfig.value = false;
-        // 延迟加载配置详情，不阻塞列表渲染
-        _loadFirstConfigTimer = setTimeout(() => loadConfig(configs.value[0].id).catch(() => {}), 100);
-      }
+      // 进入配置页不自动选中任何配置，停在「选择或创建部署配置」空态，等待用户主动点击
     }).catch(err => handleError(err, { context: '加载CI/CD配置' }));
 
     // ⚠️ 首次打开页面自动检测一次工具（构建工具可用性 + 工具路径 + SDK 版本）
@@ -1096,7 +1089,6 @@ export function useCicdConfig() {
     _stopWatchBuildTool();
     // 清理未触发的定时器
     clearTimeout(_scanDebounce);
-    clearTimeout(_loadFirstConfigTimer);
   });
 
   async function loadServers() {

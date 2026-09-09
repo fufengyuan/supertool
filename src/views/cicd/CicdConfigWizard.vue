@@ -156,8 +156,8 @@
             <input v-if="draft.npmScript === 'custom'" v-model="draft.npmCustomScript" class="input input-bordered w-full bg-base-200 mt-3" placeholder="脚本名称" />
           </div>
 
-          <!-- 部署模式：共享组件（单体/多模块）+ Jar/Lib 分离开关；仅多模块项目显示 -->
-          <div v-if="isMultiModule" class="flex flex-col gap-3">
+          <!-- 部署模式：共享组件（单体/多模块）+ Jar/Lib 分离开关；始终展示，不因项目是否多模块而隐藏 -->
+          <div class="flex flex-col gap-3">
             <DeployModeSelector
               v-model="monolithMode"
               v-model:libSeparate="libSeparate"
@@ -454,6 +454,8 @@ const props = defineProps<{
   servers: Server[]
   serverGroups: ServerGroupEntry[]
   buildTools: BuildToolOption[]
+  /** 检测到的工具默认路径（mavenHome/nodeHome/npmHome...），新建/空字段时自动回填；未检测完为空对象 */
+  defaultPaths?: Record<string, string>
   /** 编辑模式：传入已存在配置预填，complete 时 payload 携带 id 走更新逻辑 */
   initial?: Record<string, unknown> | null
 }>()
@@ -699,6 +701,22 @@ watch(() => props.buildTools, (tools) => {
   }
 }, { immediate: true })
 
+// 检测到工具默认路径后回填（仅当用户未手动填过；placeholder 宣传「自动检测」就必须真的填进去）。
+// 默认路径到位 或（用户切换构建工具从而暴露对应路径输入框）都会触发，确保切换到哪类工具就补哪类路径。
+function applyDetectedPaths() {
+  const p = props.defaultPaths || {};
+  if (draft.buildTool === 'maven') {
+    if (!draft.mavenHome && p.mavenHome) { draft.mavenHome = p.mavenHome; }
+    if (!draft.javaHome && p.javaHome) { draft.javaHome = p.javaHome; }
+  } else if (['npm', 'pnpm', 'yarn'].includes(draft.buildTool)) {
+    if (!draft.nodeHome && p.nodeHome) { draft.nodeHome = p.nodeHome; }
+  }
+  // 未显式选择工具但检测到 maven 时，兜底填 mavenHome（新建首屏默认即 maven 场景）
+  if (!draft.mavenHome && p.mavenHome && !draft.gitRepoId) { draft.mavenHome = p.mavenHome; }
+}
+watch(() => props.defaultPaths, applyDetectedPaths, { deep: true, immediate: true })
+watch(() => draft.buildTool, applyDetectedPaths)
+
 // 选中仓库后自动填充名称/分支并加载分支列表
 watch(() => draft.gitRepoId, (id) => { if (id) { onRepoChange() } })
 
@@ -819,12 +837,12 @@ const summaryRows = computed(() => {
     { label: '目标服务器', value: serverNames.value },
     { label: '部署路径', value: draft.deployPath },
   ];
-  if (isMultiModule.value) {
-    rows.push({ label: '部署模式', value: monolithMode.value ? '单体部署' : '多模块部署' });
-    rows.push({ label: 'Jar/Lib 分离', value: libSeparate.value ? '是' : '否' });
-    if (!monolithMode.value) {
-      rows.push({ label: '部署模块', value: moduleSummary.value || '—' });
-    }
+  // 部署模式、构建目录、Jar/Lib 分离始终展示（部署模式选择器不再因单/多模块而隐藏）
+  rows.push({ label: '部署模式', value: monolithMode.value ? '单体部署' : '多模块部署' });
+  rows.push({ label: '构建目录', value: draft.parentBuildPath || '代码目录' });
+  rows.push({ label: 'Jar/Lib 分离', value: libSeparate.value ? '是' : '否' });
+  if (!monolithMode.value) {
+    rows.push({ label: '部署模块', value: moduleSummary.value || '—' });
   }
   return rows;
 })
