@@ -469,6 +469,7 @@ pub async fn get_cicd_groups(core: State<'_, CoreService>) -> Result<serde_json:
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn save_cicd_config(
+    app: tauri::AppHandle,
     core: State<'_, CoreService>,
     config: serde_json::Value,
     modules: Option<Vec<serde_json::Value>>,
@@ -527,7 +528,12 @@ pub async fn save_cicd_config(
         }
     });
     match result {
-        Ok(Ok(Some(c))) => serde_json::to_value(&c).map_err(|e| e.to_string()),
+        Ok(Ok(Some(c))) => {
+            // 广播数据变更：DeployPanel / 配置页监听 data-changed 后自动重载列表
+            // （此前该事件从未被发出过，助手等外部入口写入后页面缓存不刷新）
+            let _ = app.emit("data-changed", serde_json::json!({ "type": "cicd" }));
+            serde_json::to_value(&c).map_err(|e| e.to_string())
+        }
         Ok(Ok(None)) => Err("保存配置失败".to_string()),
         Ok(Err(e)) | Err(e) => Err(e),
     }
@@ -535,6 +541,7 @@ pub async fn save_cicd_config(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn delete_cicd_config(
+    app: tauri::AppHandle,
     core: State<'_, CoreService>,
     id: String,
 ) -> Result<serde_json::Value, String> {
@@ -546,7 +553,10 @@ pub async fn delete_cicd_config(
             .map_err(|e| supertool_core::logic::log_sanitizer::sanitize_string(&e.to_string()))?;
         Ok(serde_json::json!({ "id": id }))
     }) {
-        Ok(Ok(v)) => Ok(v),
+        Ok(Ok(v)) => {
+            let _ = app.emit("data-changed", serde_json::json!({ "type": "cicd" }));
+            Ok(v)
+        }
         Ok(Err(e)) | Err(e) => Err(e),
     }
 }

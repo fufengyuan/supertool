@@ -15,6 +15,7 @@ import type { RouteLocationRaw } from 'vue-router'
 import { getTauriAPI } from '../utils/tauri-api'
 import { useToast } from './useToast'
 import { useAssistantSessions } from './useAssistantSessions'
+import { useSharedCicdData } from './useSharedCicdData'
 
 export interface ToolRun {
   callId: string
@@ -469,7 +470,27 @@ export function useAssistantChat(navigate?: (to: RouteLocationRaw) => void, opts
   const cicdDefaults = {
     mavenProfile: '', deployPath: '', restartScript: '', healthCheckTimeout: 30,
     buildMode: 'single', parentBuildMode: false, parentBuildPath: '', requiresApproval: false,
-    groupName: '默认', libSeparate: false, incrementalUpload: true, healthCheckRetries: 3,
+    groupName: '未分组', libSeparate: false, incrementalUpload: true, healthCheckRetries: 3,
+  }
+
+  /** 模型给的结构化字段归一化成 DB 存储形态：配置级 servers / environments 是 JSON 字符串列，
+   *  模型按「fields 必须是可直接使用的完整值」的引导很可能给数组，直接透传会让 Rust
+   *  serde 解析 Option<String> 失败，保存静默报错 → 表现为「助手建了配置但页面上看不到」。 */
+  function normalizeCicdFields(merged: Record<string, unknown>): Record<string, unknown> {
+    const out = { ...merged }
+    for (const key of ['servers', 'environments'] as const) {
+      const v = out[key]
+      if (v != null && typeof v === 'object') { out[key] = JSON.stringify(v); }
+    }
+    return out
+  }
+
+  /** 应用提案后刷新各页面的共享数据缓存：useSharedCicdData 是模块级单例（_loaded=true 后
+   *  load() 直接跳过），不主动 refresh 的话 CICD 两个页面永远看不到助手刚建的配置。 */
+  async function refreshSharedData(targetType: string) {
+    if (targetType === 'cicd') {
+      try { await useSharedCicdData().refresh(); } catch { /* 忽略刷新失败 */ }
+    }
   }
 
   /**
@@ -501,7 +522,7 @@ export function useAssistantChat(navigate?: (to: RouteLocationRaw) => void, opts
         if (proposal.operation === 'update' && proposal.targetId) {
           const base = await api.getCicdConfigById(proposal.targetId)
           if (!base) {throw new Error('原部署配置不存在，可能已被删除')}
-          await api.updateCicdConfig({ ...base, ...merged })
+          await api.updateCicdConfig({ ...base, ...normalizeCicdFields(merged) })
         } else {
           const missing = ['name', 'deployBranch'].filter(k => !merged[k])
           if (missing.length) {throw new Error(`新建部署配置缺少必填字段：${missing.join('、')}`)}
@@ -510,7 +531,7 @@ export function useAssistantChat(navigate?: (to: RouteLocationRaw) => void, opts
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
             ...cicdDefaults,
-            ...merged,
+            ...normalizeCicdFields(merged),
           })
         }
       } else if (proposal.targetType === 'dbConnection') {
@@ -560,6 +581,7 @@ export function useAssistantChat(navigate?: (to: RouteLocationRaw) => void, opts
       }
       proposal.status = 'applied'
       toast.success(`已应用：${proposal.displayName}`)
+      await refreshSharedData(proposal.targetType)
       await refreshState()
     } catch (e) {
       proposal.status = 'failed'
