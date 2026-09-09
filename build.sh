@@ -123,6 +123,52 @@ build_cli() {
     echo "✅ CLI built → target/release/"
 }
 
+# ─── macOS: 定位已构建的 .app（兼容 native 与 --target 交叉编译的产物目录）───
+locate_macos_app() {
+    local arch="${1:-native}"
+    local target_triple=""
+    case "$arch" in
+        x64|x86_64) target_triple="x86_64-apple-darwin" ;;
+        arm64|aarch64) target_triple="aarch64-apple-darwin" ;;
+    esac
+    local search="target/release/bundle/macos/*.app target/release/bundle/osx/*.app"
+    if [ -n "$target_triple" ]; then
+        search="target/${target_triple}/release/bundle/macos/*.app $search"
+    fi
+    local d
+    for d in $search; do
+        if [ -d "$d" ]; then echo "$d"; return 0; fi
+    done
+    return 1
+}
+
+# ─── macOS: 用 hdiutil 自建 dmg（含 .app + /Applications 软链，可拖拽安装）───
+# 不走 Tauri 的 bundle_dmg.sh —— 它依赖一段 Finder 美化 AppleScript，
+# 在无 GUI 会话 / 慢 Finder 的环境下会 AppleEvent 超时(-1712)导致整个打包失败。
+# hdiutil 无此依赖，产物是功能完整的安装 dmg（仅少了卷图标等外观）。
+make_macos_dmg() {
+    local app_path="$1"
+    local out_dmg="$2"
+    local volname="${3:-SuperTool}"
+    if [ ! -d "$app_path" ]; then
+        echo "❌ 找不到 app bundle: $app_path"
+        return 1
+    fi
+    local stage
+    stage="$(mktemp -d)"
+    cp -R "$app_path" "$stage/"
+    ln -s /Applications "$stage/Applications"
+    rm -f "$out_dmg"
+    echo "📦 生成 dmg (hdiutil，跳过 Finder 美化)..."
+    if ! hdiutil create -volname "$volname" -srcfolder "$stage" -ov -format UDZO "$out_dmg"; then
+        echo "❌ hdiutil 生成 dmg 失败"
+        rm -rf "$stage"
+        return 1
+    fi
+    rm -rf "$stage"
+    echo "✅ dmg → $out_dmg"
+}
+
 # ─── 通用：Tauri 构建 ───
 tauri_build() {
     local arch="${1:-native}"
@@ -153,9 +199,10 @@ tauri_build() {
 
     case "$os" in
         Darwin)
-            # macOS: dmg + app (pkg 由后续步骤处理)
+            # macOS: 只出 .app；dmg 由 make_macos_dmg（hdiutil）单独生成，
+            # 避免 Tauri 的 bundle_dmg.sh 依赖 Finder 美化 AppleScript 超时导致打包失败
             # shellcheck disable=SC2086
-            pnpm tauri build --bundles dmg,app $target_flag || pnpm tauri build --bundles dmg,app $target_flag
+            pnpm tauri build --bundles app $target_flag || pnpm tauri build --bundles app $target_flag
             ;;
         Linux)
             # Linux: deb + rpm
@@ -189,14 +236,14 @@ build_macos_all() {
         arch_label="-arm64"
     fi
 
-    # ── 1. 复制原生 .dmg ──
-    local DMG_SRC=""
-    for d in target/release/bundle/dmg/*.dmg target/release/bundle/macos/*.dmg; do
-        if [ -f "$d" ]; then DMG_SRC="$d"; break; fi
-    done
-    if [ -n "$DMG_SRC" ]; then
-        cp -f "$DMG_SRC" "$PKG_OUTPUT/"
-        echo "✅ dmg → $PKG_OUTPUT/$(basename "$DMG_SRC")"
+    # ── 1. 生成 .dmg（hdiutil 自建，不依赖 Tauri 的 bundle_dmg.sh / Finder 美化）──
+    local DMG_APP
+    DMG_APP="$(locate_macos_app "$arch")" || DMG_APP=""
+    if [ -n "$DMG_APP" ]; then
+        local dmg_name="SuperTool-${VERSION}${arch_label}.dmg"
+        make_macos_dmg "$DMG_APP" "$PKG_OUTPUT/$dmg_name" "SuperTool"
+    else
+        echo "❌ 找不到 .app，无法生成 dmg"
     fi
 
     # ── 2. 生成增强 .pkg（CLI + Skills 通过 postinstall 从 app bundle 分发）──
@@ -743,29 +790,23 @@ case "$MODE" in
         target_flag="--target aarch64-apple-darwin"
     fi
 
+    # 只出 .app；dmg 用 hdiutil 自建（不依赖 Tauri 的 bundle_dmg.sh / Finder 美化）
     # shellcheck disable=SC2086
-    pnpm tauri build --bundles dmg,app $target_flag
+    pnpm tauri build --bundles app $target_flag
     mkdir -p "$PKG_OUTPUT"
-    rm -f target/release/bundle/macos/rw.*.dmg
-    DMG_SRC=""
-    # Tauri 2.x: with --target, bundle goes to target/<triple>/release/bundle/
-    dmg_search_paths="target/release/bundle/dmg/*.dmg target/release/bundle/macos/*.dmg"
-    if [ -n "$target_flag" ]; then
-        target_triple=""
-        case "$ARCH" in
-            x64|x86_64) target_triple="x86_64-apple-darwin" ;;
-            arm64|aarch64) target_triple="aarch64-apple-darwin" ;;
-        esac
-        if [ -n "$target_triple" ]; then
-            dmg_search_paths="target/${target_triple}/release/bundle/dmg/*.dmg target/${target_triple}/release/bundle/macos/*.dmg ${dmg_search_paths}"
-        fi
+
+    arch_label=""
+    if [ "$ARCH" = "x64" ] || [ "$ARCH" = "x86_64" ]; then
+        arch_label="-x64"
+    elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
+        arch_label="-arm64"
     fi
-    for d in $dmg_search_paths; do
-        if [ -f "$d" ]; then DMG_SRC="$d"; break; fi
-    done
-    if [ -n "$DMG_SRC" ]; then
-        cp -f "$DMG_SRC" "$PKG_OUTPUT/"
-        echo "✅ dmg → $PKG_OUTPUT/$(basename "$DMG_SRC")"
+    DMG_APP="$(locate_macos_app "$ARCH")" || DMG_APP=""
+    if [ -n "$DMG_APP" ]; then
+        make_macos_dmg "$DMG_APP" "$PKG_OUTPUT/SuperTool-${VERSION}${arch_label}.dmg" "SuperTool"
+    else
+        echo "❌ 找不到 .app，无法生成 dmg"
+        exit 1
     fi
     ;;
   pkg)

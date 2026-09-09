@@ -143,3 +143,57 @@ esac
 ✅ app 内置 CLI 架构校验通过: [x86_64]
 ✅ pkg → target/release/SuperTool-<version>-x64.pkg
 ```
+
+## dmg 打包：Finder 美化 AppleScript 超时（2026-09-04）
+
+### 现象
+
+`./build.sh dmg` 或 `./build.sh full` 在 macOS 上失败，`.app` 已构建成功，但卡最后一步：
+
+```
+Bundling SuperTool_6.70.4_aarch64.dmg
+ Running bundle_dmg.sh
+failed to bundle project: error running bundle_dmg.sh: `failed to run .../bundle_dmg.sh`
+```
+
+手动跑 bundle_dmg.sh 看到真实错误：
+
+```
+Running AppleScript to make Finder stuff pretty: /usr/bin/osascript ...
+execution error: "Finder"遇到一个错误：AppleEvent已超时。 (-1712)
+Failed running AppleScript
+```
+
+### 根因
+
+Tauri 的 dmg 打包调用 create-dmg 的 `bundle_dmg.sh`，脚本末尾会用一段 **AppleScript 控制 Finder** 美化
+窗口（设置窗口位置/大小、图标坐标）。这段 AppleScript 在以下环境会 AppleEvent 超时（-1712）：
+
+- 无 GUI 会话 / 后台 shell（如 CI、agent 沙箱）调用时；
+- Finder 繁忙或卷窗口未及时打开时。
+
+注意：`osascript -e 'tell application "Finder" to get name'` 这类简单调用能成功，
+但 create-dmg 那段复杂的窗口布局脚本会超时——所以不是权限问题，是 Finder 响应/会话问题。
+Tauri 的 `DmgConfig` 又没有暴露「跳过美化」的开关（只有 background/windowPosition 等外观项）。
+
+### 修复
+
+`build.sh` 的 macOS dmg 不再走 Tauri 的 `bundle_dmg.sh`，改为：
+
+1. `tauri_build` 的 Darwin 分支只 `--bundles app`（不再请求 dmg，避免触发 Finder 脚本）；
+2. 新增 `make_macos_dmg()`：用 `hdiutil create -format UDZO` 自建 dmg，staging 目录放
+   `.app` + `/Applications` 软链（可拖拽安装）；
+3. 新增 `locate_macos_app()`：兼容 native 与 `--target` 交叉编译的产物目录。
+
+`pkg` 模式本来就用 `--bundles app` + `pkgbuild`，不碰 create-dmg，不受影响。
+
+### 验证
+
+```
+📦 生成 dmg (hdiutil，跳过 Finder 美化)...
+created: target/release/SuperTool-6.70.4.dmg
+✅ dmg → target/release/SuperTool-6.70.4.dmg
+```
+
+挂载后 `SuperTool.app` + `Applications -> /Applications` 齐全，可正常拖拽安装。
+代价：dmg 少了卷图标/窗口坐标等外观（功能完整）。
