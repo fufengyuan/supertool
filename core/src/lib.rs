@@ -5,6 +5,7 @@ pub mod db;
 pub mod db_ops;
 pub mod db_pool;
 pub mod encryption;
+pub mod es;
 pub mod lan_emitter;
 pub mod lan_service;
 pub mod logic;

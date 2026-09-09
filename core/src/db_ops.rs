@@ -275,6 +275,31 @@ pub async fn get_table_structure(conn: &DbConnection, db_name: Option<&str>, tab
             let sql = format!("PRAGMA table_info([{}])", table);
             execute_sqlite_query(cfg, &sql).await
         }
+        // ES 的「表结构」= mapping.properties，摊平成 COLUMN_NAME/COLUMN_TYPE 供统一渲染
+        DbConnection::Elasticsearch(es) => {
+            let v = es.index_mapping(table).await?;
+            let mut rows = Vec::new();
+            // 响应形如 { "<index>": { "mappings": { "properties": { field: { "type": ... } } } } }
+            if let Some(idx_obj) = v.as_object() {
+                for (_idx, body) in idx_obj {
+                    let props = body
+                        .get("mappings")
+                        .and_then(|m| m.get("properties"))
+                        .and_then(|p| p.as_object());
+                    if let Some(props) = props {
+                        for (field, def) in props {
+                            let ftype = def.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+                            rows.push(serde_json::json!({
+                                "COLUMN_NAME": field,
+                                "COLUMN_TYPE": ftype,
+                                "IS_NULLABLE": "YES",
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::json!({ "success": true, "rows": rows }))
+        }
         _ => Err("Table structure not supported for this DB type".to_string()),
     }
 }
@@ -297,6 +322,29 @@ pub async fn get_table_data(conn: &DbConnection, db_name: Option<&str>, table: &
             let sql = format!("SELECT * FROM \"{}\" LIMIT {} OFFSET {}", table, limit, offset);
             execute_sqlite_query(cfg, &sql).await
         }
+        // ES 的「表」= 索引，用 search 分页取 _source，命中数作为 total
+        DbConnection::Elasticsearch(es) => {
+            let body = serde_json::json!({ "query": { "match_all": {} } });
+            let v = es.search(table, body, Some(offset.max(0) as u64), Some(limit.max(0) as u64)).await?;
+            let mut rows = Vec::new();
+            let mut total = 0i64;
+            if let Some(hits) = v.get("hits") {
+                if let Some(t) = hits.get("total").and_then(|x| x.get("value")).and_then(|x| x.as_i64()) {
+                    total = t;
+                }
+                if let Some(arr) = hits.get("hits").and_then(|x| x.as_array()) {
+                    for h in arr {
+                        let mut doc = h.get("_source").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        // 保留文档 _id 便于 CLI 定位
+                        if let (Some(obj), Some(id)) = (doc.as_object_mut(), h.get("_id")) {
+                            obj.insert("_id".to_string(), id.clone());
+                        }
+                        rows.push(doc);
+                    }
+                }
+            }
+            Ok(serde_json::json!({ "success": true, "rows": rows, "total": total }))
+        }
         _ => Err("Table data not supported for this DB type".to_string()),
     }
 }
@@ -311,6 +359,11 @@ pub async fn get_databases(conn: &DbConnection) -> Result<serde_json::Value, Str
             "success": true,
             "rows": [{ "datname": cfg.path.clone().unwrap_or_default() }]
         })),
+        // Elasticsearch 没有「库」概念，索引列表由 get_tables 提供。
+        DbConnection::Elasticsearch(_) => Ok(serde_json::json!({
+            "success": true,
+            "rows": [{ "datname": "_cat/indices（索引列表请用 db tables）" }]
+        })),
         _ => Err("List databases not supported".to_string()),
     }
 }
@@ -320,6 +373,21 @@ pub async fn get_tables(conn: &DbConnection, db_name: &str) -> Result<serde_json
         DbConnection::MySql(p) => execute_mysql_query(p, &format!("SHOW TABLES FROM `{}`", db_name)).await,
         DbConnection::Postgres(c) => execute_postgres_query(c, "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").await,
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").await,
+        // ES 的「表」即索引，返回统一 rows 结构供 CLI/GUI 直接渲染
+        DbConnection::Elasticsearch(es) => {
+            let v = es.list_indices().await?;
+            let mut rows = Vec::new();
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    let index = item.get("index").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let docs = item.get("docs.count").and_then(|x| x.as_str()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                    let size = item.get("store.size").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let health = item.get("health").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    rows.push(serde_json::json!({ "index": index, "docs": docs, "size": size, "health": health }));
+                }
+            }
+            Ok(serde_json::json!({ "success": true, "rows": rows }))
+        }
         _ => Err("List tables not supported".to_string()),
     }
 }
@@ -383,6 +451,9 @@ pub async fn execute_query_direct(conn: &DbConnection, sql: &str) -> Result<serd
         DbConnection::Postgres(c) => crate::db_pool::execute_postgres_query(c, sql).await,
         DbConnection::Redis(c) => crate::db_pool::execute_redis_command(c, sql).await,
         DbConnection::Sqlite(cfg) => crate::db_pool::execute_sqlite_query(cfg, sql).await,
+        DbConnection::Elasticsearch(_) => {
+            Err("Elasticsearch 不支持 SQL 直查，请用 db tables / db data / es search".to_string())
+        }
     }
 }
 

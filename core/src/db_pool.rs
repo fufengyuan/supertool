@@ -41,6 +41,7 @@ pub enum DbConnection {
     Postgres(std::sync::Arc<PgClient>),
     Redis(RedisConn),
     Sqlite(DbConnectionConfig),
+    Elasticsearch(crate::es::EsClient),
 }
 
 /// Global connection pool
@@ -483,6 +484,9 @@ pub async fn execute_query(conn: &DbConnection, sql: &str) -> Result<serde_json:
         DbConnection::Postgres(c) => execute_postgres_query(c, sql).await,
         DbConnection::Redis(c) => execute_redis_command(c, sql).await,
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, sql).await,
+        DbConnection::Elasticsearch(_) => {
+            Err("Elasticsearch 不支持 SQL 直查，请用 db tables / db data / es search".to_string())
+        }
     }
 }
 

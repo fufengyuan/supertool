@@ -1627,6 +1627,9 @@ async fn connect_db(config: &crate::db_pool::DbConnectionConfig) -> Result<crate
         "postgres" => crate::db_pool::connect_postgres(config).await,
         "redis" => crate::db_pool::connect_redis(config).await,
         "sqlite" => crate::db_pool::connect_sqlite(config).await,
+        "elasticsearch" => Ok(crate::db_pool::DbConnection::Elasticsearch(
+            crate::es::EsClient::connect(config).await?,
+        )),
         _ => Err(format!("Unsupported database type: {}", config.db_type)),
     }
 }

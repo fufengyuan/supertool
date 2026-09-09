@@ -232,6 +232,8 @@ pub async fn db_query(id: String, sql: String) -> Result<serde_json::Value, Stri
         DbConnection::Postgres(c) => execute_postgres_query(c, &sql).await,
         DbConnection::Redis(c) => execute_redis_command(c, &sql).await,
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, &sql).await,
+        // ES 连接走独立 ES_POOL，不会进到这里
+        DbConnection::Elasticsearch(_) => Err("Elasticsearch 不支持 SQL 直查".to_string()),
     }
 }
 
@@ -250,6 +252,7 @@ pub async fn db_execute_write(id: String, sql: String) -> Result<serde_json::Val
         // core 的 execute_sqlite_query 自动判写并使用 READ_WRITE 连接
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, &sql).await,
         DbConnection::Redis(_) => Err("Redis 不支持 SQL 写操作".to_string()),
+        DbConnection::Elasticsearch(_) => Err("Elasticsearch 不支持 SQL 写操作".to_string()),
     }
 }
 
@@ -2019,6 +2022,9 @@ pub async fn db_backup_restore(id: String, file: String) -> Result<serde_json::V
             }
             DbConnection::Redis(_) => {
                 return Err("Redis 不支持备份恢复操作".to_string());
+            }
+            DbConnection::Elasticsearch(_) => {
+                return Err("Elasticsearch 不支持备份恢复操作".to_string());
             }
         }
     }

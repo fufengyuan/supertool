@@ -1,6 +1,6 @@
 [package]
 name = "supertool-core"
-version = "6.76.2"
+version = "6.77.0"
 edition = "2024"
 
 [dependencies]
@@ -37,6 +37,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 hex = "0.4"
 url = "2"
+reqwest = { version = "0.12", features = ["json"] }
 libc = "0.2"
 socket2 = "0.5"
 if-addrs = "0.13"
