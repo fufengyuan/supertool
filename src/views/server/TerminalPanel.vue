@@ -150,6 +150,10 @@ interface TerminalTab {
   fitAddon: FitAddon | null
   cleanupData: (() => void) | null
   cleanupClose: (() => void) | null
+  /** 被动跟踪的 shell 当前工作目录（OSC 7 上报），SFTP「在当前路径打开」用 */
+  cwd?: string
+  /** 是否已注入 OSC7 shell integration（避免重连/轮询重复注入） */
+  cwdInjected?: boolean
 }
 
 const props = defineProps<{
@@ -366,6 +370,16 @@ async function connectTab(tab: TerminalTab) {
   tab.term = term
   tab.fitAddon = fitAddon
 
+  // 被动捕获 shell 上报的当前目录（OSC 7，由 connectTab 注入的 shell integration 触发），
+  // 供「在当前路径打开 SFTP」读取。返回 false 表示不消费，xterm 仍按常规处理该序列。
+  term.parser.registerOscHandler(7, (data: string) => {
+    const m = /^file:\/\/[^/]*(\/.*)$/.exec(data)
+    if (m) {
+      try {tab.cwd = decodeURIComponent(m[1])} catch {tab.cwd = m[1]}
+    }
+    return false
+  })
+
   // 先在终端显示"正在连接"（不 open DOM，避免空终端闪烁）
   term.writeln(`\x1b[1;36m正在连接 ${tab.server.name} (${tab.server.host})...\x1b[0m`)
   logger.info('[Terminal] Created xterm instance, showing "connecting"')
@@ -451,6 +465,8 @@ async function connectTab(tab: TerminalTab) {
       // 步骤4：连接成功，打开终端到 DOM
       logger.info('[Terminal] Step 4: Connection success, opening terminal to DOM')
       tab.status = 'connected'
+      tab.cwdInjected = false
+      injectCwdHook(tab)
 
       // 使用 nextTick + requestAnimationFrame 确保 DOM 容器已经渲染且有尺寸
       await nextTick()
@@ -581,6 +597,8 @@ async function autoReconnectTab(tab: TerminalTab) {
       if (!result?.success) {throw new Error(result?.error || '创建终端会话失败')}
 
       tab.status = 'connected'
+      tab.cwdInjected = false
+      injectCwdHook(tab)
 
       // 同步真实尺寸（终端已在 DOM 上）
       if (tab.term) {
@@ -731,18 +749,56 @@ async function quickOpenSftp() {
   const activeTab = tabs.value.find(t => t.id === activeTabId.value)
   if (!activeTab || !activeTab.sessionId || activeTab.status !== 'connected') {return}
 
-  logger.info('[Terminal] quickOpenSftp: getting pwd via exec')
-
+  // 优先用 OSC7 shell integration 被动跟踪到的真实当前目录（能反映 cd）；
+  // 兜底再走独立 exec 的 pwd（只能拿登录目录），仍失败则空路径由面板用默认值。
+  const cwd = (activeTab.cwd || '').trim()
+  logger.info('[Terminal] quickOpenSftp cwd(osc7):', JSON.stringify(cwd))
+  if (cwd) {
+    emit('openSftp', activeTab.server, cwd)
+    return
+  }
   try {
     const result = await getTauriAPI().getServerMonitor(activeTab.server.id, ['pwd'])
-    let cwd = result?.results?.['pwd']?.trim() || ''
-    logger.info('[Terminal] quickOpenSftp cwd:', JSON.stringify(cwd))
-    emit('openSftp', activeTab.server, cwd)
+    const fallback = result?.results?.['pwd']?.trim() || ''
+    emit('openSftp', activeTab.server, fallback)
   } catch (e) {
-    console.warn('[Terminal] quickOpenSftp: pwd failed, opening with empty path', e)
+    console.warn('[Terminal] quickOpenSftp: pwd fallback failed', e)
     emit('openSftp', activeTab.server, '')
   }
 }
+
+/**
+ * 连接建立后向同一个 PTY shell 注入 OSC7 shell integration。
+ * 让 shell 每次输出提示符时上报 $PWD，xterm parser 捕获 → tab.cwd。
+ * 全程无用户输入污染（命令自带换行执行，仅产生一次额外提示符），
+ * 兼容 bash/zsh，其他 shell 不匹配则静默跳过。
+ *
+ * 注入时机：shell 刚起时可能还在刷 MOTD，早期写入会被吞。故延迟 + 有限次重试，
+ * 直到首次 OSC7 上报（tab.cwd 有值）为止。
+ */
+function injectCwdHook(tab: TerminalTab) {
+  if (!tab.sessionId || tab.status !== 'connected') {return}
+  tab.cwdInjected = true
+  tab.cwd = undefined
+  const hook = '__st_osc7(){ printf \'\\033]7;file://%s%s\\007\' "$HOSTNAME" "$PWD"; };'
+    + ' case "$0" in *bash) PROMPT_COMMAND="__st_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}";;'
+    + ' *zsh) precmd_functions+=(__st_osc7);; esac\r'
+  let attempts = 0
+  const tryInject = () => {
+    // 已被捕获到（用户已产生提示符）就不再打扰
+    if (tab.cwd !== undefined && tab.cwd !== '') {return}
+    if (!tab.sessionId || tab.status !== 'connected') {return}
+    getTauriAPI().writeTerminal(tab.sessionId, hook).catch((e: any) => {
+      console.warn('[Terminal] injectCwdHook failed:', e)
+    })
+    if (++attempts < 4) {
+      setTimeout(tryInject, 1500)
+    }
+  }
+  // 首次延迟，让 MOTD 刷完；之后再重试 3 次
+  setTimeout(tryInject, 600)
+}
+
 
 // ===== 最大化切换（默认全屏，此功能保留但默认已全屏） =====
 function maximizeToggle() {

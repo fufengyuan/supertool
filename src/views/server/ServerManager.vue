@@ -416,15 +416,22 @@ function openTerminal(server: any) {
   terminalServer.value = server;
 }
 function openSftp(server: Server, initialPath?: string) {
-  // 如果该服务器的 SFTP 已打开，不重复打开
-  if (sftpPanels.value.some(p => p.server.id === server.id)) {return;}
+  const path = initialPath || ''
+  const existing = sftpPanels.value.find(p => p.server.id === server.id);
+  // 该服务器的 SFTP 已打开：带着终端当前路径时，把已开的面板定位过去（触发面板 initialPath watch 重新 loadDir）
+  if (existing) {
+    if (path && existing.initialPath !== path) {
+      existing.initialPath = path;
+    }
+    return;
+  }
   // 为每个新面板生成级联偏移位置
   const idx = sftpPanels.value.length;
   const id = `sftp-${server.id}-${Date.now()}`;
   sftpPanels.value.push({
     id,
     server,
-    initialPath: initialPath || '',
+    initialPath: path,
     position: { x: Math.max(50, (window.innerWidth - 800) / 2 + (idx * 30)), y: 80 + (idx * 30) }
   });
 }
