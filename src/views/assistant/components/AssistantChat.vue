@@ -267,7 +267,15 @@ function onNewSession() {
   openNewSession()
 }
 async function onSelectSession(id: string) {
-  await loadSession(id)
+  const ok = await loadSession(id)
+  // 加载历史会话后强制吸底：整体替换 entries 不属于流式增量，
+  // watch 的非强制 jumpBottom 会被 pinnedToBottom 挡住，且 markdown 渲染
+  // 会改变 scrollHeight，双 nextTick 等布局稳定后再滚。
+  if (ok) {
+    await nextTick()
+    await nextTick()
+    jumpBottom(true)
+  }
 }
 async function onDeleteSession(id: string) {
   await removeSession(id)
@@ -437,6 +445,12 @@ watch(
 onMounted(async () => {
   await start()
   await refreshState()
+  // 恢复最近一次会话（start 内部可能整批载入历史消息）后同样吸底
+  if (entries.value.length) {
+    await nextTick()
+    await nextTick()
+    jumpBottom(true)
+  }
   if (props.compact) {inputRef.value?.focus()}
 })
 </script>
