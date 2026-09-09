@@ -117,6 +117,8 @@
           @toggle-redis-folder="db.toggleRedisFolder"
           @open-redis-key="handleOpenRedisKey"
           @open-redis-queue="handleOpenRedisQueue"
+          @open-es-index="handleOpenEsIndex"
+          @delete-es-index="handleDeleteEsIndex"
           @add-connection="db.openAddForm"
           @delete="handleDeleteConnection"
         />
@@ -372,6 +374,9 @@
                 :connection-id="activeTab.connectionId"
                 :connection-name="activeTab.connectionName"
                 :connection="db.connections.value.find(c => c.id === activeTab!.connectionId)"
+                :initial-index="esInitialIndex"
+                :delete-request="esDeleteRequest"
+                @index-refreshed="() => treeRef?.refreshEsIndices(activeTab!.connectionId)"
               />
             </template>
 
@@ -524,6 +529,11 @@ const redisExecuting = ref(false)
 const redisMessages = ref<Array<{ type: string; prefix: string; content: string }>>([])
 const redisHistory = ref<string[]>([])
 const redisHistoryIndex = ref(-1)
+
+// ES 从连接树选中索引 -> 传递给 EsManager 选中
+const esInitialIndex = ref<string | null>(null)
+// ES 从连接树右键删除 -> 触发 EsManager 的删除确认（用 self-incrementing 时间戳驱动 watch）
+const esDeleteRequest = ref<{ index: string; ts: number } | null>(null)
 
 // Confirm dialog state (replaces native confirm())
 const confirmDialog = ref<{ show: boolean; title: string; message: string; danger: boolean; onConfirm: (() => void) | null }>({
@@ -837,6 +847,25 @@ function handleOpenRedisKey(connId: string, dbIndex: number, key: string, keyB64
   if (conn) {
     const tab = db.openRedisManagerTab(connId, conn.name, key, dbIndex, keyB64)
     logger.info(`[DBManager] tab opened/activated: ${tab ? tab.id : 'null'}, initialKey: ${tab?.initialKey}`)
+  }
+}
+
+// 从连接树点击 ES 索引 -> 打开/复用 ES 管理器并选中该索引
+function handleOpenEsIndex(connId: string, index: string) {
+  const conn = db.connections.value.find(c => c.id === connId)
+  if (conn) {
+    db.openEsManagerTab(connId, conn.name)
+    esInitialIndex.value = index
+  }
+}
+
+// 右键删除 ES 索引：打开 ES 管理器并触发其删除确认
+function handleDeleteEsIndex(connId: string, index: string) {
+  const conn = db.connections.value.find(c => c.id === connId)
+  if (conn) {
+    db.openEsManagerTab(connId, conn.name)
+    esInitialIndex.value = index
+    esDeleteRequest.value = { index, ts: Date.now() }
   }
 }
 

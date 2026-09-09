@@ -24,42 +24,8 @@
       <SvgIcon name="alertTriangle" size="13" /> {{ error }}
     </div>
 
-    <div class="flex flex-1 min-h-0">
-      <!-- 左栏：索引列表 -->
-      <aside class="w-60 shrink-0 flex flex-col border-r border-base-content/10 bg-base-100 min-h-0">
-        <div class="p-2 border-b border-base-content/10">
-          <div class="relative">
-            <SvgIcon name="search" size="13" class="absolute left-2.5 top-1/2 -translate-y-1/2 text-base-content/40" />
-            <input v-model="indexSearch" class="input input-bordered input-xs w-full pl-7" placeholder="搜索索引..." />
-          </div>
-        </div>
-        <div class="flex-1 overflow-y-auto min-h-0">
-          <div v-if="filteredIndices.length === 0" class="text-center text-xs text-base-content/40 py-8">
-            {{ loading ? '加载中...' : '无索引' }}
-          </div>
-          <div
-            v-for="idx in filteredIndices"
-            :key="idx.index"
-            class="flex items-center gap-1.5 px-2.5 py-1.5 cursor-pointer text-xs hover:bg-base-200 transition-colors border-l-2"
-            :class="selectedIndexName === idx.index ? 'bg-base-200 border-primary' : 'border-transparent'"
-            @click="selectIndex(idx.index)"
-            @dblclick="openDiscover(idx.index)"
-            :title="idx.index"
-          >
-            <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="healthDotClassFor(idx.health)"></span>
-            <span class="flex-1 truncate font-medium">{{ idx.index }}</span>
-            <span class="text-[10px] text-base-content/40 tabular-nums shrink-0">{{ formatDocs(idx) }}</span>
-            <span class="text-[10px] text-base-content/30 tabular-nums shrink-0">{{ formatBytes(parseNum(idx['store.size'])) }}</span>
-          </div>
-        </div>
-        <div class="p-2 border-t border-base-content/10 flex gap-1">
-          <button @click="selectIndex(null); loadAll()" class="btn btn-ghost btn-xs flex-1 gap-1">
-            <SvgIcon name="grid" size="12" /> 概览
-          </button>
-        </div>
-      </aside>
-
-      <!-- 右侧内容区 -->
+    <!-- 索引列表已上移：由左侧连接树在 ES 连接节点下展开（EsManager 仅负责概览/详情） -->
+    <div class="flex-1 min-h-0 flex flex-col">
       <main class="flex-1 min-w-0 flex flex-col min-h-0">
         <!-- 概览（未选索引） -->
         <template v-if="!selectedIndexName">
@@ -106,6 +72,11 @@
         <template v-else>
           <!-- 索引页签 -->
           <div class="flex items-center gap-1 px-3 pt-2 bg-base-100 border-b border-base-content/10">
+            <button
+              class="px-3 py-1.5 text-xs rounded-t-lg border-b-2 transition-colors"
+              @click="selectIndex(null)"
+              title="返回集群概览"
+            ><SvgIcon name="chevronLeft" size="12" class="inline mr-1" />概览</button>
             <button
               class="px-3 py-1.5 text-xs rounded-t-lg border-b-2 transition-colors"
               :class="detailTab === 'overview' ? 'border-primary text-primary font-medium' : 'border-transparent text-base-content/60 hover:text-base-content'"
@@ -337,7 +308,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, h } from 'vue'
+import { ref, computed, onMounted, watch, h } from 'vue'
 import { confirm } from '@tauri-apps/plugin-dialog'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import Modal from '@/components/ui/Modal.vue'
@@ -357,6 +328,13 @@ const props = defineProps<{
   connectionId: string
   connectionName: string
   connection?: DBConnection
+  /** 从连接树选中的索引（打开/复用 tab 时自动选中） */
+  initialIndex?: string | null
+  /** 从连接树右键发起的删除请求 */
+  deleteRequest?: { index: string; ts: number } | null
+}>()
+const emit = defineEmits<{
+  (e: 'index-refreshed'): void
 }>()
 
 // ============ 集群/索引状态 ============
@@ -365,7 +343,6 @@ const error = ref('')
 const health = ref<any>(null)
 const nodes = ref<any[]>([])
 const indices = ref<any[]>([])
-const indexSearch = ref('')
 const selectedIndexName = ref<string | null>(null)
 const detailTab = ref<'overview' | 'discover'>('overview')
 const indexInfo = ref<any>(null)
@@ -373,11 +350,6 @@ const mappingFields = ref<Array<{ name: string; type: string }>>([])
 const settingsText = ref('')
 const savingSettings = ref(false)
 
-const filteredIndices = computed(() => {
-  const q = indexSearch.value.trim().toLowerCase()
-  if (!q) {return indices.value}
-  return indices.value.filter((i: any) => String(i.index || '').toLowerCase().includes(q))
-})
 const totalDocs = computed(() => indices.value.reduce((s: number, i: any) => s + parseNum(i['docs.count']), 0))
 const totalStore = computed(() => indices.value.reduce((s: number, i: any) => s + parseNum(i['store.size']), 0))
 const healthBadgeClass = computed(() => {
@@ -535,18 +507,6 @@ function formatBytes(bytes: number): string {
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`
 }
-function formatDocs(idx: any): string {
-  const n = parseNum(idx['docs.count'])
-  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
-}
-function healthDotClassFor(h: string): string {
-  switch (h) {
-    case 'green': return 'bg-success'
-    case 'yellow': return 'bg-warning'
-    case 'red': return 'bg-error'
-    default: return 'bg-base-content/30'
-  }
-}
 
 // ============ 创建索引 ============
 const showCreateIndex = ref(false)
@@ -581,6 +541,7 @@ async function doCreateIndex() {
     if (res?.success === false) {throw new Error(res.error)}
     if (res?.acknowledged === false) {throw new Error('ES 未确认创建')}
     showCreateIndex.value = false
+    emit('index-refreshed')
     await loadAll()
   } catch (e: any) {
     createError.value = e?.message || String(e)
@@ -603,6 +564,7 @@ async function doDeleteIndex() {
     if (res?.success === false) {throw new Error(res.error)}
     showDeleteConfirm.value = false
     selectedIndexName.value = null
+    emit('index-refreshed')
     await loadAll()
   } catch (e: any) {
     error.value = e?.message || String(e)
@@ -676,6 +638,7 @@ async function doReindex() {
     const res = await getTauriAPI().esReindex(props.connectionId, src, dest)
     if (res?.success === false) {throw new Error(res.error)}
     reindexResult.value = JSON.stringify({ took: res.took, created: res.created, updated: res.updated, batches: res.batches, failures: (res.failures || []).length }, null, 2)
+    emit('index-refreshed')
   } catch (e: any) {
     reindexError.value = e?.message || String(e)
   } finally {
@@ -901,6 +864,21 @@ async function deleteEditingDoc() {
 
 onMounted(() => {
   void loadAll()
+})
+
+// 从连接树选中索引 -> 定位到该索引（复用已打开的 esManager tab 时也能生效）
+watch(() => props.initialIndex, (idx) => {
+  if (idx && idx !== selectedIndexName.value) {
+    void selectIndex(idx)
+  }
+}, { immediate: true })
+
+// 从连接树右键删除 -> 选中目标索引并弹出确认框
+watch(() => props.deleteRequest, (req) => {
+  if (req) {
+    void selectIndex(req.index)
+    confirmDeleteIndex()
+  }
 })
 </script>
 

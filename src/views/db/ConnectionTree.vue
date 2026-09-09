@@ -125,6 +125,30 @@
             </template>
           </template>
 
+          <!-- Elasticsearch: index list -->
+          <template v-else-if="conn.type === 'elasticsearch'">
+            <div v-if="loadingEsIndices[conn.id]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
+              <span class="loading loading-spinner loading-xs"></span> 加载中...
+            </div>
+            <template v-else>
+              <div v-if="getFilteredEsIndices(conn.id).length === 0" class="px-3 py-2 text-xs text-base-content/40 italic">
+                {{ searchQuery ? '无匹配索引' : '无索引' }}
+              </div>
+              <div
+                v-for="idx in getFilteredEsIndices(conn.id)"
+                :key="idx.index"
+                class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                @click.stop="onSelectEsIndex(conn.id, idx.index)"
+                @contextmenu.prevent="onEsIndexContext($event, conn, idx.index)"
+                :title="idx.index"
+              >
+                <span class="w-1.5 h-1.5 rounded-full shrink-0"
+                  :class="idx.health === 'green' ? 'bg-success' : idx.health === 'yellow' ? 'bg-warning' : idx.health === 'red' ? 'bg-error' : 'bg-base-content/30'"></span>
+                <span class="flex-1 truncate text-sm leading-tight min-w-0 font-medium">{{ idx.index }}</span>
+              </div>
+            </template>
+          </template>
+
           <!-- MySQL / PostgreSQL: database list -->
           <template v-else-if="conn.type === 'mysql' || conn.type === 'postgresql'">
             <!-- Loading databases -->
@@ -425,6 +449,8 @@ const emit = defineEmits<{
   'toggle-redis-folder': [connId: string, dbIndex: number, folderPath: string]
   'open-redis-key': [connId: string, dbIndex: number, key: string, keyB64?: string]
   'open-redis-manager': [connId: string, dbIndex: number]
+  'open-es-index': [connId: string, index: string]
+  'delete-es-index': [connId: string, index: string]
   'add-connection': []
   edit: [conn: any]
   delete: [id: string]
@@ -437,6 +463,8 @@ const {
   databases, dbTables, dbViews, loadingDatabases, loadingTables, loadingViews, loadingTableComments,
   redisDatabases, redisDbExpansionState, redisDbHasMore, loadingRedisDatabases,
   redisKeyTrees, loadingRedisKeyTrees, tableComments,
+  esIndices, loadingEsIndices,
+  getFilteredEsIndices, onSelectEsIndex, onEsIndexContext, refreshEsIndices,
   dbTypeIcon, typeIcon, redisDbKey, tableCommentKey,
   closeContextMenu, showContextMenu,
   onSearchFocus, onSelectTable,
@@ -454,7 +482,7 @@ const {
   dbKey, refreshTables,
 } = ct
 
-defineExpose({ refreshTables })
+defineExpose({ refreshTables, refreshEsIndices })
 
 // Context menu boundary detection — keep menu within viewport
 const menuStyle = computed(() => {

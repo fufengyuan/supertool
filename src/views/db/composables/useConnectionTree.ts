@@ -89,6 +89,10 @@ const loadingRedisDatabases = ref<Record<string, boolean>>({})
 const redisKeyTrees = ref<Record<string, RedisTreeNode>>({})
 const loadingRedisKeyTrees = ref<Record<string, boolean>>({})
 
+// Elasticsearch indices per connection（展开 ES 连接时拉取，索引列表渲染在连接节点下方）
+const esIndices = ref<Record<string, Array<{ index: string; health?: string; 'docs.count'?: string; 'store.size'?: string }>>>({})
+const loadingEsIndices = ref<Record<string, boolean>>({})
+
 // Table comments (key: "connId:dbName:tableName") -> comment
 const tableComments = ref<Record<string, string>>({})
 const loadingTableComments = ref<Record<string, boolean>>({})
@@ -225,6 +229,61 @@ function countLeaves(children: Map<string, RedisTreeNode>): number {
     count += child.isLeaf ? 1 : countLeaves(child.children)
   }
   return count
+}
+
+// ============ Elasticsearch Helpers ============
+
+// 展开搜索时过滤 ES 索引名
+function getFilteredEsIndices(connId: string): Array<{ index: string; health?: string; 'docs.count'?: string; 'store.size'?: string }> {
+  const list = esIndices.value[connId] || []
+  if (!searchQuery.value.trim()) {return list}
+  return list.filter(idx => matchesSearch(String(idx.index || '')))
+}
+
+function onSelectEsIndex(connId: string, index: string) {
+  emit('open-es-index', connId, index)
+}
+
+function onEsIndexContext(event: MouseEvent, conn: DBConnection, index: string) {
+  const items: (ContextMenuItem | ContextMenuSeparator)[] = [
+    {
+      icon: ctxIcon('barChart'),
+      label: '查看文档',
+      action: () => { emit('open-es-index', conn.id, index); closeContextMenu() }
+    },
+    {
+      icon: ctxIcon('copy'),
+      label: '复制索引名',
+      action: () => {
+        navigator.clipboard?.writeText(index).catch(() => {})
+        closeContextMenu()
+      }
+    },
+    { separator: true },
+    {
+      icon: ctxIcon('trash'),
+      label: '删除索引',
+      action: () => { emit('delete-es-index', conn.id, index); closeContextMenu() }
+    }
+  ]
+  showContextMenu(event.clientX, event.clientY, items)
+}
+
+// 重新拉取某 ES 连接的索引列表（概览页刷新/变更后调用）
+async function refreshEsIndices(connId: string) {
+  const conn = props.sortedConnections.find(c => c.id === connId)
+  if (!conn || conn.type !== 'elasticsearch') {return}
+  loadingEsIndices.value[connId] = true
+  try {
+    await ensureConnected(conn)
+    const result = await getTauriAPI().esListIndices(connId)
+    esIndices.value[connId] = result && result.success === false ? [] : (Array.isArray(result) ? result : [])
+  } catch (e) {
+    console.error('[ConnectionTree] Failed to refresh ES indices:', e)
+    esIndices.value[connId] = []
+  } finally {
+    loadingEsIndices.value[connId] = false
+  }
 }
 
 // ============ Search Helpers ============
@@ -880,6 +939,36 @@ watch(
   { immediate: true }
 )
 
+// Load Elasticsearch indices when an ES connection expands
+watch(
+  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.isConnectionExpanded(c.id) })),
+  async (items) => {
+    for (const item of items) {
+      const conn = props.sortedConnections.find(c => c.id === item.id)
+      if (!conn || conn.type !== 'elasticsearch') {continue}
+
+      if (item.expanded && !esIndices.value[item.id] && !loadingEsIndices.value[item.id]) {
+        loadingEsIndices.value[item.id] = true
+        try {
+          await ensureConnected(conn)
+          const result = await getTauriAPI().esListIndices(item.id)
+          if (result && result.success === false) {
+            esIndices.value[item.id] = []
+          } else {
+            esIndices.value[item.id] = Array.isArray(result) ? result : []
+          }
+        } catch (e) {
+          console.error('[ConnectionTree] Failed to load ES indices:', e)
+          esIndices.value[item.id] = []
+        } finally {
+          loadingEsIndices.value[item.id] = false
+        }
+      }
+    }
+  },
+  { immediate: true }
+)
+
 // Track hasMore state for each Redis DB
 const redisDbHasMore = ref<Record<string, boolean>>({})
 
@@ -1102,6 +1191,8 @@ async function refreshTables(connId: string) {
     databases, dbTables, dbViews, loadingDatabases, loadingTables, loadingViews, loadingTableComments,
     redisDatabases, redisDbExpansionState, redisDbHasMore, loadingRedisDatabases,
     redisKeyTrees, loadingRedisKeyTrees, tableComments,
+    esIndices, loadingEsIndices,
+    getFilteredEsIndices, onSelectEsIndex, onEsIndexContext, refreshEsIndices,
     dbTypeIcon, typeIcon, redisDbKey, tableCommentKey,
     closeContextMenu, showContextMenu,
     onSearchFocus, onSelectTable,
