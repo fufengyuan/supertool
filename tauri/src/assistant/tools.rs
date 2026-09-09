@@ -272,6 +272,16 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         }),
     );
     add(
+        "load_skill",
+        "按 id 加载某个功能技能的全文操作指导（技能目录见系统提示词里的「技能目录」段）。\
+         当前话题跨到别的功能、或需要更细的字段级规则时调用，返回技能提示词全文与关联知识条目。",
+        json!({
+            "type": "object",
+            "properties": { "skillId": {"type": "string", "description": "技能 id，如 servers / cicd / deploy-troubleshoot"} },
+            "required": ["skillId"],
+        }),
+    );
+    add(
         "propose_config_change",
         "产出一条「变更提案」交用户确认——你没有任何直接写库能力，所有配置改动都必须走这个工具。\
          字段只能填白名单内的非敏感项；缺密码/密钥时在 needUserInput 里列出，提示用户自己在表单补。\
@@ -1277,6 +1287,15 @@ pub async fn execute(core: &CoreService, name: &str, args: &Value) -> ToolExec {
                     "id": g.id, "title": g.title, "module": g.module, "route": g.route, "body": g.body,
                 })),
                 None => err(format!("没有该知识条目: {id}")),
+            }
+        }
+        "load_skill" => {
+            let Some(id) = as_str(args, "skillId") else {
+                return err("缺少参数 skillId");
+            };
+            match super::skills::load_skill_payload(core, id) {
+                Ok(v) => ok(v),
+                Err(e) => err(e),
             }
         }
         "propose_config_change" => {

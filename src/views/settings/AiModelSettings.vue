@@ -350,6 +350,9 @@
         </div>
       </div>
     </div>
+
+    <!-- 助手技能：提示词技能化管理，按话题自动注入 + load_skill 拉取 -->
+    <AssistantSkillsSettings />
   </div>
 </template>
 
@@ -358,6 +361,7 @@ import { computed, onMounted, ref } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { getTauriAPI } from '@/utils/tauri-api'
 import { useToast } from '@/composables/useToast'
+import AssistantSkillsSettings from './AssistantSkillsSettings.vue'
 
 interface AiModelRow { id: string; label?: string; contextWindow?: number; maxOutputTokens?: number; vision?: boolean }
 interface AiProviderRow {

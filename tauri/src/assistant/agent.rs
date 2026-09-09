@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use supertool_core::logic::CoreService;
 use tauri::{AppHandle, Emitter};
 
-use super::{context, llm, safety, tools};
+use super::{context, llm, safety, skills, tools};
 use crate::assistant::llm::clip;
 
 /// 单轮对话最多允许模型连续调用几次工具（防止无限打转）
@@ -101,11 +101,12 @@ impl DeltaBatcher {
     }
 }
 
-pub fn system_prompt(route: &llm::RouteInfo, tool_names: &[String]) -> String {
+pub fn system_prompt(route: &llm::RouteInfo, tool_names: &[String], skills_context: &str) -> String {
     format!(
         "你是 SuperTool（一款本地运维桌面工具）里的「配置助手」。你的职责是：帮用户把各功能模块的参数配好，\
          并教会他们怎么用。\n\n\
         你能用的工具（{count} 个）：{tools}。\n\n\
+        {skills_context}\
         【能力边界】\n\
         你能做的只有三件事：\n\
         · 读配置与状态（服务器/Git 仓库/部署配置/数据库连接/日志预设/部署日志/模型配置），基于真实数据回答；\n\
@@ -140,16 +141,11 @@ pub fn system_prompt(route: &llm::RouteInfo, tool_names: &[String]) -> String {
         3) 用户问「怎么操作」时，可以在给出步骤的同时调用 open_config_page 把他们带过去。\n\
         4) 提案里的 fields 必须是可直接使用的完整值（不要占位符、不要 JSON 字符串化），\
            一次提案只改一个目标，改动多就分多条提案让用户逐条确认。\n\n\
-        【本项目的问题排查 —— 先查指南，再翻源码】\n\
-        用户问的是「本工具（SuperTool 项目自身）」的实现、bug、某个功能怎么做的、怎么改时：\n\
-        · 先 search_project_guides 查内嵌的项目指南（AGENTS.md 约定 + docs/ 文档快照），那里有踩坑结论与架构说明。\n\
-        · 指南不够就用 search_project_source 在源码里检索关键词定位（返回 文件:行号 + 片段），\
-          再 read_project_source 读那个文件看完整上下文。\n\
-        · 只读本项目根；读不到就是不在范围，不要编造代码内容，也不要声称能改源码。\n\n\
         风格：中文、简洁、面向操作。先给结论或下一步动作，再给原因。不要长篇复述配置内容。\n\
         当前接入模型：{provider}（协议 {protocol}，模型 {model}，上下文窗口 {window} tokens）。",
         count = tool_names.len(),
         tools = tool_names.join("、"),
+        skills_context = skills_context,
         provider = route.provider_name,
         protocol = route.protocol,
         model = route.model_id,
@@ -211,6 +207,10 @@ async fn run_inner(
     let specs = tools::tool_specs();
     let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
 
+    // 技能注入：按「本条消息 + 最近历史」匹配功能技能，命中技能全文进系统提示词，
+    // 其余技能只留目录（模型可用 load_skill 主动拉取）。读库失败自动降级为无技能。
+    let skills_context = skills::prepare_skills_context(&core, &user_message, &history);
+
     let mut messages = vec![llm::ChatMessage::system(system_prompt(
         &llm::RouteInfo {
             provider_name: route.provider_name.clone(),
@@ -219,6 +219,7 @@ async fn run_inner(
             context_window: route.context_window,
         },
         &names,
+        &skills_context,
     ))];
     messages.extend(history);
     if images.is_empty() {
@@ -559,7 +560,11 @@ mod tests {
             model_id: "qwen-max".into(),
             context_window: 32000,
         };
-        let prompt = system_prompt(&route, &["list_servers".to_string(), "search_usage_guides".to_string()]);
+        let prompt = system_prompt(
+            &route,
+            &["list_servers".to_string(), "search_usage_guides".to_string()],
+            "",
+        );
         assert!(prompt.contains("propose_config_change"));
         assert!(prompt.contains("[已隐藏]"), "要告诉模型凭据永远是隐藏的");
         assert!(prompt.contains("不得违反"));
@@ -578,14 +583,26 @@ mod tests {
         // 凭据要区分「值」与「字段名」，消除「提案里出现字段会被拒绝」的歧义
         assert!(prompt.contains("把「值」和「字段名」分开对待"), "凭据要按值/字段名分开讲");
         assert!(prompt.contains("fields 里放凭据值会被后端直接拒绝"), "值不能进 fields");
-        // 项目问题排查：必须先查指南、再翻源码，且只读本项目根
-        assert!(prompt.contains("本项目的问题排查"), "提示词要有项目排查引导");
-        assert!(prompt.contains("search_project_guides"), "提示词必须点名项目指南");
-        assert!(prompt.contains("search_project_source"), "提示词必须点名源码检索");
-        assert!(prompt.contains("read_project_source"), "提示词必须点名源码读取");
-        assert!(prompt.contains("只读本项目根"), "要明确只读本项目根");
+        // 功能性指导已抽成技能（skills.rs）：系统提示词常驻部分不再包含「项目排查」整段
+        assert!(!prompt.contains("本项目的问题排查"), "功能指导应迁到技能，常驻提示词保持宪法级规则");
         // 不得出现「可以直接保存」这类暗示
         assert!(!prompt.contains("帮你保存"));
+    }
+
+    /// 技能段落应被拼进系统提示词（含目录与命中技能全文）
+    #[test]
+    fn skills_context_is_embedded_into_system_prompt() {
+        let route = llm::RouteInfo {
+            provider_name: "网关".into(),
+            protocol: "openai".into(),
+            model_id: "m".into(),
+            context_window: 8000,
+        };
+        let ctx = "【技能目录】\n- cicd: 部署配置\n【已按当前话题自动加载的技能】\n◆ 技能「部署配置」\n构建目录铁律\n";
+        let prompt = system_prompt(&route, &["list_servers".to_string()], ctx);
+        assert!(prompt.contains("技能目录"));
+        assert!(prompt.contains("构建目录铁律"), "命中技能全文要进系统提示词");
+        assert!(prompt.find("技能目录").unwrap() < prompt.find("能力边界").unwrap(), "技能段在能力边界之前");
     }
 
     #[tokio::test]

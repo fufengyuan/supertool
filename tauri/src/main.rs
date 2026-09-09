@@ -691,6 +691,11 @@ fn main() {
             assistant::commands::assistant_chat,
             assistant::commands::assistant_abort,
             assistant::commands::assistant_get_state,
+            // AI 配置助手：技能管理
+            assistant::commands::assistant_list_skills,
+            assistant::commands::assistant_save_skill,
+            assistant::commands::assistant_delete_skill,
+            assistant::commands::assistant_reset_builtin_skills,
             assistant::floating::open_floating_assistant,
             assistant::floating::close_floating_assistant,
             assistant::floating::toggle_floating_assistant,

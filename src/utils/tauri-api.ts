@@ -1758,6 +1758,11 @@ export interface TauriAPI {
   getAssistantSession: (id: string) => Promise<any>
   saveAssistantSession: (id: string, title: string, messages: string) => Promise<any>
   deleteAssistantSession: (id: string) => Promise<any>
+  // AI 配置助手技能
+  assistantListSkills: () => Promise<any[]>
+  assistantSaveSkill: (skill: Record<string, unknown>) => Promise<any>
+  assistantDeleteSkill: (id: string) => Promise<any>
+  assistantResetBuiltinSkills: () => Promise<any[]>
   onDeployProgress: (callback: (data: any) => void) => Promise<UnlistenFn>
   onDeployNotification: (callback: (data: any) => void) => Promise<UnlistenFn>
   onDeployLogIdCreated: (callback: (data: any) => void) => Promise<UnlistenFn>
@@ -2601,6 +2606,11 @@ export function getTauriAPI(): TauriAPI {
     getAssistantSession: async (id: string) => tauriCall('get_assistant_session', { id }),
     saveAssistantSession: async (id: string, title: string, messages: string) => { return tauriCall('save_assistant_session', { id, title, messages }); },
     deleteAssistantSession: async (id: string) => tauriCall('delete_assistant_session', { id }),
+    // AI 配置助手技能
+    assistantListSkills: async () => { return (await tauriCall('assistant_list_skills')) as any[]; },
+    assistantSaveSkill: async (skill: Record<string, unknown>) => tauriCall('assistant_save_skill', { skill }),
+    assistantDeleteSkill: async (id: string) => tauriCall('assistant_delete_skill', { id }),
+    assistantResetBuiltinSkills: async () => { return (await tauriCall('assistant_reset_builtin_skills')) as any[]; },
     onDeployProgress: (callback: (data: any) => void) => { return listen('deploy-progress', (e) => callback(e.payload)) as Promise<UnlistenFn> },
     onDeployNotification: (callback: (data: any) => void) => { return listen('deploy-notification', (e) => callback(e.payload)) as Promise<UnlistenFn> },
     onDeployLogIdCreated: (callback: (data: any) => void) => { return listen('deploy-log-id-created', (e) => callback(e.payload)) as Promise<UnlistenFn> },
