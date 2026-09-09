@@ -11,6 +11,14 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS）。
 
 ## 模块约定
 
+### AI 配置助手（2026-09-09 技能化）
+
+- **系统提示词 = 宪法 + 技能段**。宪法（能力边界/凭据/交互录入/风格）永远常驻在 `agent.rs::system_prompt`；功能操作指导一律进技能（`assistant_skills` 表，9 个内置技能 seed 在 `core/src/db/assistant_skills.rs`），运行时 `assistant/skills.rs` 按「用户消息+最近 2 条历史」关键词匹配注入（上限 3 个），模型可用 `load_skill` 工具主动拉取。**别再往 system_prompt 里堆功能细节，加到技能里**；技能文案设置页可编辑、改完即时生效（每轮实时读库）。
+- **seed 幂等铁律**：内置技能只在缺 id 时插入，启动 seed 不覆盖用户改动；「恢复默认」= `reset_builtin_skills`（DELETE builtin=1 再重插，用户自建技能不动）。`builtin` 标记由后端以库内现值裁决，前端传值无效。
+- **写操作后必须广播数据变更**：`save_cicd_config`/`delete_cicd_config` 成功后 emit `data-changed {type:'cicd'}`——ServerManager/LogAggregator/WeeklyReport/DeployPanel 四处页面靠它刷新；此前该事件从未被发出过（监听全是死代码）。**新增写库命令时应 emit 对应 type 的 data-changed**。
+- **助手提案写入的归一化**：CICD 配置级 `servers`/`environments` 是 JSON 字符串列（`Option<String>`），模型提案 fields 给数组时必须先 `normalizeCicdFields()` 序列化再落库，否则 serde 解析失败保存静默报错。助手 `applyProposal` 落库成功后要刷新对应共享数据（cicd → `useSharedCicdData().refresh()`，单例 `_loaded=true` 后 `load()` 永久跳过）。
+- 完整设计/根因/修复见 [docs/assistant-skills.md](docs/assistant-skills.md)。
+
 ### 备份 / 恢复（2026-08-31 重写）
 
 - 备份 `.stbackup` = zip（`all-data.json` + `receipts/`）。**导出全走 `SELECT *`（export_table_rows），导入按 `PRAGMA table_info` 动态列映射**（backup.rs）——列名一律加双引号防 SQLite 保留字（group/order/key）；杜绝手写列清单（旧实现漏列导致配置静默丢失）。CICD 五表也走通用引擎，不再有独立 import_cicd_data。
