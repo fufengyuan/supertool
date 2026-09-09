@@ -1456,14 +1456,8 @@ impl CoreService {
     ) -> Result<serde_json::Value, String> {
         use crate::db_ops;
 
-        // First, ensure we have a connection in the pool
-        let conn = match crate::db_pool::normalize_db_type(&config.db_type).as_str() {
-            "mysql" => crate::db_pool::connect_mysql(&config).await?,
-            "postgres" => crate::db_pool::connect_postgres(&config).await?,
-            "redis" => crate::db_pool::connect_redis(&config).await?,
-            "sqlite" => crate::db_pool::connect_sqlite(&config).await?,
-            _ => return Err(format!("Unsupported database type: {}", config.db_type)),
-        };
+        // 统一走 connect_db（含 ES 路由），避免与 connect_db 的类型分支不一致
+        let conn = connect_db(&config).await?;
 
         // Execute the query
         let result = db_ops::execute_query_direct(&conn, sql).await?;
