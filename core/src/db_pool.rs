@@ -47,6 +47,19 @@ pub enum DbConnection {
 pub static CONNECTION_POOL: LazyLock<TokioMutex<HashMap<String, DbConnection>>> =
     LazyLock::new(|| TokioMutex::new(HashMap::new()));
 
+/// 统一数据库类型标识。
+///
+/// 前端连接表单与历史备份里存的是 `postgresql`（前端调用时才临时转成 `postgres`），
+/// 而内部所有 match 分支只认 `postgres`，导致 CLI/MCP 读到 `postgresql` 直接报
+/// 「Unsupported database type」。凡是要 match db_type 的地方都必须先过这个函数。
+pub fn normalize_db_type(db_type: &str) -> String {
+    match db_type.trim().to_lowercase().as_str() {
+        "postgresql" | "pgsql" | "pg" => "postgres".to_string(),
+        "es" => "elasticsearch".to_string(),
+        other => other.to_string(),
+    }
+}
+
 // ── MySQL ───────────────────────────────────────────────────────────────────
 
 pub async fn connect_mysql(config: &DbConnectionConfig) -> Result<DbConnection, String> {

@@ -167,8 +167,7 @@ pub async fn insert_table_row(conn: &DbConnection, table: &str, values: &serde_j
 }
 
 pub async fn test_connection(config: &crate::db_pool::DbConnectionConfig) -> Result<serde_json::Value, String> {
-    match config.db_type.as_str() {
-        "mysql" => { crate::db_pool::connect_mysql(config).await?; Ok(serde_json::json!({"success": true})) }
+    match crate::db_pool::normalize_db_type(&config.db_type).as_str() {
         "postgres" => { crate::db_pool::connect_postgres(config).await?; Ok(serde_json::json!({"success": true})) }
         "redis" => { crate::db_pool::connect_redis(config).await?; Ok(serde_json::json!({"success": true})) }
         "sqlite" => { Ok(serde_json::json!({"success": true})) }
@@ -266,7 +265,9 @@ pub async fn get_table_structure(conn: &DbConnection, db_name: Option<&str>, tab
                  LEFT JOIN pg_catalog.pg_description pgd ON pgd.objoid=st.relid AND pgd.objsubid=c.ordinal_position \
                  LEFT JOIN (SELECT ku.column_name,ku.table_schema,ku.table_name FROM information_schema.table_constraints tc \
                    JOIN information_schema.key_column_usage ku ON tc.constraint_name=ku.constraint_name \
-                   WHERE tc.constraint_type='PRIMARY KEY') pk ON pk.column_name=c.column_name \
+                     AND tc.constraint_schema=ku.constraint_schema AND tc.table_schema=ku.table_schema \
+                   WHERE tc.constraint_type='PRIMARY KEY') pk \
+                 ON pk.column_name=c.column_name AND pk.table_schema=c.table_schema AND pk.table_name=c.table_name \
                  WHERE c.table_schema='public' AND c.table_name='{}' ORDER BY c.ordinal_position", table);
             execute_postgres_query(c, &col_sql).await
         }
@@ -304,6 +305,12 @@ pub async fn get_databases(conn: &DbConnection) -> Result<serde_json::Value, Str
     match conn {
         DbConnection::MySql(p) => execute_mysql_query(p, "SHOW DATABASES").await,
         DbConnection::Postgres(c) => execute_postgres_query(c, "SELECT datname FROM pg_database WHERE datistemplate=false").await,
+        // SQLite 没有「库列表」概念——每个 .db 文件本身就是一个库。返回该文件路径作为唯一项，
+        // 比抛 "not supported" 更符合用户预期（CLI 也能正常展示）。
+        DbConnection::Sqlite(cfg) => Ok(serde_json::json!({
+            "success": true,
+            "rows": [{ "datname": cfg.path.clone().unwrap_or_default() }]
+        })),
         _ => Err("List databases not supported".to_string()),
     }
 }

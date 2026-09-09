@@ -1457,7 +1457,7 @@ impl CoreService {
         use crate::db_ops;
 
         // First, ensure we have a connection in the pool
-        let conn = match config.db_type.as_str() {
+        let conn = match crate::db_pool::normalize_db_type(&config.db_type).as_str() {
             "mysql" => crate::db_pool::connect_mysql(&config).await?,
             "postgres" => crate::db_pool::connect_postgres(&config).await?,
             "redis" => crate::db_pool::connect_redis(&config).await?,
@@ -1622,7 +1622,7 @@ impl CoreService {
 }
 
 async fn connect_db(config: &crate::db_pool::DbConnectionConfig) -> Result<crate::db_pool::DbConnection, String> {
-    match config.db_type.as_str() {
+    match crate::db_pool::normalize_db_type(&config.db_type).as_str() {
         "mysql" => crate::db_pool::connect_mysql(config).await,
         "postgres" => crate::db_pool::connect_postgres(config).await,
         "redis" => crate::db_pool::connect_redis(config).await,

@@ -177,7 +177,8 @@ pub async fn db_connect(config: DbConnectionConfig) -> Result<serde_json::Value,
         config.db_type,
         supertool_core::logic::log_sanitizer::sanitize_string(&config.host)
     );
-    let conn = match config.db_type.as_str() {
+    // 前端存的可能是 postgresql，内部一律按 postgres 处理（core::db_pool::normalize_db_type）
+    let conn = match supertool_core::db_pool::normalize_db_type(&config.db_type).as_str() {
         "mysql" => connect_mysql(&config).await?,
         "postgres" => connect_postgres(&config).await?,
         "redis" => connect_redis(&config).await?,
