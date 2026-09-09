@@ -98,7 +98,7 @@
 
 ## 已知边界
 
-- 会话历史由界面持有（后端不落库），重启后不保留；跨设备同步不在范围内。
+- 会话历史已持久化到本地 SQLite `assistant_sessions` 表（2026-09-03 起），主界面靠侧边栏（`AssistantSessionSidebar.vue`）切换/继续，重启后仍保留；悬浮窗（persist=false）保持「每次独立会话」不写库。跨设备同步不在范围内。
 - token 估算是保守近似（CJK 1 字 ≈ 1 token，其余 4 字符 ≈ 1 token），不引分词器。
 - 知识库是内置静态条目（内容来自 AGENTS.md 与 docs 的结论），不读仓库文件；新增规则要改 `knowledge.rs`。
 - `validate_cicd_config` 是字段级规则检查，不等于跑一次部署；真正的构建校验仍在部署引擎里。
