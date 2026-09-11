@@ -272,6 +272,25 @@ async fn dispatch_command(
         return result;
     }
     match cmd {
+        // ===== 数据库结构对比（带进度：core 命令 + WS 广播 db:compare-progress，与桌面端事件同名同 payload）=====
+        "db_compare_structures" => {
+            let source_id = arg_str(&args, "sourceId")?;
+            let source_db = arg_str(&args, "sourceDb")?;
+            let target_id = arg_str(&args, "targetId")?;
+            let target_db = arg_str(&args, "targetDb")?;
+            let table_name = arg_str_opt(&args, "TableName");
+            let events = state.events.clone();
+            let sink: supertool_core::commands_database::ProgressSink = Some(std::sync::Arc::new(
+                move |cur, total, table| {
+                    let payload = format!(r#"{{"current":{},"total":{},"table":{:?}}}"#, cur, total, table);
+                    events.emit_json("db:compare-progress", &payload);
+                },
+            ));
+            supertool_core::commands_database::db_compare_structures(
+                source_id, source_db, target_id, target_db, table_name, sink,
+            ).await
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }

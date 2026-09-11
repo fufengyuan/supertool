@@ -4,10 +4,10 @@
 // 这里只保留：@tauri::command 包装、GUI 侧连接池（ES_POOL，见 database.rs）、按 id 取连接。
 use serde_json::Value;
 
-use super::database::ES_POOL;
 use supertool_core::db_pool::DbConnectionConfig;
+use supertool_core::es::ES_POOL;
 
-// 复用 core 的客户端类型（database.rs 的 ES_POOL 也引用此路径）
+// 复用 core 的客户端类型
 pub use supertool_core::es::EsClient;
 
 /// 建立 ES 连接（委托 core），供 database.rs 的 db_connect 存入 ES_POOL

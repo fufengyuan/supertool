@@ -1,9 +1,9 @@
 //! 自动生成的逐字移植命令分发
 //!
-//! 由 scripts/gen_verbatim.py 从 tauri/src/commands/ 生成：函数体逐字复制、
-//! 仅把 `core.` 重写为 `state.core.`、业务参数从 args 绑定。语义与桌面端一致。
-//! 只收录「返回值是 Value、参数类型已知、函数体不引用 tauri 私有符号」的命令。
-//! 请勿手动编辑本文件，重跑生成即可覆盖。
+//! 由 scripts/gen_verbatim.py 生成，两类来源：
+//! 1. tauri/src/commands/ 纯直通命令——函数体逐字复制、仅 `core.`→`state.core.`、按类型绑参。
+//! 2. core/src/commands_*.rs 已下沉命令——直接调 `supertool_core::commands_xxx::fn()`。
+//! 语义与桌面端一致。请勿手动编辑本文件，重跑生成即可覆盖。
 
 use serde_json::Value;
 
@@ -951,6 +951,384 @@ pub async fn dispatch_verbatim(
         state.core.ensure_ssh_connected(&server_id).await?;
         state.core.sftp_create_dir(&server_id, &path).await
 
+        },
+        // ===== core::database :: db_connect =====
+        "db_connect" => {
+            let config: supertool_core::db_pool::DbConnectionConfig = serde_json::from_value(arg_value(&args, "config")).map_err(|e| format!("解析连接配置失败: {}", e))?;
+            supertool_core::commands_database::db_connect(config).await
+        },
+        // ===== core::database :: db_disconnect =====
+        "db_disconnect" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_database::db_disconnect(id).await
+        },
+        // ===== core::database :: db_query =====
+        "db_query" => {
+            let id = arg_str(&args, "id")?;
+            let sql = arg_str(&args, "sql")?;
+            supertool_core::commands_database::db_query(id, sql).await
+        },
+        // ===== core::database :: db_execute_write =====
+        "db_execute_write" => {
+            let id = arg_str(&args, "id")?;
+            let sql = arg_str(&args, "sql")?;
+            supertool_core::commands_database::db_execute_write(id, sql).await
+        },
+        // ===== core::database :: db_get_tables =====
+        "db_get_tables" => {
+            let id = arg_str(&args, "id")?;
+            let db_name = arg_str(&args, "dbName")?;
+            supertool_core::commands_database::db_get_tables(id, db_name).await
+        },
+        // ===== core::database :: db_get_databases =====
+        "db_get_databases" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_database::db_get_databases(id).await
+        },
+        // ===== core::database :: db_get_table_structure =====
+        "db_get_table_structure" => {
+            let id = arg_str(&args, "id")?;
+            let db_name = arg_str_opt(&args, "dbName");
+            let table = arg_str(&args, "table")?;
+            supertool_core::commands_database::db_get_table_structure(id, db_name, table).await
+        },
+        // ===== core::database :: db_get_table_data =====
+        "db_get_table_data" => {
+            let id = arg_str(&args, "id")?;
+            let db_name = arg_str(&args, "dbName")?;
+            let table = arg_str(&args, "table")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let order_by = arg_str_opt(&args, "orderBy");
+            let order_dir = arg_str_opt(&args, "orderDir");
+            supertool_core::commands_database::db_get_table_data(id, db_name, table, limit, offset, order_by, order_dir).await
+        },
+        // ===== core::database :: db_get_table_primary_keys =====
+        "db_get_table_primary_keys" => {
+            let id = arg_str(&args, "id")?;
+            let table = arg_str(&args, "table")?;
+            let db_name = arg_str(&args, "dbName")?;
+            supertool_core::commands_database::db_get_table_primary_keys(id, table, db_name).await
+        },
+        // ===== core::database :: db_get_views =====
+        "db_get_views" => {
+            let id = arg_str(&args, "id")?;
+            let db_name = arg_str(&args, "dbName")?;
+            supertool_core::commands_database::db_get_views(id, db_name).await
+        },
+        // ===== core::database :: db_get_create_sql =====
+        "db_get_create_sql" => {
+            let id = arg_str(&args, "id")?;
+            let table = arg_str(&args, "table")?;
+            let db_name = arg_str(&args, "dbName")?;
+            supertool_core::commands_database::db_get_create_sql(id, table, db_name).await
+        },
+        // ===== core::database :: db_execute_structure_sync =====
+        "db_execute_structure_sync" => {
+            let id = arg_str(&args, "id")?;
+            let sqls: Vec<String> = from_args_or_default(&args, "sqls");
+            let targetDbName = arg_str(&args, "targetDbName")?;
+            supertool_core::commands_database::db_execute_structure_sync(id, sqls, targetDbName).await
+        },
+        // ===== core::database :: db_compare_data =====
+        "db_compare_data" => {
+            let source_id = arg_str(&args, "sourceId")?;
+            let target_id = arg_str(&args, "targetId")?;
+            let table_name = arg_str(&args, "tableName")?;
+            let primary_keys: Vec<String> = from_args_or_default(&args, "primaryKeys");
+            let source_db = arg_str(&args, "sourceDb")?;
+            let target_db = arg_str(&args, "targetDb")?;
+            supertool_core::commands_database::db_compare_data(source_id, target_id, table_name, primary_keys, source_db, target_db).await
+        },
+        // ===== core::database :: db_execute_data_sync =====
+        "db_execute_data_sync" => {
+            let params = arg_value(&args, "params");
+            supertool_core::commands_database::db_execute_data_sync(params).await
+        },
+        // ===== core::database :: db_backup_create =====
+        "db_backup_create" => {
+            let id = arg_str(&args, "id")?;
+            let db_name = arg_str(&args, "dbName")?;
+            let objects: Vec<Value> = from_args_or_default(&args, "objects");
+            supertool_core::commands_database::db_backup_create(id, db_name, objects).await
+        },
+        // ===== core::database :: db_backup_list =====
+        "db_backup_list" => {
+            let _id = arg_str_opt(&args, "Id");
+            supertool_core::commands_database::db_backup_list(_id).await
+        },
+        // ===== core::database :: db_backup_restore =====
+        "db_backup_restore" => {
+            let id = arg_str(&args, "id")?;
+            let file = arg_str(&args, "file")?;
+            supertool_core::commands_database::db_backup_restore(id, file).await
+        },
+        // ===== core::database :: db_backup_delete =====
+        "db_backup_delete" => {
+            let file = arg_str(&args, "file")?;
+            supertool_core::commands_database::db_backup_delete(file).await
+        },
+        // ===== core::database :: db_redis_databases =====
+        "db_redis_databases" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_database::db_redis_databases(id).await
+        },
+        // ===== core::database :: db_redis_keys =====
+        "db_redis_keys" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let pattern = arg_str(&args, "pattern")?;
+            supertool_core::commands_database::db_redis_keys(id, db_index, pattern).await
+        },
+        // ===== core::database :: db_redis_keys_tree =====
+        "db_redis_keys_tree" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let pattern = arg_str(&args, "pattern")?;
+            let prefix_b64 = arg_str_opt(&args, "prefixB64");
+            supertool_core::commands_database::db_redis_keys_tree(id, db_index, pattern, prefix_b64).await
+        },
+        // ===== core::database :: db_redis_keys_by_type =====
+        "db_redis_keys_by_type" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let pattern = arg_str(&args, "pattern")?;
+            supertool_core::commands_database::db_redis_keys_by_type(id, db_index, pattern).await
+        },
+        // ===== core::database :: db_redis_key_info =====
+        "db_redis_key_info" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key = arg_str(&args, "key")?;
+            let key_b64 = arg_str_opt(&args, "keyB64");
+            supertool_core::commands_database::db_redis_key_info(id, db_index, key, key_b64).await
+        },
+        // ===== core::database :: db_redis_key_value =====
+        "db_redis_key_value" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key = arg_str(&args, "key")?;
+            let key_b64 = arg_str_opt(&args, "keyB64");
+            supertool_core::commands_database::db_redis_key_value(id, db_index, key, key_b64).await
+        },
+        // ===== core::database :: db_redis_set_key =====
+        "db_redis_set_key" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key = arg_str(&args, "key")?;
+            let key_b64 = arg_str_opt(&args, "keyB64");
+            let value = arg_str(&args, "value")?;
+            let ttl = arg_i64(&args, "ttl");
+            supertool_core::commands_database::db_redis_set_key(id, db_index, key, key_b64, value, ttl).await
+        },
+        // ===== core::database :: db_redis_add_key =====
+        "db_redis_add_key" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key_type = arg_str(&args, "keyType")?;
+            let key = arg_str(&args, "key")?;
+            let value = arg_value(&args, "value");
+            supertool_core::commands_database::db_redis_add_key(id, db_index, key_type, key, value).await
+        },
+        // ===== core::database :: db_redis_delete_key =====
+        "db_redis_delete_key" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key = arg_str(&args, "key")?;
+            let key_b64 = arg_str_opt(&args, "keyB64");
+            supertool_core::commands_database::db_redis_delete_key(id, db_index, key, key_b64).await
+        },
+        // ===== core::database :: db_redis_exec =====
+        "db_redis_exec" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let command = arg_str(&args, "command")?;
+            supertool_core::commands_database::db_redis_exec(id, db_index, command).await
+        },
+        // ===== core::database :: db_redis_scan_keys =====
+        "db_redis_scan_keys" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let pattern = arg_str(&args, "pattern")?;
+            let type_filter = arg_str(&args, "typeFilter")?;
+            supertool_core::commands_database::db_redis_scan_keys(id, db_index, pattern, type_filter).await
+        },
+        // ===== core::database :: db_redis_streams =====
+        "db_redis_streams" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let pattern = arg_str(&args, "pattern")?;
+            supertool_core::commands_database::db_redis_streams(id, db_index, pattern).await
+        },
+        // ===== core::database :: db_redis_stream_info =====
+        "db_redis_stream_info" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            supertool_core::commands_database::db_redis_stream_info(id, db_index, stream).await
+        },
+        // ===== core::database :: db_redis_stream_messages =====
+        "db_redis_stream_messages" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let count = arg_i64(&args, "count");
+            let start = arg_str(&args, "start")?;
+            let end = arg_str(&args, "end")?;
+            supertool_core::commands_database::db_redis_stream_messages(id, db_index, stream, count, start, end).await
+        },
+        // ===== core::database :: db_redis_stream_add =====
+        "db_redis_stream_add" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let data: std::collections::HashMap<String, String> = from_args_or_default(&args, "data");
+            supertool_core::commands_database::db_redis_stream_add(id, db_index, stream, data).await
+        },
+        // ===== core::database :: db_redis_stream_del =====
+        "db_redis_stream_del" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let msg_id = arg_str(&args, "msgId")?;
+            supertool_core::commands_database::db_redis_stream_del(id, db_index, stream, msg_id).await
+        },
+        // ===== core::database :: db_redis_stream_delete =====
+        "db_redis_stream_delete" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            supertool_core::commands_database::db_redis_stream_delete(id, db_index, stream).await
+        },
+        // ===== core::database :: db_redis_stream_group_create =====
+        "db_redis_stream_group_create" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            supertool_core::commands_database::db_redis_stream_group_create(id, db_index, stream, group).await
+        },
+        // ===== core::database :: db_redis_stream_group_destroy =====
+        "db_redis_stream_group_destroy" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            supertool_core::commands_database::db_redis_stream_group_destroy(id, db_index, stream, group).await
+        },
+        // ===== core::database :: db_redis_stream_consumers =====
+        "db_redis_stream_consumers" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            supertool_core::commands_database::db_redis_stream_consumers(id, db_index, stream, group).await
+        },
+        // ===== core::database :: db_redis_stream_pending =====
+        "db_redis_stream_pending" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            supertool_core::commands_database::db_redis_stream_pending(id, db_index, stream, group).await
+        },
+        // ===== core::database :: db_redis_stream_claim =====
+        "db_redis_stream_claim" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            let consumer = arg_str(&args, "consumer")?;
+            let msg_ids: Vec<String> = from_args_or_default(&args, "msgIds");
+            supertool_core::commands_database::db_redis_stream_claim(id, db_index, stream, group, consumer, msg_ids).await
+        },
+        // ===== core::database :: db_redis_stream_ack =====
+        "db_redis_stream_ack" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            let msg_ids: Vec<String> = from_args_or_default(&args, "msgIds");
+            supertool_core::commands_database::db_redis_stream_ack(id, db_index, stream, group, msg_ids).await
+        },
+        // ===== core::database :: db_redis_stream_retry =====
+        "db_redis_stream_retry" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let group = arg_str(&args, "group")?;
+            let consumer = arg_str(&args, "consumer")?;
+            let msg_ids: Vec<String> = from_args_or_default(&args, "msgIds");
+            supertool_core::commands_database::db_redis_stream_retry(id, db_index, stream, group, consumer, msg_ids).await
+        },
+        // ===== core::database :: db_redis_stream_trim =====
+        "db_redis_stream_trim" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let stream = arg_str(&args, "stream")?;
+            let count = arg_i64(&args, "count");
+            supertool_core::commands_database::db_redis_stream_trim(id, db_index, stream, count).await
+        },
+        // ===== core::database :: db_redis_zset_range =====
+        "db_redis_zset_range" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key = arg_str(&args, "key")?;
+            let key_b64 = arg_str_opt(&args, "keyB64");
+            let start = arg_i64(&args, "start");
+            let stop = arg_i64(&args, "stop");
+            supertool_core::commands_database::db_redis_zset_range(id, db_index, key, key_b64, start, stop).await
+        },
+        // ===== core::database :: db_redis_zset_remove =====
+        "db_redis_zset_remove" => {
+            let id = arg_str(&args, "id")?;
+            let db_index = arg_i64(&args, "dbIndex");
+            let key = arg_str(&args, "key")?;
+            let key_b64 = arg_str_opt(&args, "keyB64");
+            let members: Vec<String> = from_args_or_default(&args, "members");
+            supertool_core::commands_database::db_redis_zset_remove(id, db_index, key, key_b64, members).await
+        },
+        // ===== core::database :: db_insert_table_row =====
+        "db_insert_table_row" => {
+            let id = arg_str(&args, "id")?;
+            let table_name = arg_str(&args, "tableName")?;
+            let values_json = arg_value(&args, "valuesJson");
+            let db_name = arg_str_opt(&args, "dbName");
+            supertool_core::commands_database::db_insert_table_row(id, table_name, values_json, db_name).await
+        },
+        // ===== core::database :: db_update_table_row =====
+        "db_update_table_row" => {
+            let id = arg_str(&args, "id")?;
+            let table_name = arg_str(&args, "tableName")?;
+            let primary_key_json = arg_value(&args, "primaryKeyJson");
+            let values_json = arg_value(&args, "valuesJson");
+            let db_name = arg_str_opt(&args, "dbName");
+            supertool_core::commands_database::db_update_table_row(id, table_name, primary_key_json, values_json, db_name).await
+        },
+        // ===== core::database :: db_delete_table_row =====
+        "db_delete_table_row" => {
+            let id = arg_str(&args, "id")?;
+            let table_name = arg_str(&args, "tableName")?;
+            let primary_key_json = arg_value(&args, "primaryKeyJson");
+            let db_name = arg_str_opt(&args, "dbName");
+            supertool_core::commands_database::db_delete_table_row(id, table_name, primary_key_json, db_name).await
+        },
+        // ===== core::database :: db_get_table_data_filtered =====
+        "db_get_table_data_filtered" => {
+            let id = arg_str(&args, "id")?;
+            let db_name = arg_str(&args, "dbName")?;
+            let table_name = arg_str(&args, "tableName")?;
+            let filters_json = arg_value(&args, "filtersJson");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let sort_column = arg_str_opt(&args, "sortColumn");
+            let sort_dir = arg_str_opt(&args, "sortDir");
+            supertool_core::commands_database::db_get_table_data_filtered(id, db_name, table_name, filters_json, limit, offset, sort_column, sort_dir).await
+        },
+        // ===== core::database :: db_test =====
+        "db_test" => {
+            let config: supertool_core::db_pool::DbConnectionConfig = serde_json::from_value(arg_value(&args, "config")).map_err(|e| format!("解析连接配置失败: {}", e))?;
+            supertool_core::commands_database::db_test(config).await
         },
             _ => return Err(NOT_FOUND.into()),
         }

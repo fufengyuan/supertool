@@ -58,6 +58,9 @@ TYPE_MAP = {
     "Vec<String>": 'let {p}: Vec<String> = from_args_or_default(&args, "{k}");',
     "Vec<serde_json::Value>": 'let {p}: Vec<Value> = from_args_or_default(&args, "{k}");',
     "Option<Vec<String>>": 'let {p}: Option<Vec<String>> = from_args_or_none(&args, "{k}");',
+    "HashMap<String, String>": 'let {p}: std::collections::HashMap<String, String> = from_args_or_default(&args, "{k}");',
+    "DbConnectionConfig": 'let {p}: supertool_core::db_pool::DbConnectionConfig = serde_json::from_value(arg_value(&args, "{k}")).map_err(|e| format!("解析连接配置失败: {{}}", e))?;',
+    "supertool_core::db_pool::DbConnectionConfig": 'let {p}: supertool_core::db_pool::DbConnectionConfig = serde_json::from_value(arg_value(&args, "{k}")).map_err(|e| format!("解析连接配置失败: {{}}", e))?;',
 }
 
 FN_RE = re.compile(
@@ -67,8 +70,79 @@ FN_RE = re.compile(
 
 
 def snake_to_camel(s):
-    parts = s.split("_")
-    return parts[0] + "".join(p.capitalize() for p in parts[1:])
+    # tauri rename_all="camelCase" 对 `_id`/`_table_name` 这类下划线前缀参数，
+    # 产出 `Id`/`TableName`（前缀下划线被吞、首段大写）。复刻该行为。
+    had_underscore = s.startswith("_")
+    s2 = s.lstrip("_")
+    parts = s2.split("_")
+    out = parts[0] + "".join(p.capitalize() for p in parts[1:])
+    if had_underscore and out:
+        out = out[0].upper() + out[1:]
+    return out
+
+
+# ====== core 模块直调模式（database 等已下沉 core 的命令）======
+# 源文件在 core/src/，函数无 #[tauri::command] 属性、参数无 State/AppHandle。
+# 生成 `supertool_core::commands_database::fn_name(args...).await`，不逐字搬函数体。
+CORE_MODES = {
+    # 模块名（core 文件名去 .rs） -> (core 源路径, core 调用前缀)
+    "database": ("core/src/commands_database.rs", "supertool_core::commands_database"),
+}
+
+CORE_FN_RE = re.compile(
+    r"pub async fn (\w+)\s*\(([^)]*)\)\s*->\s*Result<\s*serde_json::Value\s*,\s*String\s*>\s*\{",
+    re.S,
+)
+
+
+def gen_core_direct(module, src_path, call_prefix, existing, seen):
+    """对 core 源文件里的 pub async fn ... -> Result<Value,String> 生成直调臂。"""
+    content = open(src_path).read()
+    arms = []
+    ported, skipped = 0, []
+    for m in CORE_FN_RE.finditer(content):
+        fn_name = m.group(1)
+        params_raw = m.group(2)
+        if fn_name in existing or fn_name in seen:
+            continue
+        # 解析参数（core 版无 State/AppHandle；跳过 progress_sink 这类 webserver 另接的参数）
+        params = []
+        ok = True
+        for p in split_top(params_raw):
+            if not p:
+                continue
+            pm = re.match(r"^(?:mut\s+)?(\w+)\s*:\s*(.+)$", p, re.S)
+            if not pm:
+                ok = False
+                break
+            name, typ = pm.group(1), pm.group(2).strip()
+            # progress_sink 等特殊参数：webserver 端走 WS/广播另接，跳过该命令（手写）
+            if "ProgressSink" in typ or "Sink" in typ:
+                ok = False
+                break
+            params.append((name, typ))
+        if not ok:
+            skipped.append(f"{fn_name}(sink/特殊参)")
+            continue
+        # 参数类型都必须在 TYPE_MAP
+        if any(typ not in TYPE_MAP for _, typ in params):
+            skipped.append(f"{fn_name}(参数类型)")
+            continue
+        lines = [f'        "{fn_name}" => {{']
+        for name, typ in params:
+            key = snake_to_camel(name)
+            lines.append("            " + TYPE_MAP[typ].format(p=name, k=key))
+        args_passed = ", ".join(n for n, _ in params)
+        lines.append(f"            {call_prefix}::{fn_name}({args_passed}).await")
+        lines.append("        },")
+        arms.append(f"        // ===== core::{module} :: {fn_name} =====")
+        arms.extend(lines)
+        seen.add(fn_name)
+        ported += 1
+    return arms, ported, skipped
+
+
+
 
 
 def split_top(args_str):
@@ -179,7 +253,7 @@ def port_command(fn_name, params_raw, body):
 
     lines = [f'        "{fn_name}" => {{']
     for name, typ in params:
-        key = snake_to_camel(name.lstrip("_"))
+        key = snake_to_camel(name)
         lines.append("            " + TYPE_MAP[typ].format(p=name, k=key))
     # 函数体逐字复制（去掉最外层大括号），剥离 log 宏、core. → state.core.
     inner = strip_log_stmts(body).strip()
@@ -254,12 +328,24 @@ def main():
             arms.append(f"        // ===== {module} :: {fn_name} =====")
             arms.extend(result)
 
+    # ===== core 模块直调（database 等已下沉 core 的命令）=====
+    core_ported_total = 0
+    for mod, (src_path, call_prefix) in CORE_MODES.items():
+        if not os.path.exists(src_path):
+            skip_detail.setdefault(mod, []).append("(core 源文件不存在)")
+            continue
+        carm, cported, cskipped = gen_core_direct(mod, src_path, call_prefix, existing, seen)
+        arms.extend(carm)
+        core_ported_total += cported
+        for s in cskipped:
+            skip_detail.setdefault(mod, []).append(s)
+
     header = '''//! 自动生成的逐字移植命令分发
 //!
-//! 由 scripts/gen_verbatim.py 从 tauri/src/commands/ 生成：函数体逐字复制、
-//! 仅把 `core.` 重写为 `state.core.`、业务参数从 args 绑定。语义与桌面端一致。
-//! 只收录「返回值是 Value、参数类型已知、函数体不引用 tauri 私有符号」的命令。
-//! 请勿手动编辑本文件，重跑生成即可覆盖。
+//! 由 scripts/gen_verbatim.py 生成，两类来源：
+//! 1. tauri/src/commands/ 纯直通命令——函数体逐字复制、仅 `core.`→`state.core.`、按类型绑参。
+//! 2. core/src/commands_*.rs 已下沉命令——直接调 `supertool_core::commands_xxx::fn()`。
+//! 语义与桌面端一致。请勿手动编辑本文件，重跑生成即可覆盖。
 
 use serde_json::Value;
 
@@ -313,7 +399,8 @@ pub async fn dispatch_verbatim(
     with open(OUTPUT, "w") as f:
         f.write(header + "\n".join(arms) + footer)
 
-    print("逐字移植命令:", stats["ported"])
+    print("逐字移植命令(tauri源):", stats["ported"])
+    print("core 直调命令:", core_ported_total)
     print("跳过(与已有重复):", stats["skip_dup"])
     print("跳过(返回非Value):", stats["skip_ret"])
     print("跳过(引用私有符号):", stats["skip_banned"])

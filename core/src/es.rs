@@ -4,9 +4,26 @@
 // 符合项目「core 是唯一业务逻辑来源，CLI/GUI 行为一致」的架构约定。
 // GUI 的连接池与 @tauri::command 包装仍留在 tauri 层（EsClient 可 Clone），这里只放纯业务。
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::db_pool::DbConnectionConfig;
+
+/// GUI/Web 共用的 ES 连接池（由 db_connect 建立连接后写入，es_* 命令按 id 取用）。
+/// 此前在 tauri/src/commands/database.rs 私有，导致 Web/CLI 无法复用 —— 下沉至此。
+pub static ES_POOL: LazyLock<TokioMutex<HashMap<String, EsClient>>> =
+    LazyLock::new(|| TokioMutex::new(HashMap::new()));
+
+/// 按 id 从连接池取 ES 客户端（等价于桌面端 `get_es`）。
+pub async fn get_es_from_pool(id: &str) -> Result<EsClient, String> {
+    let pool = ES_POOL.lock().await;
+    match pool.get(id) {
+        Some(c) => Ok(c.clone()),
+        None => Err("Connection not found. Call db_connect first.".to_string()),
+    }
+}
 
 /// 对路径片段做百分号编码（索引名可能含特殊字符）。
 fn url_encode(s: &str) -> String {

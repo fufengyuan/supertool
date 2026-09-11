@@ -510,6 +510,40 @@ pub async fn list_connections() -> Vec<(String, String)> {
     pool.keys().map(|k| (k.clone(), String::new())).collect()
 }
 
+// ── Redis 按库连接缓存（从 tauri/src/commands/database.rs 下沉，GUI/Web/CLI 共享）──
+// redis-rs 的 MultiplexedConnection clone 共享同一条连接，而 SELECT 是连接级状态：
+// 在共享连接上「SELECT dbN + 后续命令」会被并发请求插队串库（某些 db 展开为空、
+// 计数对不上、点 key 读不到值）。每个 db 单独一条连接后，根本不需要 SELECT。
+
+/// Redis 连接配置备份：connect 时记下，供按 db 单独建连使用。
+pub static REDIS_CONFIGS: LazyLock<TokioMutex<HashMap<String, DbConnectionConfig>>> =
+    LazyLock::new(|| TokioMutex::new(HashMap::new()));
+
+/// 按 `{id}:{db}` 缓存「URL 已绑定 db」的连接。
+pub static REDIS_DB_CONNS: LazyLock<TokioMutex<HashMap<String, RedisConn>>> =
+    LazyLock::new(|| TokioMutex::new(HashMap::new()));
+
+/// 取（必要时建立）指定 db 的 Redis 连接。
+pub async fn redis_conn_for(id: &str, db_index: i64) -> Result<DbConnection, String> {
+    let key = format!("{id}:{db_index}");
+    if let Some(c) = REDIS_DB_CONNS.lock().await.get(&key).cloned() {
+        return Ok(DbConnection::Redis(c));
+    }
+    let cfg = {
+        let map = REDIS_CONFIGS.lock().await;
+        map.get(id)
+            .cloned()
+            .ok_or_else(|| "Connection not found".to_string())?
+    };
+    let mut db_cfg = cfg;
+    db_cfg.db_index = Some(db_index);
+    let conn = connect_redis(&db_cfg).await?;
+    if let DbConnection::Redis(ref c) = conn {
+        REDIS_DB_CONNS.lock().await.insert(key, c.clone());
+    }
+    Ok(conn)
+}
+
 #[cfg(test)]
 mod pg_qualify_tests {
     use super::*;
