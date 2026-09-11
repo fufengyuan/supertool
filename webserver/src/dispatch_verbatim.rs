@@ -1439,6 +1439,71 @@ pub async fn dispatch_verbatim(
             let doc_id = arg_str(&args, "docId")?;
             supertool_core::commands_es::es_delete_document(id, index, doc_id).await
         },
+        // ===== core::cicd :: get_cicd_configs_core =====
+        "get_cicd_configs" => {
+            supertool_core::commands_cicd::get_cicd_configs_core(&state.core).await
+        },
+        // ===== core::cicd :: get_cicd_config_by_id_core =====
+        "get_cicd_config_by_id" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_cicd::get_cicd_config_by_id_core(&state.core, id).await
+        },
+        // ===== core::cicd :: get_cicd_groups_core =====
+        "get_cicd_groups" => {
+            supertool_core::commands_cicd::get_cicd_groups_core(&state.core).await
+        },
+        // ===== core::cicd :: cancel_deploy_core =====
+        "cancel_deploy" => {
+            let deploy_log_id = arg_str(&args, "deployLogId")?;
+            supertool_core::commands_cicd::cancel_deploy_core(&state.core, deploy_log_id).await
+        },
+        // ===== core::cicd :: rollback_core =====
+        "rollback" => {
+            let config_id = arg_str(&args, "configId")?;
+            let log_id = arg_str(&args, "logId")?;
+            supertool_core::commands_cicd::rollback_core(&state.core, config_id, log_id).await
+        },
+        // ===== core::cicd :: get_deploy_logs_core =====
+        "get_deploy_logs" => {
+            let config_id = arg_str(&args, "configId")?;
+            let limit = args.get("limit").and_then(|v| v.as_i64());
+            supertool_core::commands_cicd::get_deploy_logs_core(&state.core, config_id, limit).await
+        },
+        // ===== core::cicd :: get_all_deploy_logs_core =====
+        "get_all_deploy_logs" => {
+            let limit = args.get("limit").and_then(|v| v.as_i64());
+            supertool_core::commands_cicd::get_all_deploy_logs_core(&state.core, limit).await
+        },
+        // ===== core::cicd :: read_log_file_core =====
+        "read_log_file" => {
+            let file_path = arg_str(&args, "filePath")?;
+            supertool_core::commands_cicd::read_log_file_core(file_path).await
+        },
+        // ===== core::cicd :: save_deploy_module_core =====
+        "save_deploy_module" => {
+            let module = arg_value(&args, "module");
+            supertool_core::commands_cicd::save_deploy_module_core(&state.core, module).await
+        },
+        // ===== core::cicd :: update_deploy_module_core =====
+        "update_deploy_module" => {
+            let module = arg_value(&args, "module");
+            supertool_core::commands_cicd::update_deploy_module_core(&state.core, module).await
+        },
+        // ===== core::cicd :: delete_deploy_module_core =====
+        "delete_deploy_module" => {
+            let module_id = arg_str(&args, "moduleId")?;
+            supertool_core::commands_cicd::delete_deploy_module_core(&state.core, module_id).await
+        },
+        // ===== core::cicd :: scan_project_modules_core =====
+        "scan_project_modules" => {
+            let project_path = arg_str(&args, "projectPath")?;
+            supertool_core::commands_cicd::scan_project_modules_core(project_path).await
+        },
+        // ===== core::cicd :: get_deploy_step_logs_core =====
+        "get_deploy_step_logs" => {
+            let deploy_log_id = arg_str(&args, "deployLogId")?;
+            supertool_core::commands_cicd::get_deploy_step_logs_core(&state.core, deploy_log_id).await
+        },
             _ => return Err(NOT_FOUND.into()),
         }
     }

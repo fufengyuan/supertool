@@ -291,6 +291,70 @@ async fn dispatch_command(
             ).await
         }
 
+        // ===== CI/CD 写侧（带 sink：deploy 进度/通知走 WS 广播，save/delete 的 data-changed 走 WS）=====
+        "deploy" => {
+            let config_id = arg_str(&args, "configId")?;
+            let confirmed = args.get("confirmed").and_then(|v| v.as_bool());
+            let branch = arg_str_opt(&args, "branch");
+            let environment = arg_str_opt(&args, "environment");
+            let events = state.events.clone();
+            let events2 = events.clone();
+            let events3 = events.clone();
+            let sink = supertool_core::commands_cicd::DeploySink {
+                progress: Some(std::sync::Arc::new(move |deploy_log_id, config_id, fields| {
+                    // fields 是 Value::Object，注入 deployLogId/configId 后广播（与桌面端 emit 同 payload）
+                    let mut payload = match fields {
+                        serde_json::Value::Object(map) => map,
+                        other => {
+                            let mut map = serde_json::Map::new();
+                            map.insert("message".into(), other);
+                            map
+                        }
+                    };
+                    payload.insert("deployLogId".into(), serde_json::json!(deploy_log_id));
+                    payload.insert("configId".into(), serde_json::json!(config_id));
+                    let json_str = serde_json::to_string(&serde_json::Value::Object(payload)).unwrap_or_default();
+                    events.emit_json("deploy-progress", &json_str);
+                })),
+                log_id_created: Some(std::sync::Arc::new(move |deploy_id| {
+                    let payload = format!(r#"{{"deployLogId":"{}"}}"#, deploy_id);
+                    events2.emit_json("deploy-log-id-created", &payload);
+                })),
+                notification: Some(std::sync::Arc::new(move |payload| {
+                    let json_str = serde_json::to_string(&payload).unwrap_or_default();
+                    events3.emit_json("deploy-notification", &json_str);
+                })),
+                tray_notify: None, // Web 端无系统托盘
+            };
+            supertool_core::commands_cicd::deploy_core(&state.core, config_id, confirmed, branch, environment, sink).await
+        }
+        "cancel_deploy" => {
+            let deploy_log_id = arg_str(&args, "deployLogId")?;
+            supertool_core::commands_cicd::cancel_deploy_core(&state.core, deploy_log_id).await
+        }
+        "rollback" => {
+            let config_id = arg_str(&args, "configId")?;
+            let log_id = arg_str(&args, "logId")?;
+            supertool_core::commands_cicd::rollback_core(&state.core, config_id, log_id).await
+        }
+        "save_cicd_config" => {
+            let config = arg_value(&args, "config");
+            let modules: Option<Vec<Value>> = args.get("modules").cloned().and_then(|v| serde_json::from_value(v).ok());
+            let events = state.events.clone();
+            let data_changed: supertool_core::commands_cicd::DataChangedSink = Some(std::sync::Arc::new(move || {
+                events.emit_json("data-changed", r#"{"type":"cicd"}"#);
+            }));
+            supertool_core::commands_cicd::save_cicd_config_core(&state.core, config, modules, &data_changed).await
+        }
+        "delete_cicd_config" => {
+            let id = arg_str(&args, "id")?;
+            let events = state.events.clone();
+            let data_changed: supertool_core::commands_cicd::DataChangedSink = Some(std::sync::Arc::new(move || {
+                events.emit_json("data-changed", r#"{"type":"cicd"}"#);
+            }));
+            supertool_core::commands_cicd::delete_cicd_config_core(&state.core, id, &data_changed).await
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }
@@ -412,155 +476,6 @@ async fn dispatch_command(
         "delete_git_repo" => {
             let id = arg_str(&args, "id")?;
             state.core.db_write(|conn| supertool_core::db::git_repo::delete(conn, &id).map_err(|e| e.to_string()))??;
-            Ok(json!({ "success": true }))
-        }
-
-        // ===== CI/CD 配置（db 闭包直调，移植自 tauri/commands/cicd.rs；deploy 等需事件流的命令暂不开放）=====
-        "get_cicd_configs" => {
-            let configs = state.core.db_read(|conn| supertool_core::db::cicd::get_all_cicd_configs(conn).map_err(|e| e.to_string()))??;
-            serde_json::to_value(&configs).map_err(|e| e.to_string())
-        }
-        "get_cicd_config_by_id" => {
-            let id = arg_str(&args, "id")?;
-            let config = state.core.db_read(|conn| supertool_core::db::cicd::get_cicd_config_by_config_id(conn, &id).map_err(|e| e.to_string()))??;
-            match config {
-                Some(c) => serde_json::to_value(&c).map_err(|e| e.to_string()),
-                None => Ok(Value::Null),
-            }
-        }
-        "get_cicd_groups" => {
-            let groups = state.core.db_read(|conn| supertool_core::db::cicd::get_cicd_groups(conn).map_err(|e| e.to_string()))??;
-            serde_json::to_value(&groups).map_err(|e| e.to_string())
-        }
-        "save_cicd_config" => {
-            // 与桌面端同构：sanitize 兜底 + upsert；modules 数组处理桌面端未用，此处同样忽略
-            let config = arg_value(&args, "config");
-            let now = chrono::Utc::now().to_rfc3339();
-            let mut cicd_config: supertool_core::db::cicd::CicdConfig =
-                serde_json::from_value(config).map_err(|e| format!("解析配置失败: {}", e))?;
-            supertool_core::db::cicd::sanitize_cicd_config_conditional(&mut cicd_config);
-            let result = state.core.db_write(|conn| {
-                let existing = match supertool_core::db::cicd::get_cicd_config_by_config_id(conn, &cicd_config.id) {
-                    Ok(v) => v,
-                    Err(e) => return Err(e.to_string()),
-                };
-                if existing.is_some() {
-                    cicd_config.updated_at = now.clone();
-                    if let Err(e) = supertool_core::db::cicd::update_cicd_config(conn, &cicd_config) {
-                        return Err(e.to_string());
-                    }
-                } else {
-                    cicd_config.created_at = now.clone();
-                    cicd_config.updated_at = now.clone();
-                    if let Err(e) = supertool_core::db::cicd::add_cicd_config(conn, &cicd_config) {
-                        return Err(e.to_string());
-                    }
-                }
-                match supertool_core::db::cicd::get_cicd_config_by_config_id(conn, &cicd_config.id) {
-                    Ok(v) => Ok(v),
-                    Err(e) => Err(e.to_string()),
-                }
-            });
-            match result {
-                Ok(Ok(Some(c))) => serde_json::to_value(&c).map_err(|e| e.to_string()),
-                Ok(Ok(None)) => Err("保存配置失败".to_string()),
-                Ok(Err(e)) | Err(e) => Err(e),
-            }
-        }
-        "delete_cicd_config" => {
-            let id = arg_str(&args, "id")?;
-            let result = state.core.db_write(|conn| -> Result<Value, String> {
-                conn.execute("DELETE FROM deploy_modules WHERE configId = ?", [&id])
-                    .map_err(|e| e.to_string())?;
-                supertool_core::db::cicd::delete_cicd_config(conn, &id).map_err(|e| e.to_string())?;
-                Ok(json!({ "id": id }))
-            });
-            match result {
-                Ok(Ok(v)) => Ok(v),
-                Ok(Err(e)) | Err(e) => Err(e),
-            }
-        }
-
-        // ===== CI/CD 读侧：部署历史 / 模块 / 步骤日志（移植自 tauri/commands/cicd.rs；
-        // 真实 deploy/cancel/rollback 因依赖流式 deploy-progress 事件与 SSH 构建环境暂不开放，
-        // read_log_file 因 Web 多用户下任意路径读取属安全风险，故意不移植——前端读日志走 get_deploy_step_logs 结构化数据）=====
-        "get_deploy_logs" => {
-            let config_id = arg_str(&args, "configId")?;
-            let lim = arg_opt_u64(&args, "limit").unwrap_or(50);
-            state.core.db_read(|conn| {
-                let mut stmt = conn
-                    .prepare("SELECT * FROM deploy_logs WHERE configId = ? ORDER BY createdAt DESC LIMIT ?")
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(rusqlite::params![config_id, lim], supertool_core::db::cicd::row_to_deploy_log)
-                    .map_err(|e| e.to_string())?;
-                let logs: Vec<_> = rows.filter_map(|r| r.ok()).collect();
-                serde_json::to_value(&logs).map_err(|e| e.to_string())
-            })?
-        }
-        "get_all_deploy_logs" => {
-            let lim = arg_opt_u64(&args, "limit").unwrap_or(50);
-            state.core.db_read(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT l.id, l.configId, c.name as configName, l.status, l.createdAt \
-                         FROM deploy_logs l LEFT JOIN cicd_configs c ON l.configId = c.id \
-                         ORDER BY l.createdAt DESC LIMIT ?",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(rusqlite::params![lim], |row| {
-                        Ok(json!({
-                            "id": row.get::<_, String>("id")?,
-                            "configId": row.get::<_, String>("configId")?,
-                            "configName": row.get::<_, Option<String>>("configName")?,
-                            "status": row.get::<_, String>("status")?,
-                            "createdAt": row.get::<_, String>("createdAt")?,
-                        }))
-                    })
-                    .map_err(|e| e.to_string())?;
-                let items: Vec<Value> = rows.filter_map(|r| r.ok()).collect();
-                serde_json::to_value(&items).map_err(|e| e.to_string())
-            })?
-        }
-        "get_deploy_modules" => {
-            let config_id = arg_str(&args, "configId")?;
-            state.core.db_read(|conn| supertool_core::db::cicd::get_deploy_modules(conn, &config_id).map_err(|e| e.to_string()))?
-                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
-        }
-        "get_deploy_step_logs" => {
-            let deploy_log_id = arg_str(&args, "deployLogId")?;
-            let logs = state.core.db_read(|conn| supertool_core::db::cicd::get_deploy_step_logs(conn, &deploy_log_id).map_err(|e| e.to_string()))??;
-            serde_json::to_value(&logs).map_err(|e| e.to_string())
-        }
-        "save_deploy_module" => {
-            let module = arg_value(&args, "module");
-            let now = chrono::Utc::now().to_rfc3339();
-            let mut dm: supertool_core::db::cicd::DeployModule =
-                serde_json::from_value(module).map_err(|e| format!("解析模块失败: {}", e))?;
-            dm.created_at = now.clone();
-            dm.updated_at = now.clone();
-            let result = state.core.db_write(|conn| {
-                supertool_core::db::cicd::add_deploy_module(conn, &dm).map_err(|e| e.to_string())
-            })??;
-            serde_json::to_value(&result).map_err(|e| e.to_string())
-        }
-        "update_deploy_module" => {
-            let module = arg_value(&args, "module");
-            let now = chrono::Utc::now().to_rfc3339();
-            let mut dm: supertool_core::db::cicd::DeployModule =
-                serde_json::from_value(module).map_err(|e| format!("解析模块失败: {}", e))?;
-            dm.updated_at = now.clone();
-            let result = state.core.db_write(|conn| {
-                supertool_core::db::cicd::update_deploy_module(conn, &dm).map_err(|e| e.to_string())
-            })??;
-            serde_json::to_value(&result).map_err(|e| e.to_string())
-        }
-        "delete_deploy_module" => {
-            let module_id = arg_str(&args, "moduleId")?;
-            state.core.db_write(|conn| {
-                supertool_core::db::cicd::delete_deploy_module(conn, &module_id).map_err(|e| e.to_string())
-            })??;
             Ok(json!({ "success": true }))
         }
 

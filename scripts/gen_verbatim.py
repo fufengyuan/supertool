@@ -89,6 +89,7 @@ CORE_MODES = {
     # 模块名（core 文件名去 .rs） -> (core 源路径, core 调用前缀)
     "database": ("core/src/commands_database.rs", "supertool_core::commands_database"),
     "es": ("core/src/commands_es.rs", "supertool_core::commands_es"),
+    "cicd": ("core/src/commands_cicd.rs", "supertool_core::commands_cicd"),
 }
 
 CORE_FN_RE = re.compile(
@@ -98,7 +99,14 @@ CORE_FN_RE = re.compile(
 
 
 def gen_core_direct(module, src_path, call_prefix, existing, seen):
-    """对 core 源文件里的 pub async fn ... -> Result<Value,String> 生成直调臂。"""
+    """对 core 源文件里的 pub async fn ... -> Result<Value,String> 生成直调臂。
+
+    支持两种 core 函数形态：
+    1. 业务参数直达（es/database 多数）：`fn xxx(id: String, ...)` → 绑参直调
+    2. 带 core 引用首参（cicd 下沉）：`fn xxx_core(core: &CoreService, id: String, ...)`
+       → 臂里调 `{prefix}::{fn_name}(&state.core, args...)`
+    带 sink/AppHandle 等进程内回调参数的跳过（webserver 另走 WS 手写）。
+    """
     content = open(src_path).read()
     arms = []
     ported, skipped = 0, []
@@ -107,9 +115,10 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
         params_raw = m.group(2)
         if fn_name in existing or fn_name in seen:
             continue
-        # 解析参数（core 版无 State/AppHandle；跳过 progress_sink 这类 webserver 另接的参数）
+        # 解析参数
         params = []
         ok = True
+        needs_core_ref = False
         for p in split_top(params_raw):
             if not p:
                 continue
@@ -118,8 +127,12 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
                 ok = False
                 break
             name, typ = pm.group(1), pm.group(2).strip()
-            # progress_sink 等特殊参数：webserver 端走 WS/广播另接，跳过该命令（手写）
-            if "ProgressSink" in typ or "Sink" in typ:
+            # core 引用首参：不绑 args，调用时传 &state.core
+            if typ in ("&CoreService", "&supertool_core::logic::CoreService") or "CoreService" in typ and name == "core":
+                needs_core_ref = True
+                continue
+            # sink 等进程内回调参数：webserver 端走 WS/广播另接，跳过该命令（手写）
+            if "Sink" in typ or "AppHandle" in typ:
                 ok = False
                 break
             params.append((name, typ))
@@ -130,11 +143,15 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
         if any(typ not in TYPE_MAP for _, typ in params):
             skipped.append(f"{fn_name}(参数类型)")
             continue
-        lines = [f'        "{fn_name}" => {{']
+        # 命令名：core 函数若带 _core 后缀，命令名去掉后缀（deploy_core → deploy）
+        cmd_name = fn_name[:-5] if fn_name.endswith("_core") else fn_name
+        lines = [f'        "{cmd_name}" => {{']
         for name, typ in params:
             key = snake_to_camel(name)
             lines.append("            " + TYPE_MAP[typ].format(p=name, k=key))
         args_passed = ", ".join(n for n, _ in params)
+        if needs_core_ref:
+            args_passed = f"&state.core, {args_passed}" if args_passed else "&state.core"
         lines.append(f"            {call_prefix}::{fn_name}({args_passed}).await")
         lines.append("        },")
         arms.append(f"        // ===== core::{module} :: {fn_name} =====")
