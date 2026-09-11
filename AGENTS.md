@@ -19,7 +19,9 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 - **前端双模式**：`src/utils/tauri-api.ts` 内 `isTauri()` 检测环境，Tauri 走 `invoke()`，Web 走 `fetch('/api/invoke')`；`listen` 事件 Web 端降级为 no-op。
 - **单二进制部署**：`rust_embed` 嵌入 `dist/`，`stool serve` 一个可执行文件跑起来。
 - **移动端适配**：`md:` 断点切换，桌面端侧边栏，移动端底部 Tab + 抽屉菜单。详见 [docs/web-mobile.md](docs/web-mobile.md)。
-- **数据隔离（待实现）**：用户数据加 `owner_id`，系统级配置（服务器/CICD）支持 `public` 标记，管理员可见全部。
+- **数据隔离（2026-09-11 实现，非侵入式）**：不动 core 查询，用独立表 `web_ownership(table_name,row_id)->owner_id,is_public` 登记归属。规则：admin 全见全改；普通用户只见 owner=self 或 is_public=1；**无 ownership 记录视为 admin 独占**（含桌面端存量数据）。运维配置（servers/cicd/db/nginx/git/logs/mfa 列表等**不登记**）默认全员共享可见；个人数据（todos/notes/accounting_records/mfa_secrets/weekly_reports/projects）登记。**给 dispatch 加个人数据命令时，必须同步登记进 `dispatch.rs` 的三个表**：`personal_list_table`（列表读过滤）、`personal_create_spec`（新建认领）、`personal_write_id_table`（按 id 改/删校验权限）——漏一个隔离即失效。
+- **首用户自动 admin 是硬约束**：`register_handler` 用 `COUNT(*) FROM web_users==0` 判定。曾因 `FROM users`→`web_users` 批量替换误吞 `FROM`（变无 FROM 聚合恒返回 1）导致首用户拿不到 admin；改 SQL 表名后务必肉眼核对这条 COUNT。
+- **隔离管理命令**（非 Tauri 命令，dispatch 入口特判）：`web_set_public{table,rowId,isPublic}`（owner/admin 设公开，对应"测试环境配置共享"需求）、`web_transfer_owner{table,rowId,ownerId}`（仅 admin 划转无主数据）。
 
 ## 模块约定
 
