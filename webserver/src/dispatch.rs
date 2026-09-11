@@ -4,10 +4,7 @@
 //!   { "cmd": "get_all_servers", "args": { ... } }
 //!
 //! 命令名和参数风格与 Tauri 完全一致（camelCase 参数）。
-//! 逐步填充，覆盖所有 179+ Tauri 命令。
-//!
-//! TODO: 用脚本从 tauri/src/commands/ 批量生成完整 dispatch 表，
-//!       现在先实现核心命令验证链路。
+//! 手动维护核心命令，更多命令逐步补充。
 
 use axum::{
     extract::State,
@@ -17,7 +14,74 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{auth::CurrentUser, error::AppError, state::AppState};
+use crate::{auth::CurrentUser, error::AppError, ownership, state::AppState};
+
+// ========== 数据隔离：个人数据表登记 ==========
+// 运维配置（servers/cicd/db/nginx/git 等）不登记 = 全员共享可见。
+// 个人数据（todos/notes/accounting/mfa/weekly/projects）登记进 web_ownership，按 owner/public 过滤。
+
+/// 个人数据「列表读取」命令 → 表名。读完后按可见 id 过滤。
+fn personal_list_table(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "get_all_todos" => Some("todos"),
+        "get_all_notes" => Some("notes"),
+        "get_accounting_records" => Some("accounting_records"),
+        "get_all_mfa_secrets" => Some("mfa_secrets"),
+        "get_weekly_reports" => Some("weekly_reports"),
+        "get_projects" => Some("projects"),
+        _ => None,
+    }
+}
+
+/// 个人数据「新建」命令 → (表名, 从入参取 id 的字段路径)。成功后认领归属。
+fn personal_create_spec(cmd: &str) -> Option<(&'static str, &'static str)> {
+    match cmd {
+        "add_todo" => Some(("todos", "todo")),
+        "add_note" => Some(("notes", "note")),
+        "add_accounting_record" => Some(("accounting_records", "record")),
+        "add_mfa_secret" => Some(("mfa_secrets", "secret")),
+        "add_project" => Some(("projects", "project")),
+        // save_weekly_report 视新建/更新合一，单独处理
+        _ => None,
+    }
+}
+
+/// 个人数据「按 id 修改」命令 → 表名。校验权限。
+fn personal_write_id_table(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "delete_todo" | "update_todo" => Some("todos"),
+        "delete_note" | "update_note" => Some("notes"),
+        "delete_accounting_record" | "update_accounting_record" => Some("accounting_records"),
+        "delete_mfa_secret" | "update_mfa_secret" => Some("mfa_secrets"),
+        "delete_project" | "update_project" => Some("projects"),
+        _ => None,
+    }
+}
+
+/// 过滤个人数据列表：admin 原样返回；普通用户按可见 id 集合过滤
+fn filter_personal_list(
+    state: &AppState,
+    user: &CurrentUser,
+    table: &str,
+    data: Value,
+) -> Value {
+    let visible = match ownership::visible_ids(state, table, user) {
+        None => return data, // admin：不过滤
+        Some(v) => v,
+    };
+    if let Value::Array(arr) = data {
+        Value::Array(
+            arr.into_iter()
+                .filter(|item| match item.get("id").and_then(|i| i.as_str()) {
+                    Some(id) => visible.contains(id),
+                    None => false,
+                })
+                .collect(),
+        )
+    } else {
+        data
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct InvokeRequest {
@@ -35,48 +99,132 @@ pub struct InvokeResponse {
     pub error: Option<String>,
 }
 
-/// 通用 invoke 处理器
 pub async fn invoke_handler(
     State(state): State<Arc<AppState>>,
     axum::Extension(user): axum::Extension<CurrentUser>,
     Json(req): Json<InvokeRequest>,
 ) -> Result<Json<InvokeResponse>, AppError> {
-    let result = dispatch_command(&state, &user, &req.cmd, req.args).await;
+    let state_ref: &AppState = &state;
+    let cmd = req.cmd.as_str();
+    let args = req.args.clone();
+
+    // ===== 自定义隔离管理命令（非 Tauri 命令） =====
+    match cmd {
+        "web_set_public" => {
+            let table = arg_str(&args, "table")?;
+            let row_id = arg_str(&args, "rowId")?;
+            let is_public = arg_bool(&args, "isPublic");
+            // admin 或该行 owner 可操作
+            let allowed = ownership::is_owner_or_admin(state_ref, &table, &row_id, &user);
+            if !allowed {
+                return Ok(Json(InvokeResponse {
+                    success: false,
+                    data: None,
+                    error: Some("无权修改该数据的公开状态".into()),
+                }));
+            }
+            ownership::set_public(state_ref, &table, &row_id, is_public);
+            return Ok(Json(InvokeResponse { success: true, data: Some(json!(true)), error: None }));
+        }
+        "web_transfer_owner" => {
+            // 仅 admin：把无主/他人数据划转给指定用户
+            if user.role != crate::auth::UserRole::Admin {
+                return Ok(Json(InvokeResponse {
+                    success: false,
+                    data: None,
+                    error: Some("仅管理员可划转数据归属".into()),
+                }));
+            }
+            let table = arg_str(&args, "table")?;
+            let row_id = arg_str(&args, "rowId")?;
+            let new_owner = arg_str(&args, "ownerId")?;
+            ownership::transfer_owner(state_ref, &table, &row_id, &new_owner);
+            return Ok(Json(InvokeResponse { success: true, data: Some(json!(true)), error: None }));
+        }
+        _ => {}
+    }
+
+    // ===== 前置：个人数据「按 id 修改」校验权限 =====
+    if let Some(table) = personal_write_id_table(cmd) {
+        if let Some(row_id) = extract_row_id(cmd, &args) {
+            if !ownership::can_modify(state_ref, table, &row_id, &user) {
+                return Ok(Json(InvokeResponse {
+                    success: false,
+                    data: None,
+                    error: Some("无权修改该数据（非本人创建且未公开）".into()),
+                }));
+            }
+        }
+    }
+
+    let result = dispatch_command(state_ref, &user, cmd, args).await;
 
     match result {
-        Ok(data) => Ok(Json(InvokeResponse {
-            success: true,
-            data: Some(data),
-            error: None,
-        })),
-        Err(e) => Ok(Json(InvokeResponse {
-            success: false,
-            data: None,
-            error: Some(e),
-        })),
+        Ok(data) => {
+            // ===== 后置 1：列表读取按可见 id 过滤 =====
+            let data = match personal_list_table(cmd) {
+                Some(table) => filter_personal_list(state_ref, &user, table, data),
+                None => data,
+            };
+            // ===== 后置 2：新建成功后认领归属 =====
+            if let Some((table, _arg_key)) = personal_create_spec(cmd) {
+                if let Some(id) = extract_result_id(&data) {
+                    ownership::claim(state_ref, table, &id, &user.id);
+                }
+            }
+            // 周报新建/更新合一：返回带 id 则认领（若尚无归属）
+            if cmd == "save_weekly_report" {
+                if let Some(id) = extract_result_id(&data) {
+                    ownership::claim_if_absent(state_ref, "weekly_reports", &id, &user.id);
+                }
+            }
+            Ok(Json(InvokeResponse { success: true, data: Some(data), error: None }))
+        }
+        Err(e) => Ok(Json(InvokeResponse { success: false, data: None, error: Some(e) })),
     }
 }
 
-fn arg_str(args: &Value, key: &str) -> Result<String, String> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| format!("缺少参数: {}", key))
+/// 从「按 id 修改」类命令的入参中提取行 id
+fn extract_row_id(cmd: &str, args: &Value) -> Option<String> {
+    // 先看 args.id
+    if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
+        return Some(id.to_string());
+    }
+    // 再看嵌套对象里的 id（update_todo → todo.id；update_project → project.id；save_weekly_report → report.id）
+    for key in ["todo", "project", "report"] {
+        if let Some(id) = args.get(key).and_then(|o| o.get("id")).and_then(|v| v.as_str()) {
+            return Some(id.to_string());
+        }
+    }
+    // update_accounting_record / update_mfa_secret 等 id 在 args.id（上面已覆盖）
+    let _ = cmd;
+    None
 }
 
+/// 从新建命令返回值里提取 id（兼容 data.id / data.data.id）
+fn extract_result_id(data: &Value) -> Option<String> {
+    if let Some(id) = data.get("id") {
+        return id.as_str().map(|s| s.to_string()).or_else(|| id.as_i64().map(|n| n.to_string()));
+    }
+    if let Some(id) = data.get("data").and_then(|d| d.get("id")) {
+        return id.as_str().map(|s| s.to_string()).or_else(|| id.as_i64().map(|n| n.to_string()));
+    }
+    None
+}
+
+fn arg_str(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string()).ok_or_else(|| format!("missing param: {}", key))
+}
 fn arg_str_opt(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
-
 fn arg_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
-
 fn arg_value(args: &Value, key: &str) -> Value {
     args.get(key).cloned().unwrap_or(Value::Null)
 }
 
-/// 命令分发 — 先实现核心命令验证链路
 async fn dispatch_command(
     state: &AppState,
     _user: &CurrentUser,
@@ -84,91 +232,91 @@ async fn dispatch_command(
     args: Value,
 ) -> Result<Value, String> {
     match cmd {
-        // ======== 项目 ========
-        "get_projects" => {
-            let only_active = arg_bool(&args, "onlyActive");
-            state.core.get_all_projects(only_active).await
-        }
-        "add_project" => {
-            let project = arg_value(&args, "project");
-            state.core.add_project(project).await
-        }
-        "update_project" => {
-            let project = arg_value(&args, "project");
-            state.core.update_project(project).await
-        }
-        "delete_project" => {
-            let id = arg_str(&args, "id")?;
-            state.core.delete_project(&id).await
-        }
-        "get_project_stats" => {
-            let id = arg_str(&args, "projectId")?;
-            state.core.get_project_stats(&id).await
-        }
-        "get_project_todos" => {
-            let id = arg_str(&args, "projectId")?;
-            state.core.get_project_todos(&id).await
-        }
+        // ===== 设置 =====
+        "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
+        "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }
 
-        // ======== 待办 ========
+        // ===== 项目 =====
+        "get_projects" => { state.core.get_all_projects(arg_bool(&args, "onlyActive")).await }
+        "add_project" => { state.core.add_project(arg_value(&args, "project")).await }
+        "update_project" => { state.core.update_project(arg_value(&args, "project")).await }
+        "delete_project" => { let id = arg_str(&args, "id")?; state.core.delete_project(&id).await }
+        "get_project_stats" => { let id = arg_str(&args, "projectId")?; state.core.get_project_stats(&id).await }
+        "get_project_todos" => { let id = arg_str(&args, "projectId")?; state.core.get_project_todos(&id).await }
+
+        // ===== 待办 =====
         "get_all_todos" => state.core.get_all_todos().await,
-        "add_todo" => {
-            let todo = arg_value(&args, "todo");
-            state.core.add_todo(todo).await
-        }
-        "update_todo" => {
-            let todo = arg_value(&args, "todo");
-            state.core.update_todo(todo).await
-        }
-        "delete_todo" => {
-            let id = arg_str(&args, "id")?;
-            state.core.delete_todo(&id).await
-        }
-        "get_subtasks_for_todo" => {
-            let todo_id = arg_str(&args, "todoId")?;
-            state.core.get_subtasks_for_todo(&todo_id).await
-        }
-        "add_subtask" => {
-            let subtask = arg_value(&args, "subtask");
-            state.core.add_subtask(subtask).await
-        }
-        "delete_subtask" => {
-            let id = arg_str(&args, "id")?;
-            state.core.delete_subtask(&id).await
-        }
+        "add_todo" => { state.core.add_todo(arg_value(&args, "todo")).await }
+        "update_todo" => { state.core.update_todo(arg_value(&args, "todo")).await }
+        "delete_todo" => { let id = arg_str(&args, "id")?; state.core.delete_todo(&id).await }
+        "get_subtasks_for_todo" => { let id = arg_str(&args, "todoId")?; state.core.get_subtasks_for_todo(&id).await }
+        "add_subtask" => { state.core.add_subtask(arg_value(&args, "subtask")).await }
+        "delete_subtask" => { let id = arg_str(&args, "id")?; state.core.delete_subtask(&id).await }
         "get_all_tags" => state.core.get_all_tags().await,
+        "add_tag" => { let name = arg_str(&args, "name")?; state.core.add_tag(&name).await }
+        "delete_tag" => { let name = arg_str(&args, "name")?; state.core.delete_tag(&name).await }
+        "delete_todos_many" => {
+            let ids: Vec<String> = serde_json::from_value(arg_value(&args, "ids")).unwrap_or_default();
+            state.core.delete_todos_many(ids).await
+        }
+        "update_todos_order" => {
+            let items: Vec<Value> = serde_json::from_value(arg_value(&args, "items")).unwrap_or_default();
+            state.core.update_todos_order(items).await
+        }
 
-        // ======== 服务器 ========
+        // ===== 服务器 =====
         "get_all_servers" => state.core.get_all_servers().await,
-        "get_server_by_id" => {
-            let id = arg_str(&args, "serverId")?;
-            state.core.get_server_by_id(&id).await
-        }
-        "add_server" => {
-            let server = arg_value(&args, "server");
-            state.core.add_server(server).await
-        }
-        "update_server" => {
-            let server = arg_value(&args, "server");
-            state.core.update_server(server).await
-        }
-        "delete_server" => {
-            let id = arg_str(&args, "id")?;
-            state.core.delete_server(&id).await
-        }
+        "get_server_by_id" => { let id = arg_str(&args, "serverId")?; state.core.get_server_by_id(&id).await }
+        "add_server" => { state.core.add_server(arg_value(&args, "server")).await }
+        "update_server" => { state.core.update_server(arg_value(&args, "server")).await }
+        "delete_server" => { let id = arg_str(&args, "id")?; state.core.delete_server(&id).await }
+        "get_all_server_groups" => state.core.get_all_server_groups().await,
+        "add_server_group" => { state.core.add_server_group(arg_value(&args, "group")).await }
+        "delete_server_group" => { let id = arg_str(&args, "groupId")?; state.core.delete_server_group(&id).await }
 
-        // ======== 设置 ========
-        "get_setting" => {
-            let key = arg_str(&args, "key")?;
-            state.core.get_setting(&key).await
+        // ===== 笔记 =====
+        "get_all_notes" => {
+            let q = arg_str_opt(&args, "query");
+            let g = arg_str_opt(&args, "groupId");
+            state.core.get_all_notes(q, g).await
         }
-        "set_setting" => {
-            let key = arg_str(&args, "key")?;
-            let value = arg_str(&args, "value")?;
-            state.core.set_setting(&key, &value).await
-        }
+        "add_note" => { state.core.add_note(arg_value(&args, "note")).await }
+        "update_note" => { let id = arg_str(&args, "id")?; state.core.update_note(&id, arg_value(&args, "note")).await }
+        "delete_note" => { let id = arg_str(&args, "id")?; state.core.delete_note(&id).await }
+        "get_all_note_groups" => state.core.get_all_note_groups().await,
+        "add_note_group" => { state.core.add_note_group(arg_value(&args, "group")).await }
+        "update_note_group" => { let id = arg_str(&args, "id")?; state.core.update_note_group(&id, arg_value(&args, "group")).await }
+        "delete_note_group" => { let id = arg_str(&args, "id")?; state.core.delete_note_group(&id).await }
 
-        // ======== 其他：未实现 ========
+        // ===== 记账 =====
+        "get_accounting_records" => { state.core.get_accounting_records(arg_value(&args, "params")).await }
+        "add_accounting_record" => { state.core.add_accounting_record(arg_value(&args, "record")).await }
+        "update_accounting_record" => { let id = arg_str(&args, "id")?; state.core.update_accounting_record(&id, arg_value(&args, "updates")).await }
+        "delete_accounting_record" => { let id = arg_str(&args, "id")?; state.core.delete_accounting_record(&id).await }
+        "get_accounting_categories" => state.core.get_accounting_categories().await,
+        "add_accounting_category" => { state.core.add_accounting_category(arg_value(&args, "category")).await }
+        "update_accounting_category" => { let id = arg_str(&args, "id")?; state.core.update_accounting_category(&id, arg_value(&args, "updates")).await }
+        "delete_accounting_category" => { let id = arg_str(&args, "id")?; state.core.delete_accounting_category(&id).await }
+        "get_accounting_stats" => { state.core.get_accounting_stats(args.get("year").cloned().unwrap_or(Value::Null)).await }
+        "get_accounting_trend" => { state.core.get_accounting_trend(args.get("months").and_then(|v| v.as_u64()).unwrap_or(12) as usize).await }
+        "get_budgets" => state.core.get_budgets().await,
+        "add_budget" => { state.core.add_budget(arg_value(&args, "budget")).await }
+        "delete_budget" => { let id = arg_str(&args, "id")?; state.core.delete_budget(&id).await }
+
+        // ===== MFA =====
+        "get_all_mfa_secrets" => state.core.get_all_mfa_secrets().await,
+        "add_mfa_secret" => { state.core.add_mfa_secret(arg_value(&args, "secret")).await }
+        "update_mfa_secret" => { let id = arg_str(&args, "id")?; state.core.update_mfa_secret(&id, arg_value(&args, "updates")).await }
+        "delete_mfa_secret" => { let id = arg_str(&args, "id")?; state.core.delete_mfa_secret(&id).await }
+
+        // ===== 周报 =====
+        "get_weekly_reports" => { state.core.get_weekly_reports(args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize).await }
+        "get_weekly_report" => { state.core.get_weekly_report(args.get("id").and_then(|v| v.as_i64()).unwrap_or(0)).await }
+        "save_weekly_report" => { state.core.save_weekly_report(arg_value(&args, "report")).await }
+
+        // ===== 审计（TODO: 待实现） =====
+
+        // ===== 未实现 =====
         _ => {
             Ok(json!({
                 "success": false,

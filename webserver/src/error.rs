@@ -38,6 +38,12 @@ impl From<anyhow::Error> for AppError {
     }
 }
 
+impl From<String> for AppError {
+    fn from(e: String) -> Self {
+        AppError::BadRequest(e)
+    }
+}
+
 impl From<jsonwebtoken::errors::Error> for AppError {
     fn from(e: jsonwebtoken::errors::Error) -> Self {
         AppError::Unauthorized(format!("token 无效: {}", e))

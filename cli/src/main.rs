@@ -235,12 +235,13 @@ async fn dispatch(cli: &Cli) -> Result<(), anyhow::Error> {
 
 /// 启动 Web 服务
 async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::Error> {
-    use supertool_webserver::{auth, state::AppState, build_router};
+    use supertool_webserver::{auth, ownership, state::AppState, build_router};
 
-    // 初始化 users 表
+    // 初始化 users 表 + ownership 表
     {
         let db = rt.core.db().lock().map_err(|e| anyhow::anyhow!("数据库锁失败: {}", e))?;
         auth::init_users_table(&db.conn())?;
+        ownership::init_ownership_table(&db.conn())?;
     }
 
     let addr = format!("{}:{}", host, port);

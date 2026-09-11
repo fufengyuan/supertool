@@ -254,7 +254,7 @@ pub async fn register_handler(
     // 检查用户是否已存在
     let count: i64 = db
         .conn()
-        .query_row("SELECT COUNT(*) web_users", [], |row: &rusqlite::Row| row.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM web_users", [], |row: &rusqlite::Row| row.get::<_, i64>(0))
         .unwrap_or(0);
 
     // 第一个用户自动成为管理员
@@ -310,7 +310,7 @@ pub async fn has_users_handler(
 
     let count: i64 = db
         .conn()
-        .query_row("SELECT COUNT(*) web_users", [], |row: &rusqlite::Row| row.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM web_users", [], |row: &rusqlite::Row| row.get::<_, i64>(0))
         .unwrap_or(0);
 
     Ok(Json(json!({
