@@ -351,9 +351,21 @@ impl super::CoreService {
         days: Option<u64>,
         regex_mode: bool,
     ) -> Result<Value, String> {
+        // 日期参数校验前置：非法 --date 曾被静默忽略并退化为「全量搜索」——用户以为
+        // 在查某一天，实际拿到无关全量结果，且无任何提示。这里直接报错，避免误导排障结论。
+        let date = normalize_search_date(date)?;
+
         let spec = LogKeywordSpec::parse(keyword, regex_mode);
         if spec.is_empty() {
-            return Ok(json!({"presetId": preset_id, "keyword": keyword, "matches": []}));
+            // 与正常返回保持同一字段结构，避免调用方读不到 scope/truncated 而崩溃
+            return Ok(json!({
+                "presetId": preset_id,
+                "keyword": keyword,
+                "matches": [],
+                "totalMatches": 0,
+                "truncated": false,
+                "scope": Value::Null,
+            }));
         }
 
         // Get preset from database
@@ -389,8 +401,11 @@ impl super::CoreService {
             return Err(format!("预设 {} 没有配置日志路径", preset_id));
         }
 
-        let cmd = build_grep_command(&preset, keyword, lines, date, days, regex_mode);
+        let cmd = build_grep_command(&preset, keyword, lines, date.as_deref(), days, regex_mode);
         let mut matches = Vec::new();
+        // 是否有服务器命中输出截断（1MB 上限）——截断会让结果不完整，必须回传给用户，
+        // 否则「只搜到 1 条」会被误读为「线上只发生过 1 次」。
+        let mut truncated_any = false;
 
         for server_id in &server_ids {
             let server = self.with_db(|db| {
@@ -481,10 +496,14 @@ impl super::CoreService {
                         .iter()
                         .filter(|l| l["isMatch"].as_bool().unwrap_or(false))
                         .count();
+                    if exec_result.truncated {
+                        truncated_any = true;
+                    }
                     matches.push(json!({
                         "serverId": server_id,
                         "serverName": s["name"],
                         "matchCount": match_count,
+                        "truncated": exec_result.truncated,
                         "lines": lines
                     }));
                 }
@@ -500,7 +519,28 @@ impl super::CoreService {
             }
         }
 
-        Ok(json!({"presetId": preset_id, "keyword": keyword, "matches": matches}))
+        // 检索范围回显：让「无匹配」可被区分为「线上确实没有」与「检索范围/截断异常」。
+        // 缺了它，用户无从判断结果是否可信（曾因此把「没搜到」误读为「从未发生」）。
+        let total_matches: usize = matches
+            .iter()
+            .map(|m| m["matchCount"].as_u64().unwrap_or(0) as usize)
+            .sum();
+        let scope = json!({
+            "logPaths": preset["logPath"].as_str().unwrap_or(""),
+            "serverCount": server_ids.len(),
+            "date": date,
+            "days": days,
+            "contextLines": lines,
+            "historical": date.is_some() || days.is_some(),
+        });
+        Ok(json!({
+            "presetId": preset_id,
+            "keyword": keyword,
+            "matches": matches,
+            "totalMatches": total_matches,
+            "truncated": truncated_any,
+            "scope": scope,
+        }))
     }
 
     /// Load context lines around a specific line number from a specific server.
@@ -679,6 +719,29 @@ fn shell_quote_path(p: &str) -> String {
         }
     } else {
         format!("'{}'", p.replace('\'', "'\\''"))
+    }
+}
+
+/// 校验并归一化 `--date` 参数。
+///
+/// 历史实现：`date_name_filters` 解析失败会返回空串，调用方见过滤条件为空就直接
+/// 走「全量搜索」分支——用户以为在查某一天，实际拿到无关的全量结果且无任何提示，
+/// 排障结论会被直接带偏。这里在入口处显式报错，绝不静默换语义。
+fn normalize_search_date(date: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = date else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        Ok(d) => Ok(Some(d.format("%Y-%m-%d").to_string())),
+        Err(_) => Err(format!(
+            "日期格式不正确: \"{}\"（应为 YYYY-MM-DD，如 2026-09-11）。\
+             若想查最近若干天请改用 --days N",
+            trimmed
+        )),
     }
 }
 
@@ -1130,6 +1193,70 @@ fn regex_match(line: &str, pattern: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== 时间参数校验（问题 2 回归） ====================
+    // 历史缺陷：非法 --date 被静默忽略，date_name_filters 返回空串 → 调用方走全量分支，
+    // 用户以为在查某一天却拿到全量结果。现在必须在入口报错。
+
+    #[test]
+    fn normalize_search_date_rejects_malformed_values() {
+        // 报告中的实际输入：斜杠格式与完全非法的字符串都必须被拒
+        let err = normalize_search_date(Some("2026/09/11")).unwrap_err();
+        assert!(err.contains("YYYY-MM-DD"), "报错要给出正确格式: {err}");
+        assert!(err.contains("2026/09/11"), "报错要回显用户输入便于定位: {err}");
+        assert!(normalize_search_date(Some("baddate")).is_err());
+        assert!(normalize_search_date(Some("2026-13-01")).is_err(), "月份越界应拒绝");
+        assert!(normalize_search_date(Some("2026-02-30")).is_err(), "非法日历日应拒绝");
+    }
+
+    #[test]
+    fn normalize_search_date_accepts_valid_and_normalizes() {
+        assert_eq!(
+            normalize_search_date(Some("2026-09-11")).unwrap().as_deref(),
+            Some("2026-09-11")
+        );
+        // 前后空白应被 trim 后接受
+        assert_eq!(
+            normalize_search_date(Some("  2026-09-11  ")).unwrap().as_deref(),
+            Some("2026-09-11")
+        );
+        // 未传 / 空串按「未指定」处理，不报错
+        assert!(normalize_search_date(None).unwrap().is_none());
+        assert!(normalize_search_date(Some("")).unwrap().is_none());
+        assert!(normalize_search_date(Some("   ")).unwrap().is_none());
+    }
+
+    /// 非法日期绝不能退化出「全量搜索」命令：以前空 date_filter 会掉到无过滤分支
+    #[test]
+    fn invalid_date_never_yields_unfiltered_command() {
+        let preset = serde_json::json!({
+            "logType": "file",
+            "logPath": "/opt/logs/app.log",
+        });
+        // 入口校验应拦住，不会走到 build_grep_command
+        assert!(normalize_search_date(Some("2026/09/11")).is_err());
+        // 而合法日期必须产出带日期过滤的历史命令
+        let cmd = build_grep_command(&preset, "kw", 0, Some("2026-09-11"), None, false);
+        assert!(cmd.contains("find"), "历史查询应走 find 分支: {cmd}");
+        assert!(cmd.contains("2026-09-11"), "应含日期过滤条件: {cmd}");
+    }
+
+    // ==================== 输出截断（问题 1 回归） ====================
+
+    /// 截断是「结果不完整」的强信号，上限必须足够大以免常规搜索误触发
+    #[test]
+    fn command_output_limit_is_large_enough_for_log_search() {
+        // 报告场景：-C 3 上下文 + 1500 命中 ≈ 上万行，旧 1MB 上限会被撞穿
+        let per_line = 200usize; // 典型日志行长度上限估计
+        let lines = 1500 * 7; // 命中 × (1 命中行 + 前后各 3 行)
+        let worst_case = lines * per_line;
+        assert!(
+            super::super::ssh::MAX_COMMAND_OUTPUT > worst_case,
+            "上限 {} 不足以覆盖 {} 字节的典型搜索结果",
+            super::super::ssh::MAX_COMMAND_OUTPUT,
+            worst_case
+        );
+    }
 
     #[test]
     fn parse_grep_output_dedupes_overlapping_context_lines() {
