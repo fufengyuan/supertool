@@ -56,6 +56,10 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 - 改关键字解析逻辑只动 `LogKeywordSpec::parse` 与 `escape_ere_literal`，勿在 `build_grep_command` 里散落拼接——现有 `grep` / gz 轮转 `find -exec sh -c` / docker / journalctl `--grep` 四条分支都吃同一个 `spec`。
 - **空模式必须短路**：关键字只有分隔符（`|`）时 `spec.is_empty()` 返回 true，直接返回空结果，否则空模式会让 grep 匹配所有行。
 - grep 模式统一用 `-e 'pat'` 下发（避免 `-` 开头的关键字被当成选项）；本地 `isMatch` 判定按分支子串命中，regex 模式下 Rust `Regex` 编译失败不拦截下发、退回子串包含。
+- **`-l` 语义**：search 是「上下文行数」（`grep -C N`，结果行数约为命中数 × (2N+1)），tail 是「末尾 N 行」。两者不要共用一句 help 描述。
+- **时间参数校验**：`--date` 必须是 `YYYY-MM-DD` 且为真实日历日，入口 `log_presets::normalize_search_date()` 校验，非法直接报错。历史缺陷：`date_name_filters` 解析失败返回空串 → 调用方走「无过滤」分支，**静默退化成全量搜索**（用户以为查某天，实际拿到无关全量）。任何"过滤条件构造失败"都绝不能退化为"不过滤"。
+- **输出截断必须结构化回传**：`ssh::ExecResult.truncated`（上限 `MAX_COMMAND_OUTPUT`，16MB）。远程命令输出被截断 = 结果不完整，调用方**必须**显式判断并告知用户；`log_search` 返回顶层 `truncated` + 每服务器 `truncated` + `scope`（检索范围）。曾因 1MB 上限截断（`-C` 上下文放大后极易撞顶）导致「带时间参数只搜到 1 条」被误读为「线上只发生过一次」。
+- 详见 [docs/log-search-fixes.md](docs/log-search-fixes.md)。
 
 ### 打包 / 分发（2026-09-01）
 
