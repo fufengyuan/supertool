@@ -2,12 +2,24 @@
 
 ## 项目概览
 
-Tauri 2 桌面运维工具（Rust + Vue 3 + TS）。
+Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署（`stool serve`）。
 
-- `core/` — 共享业务逻辑层（Rust lib），Tauri commands 与 CLI 共用，保证 GUI/CLI 行为一致
+- `core/` — 共享业务逻辑层（Rust lib），Tauri / CLI / WebServer 共用，保证三端行为一致
 - `tauri/` — Tauri shell 层，commands 定义在 `tauri/src/commands/`
-- `src/` — Vue 3 前端（vite + tailwind + daisyUI）
+- `webserver/` — HTTP 服务层（Axum），`stool serve` 子命令启动，单二进制部署（rust_embed 嵌入前端）
+- `cli/` — CLI 工具（`stool`），新增 `serve` 子命令启动 Web 服务
+- `src/` — Vue 3 前端（vite + tailwind + daisyUI），双模式：Tauri 走 invoke / Web 走 HTTP
 - 构建验证三件套：`cargo check --workspace`、`npx vue-tsc --noEmit`、`npm run build`
+
+## Web 端约定（2026-09-11）
+
+- **架构分层**：前端 → `webserver/` (Axum HTTP) → `core/` (业务逻辑) → SQLite。webserver 是薄 HTTP 层，不写业务逻辑。
+- **通用 invoke API**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。dispatch 表在 `webserver/src/dispatch.rs`，逐步填充 179+ 命令。
+- **认证**：JWT（scrypt 密码哈希 + 7 天有效期），中间件校验，注入 `CurrentUser`。用户表 `web_users`（注意：LAN 模块已有 `users` 表，不要重名）。
+- **前端双模式**：`src/utils/tauri-api.ts` 内 `isTauri()` 检测环境，Tauri 走 `invoke()`，Web 走 `fetch('/api/invoke')`；`listen` 事件 Web 端降级为 no-op。
+- **单二进制部署**：`rust_embed` 嵌入 `dist/`，`stool serve` 一个可执行文件跑起来。
+- **移动端适配**：`md:` 断点切换，桌面端侧边栏，移动端底部 Tab + 抽屉菜单。详见 [docs/web-mobile.md](docs/web-mobile.md)。
+- **数据隔离（待实现）**：用户数据加 `owner_id`，系统级配置（服务器/CICD）支持 `public` 标记，管理员可见全部。
 
 ## 模块约定
 
