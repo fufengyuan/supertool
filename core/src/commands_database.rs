@@ -3450,3 +3450,150 @@ pub async fn db_test(config: DbConnectionConfig) -> Result<serde_json::Value, St
         other => Err(format!("Unsupported database type: {}", other)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! database 命令层下沉回归测试：锁定下沉前的关键行为，防回归。
+    //!
+    //! 覆盖：
+    //! - mysql_literal 空串→NULL 分支（design §5 行编辑重点）
+    //! - quote_ident 三类库标识符转义
+    //! - extract_primary_keys / group_indexes（compare_structures 依赖）
+
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    fn meta_of(cols: &[(&str, &str, bool)]) -> HashMap<String, (String, bool)> {
+        cols.iter()
+            .map(|(n, t, nu)| (n.to_string(), (t.to_string(), *nu)))
+            .collect()
+    }
+
+    // ===== mysql_literal 空串 → NULL 分支（行编辑回归重点）=====
+
+    #[test]
+    fn mysql_literal_empty_string_on_nullable_int_becomes_null() {
+        let meta = meta_of(&[("age", "int", true)]);
+        let v = json!("");
+        assert_eq!(mysql_literal("age", &meta, &v).unwrap(), "NULL");
+    }
+
+    #[test]
+    fn mysql_literal_whitespace_string_on_nullable_datetime_becomes_null() {
+        let meta = meta_of(&[("created_at", "datetime", true)]);
+        let v = json!("   ");
+        assert_eq!(mysql_literal("created_at", &meta, &v).unwrap(), "NULL");
+    }
+
+    #[test]
+    fn mysql_literal_empty_string_on_non_nullable_int_returns_err() {
+        let meta = meta_of(&[("age", "int", false)]);
+        let v = json!("");
+        let err = mysql_literal("age", &meta, &v).unwrap_err();
+        assert!(err.contains("age"), "错误信息应包含列名: {}", err);
+        assert!(err.contains("int"), "错误信息应包含类型: {}", err);
+    }
+
+    #[test]
+    fn mysql_literal_empty_string_on_varchar_stays_quoted_empty() {
+        // 字符串列允许空串（不是数值/时间），不应被强制 NULL
+        let meta = meta_of(&[("name", "varchar", true)]);
+        let v = json!("");
+        assert_eq!(mysql_literal("name", &meta, &v).unwrap(), "''");
+    }
+
+    #[test]
+    fn mysql_literal_non_empty_string_escaped() {
+        let meta = meta_of(&[("name", "varchar", true)]);
+        let v = json!("O'Brien");
+        assert_eq!(mysql_literal("name", &meta, &v).unwrap(), "'O''Brien'");
+    }
+
+    #[test]
+    fn mysql_literal_null_value_becomes_null() {
+        let meta = meta_of(&[]);
+        assert_eq!(mysql_literal("any", &meta, &json!(null)).unwrap(), "NULL");
+    }
+
+    #[test]
+    fn mysql_literal_number_passthrough() {
+        let meta = meta_of(&[]);
+        assert_eq!(mysql_literal("age", &meta, &json!(42)).unwrap(), "42");
+    }
+
+    #[test]
+    fn mysql_literal_bool_passthrough() {
+        let meta = meta_of(&[]);
+        assert_eq!(mysql_literal("flag", &meta, &json!(true)).unwrap(), "true");
+    }
+
+    // ===== quote_ident =====
+
+    #[test]
+    fn quote_ident_mysql_uses_backtick() {
+        assert_eq!(quote_ident("users", "mysql"), "`users`");
+    }
+
+    #[test]
+    fn quote_ident_postgres_uses_double_quote() {
+        assert_eq!(quote_ident("users", "postgresql"), "\"users\"");
+    }
+
+    #[test]
+    fn quote_ident_sqlite_uses_double_quote() {
+        assert_eq!(quote_ident("users", "sqlite"), "\"users\"");
+    }
+
+    #[test]
+    fn quote_ident_escapes_embedded_quote() {
+        assert_eq!(quote_ident("a`b", "mysql"), "`a``b`");
+        assert_eq!(quote_ident("a\"b", "postgresql"), "\"a\"\"b\"");
+    }
+
+    // ===== extract_primary_keys =====
+
+    #[test]
+    fn extract_primary_keys_returns_pri_columns_sorted() {
+        let cols = vec![
+            json!({"COLUMN_NAME": "id", "COLUMN_KEY": "PRI", "ORDINAL_POSITION": 1}),
+            json!({"COLUMN_NAME": "name", "COLUMN_KEY": "", "ORDINAL_POSITION": 2}),
+            json!({"COLUMN_NAME": "tenant_id", "COLUMN_KEY": "PRI", "ORDINAL_POSITION": 3}),
+        ];
+        let pks = extract_primary_keys(&cols);
+        assert!(pks.contains(&"id".to_string()));
+        assert!(pks.contains(&"tenant_id".to_string()));
+        assert_eq!(pks.len(), 2);
+    }
+
+    #[test]
+    fn extract_primary_keys_empty_when_no_pri() {
+        let cols = vec![json!({"COLUMN_NAME": "name", "COLUMN_KEY": ""})];
+        assert_eq!(extract_primary_keys(&cols), Vec::<String>::new());
+    }
+
+    // ===== group_indexes =====
+
+    #[test]
+    fn group_indexes_groups_by_lowercase_name() {
+        let idxs = vec![
+            json!({"Key_name": "idx_email", "Column_name": "email", "Non_unique": 1, "Seq_in_index": 1}),
+            json!({"Key_name": "idx_name_age", "Column_name": "name", "Non_unique": 1, "Seq_in_index": 1}),
+            json!({"Key_name": "idx_name_age", "Column_name": "age", "Non_unique": 1, "Seq_in_index": 2}),
+        ];
+        let m = group_indexes(&idxs);
+        assert!(m.contains_key("idx_email"));
+        assert!(m.contains_key("idx_name_age"));
+        let composite = &m["idx_name_age"];
+        assert_eq!(composite["columns"].as_str().unwrap(), "name,age");
+    }
+
+    #[test]
+    fn group_indexes_unique_when_non_unique_zero() {
+        let idxs = vec![
+            json!({"Key_name": "uniq_email", "Column_name": "email", "Non_unique": 0, "Seq_in_index": 1}),
+        ];
+        let m = group_indexes(&idxs);
+        assert_eq!(m["uniq_email"]["unique"].as_bool().unwrap(), true);
+    }
+}
