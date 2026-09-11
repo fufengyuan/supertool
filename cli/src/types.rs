@@ -756,9 +756,9 @@ pub enum LogCommands {
     Search {
         /// 日志预设 ID（也可填 list 里的序号）
         preset_id: String,
-        /// 搜索关键字
+        /// 搜索关键字（含 | 时按多关键词 OR 拆分，各关键词共享 -l 行数配额）
         keyword: String,
-        /// 行数（search 为上下文范围，tail 为末尾行数）
+        /// 上下文行数：命中行前后各取 N 行一起返回（search 专用；结果行数为此值的数倍）
         #[arg(short = 'l', long, default_value = "50")]
         lines: usize,
         /// 搜索历史日志：指定日期 YYYY-MM-DD（查该天写入的轮转日志文件）
@@ -778,7 +778,7 @@ pub enum LogCommands {
     Tail {
         /// 日志预设 ID（也可填 list 里的序号）
         preset_id: String,
-        /// 行数（search 为上下文范围，tail 为末尾行数）
+        /// 末尾 N 行
         #[arg(short = 'l', long, default_value = "100")]
         lines: usize,
         /// 以 JSON 格式输出

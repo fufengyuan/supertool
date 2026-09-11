@@ -196,12 +196,15 @@ fn list_tools() -> Value {
         tool("log_list", "列出日志查询预设（含分组）", json!({}), &[]),
         tool(
             "log_search",
-            "在日志预设中搜索关键字（grep，支持 | 多选）",
+            "在日志预设中搜索关键字（grep，支持 | 多选）。返回含 scope（生效检索范围）与 truncated（输出是否被截断）；\
+             truncated=true 时结果不完整，必须缩小范围后重查，不可据此断言「未发生」",
             json!({
                 "preset": { "type": "string", "description": "预设 ID 或序号" },
-                "keyword": { "type": "string", "description": "搜索关键字，支持 | 多选（如 购卡|PrepaidCard）" },
-                "lines": { "type": "integer", "description": "搜索行数范围，默认 50" },
+                "keyword": { "type": "string", "description": "搜索关键字，支持 | 多选（如 购卡|PrepaidCard）；多关键词共享 lines 配额" },
+                "lines": { "type": "integer", "description": "上下文行数（命中行前后各取 N 行），默认 50" },
                 "regex": { "type": "boolean", "description": "为 true 时整串按 ERE 正则匹配，默认按字面量" },
+                "date": { "type": "string", "description": "查指定日期 YYYY-MM-DD 的轮转日志（含归档），格式非法会报错" },
+                "days": { "type": "integer", "description": "查最近 N 天（含今天）的日志，默认只查当前日志文件" },
             }),
             &["preset", "keyword"],
         ),
@@ -500,8 +503,13 @@ async fn log_search(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> 
     let keyword = req_str(args, "keyword")?;
     let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
     let regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+    // 历史查询参数与 CLI/GUI 对齐：此前 MCP 不透传，工具调用方无法查轮转日志
+    let date = args.get("date").and_then(|v| v.as_str());
+    let days = args.get("days").and_then(|v| v.as_u64());
     let id = resolve_preset(rt, preset).await?;
-    rt.core.log_search(&id, &keyword, lines, None, None, regex).await
+    rt.core
+        .log_search(&id, &keyword, lines, date, days, regex)
+        .await
 }
 
 async fn log_tail(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> {

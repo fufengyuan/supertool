@@ -3,6 +3,7 @@ use crate::output::*;
 use crate::runtime::CliRuntime;
 use crate::types::*;
 use anyhow::Result;
+use supertool_core::logic::log_presets::LogKeywordSpec;
 
 pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<()> {
     match action {
@@ -102,21 +103,61 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                 .and_then(|v| v.as_str())
                 .unwrap_or(preset_id);
             println!("\n  🔍 搜索日志: {} → \"{}\"", preset_name, keyword);
+            // 检索范围回显：没有它，「无匹配」无法区分「线上真没有」与「检索范围/截断异常」，
+            // 用户会把工具漏检误读成业务未发生（本次反馈的核心危害）。
+            if let Some(scope) = resp.get("scope").filter(|v| !v.is_null()) {
+                let servers = scope.get("serverCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ctx = scope.get("contextLines").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut range = String::from("当前日志文件");
+                if let Some(d) = scope.get("date").and_then(|v| v.as_str()) {
+                    range = format!("日期 {}", d);
+                } else if let Some(n) = scope.get("days").and_then(|v| v.as_u64()) {
+                    range = format!("最近 {} 天", n);
+                }
+                println!(
+                    "  📋 检索范围: {} 台服务器 · {} · 命中行前后各 {} 行上下文{}",
+                    servers,
+                    range,
+                    ctx,
+                    if range.contains("当前日志文件") { "" } else { "（含轮转归档）" }
+                );
+                // 多关键词 OR 时 grep -E 的命中行与上下文行按出现顺序共用同一份输出，
+                // 排在后的关键词更容易被输出上限挤出——说明清楚以免用户误以为各查一份
+                let spec = LogKeywordSpec::parse(keyword, *regex);
+                if spec.grep_flag == "-E" {
+                    println!("  ⚠️  多关键词 OR 共用同一份输出，排在后的关键词结果可能偏少");
+                }
+            }
             println!("  {}", "─".repeat(60));
+            if resp.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false) {
+                println!(
+                    "  🚨 输出超过单次上限已被截断，结果不完整！请缩小范围（加 --date/--days）或降低 -l"
+                );
+                println!("  {}", "─".repeat(60));
+            }
             if let Some(matches) = resp.get("matches").and_then(|v| v.as_array()) {
+                let mut empty_count = 0usize;
+                let mut err_count = 0usize;
                 for r in matches {
                     let sid = r.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
                     let sname = r.get("serverName").and_then(|v| v.as_str()).unwrap_or("");
                     if let Some(error) = r.get("error").and_then(|v| v.as_str()) {
                         if !error.is_empty() {
                             println!("  {} ({}) ❌ {}", sid, sname, error);
+                            err_count += 1;
                             continue;
                         }
                     }
                     if let Some(lines_arr) = r.get("lines").and_then(|v| v.as_array()) {
                         let match_count = r.get("matchCount").and_then(|v| v.as_u64()).unwrap_or(0);
                         if match_count == 0 {
-                            println!("  {} ({}) (无匹配)", sid, sname);
+                            empty_count += 1;
+                            // 该服务器被截断且无命中：不能断言「没有」，只能说明「范围内没搜到」
+                            if r.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                println!("  {} ({}) (无匹配 — ⚠️ 该服务器输出被截断，结论不可信)", sid, sname);
+                            } else {
+                                println!("  {} ({}) (无匹配)", sid, sname);
+                            }
                         } else {
                             for line in lines_arr {
                                 // lines 可能是字符串（tail）或对象 {content, isMatch, lineNum}（search）
@@ -131,6 +172,16 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                                 }
                             }
                         }
+                    }
+                }
+                // 全空且有出错/截断时给出明确结论，避免用户把「工具没搜到」当成「线上没发生」
+                let total = resp.get("totalMatches").and_then(|v| v.as_u64()).unwrap_or(0);
+                if total == 0 && (err_count > 0 || empty_count > 0) {
+                    println!("  {}", "─".repeat(60));
+                    if err_count > 0 {
+                        println!("  ❗ 有 {} 台服务器检索失败，本次结论不完整，请先处理上面的错误", err_count);
+                    } else {
+                        println!("  ℹ️  以上范围内的日志中未出现该关键词（检索范围见上方「检索范围」行）");
                     }
                 }
             }
