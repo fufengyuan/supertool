@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{auth::CurrentUser, error::AppError, ownership, state::AppState};
+use crate::{auth::CurrentUser, dispatch_generated, error::AppError, ownership, state::AppState};
 
 // ========== 数据隔离：个人数据表登记 ==========
 // 运维配置（servers/cicd/db/nginx/git 等）不登记 = 全员共享可见。
@@ -190,8 +190,8 @@ fn extract_row_id(cmd: &str, args: &Value) -> Option<String> {
     if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
         return Some(id.to_string());
     }
-    // 再看嵌套对象里的 id（update_todo → todo.id；update_project → project.id；save_weekly_report → report.id）
-    for key in ["todo", "project", "report"] {
+    // 再看嵌套对象里的 id（update_todo → params.id；update_project → project.id；save_weekly_report → report.id）
+    for key in ["todo", "project", "report", "params", "updates", "record", "secret"] {
         if let Some(id) = args.get(key).and_then(|o| o.get("id")).and_then(|v| v.as_str()) {
             return Some(id.to_string());
         }
@@ -227,10 +227,14 @@ fn arg_value(args: &Value, key: &str) -> Value {
 
 async fn dispatch_command(
     state: &AppState,
-    _user: &CurrentUser,
+    user: &CurrentUser,
     cmd: &str,
     args: Value,
 ) -> Result<Value, String> {
+    // 先走脚本自动生成的直通命令表（gen_dispatch_v2.py 维护）
+    if let Some(result) = dispatch_generated::dispatch_generated(state, user, cmd, args.clone()).await {
+        return result;
+    }
     match cmd {
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
@@ -247,7 +251,7 @@ async fn dispatch_command(
         // ===== 待办 =====
         "get_all_todos" => state.core.get_all_todos().await,
         "add_todo" => { state.core.add_todo(arg_value(&args, "todo")).await }
-        "update_todo" => { state.core.update_todo(arg_value(&args, "todo")).await }
+        "update_todo" => { state.core.update_todo(arg_value(&args, "params")).await }
         "delete_todo" => { let id = arg_str(&args, "id")?; state.core.delete_todo(&id).await }
         "get_subtasks_for_todo" => { let id = arg_str(&args, "todoId")?; state.core.get_subtasks_for_todo(&id).await }
         "add_subtask" => { state.core.add_subtask(arg_value(&args, "subtask")).await }
@@ -269,7 +273,7 @@ async fn dispatch_command(
         "get_server_by_id" => { let id = arg_str(&args, "serverId")?; state.core.get_server_by_id(&id).await }
         "add_server" => { state.core.add_server(arg_value(&args, "server")).await }
         "update_server" => { state.core.update_server(arg_value(&args, "server")).await }
-        "delete_server" => { let id = arg_str(&args, "id")?; state.core.delete_server(&id).await }
+        "delete_server" => { let server_id = arg_str(&args, "serverId")?; state.core.delete_server(&server_id).await }
         "get_all_server_groups" => state.core.get_all_server_groups().await,
         "add_server_group" => { state.core.add_server_group(arg_value(&args, "group")).await }
         "delete_server_group" => { let id = arg_str(&args, "groupId")?; state.core.delete_server_group(&id).await }
@@ -281,11 +285,11 @@ async fn dispatch_command(
             state.core.get_all_notes(q, g).await
         }
         "add_note" => { state.core.add_note(arg_value(&args, "note")).await }
-        "update_note" => { let id = arg_str(&args, "id")?; state.core.update_note(&id, arg_value(&args, "note")).await }
+        "update_note" => { let id = arg_str(&args, "id")?; state.core.update_note(&id, arg_value(&args, "updates")).await }
         "delete_note" => { let id = arg_str(&args, "id")?; state.core.delete_note(&id).await }
         "get_all_note_groups" => state.core.get_all_note_groups().await,
         "add_note_group" => { state.core.add_note_group(arg_value(&args, "group")).await }
-        "update_note_group" => { let id = arg_str(&args, "id")?; state.core.update_note_group(&id, arg_value(&args, "group")).await }
+        "update_note_group" => { let id = arg_str(&args, "id")?; state.core.update_note_group(&id, arg_value(&args, "updates")).await }
         "delete_note_group" => { let id = arg_str(&args, "id")?; state.core.delete_note_group(&id).await }
 
         // ===== 记账 =====
@@ -297,7 +301,7 @@ async fn dispatch_command(
         "add_accounting_category" => { state.core.add_accounting_category(arg_value(&args, "category")).await }
         "update_accounting_category" => { let id = arg_str(&args, "id")?; state.core.update_accounting_category(&id, arg_value(&args, "updates")).await }
         "delete_accounting_category" => { let id = arg_str(&args, "id")?; state.core.delete_accounting_category(&id).await }
-        "get_accounting_stats" => { state.core.get_accounting_stats(args.get("year").cloned().unwrap_or(Value::Null)).await }
+        "get_accounting_stats" => { state.core.get_accounting_stats(arg_value(&args, "params")).await }
         "get_accounting_trend" => { state.core.get_accounting_trend(args.get("months").and_then(|v| v.as_u64()).unwrap_or(12) as usize).await }
         "get_budgets" => state.core.get_budgets().await,
         "add_budget" => { state.core.add_budget(arg_value(&args, "budget")).await }
