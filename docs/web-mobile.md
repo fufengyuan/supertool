@@ -49,7 +49,8 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 ## 4. 命令映射现状与演进路线
 
 - 全量 **368** 个 Tauri 命令（29 模块）。
-- Web 端已实现 **~151**：手写 `dispatch.rs`（~78，含 Git仓库/CICD配置/WireGuard VPN 的 db_read 闭包直调移植 + AppState 挂 WireGuardManager 单例）+ 脚本自动生成 `dispatch_generated.rs`（~73 纯直通命令，含 rustfmt 多行换行归一化修复后新收的 MFA 三命令）。其余返回 `NOT_IMPLEMENTED`。
+- Web 端已实现 **~158**：手写 `dispatch.rs`（~85，含 Git仓库/CICD配置+读侧部署历史/WireGuard VPN 的 db_read 闭包直调移植 + AppState 挂 WireGuardManager 单例）+ 脚本自动生成 `dispatch_generated.rs`（~73 纯直通命令，含 rustfmt 多行换行归一化修复后新收的 MFA 三命令）。其余返回 `NOT_IMPLEMENTED`。
+- **刻意不开放（非能力缺口，是决策）**：`read_log_file`（Web 多用户下任意文件路径读取=安全洞，读日志走结构化 `get_deploy_step_logs`）；真实 `deploy/cancel_deploy/rollback`（写侧全逻辑在 tauri crate、依赖 AppHandle 流式 emit + SSH 构建环境，归终端/部署流里程碑）；`git_raw_command` 等 git 命令（参数是服务器本地路径，Web 用户无本地仓库，且含任意 shell 执行面，需产品决策）。database/nginx/es 命令可移植但需真实 DB/SSH 服务器才能端到端验证。
 - **生成器 `scripts/gen_dispatch_v2.py`**：解析 tauri command 函数体，只收录「语句序列 = 可选 `let params = json!({...})` 组参 + 恰好一条 `core.xxx().await` 调用」的纯直通命令（core 与 `.method`/`.await` 之间允许任意换行缩进——rustfmt 风格），参数按类型映射提取（实参引用与 json 值白名单严格校验，任何不满足者跳过手写）。产物勿手改，重跑即覆盖；`dispatch_generated` 用哨兵错误串表示"未命中"，回落手写 dispatch。
 - **参数 key 校验 `scripts/check_dispatch_args.py`**：交叉比对 dispatch 取参 key 与 tauri 命令签名（camelCase），防 Web 模式静默丢参。已修复 5 处历史错误（update_todo 的 params、delete_server 的 serverId、update_note/update_note_group 的 updates、get_accounting_stats 的 params）。
 - **不能全覆盖的原因**：约 1/3 命令调用模式杂（`core.db_read/db_write` 闭包 / db_pool / es_client / 多 core 组合 / 带 AppHandle emit / 同步 shell Command）；这些须手写或走终态方案。
