@@ -22,3 +22,8 @@ interface DBConfig {
 }
 
 declare const __APP_VERSION__: string
+
+// Tauri 全局变量
+interface Window {
+  __TAURI_INTERNALS__?: Record<string, unknown>
+}

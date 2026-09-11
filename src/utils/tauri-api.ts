@@ -1,16 +1,52 @@
 /**
- * Tauri API — 统一 IPC/原生接口层
- * 覆盖 81+ 个 Tauri commands
+ * API 层 — 统一 IPC/HTTP 接口层
+ * 覆盖 81+ 个命令，Tauri 模式走 invoke，Web 模式走 HTTP
  */
 
 import { invoke } from '@tauri-apps/api/core'
-import { listen, UnlistenFn } from '@tauri-apps/api/event'
+import { listen as tauriListen, UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import type {
   Project, Server, ServerGroup, DbConnectionConfig, ProjectStats,
   Todo, Tag, Subtask, Note, NoteGroup, WeeklyReport, MfaSecret,
   AccountingRecord, AccountingCategory, Budget, LogPreset, NotificationSettings,
 } from '../types'
+
+// ============ 运行环境检测 ============
+
+/** 是否运行在 Tauri 环境中 */
+export function isTauri(): boolean {
+  return typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
+}
+
+/** Web 模式下的 JWT token（存在 localStorage） */
+const TOKEN_KEY = 'supertool_token'
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY)
+}
+
+export function setToken(token: string | null) {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+  }
+}
+
+/** Web 模式下的 API base（默认同源） */
+const API_BASE = import.meta.env.VITE_API_BASE || ''
+
+/**
+ * 事件监听 — Tauri 模式走原生事件，Web 模式走 no-op（Web 端后续用 SSE/WC 替代）
+ */
+async function listen(event: string, callback: (payload: any) => void): Promise<UnlistenFn> {
+  if (isTauri()) {
+    return tauriListen(event, (e) => callback(e.payload))
+  }
+  // Web 模式：返回空取消函数，事件永远不会触发
+  return () => {}
+}
 
 // ============ 日志脱敏 ============
 
@@ -76,13 +112,13 @@ interface TauriResponse {
 }
 
 async function tauriInvoke<T>(command: string, args: Record<string, unknown> = {}, silent = !import.meta.env.DEV): Promise<TauriResponse> {
-  if (!silent) {console.log(`[Tauri IPC] → ${command}  ${safeJsonLog(args, 200)}`)}
+  if (!silent) {console.log(`[API] → ${command}  ${safeJsonLog(args, 200)}`)}
   const t0 = performance.now()
   try {
-    const raw = await invoke(command, args)
+    const raw = isTauri() ? await invokeTauri(command, args) : await invokeWeb(command, args)
     const elapsed = (performance.now() - t0).toFixed(0)
     if (!silent) {
-      console.log(`[Tauri IPC] ← ${command} ✅ ${elapsed}ms  ${safeJsonLog(raw)}`)
+      console.log(`[API] ← ${command} ✅ ${elapsed}ms  ${safeJsonLog(raw)}`)
     }
     // 后端已返回标准格式 { success, data/error } → 直接透传，避免再包一层造成双层嵌套
     if (isStandardResponse(raw)) {
@@ -98,9 +134,39 @@ async function tauriInvoke<T>(command: string, args: Record<string, unknown> = {
     const elapsed = (performance.now() - t0).toFixed(0)
     const message = err instanceof Error ? err.message : String(err)
     // Always log errors even in silent mode
-    console.error(`[Tauri IPC] ← ${command} ❌ ${elapsed}ms  ${message}`)
+    console.error(`[API] ← ${command} ❌ ${elapsed}ms  ${message}`)
     return { success: false, error: message }
   }
+}
+
+/** Tauri 模式下的原生 invoke */
+async function invokeTauri(command: string, args: Record<string, unknown>): Promise<unknown> {
+  return invoke(command, args)
+}
+
+/** Web 模式下的 HTTP invoke */
+async function invokeWeb(command: string, args: Record<string, unknown>): Promise<unknown> {
+  const token = getToken()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+
+  const res = await fetch(`${API_BASE}/api/invoke`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ cmd: command, args }),
+  })
+
+  const data = await res.json()
+  // Web 端统一返回 { success, data, error }，Tauri 侧可能返回裸值
+  // 这里如果是标准响应直接返回，否则包一层
+  if (isStandardResponse(data)) {
+    return data
+  }
+  return data
 }
 
 /** tauriCall: like tauriInvoke but auto-unwraps .data */

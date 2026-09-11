@@ -1,7 +1,14 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import MainLayout from '../layouts/MainLayout.vue';
+import { isTauri, getToken } from '../utils/tauri-api';
 
 const routes = [
+  {
+    path: '/login',
+    name: 'Login',
+    component: () => import('../views/auth/LoginPage.vue'),
+    meta: { requiresAuth: false },
+  },
   {
     path: '/',
     component: MainLayout,
@@ -148,5 +155,29 @@ const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes,
 });
+
+// Web 模式下的鉴权守卫
+router.beforeEach((to, _from, next) => {
+  // Tauri 模式不需要鉴权
+  if (isTauri()) {
+    next()
+    return
+  }
+
+  // 登录页放行
+  if (to.path === '/login') {
+    next()
+    return
+  }
+
+  // 检查 token
+  const token = getToken()
+  if (!token) {
+    next({ path: '/login', query: { redirect: to.fullPath } })
+    return
+  }
+
+  next()
+})
 
 export default router;

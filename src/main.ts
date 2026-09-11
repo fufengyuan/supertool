@@ -83,6 +83,8 @@ const scheduleFlush = () => {
 };
 
 const queueLog = (level: string, args: any[]) => {
+  // Web 模式下跳过 Tauri 日志桥接
+  if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {return;}
   const message = args
     .map((a) => {
       if (typeof a === "string") {return a;}
