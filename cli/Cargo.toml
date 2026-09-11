@@ -1,6 +1,6 @@
 [package]
 name = "stool"
-version = "6.81.1"
+version = "6.82.0"
 edition = "2024"
 description = "SuperTool CLI - Direct CoreService access for task, project, server, and log management"
 
@@ -16,9 +16,11 @@ anyhow = "1"
 dirs = "5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 supertool-core = { path = "../core" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+supertool-webserver = { path = "../webserver" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "full"] }
 chrono = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+axum = { version = "0.7", features = ["ws"] }
 
 [profile.release]
 strip = true

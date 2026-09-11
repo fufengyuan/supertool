@@ -97,6 +97,11 @@ impl CoreService {
         &self.app_dir
     }
 
+    /// 获取数据库连接（仅内部可信调用方使用）
+    pub fn db(&self) -> &Arc<Mutex<Database>> {
+        &self.db
+    }
+
     /// 克隆 SSH 服务 Arc（用于 spawn_blocking）
     #[allow(dead_code)]
     pub fn clone_ssh(&self) -> Arc<ssh::SshService> {
