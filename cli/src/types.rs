@@ -115,6 +115,15 @@ pub enum Commands {
         #[arg(long)]
         socket: String,
     },
+    /// 启动 Web 服务 — 浏览器访问 SuperTool（支持桌面和移动端）
+    Serve {
+        /// 监听地址
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        /// 监听端口
+        #[arg(long, default_value_t = 1420)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand, Debug)]

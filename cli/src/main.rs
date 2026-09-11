@@ -226,7 +226,41 @@ async fn dispatch(cli: &Cli) -> Result<(), anyhow::Error> {
                 .await
                 .map_err(|e| output::fail(output::EXIT_BUSINESS, format!("[wg-tunnel] {}", e)))
         }
+        types::Commands::Serve { host, port } => {
+            let rt = init_rt(cli)?;
+            cmd_serve(rt, &host, *port).await
+        }
     }
+}
+
+/// 启动 Web 服务
+async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::Error> {
+    use supertool_webserver::{auth, state::AppState, build_router};
+
+    // 初始化 users 表
+    {
+        let db = rt.core.db().lock().map_err(|e| anyhow::anyhow!("数据库锁失败: {}", e))?;
+        auth::init_users_table(&db.conn())?;
+    }
+
+    let addr = format!("{}:{}", host, port);
+    println!("SuperTool Web 服务启动中...");
+    println!("  地址: http://{}", addr);
+    println!("  数据目录: {}", rt.data_dir.display());
+    println!("  首次访问请注册管理员账号");
+
+    let state = AppState::new(
+        rt.core,
+        rt.data_dir,
+        std::env::var("SUPERTOOL_JWT_SECRET")
+            .unwrap_or_else(|_| "supertool-dev-secret-change-me-please".to_string()),
+    );
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app).await?;
+
+    Ok(())
 }
 
 /// 初始化 runtime 并注入全局 --json 模式
