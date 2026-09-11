@@ -253,6 +253,9 @@ fn arg_bool(args: &Value, key: &str) -> bool {
 fn arg_value(args: &Value, key: &str) -> Value {
     args.get(key).cloned().unwrap_or(Value::Null)
 }
+fn arg_opt_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(|v| v.as_u64())
+}
 
 async fn dispatch_command(
     state: &AppState,
@@ -453,6 +456,89 @@ async fn dispatch_command(
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) | Err(e) => Err(e),
             }
+        }
+
+        // ===== CI/CD 读侧：部署历史 / 模块 / 步骤日志（移植自 tauri/commands/cicd.rs；
+        // 真实 deploy/cancel/rollback 因依赖流式 deploy-progress 事件与 SSH 构建环境暂不开放，
+        // read_log_file 因 Web 多用户下任意路径读取属安全风险，故意不移植——前端读日志走 get_deploy_step_logs 结构化数据）=====
+        "get_deploy_logs" => {
+            let config_id = arg_str(&args, "configId")?;
+            let lim = arg_opt_u64(&args, "limit").unwrap_or(50);
+            state.core.db_read(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT * FROM deploy_logs WHERE configId = ? ORDER BY createdAt DESC LIMIT ?")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params![config_id, lim], supertool_core::db::cicd::row_to_deploy_log)
+                    .map_err(|e| e.to_string())?;
+                let logs: Vec<_> = rows.filter_map(|r| r.ok()).collect();
+                serde_json::to_value(&logs).map_err(|e| e.to_string())
+            })?
+        }
+        "get_all_deploy_logs" => {
+            let lim = arg_opt_u64(&args, "limit").unwrap_or(50);
+            state.core.db_read(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT l.id, l.configId, c.name as configName, l.status, l.createdAt \
+                         FROM deploy_logs l LEFT JOIN cicd_configs c ON l.configId = c.id \
+                         ORDER BY l.createdAt DESC LIMIT ?",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params![lim], |row| {
+                        Ok(json!({
+                            "id": row.get::<_, String>("id")?,
+                            "configId": row.get::<_, String>("configId")?,
+                            "configName": row.get::<_, Option<String>>("configName")?,
+                            "status": row.get::<_, String>("status")?,
+                            "createdAt": row.get::<_, String>("createdAt")?,
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let items: Vec<Value> = rows.filter_map(|r| r.ok()).collect();
+                serde_json::to_value(&items).map_err(|e| e.to_string())
+            })?
+        }
+        "get_deploy_modules" => {
+            let config_id = arg_str(&args, "configId")?;
+            state.core.db_read(|conn| supertool_core::db::cicd::get_deploy_modules(conn, &config_id).map_err(|e| e.to_string()))?
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+        "get_deploy_step_logs" => {
+            let deploy_log_id = arg_str(&args, "deployLogId")?;
+            let logs = state.core.db_read(|conn| supertool_core::db::cicd::get_deploy_step_logs(conn, &deploy_log_id).map_err(|e| e.to_string()))??;
+            serde_json::to_value(&logs).map_err(|e| e.to_string())
+        }
+        "save_deploy_module" => {
+            let module = arg_value(&args, "module");
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut dm: supertool_core::db::cicd::DeployModule =
+                serde_json::from_value(module).map_err(|e| format!("解析模块失败: {}", e))?;
+            dm.created_at = now.clone();
+            dm.updated_at = now.clone();
+            let result = state.core.db_write(|conn| {
+                supertool_core::db::cicd::add_deploy_module(conn, &dm).map_err(|e| e.to_string())
+            })??;
+            serde_json::to_value(&result).map_err(|e| e.to_string())
+        }
+        "update_deploy_module" => {
+            let module = arg_value(&args, "module");
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut dm: supertool_core::db::cicd::DeployModule =
+                serde_json::from_value(module).map_err(|e| format!("解析模块失败: {}", e))?;
+            dm.updated_at = now.clone();
+            let result = state.core.db_write(|conn| {
+                supertool_core::db::cicd::update_deploy_module(conn, &dm).map_err(|e| e.to_string())
+            })??;
+            serde_json::to_value(&result).map_err(|e| e.to_string())
+        }
+        "delete_deploy_module" => {
+            let module_id = arg_str(&args, "moduleId")?;
+            state.core.db_write(|conn| {
+                supertool_core::db::cicd::delete_deploy_module(conn, &module_id).map_err(|e| e.to_string())
+            })??;
+            Ok(json!({ "success": true }))
         }
 
         // ===== WireGuard / VPN（数据面与桌面端共用 core::logic::wireguard；
