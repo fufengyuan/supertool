@@ -1,0 +1,963 @@
+//! 自动生成的逐字移植命令分发
+//!
+//! 由 scripts/gen_verbatim.py 从 tauri/src/commands/ 生成：函数体逐字复制、
+//! 仅把 `core.` 重写为 `state.core.`、业务参数从 args 绑定。语义与桌面端一致。
+//! 只收录「返回值是 Value、参数类型已知、函数体不引用 tauri 私有符号」的命令。
+//! 请勿手动编辑本文件，重跑生成即可覆盖。
+
+use serde_json::Value;
+
+use crate::{auth::CurrentUser, state::AppState};
+
+fn arg_str(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+        .ok_or_else(|| format!("missing param: {}", key))
+}
+fn arg_str_opt(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+fn arg_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+fn arg_i64(args: &Value, key: &str) -> i64 {
+    args.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+fn arg_value(args: &Value, key: &str) -> Value {
+    args.get(key).cloned().unwrap_or(Value::Null)
+}
+fn from_args_or_default<T: serde::de::DeserializeOwned + Default>(args: &Value, key: &str) -> T {
+    args.get(key).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+fn from_args_or_none<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Option<T> {
+    args.get(key).cloned().and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// 逐字移植命令分发；未命中返回 None（回落到 generated / 手写表）
+pub async fn dispatch_verbatim(
+    state: &AppState,
+    _user: &CurrentUser,
+    cmd: &str,
+    args: Value,
+) -> Option<Result<Value, String>> {
+    const NOT_FOUND: &str = "__gen_verbatim_not_found__";
+    let result: Result<Value, String> = async {
+        match cmd {
+        // ===== git :: get_git_commit_detail =====
+        "get_git_commit_detail" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit_hash = arg_str(&args, "commitHash")?;
+
+    supertool_core::logic::git::git_commit_diff(&repo_path, &commit_hash)
+            .await
+            .map_err(|e| format!("获取提交详情失败: {}", e))
+
+        },
+        // ===== git :: git_status =====
+        "git_status" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_status(&repo_path)
+            .await
+            .map_err(|e| format!("获取状态失败: {}", e))
+
+        },
+        // ===== git :: git_current_branch =====
+        "git_current_branch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_current_branch(&repo_path)
+            .await
+            .map_err(|e| format!("获取当前分支失败: {}", e))
+
+        },
+        // ===== git :: git_branches =====
+        "git_branches" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_branches(&repo_path)
+            .await
+            .map_err(|e| format!("获取分支列表失败: {}", e))
+
+        },
+        // ===== git :: git_log =====
+        "git_log" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+
+    supertool_core::logic::git::git_log(&repo_path, limit)
+            .await
+            .map_err(|e| format!("获取日志失败: {}", e))
+
+        },
+        // ===== git :: git_diff =====
+        "git_diff" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let file = arg_str_opt(&args, "file");
+
+    supertool_core::logic::git::git_diff(&repo_path, file.as_deref())
+            .await
+            .map_err(|e| format!("获取差异失败: {}", e))
+
+        },
+        // ===== git :: git_add =====
+        "git_add" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let files: Vec<String> = from_args_or_default(&args, "files");
+
+    let files_ref: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
+        supertool_core::logic::git::git_add(&repo_path, &files_ref)
+            .await
+            .map_err(|e| format!("添加文件失败: {}", e))
+
+        },
+        // ===== git :: git_reset =====
+        "git_reset" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let file = arg_str_opt(&args, "file");
+
+    supertool_core::logic::git::git_reset(&repo_path, file.as_deref())
+            .await
+            .map_err(|e| format!("重置文件失败: {}", e))
+
+        },
+        // ===== git :: git_commit =====
+        "git_commit" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let message = arg_str(&args, "message")?;
+            let files: Option<Vec<String>> = from_args_or_none(&args, "files");
+            let signoff = args.get("signoff").and_then(|v| v.as_bool());
+            let no_verify = args.get("noVerify").and_then(|v| v.as_bool());
+
+    let signoff = signoff.unwrap_or(false);
+        let no_verify = no_verify.unwrap_or(false);
+        // Handle files: convert to Vec<&str> if provided
+        match files {
+            Some(f) if !f.is_empty() => {
+                let files_str: Vec<&str> = f.iter().map(|s| s.as_str()).collect();
+                supertool_core::logic::git::git_commit(&repo_path, &message, Some(&files_str), signoff, no_verify)
+                    .await
+                    .map_err(|e| format!("提交失败: {}", e))
+            }
+            _ => supertool_core::logic::git::git_commit(&repo_path, &message, None, signoff, no_verify)
+                .await
+                .map_err(|e| format!("提交失败: {}", e)),
+        }
+
+        },
+        // ===== git :: git_checkout =====
+        "git_checkout" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let branch = arg_str(&args, "branch")?;
+
+    supertool_core::logic::git::git_checkout(&repo_path, &branch)
+            .await
+            .map_err(|e| format!("切换分支失败: {}", e))
+
+        },
+        // ===== git :: git_create_branch =====
+        "git_create_branch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let branch_name = arg_str(&args, "branchName")?;
+            let from = arg_str_opt(&args, "from");
+
+    supertool_core::logic::git::git_create_branch(&repo_path, &branch_name, from.as_deref())
+            .await
+            .map_err(|e| format!("创建分支失败: {}", e))
+
+        },
+        // ===== git :: git_delete_branch =====
+        "git_delete_branch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let branch_name = arg_str(&args, "branchName")?;
+            let force = arg_bool(&args, "force");
+
+    supertool_core::logic::git::git_delete_branch(&repo_path, &branch_name, force)
+            .await
+            .map_err(|e| format!("删除分支失败: {}", e))
+
+        },
+        // ===== git :: git_merge =====
+        "git_merge" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let branch = arg_str(&args, "branch")?;
+
+    supertool_core::logic::git::git_merge(&repo_path, &branch)
+            .await
+            .map_err(|e| format!("合并失败: {}", e))
+
+        },
+        // ===== git :: git_pull =====
+        "git_pull" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_pull(&repo_path)
+            .await
+            .map_err(|e| format!("拉取失败: {}", e))
+
+        },
+        // ===== git :: git_push =====
+        "git_push" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_push(&repo_path)
+            .await
+            .map_err(|e| format!("推送失败: {}", e))
+
+        },
+        // ===== git :: git_force_push =====
+        "git_force_push" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_force_push(&repo_path)
+            .await
+            .map_err(|e| format!("强制推送失败: {}", e))
+
+        },
+        // ===== git :: git_fetch =====
+        "git_fetch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let remote = arg_str_opt(&args, "remote");
+
+    supertool_core::logic::git::git_fetch(&repo_path, remote.as_deref())
+            .await
+            .map_err(|e| format!("获取远程信息失败: {}", e))
+
+        },
+        // ===== git :: git_remotes =====
+        "git_remotes" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_remotes(&repo_path)
+            .await
+            .map_err(|e| format!("获取远程列表失败: {}", e))
+
+        },
+        // ===== git :: git_discard_changes =====
+        "git_discard_changes" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let file = arg_str(&args, "file")?;
+
+    supertool_core::logic::git::git_discard_changes(&repo_path, &file)
+            .await
+            .map_err(|e| format!("丢弃更改失败: {}", e))
+
+        },
+        // ===== git :: git_stash_save =====
+        "git_stash_save" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let message = arg_str_opt(&args, "message");
+            let include_untracked = arg_bool(&args, "includeUntracked");
+            let keep_index = arg_bool(&args, "keepIndex");
+
+    supertool_core::logic::git::git_stash_save(
+            &repo_path,
+            message.as_deref(),
+            include_untracked,
+            keep_index,
+        )
+        .await
+        .map_err(|e| format!("保存stash失败: {}", e))
+
+        },
+        // ===== git :: git_stash_list =====
+        "git_stash_list" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_stash_list(&repo_path)
+            .await
+            .map_err(|e| format!("获取stash列表失败: {}", e))
+
+        },
+        // ===== git :: git_stash_show =====
+        "git_stash_show" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let stash_ref = arg_str_opt(&args, "stashRef");
+
+    supertool_core::logic::git::git_stash_show(&repo_path, stash_ref.as_deref())
+            .await
+            .map_err(|e| format!("获取stash内容失败: {}", e))
+
+        },
+        // ===== git :: git_stash_apply =====
+        "git_stash_apply" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let stash_ref = arg_str_opt(&args, "stashRef");
+
+    supertool_core::logic::git::git_stash_apply(&repo_path, stash_ref.as_deref())
+            .await
+            .map_err(|e| format!("应用stash失败: {}", e))
+
+        },
+        // ===== git :: git_stash_pop =====
+        "git_stash_pop" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let stash_ref = arg_str_opt(&args, "stashRef");
+
+    supertool_core::logic::git::git_stash_pop(&repo_path, stash_ref.as_deref())
+            .await
+            .map_err(|e| format!("弹出stash失败: {}", e))
+
+        },
+        // ===== git :: git_stash_drop =====
+        "git_stash_drop" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let stash_ref = arg_str_opt(&args, "stashRef");
+
+    supertool_core::logic::git::git_stash_drop(&repo_path, stash_ref.as_deref())
+            .await
+            .map_err(|e| format!("删除stash失败: {}", e))
+
+        },
+        // ===== git :: git_list_tags =====
+        "git_list_tags" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_list_tags(&repo_path)
+            .await
+            .map_err(|e| format!("获取tag列表失败: {}", e))
+
+        },
+        // ===== git :: git_create_tag =====
+        "git_create_tag" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let tag_name = arg_str(&args, "tagName")?;
+            let message = arg_str_opt(&args, "message");
+            let force = arg_bool(&args, "force");
+
+    supertool_core::logic::git::git_create_tag(&repo_path, &tag_name, message.as_deref(), force)
+            .await
+            .map_err(|e| format!("创建tag失败: {}", e))
+
+        },
+        // ===== git :: git_delete_tag =====
+        "git_delete_tag" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let tag_name = arg_str(&args, "tagName")?;
+
+    supertool_core::logic::git::git_delete_tag(&repo_path, &tag_name)
+            .await
+            .map_err(|e| format!("删除tag失败: {}", e))
+
+        },
+        // ===== git :: git_rebase =====
+        "git_rebase" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let target_branch = arg_str(&args, "targetBranch")?;
+            let onto = arg_str_opt(&args, "onto");
+
+    supertool_core::logic::git::git_rebase(&repo_path, &target_branch, onto.as_deref())
+            .await
+            .map_err(|e| format!("rebase失败: {}", e))
+
+        },
+        // ===== git :: git_rebase_abort =====
+        "git_rebase_abort" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_rebase_abort(&repo_path)
+            .await
+            .map_err(|e| format!("中止rebase失败: {}", e))
+
+        },
+        // ===== git :: git_rebase_continue =====
+        "git_rebase_continue" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_rebase_continue(&repo_path)
+            .await
+            .map_err(|e| format!("继续rebase失败: {}", e))
+
+        },
+        // ===== git :: git_rebase_interactive =====
+        "git_rebase_interactive" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let base_commit = arg_str(&args, "baseCommit")?;
+            let operations: Vec<Value> = from_args_or_default(&args, "operations");
+
+    supertool_core::logic::git::git_rebase_interactive(&repo_path, &base_commit, operations)
+            .await
+            .map_err(|e| format!("交互式rebase失败: {}", e))
+
+        },
+        // ===== git :: git_rebase_todo_list =====
+        "git_rebase_todo_list" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let base_commit = arg_str(&args, "baseCommit")?;
+
+    supertool_core::logic::git::git_rebase_todo_list(&repo_path, &base_commit)
+            .await
+            .map_err(|e| format!("获取rebase todo列表失败: {}", e))
+
+        },
+        // ===== git :: git_file_history =====
+        "git_file_history" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let file_path = arg_str(&args, "filePath")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+
+    supertool_core::logic::git::git_file_history(&repo_path, &file_path, limit)
+            .await
+            .map_err(|e| format!("获取文件历史失败: {}", e))
+
+        },
+        // ===== git :: git_unpushed_commits =====
+        "git_unpushed_commits" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_unpushed_commits(&repo_path)
+            .await
+            .map_err(|e| format!("获取未推送提交失败: {}", e))
+
+        },
+        // ===== git :: git_cherry_pick =====
+        "git_cherry_pick" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit_hash = arg_str(&args, "commitHash")?;
+            let no_commit = arg_bool(&args, "noCommit");
+
+    supertool_core::logic::git::git_cherry_pick(&repo_path, &commit_hash, no_commit)
+            .await
+            .map_err(|e| format!("cherry-pick失败: {}", e))
+
+        },
+        // ===== git :: git_revert =====
+        "git_revert" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit_hash = arg_str(&args, "commitHash")?;
+            let no_commit = arg_bool(&args, "noCommit");
+
+    supertool_core::logic::git::git_revert(&repo_path, &commit_hash, no_commit)
+            .await
+            .map_err(|e| format!("revert失败: {}", e))
+
+        },
+        // ===== git :: git_amend_commit =====
+        "git_amend_commit" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let message = arg_str(&args, "message")?;
+
+    supertool_core::logic::git::git_amend_commit(&repo_path, &message)
+            .await
+            .map_err(|e| format!("修改提交失败: {}", e))
+
+        },
+        // ===== git :: git_reset_to_commit =====
+        "git_reset_to_commit" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit_hash = arg_str(&args, "commitHash")?;
+            let mode = arg_str(&args, "mode")?;
+
+    supertool_core::logic::git::git_reset_to_commit(&repo_path, &commit_hash, &mode)
+            .await
+            .map_err(|e| format!("重置到提交失败: {}", e))
+
+        },
+        // ===== git :: git_file_blame =====
+        "git_file_blame" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let file_path = arg_str(&args, "filePath")?;
+
+    supertool_core::logic::git::git_file_blame(&repo_path, &file_path)
+            .await
+            .map_err(|e| format!("获取blame失败: {}", e))
+
+        },
+        // ===== git :: git_submodule_list =====
+        "git_submodule_list" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_submodule_list(&repo_path)
+            .await
+            .map_err(|e| format!("获取子模块列表失败: {}", e))
+
+        },
+        // ===== git :: git_submodule_init =====
+        "git_submodule_init" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let recursive = arg_bool(&args, "recursive");
+
+    supertool_core::logic::git::git_submodule_init(&repo_path, recursive)
+            .await
+            .map_err(|e| format!("初始化子模块失败: {}", e))
+
+        },
+        // ===== git :: git_add_remote =====
+        "git_add_remote" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let name = arg_str(&args, "name")?;
+            let url = arg_str(&args, "url")?;
+
+    supertool_core::logic::git::git_add_remote(&repo_path, &name, &url)
+            .await
+            .map_err(|e| format!("添加远程仓库失败: {}", e))
+
+        },
+        // ===== git :: git_delete_remote =====
+        "git_delete_remote" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let name = arg_str(&args, "name")?;
+
+    supertool_core::logic::git::git_remove_remote(&repo_path, &name)
+            .await
+            .map_err(|e| format!("删除远程仓库失败: {}", e))
+
+        },
+        // ===== git :: git_rename_branch =====
+        "git_rename_branch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let old_name = arg_str(&args, "oldName")?;
+            let new_name = arg_str(&args, "newName")?;
+
+    supertool_core::logic::git::git_rename_branch(&repo_path, &old_name, &new_name)
+            .await
+            .map_err(|e| format!("重命名分支失败: {}", e))
+
+        },
+        // ===== git :: git_diff_branches =====
+        "git_diff_branches" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let target = arg_str(&args, "target")?;
+
+    supertool_core::logic::git::git_compare_branches(&repo_path, &target, None)
+            .await
+            .map_err(|e| format!("对比分支失败: {}", e))
+
+        },
+        // ===== git :: git_push_tags =====
+        "git_push_tags" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+
+    supertool_core::logic::git::git_push_tags(&repo_path, "origin")
+            .await
+            .map_err(|e| format!("推送标签失败: {}", e))
+
+        },
+        // ===== git :: git_clean =====
+        "git_clean" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let dry_run = arg_bool(&args, "dryRun");
+            let force = arg_bool(&args, "force");
+            let include_ignored = arg_bool(&args, "includeIgnored");
+            let directories = arg_bool(&args, "directories");
+
+    supertool_core::logic::git::git_clean(&repo_path, dry_run, force, include_ignored, directories)
+            .await
+            .map_err(|e| format!("清理失败: {}", e))
+
+        },
+        // ===== git :: git_delete_remote_branch =====
+        "git_delete_remote_branch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let branch = arg_str(&args, "branch")?;
+
+    supertool_core::logic::git::git_delete_remote_branch(&repo_path, "origin", &branch)
+            .await
+            .map_err(|e| format!("删除远程分支失败: {}", e))
+
+        },
+        // ===== git :: git_checkout_remote_branch =====
+        "git_checkout_remote_branch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let branch = arg_str(&args, "branch")?;
+
+    supertool_core::logic::git::git_checkout_remote_branch(&repo_path, "origin", &branch)
+            .await
+            .map_err(|e| format!("检出远程分支失败: {}", e))
+
+        },
+        // ===== git :: git_submodule_update =====
+        "git_submodule_update" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let submodule_path = arg_str(&args, "submodulePath")?;
+            let recursive = arg_bool(&args, "recursive");
+
+    supertool_core::logic::git::git_submodule_update(&repo_path, &submodule_path, recursive)
+            .await
+            .map_err(|e| format!("更新子模块失败: {}", e))
+
+        },
+        // ===== git :: git_submodule_update_all =====
+        "git_submodule_update_all" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let recursive = arg_bool(&args, "recursive");
+
+    supertool_core::logic::git::git_submodule_update_all(&repo_path, recursive)
+            .await
+            .map_err(|e| format!("更新子模块失败: {}", e))
+
+        },
+        // ===== git :: git_compare_commits =====
+        "git_compare_commits" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit1 = arg_str(&args, "commit1")?;
+            let commit2 = arg_str(&args, "commit2")?;
+
+    supertool_core::logic::git::git_compare_commits(&repo_path, &commit1, &commit2)
+            .await
+            .map_err(|e| format!("对比提交失败: {}", e))
+
+        },
+        // ===== git :: git_create_patch =====
+        "git_create_patch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit1 = arg_str(&args, "commit1")?;
+            let commit2 = arg_str(&args, "commit2")?;
+
+    supertool_core::logic::git::git_create_patch(&repo_path, &commit1, &commit2)
+            .await
+            .map_err(|e| format!("创建补丁失败: {}", e))
+
+        },
+        // ===== git :: git_apply_patch =====
+        "git_apply_patch" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let patch_content = arg_str(&args, "patchContent")?;
+
+    supertool_core::logic::git::git_apply_patch(&repo_path, &patch_content)
+            .await
+            .map_err(|e| format!("应用补丁失败: {}", e))
+
+        },
+        // ===== nginx :: add_nginx_preset =====
+        "add_nginx_preset" => {
+            let preset = arg_value(&args, "preset");
+
+    let p: supertool_core::db::nginx::NginxPreset =
+            serde_json::from_value(preset).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_preset(p).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_preset =====
+        "update_nginx_preset" => {
+            let preset = arg_value(&args, "preset");
+
+    let p: supertool_core::db::nginx::NginxPreset =
+            serde_json::from_value(preset).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_preset(p).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: save_nginx_config_version =====
+        "save_nginx_config_version" => {
+            let version = arg_value(&args, "version");
+
+    let v: supertool_core::db::nginx::NginxConfigVersion =
+            serde_json::from_value(version).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_config_version(v).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_server =====
+        "add_nginx_server" => {
+            let server = arg_value(&args, "server");
+
+    let s: supertool_core::db::nginx::NginxServer =
+            serde_json::from_value(server).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_server(&s).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_server =====
+        "update_nginx_server" => {
+            let server = arg_value(&args, "server");
+
+    let s: supertool_core::db::nginx::NginxServer =
+            serde_json::from_value(server).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_server(&s).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_location =====
+        "add_nginx_location" => {
+            let location = arg_value(&args, "location");
+
+    let loc: supertool_core::db::nginx::NginxLocation =
+            serde_json::from_value(location).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_location(&loc).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_location =====
+        "update_nginx_location" => {
+            let location = arg_value(&args, "location");
+
+    let loc: supertool_core::db::nginx::NginxLocation =
+            serde_json::from_value(location).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_location(&loc).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_upstream =====
+        "add_nginx_upstream" => {
+            let upstream = arg_value(&args, "upstream");
+
+    let u: supertool_core::db::nginx::NginxUpstream =
+            serde_json::from_value(upstream).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_upstream(&u).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_upstream =====
+        "update_nginx_upstream" => {
+            let upstream = arg_value(&args, "upstream");
+
+    let u: supertool_core::db::nginx::NginxUpstream =
+            serde_json::from_value(upstream).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_upstream(&u).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_upstream_server =====
+        "add_nginx_upstream_server" => {
+            let upstream_server = arg_value(&args, "upstreamServer");
+
+    let us: supertool_core::db::nginx::NginxUpstreamServer =
+            serde_json::from_value(upstream_server).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_upstream_server(&us).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_upstream_server =====
+        "update_nginx_upstream_server" => {
+            let upstream_server = arg_value(&args, "upstreamServer");
+
+    let us: supertool_core::db::nginx::NginxUpstreamServer =
+            serde_json::from_value(upstream_server).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_upstream_server(&us).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_http_param =====
+        "add_nginx_http_param" => {
+            let param = arg_value(&args, "param");
+
+    let p: supertool_core::db::nginx::NginxHttpParam =
+            serde_json::from_value(param).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_http_param(&p).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_http_param =====
+        "update_nginx_http_param" => {
+            let param = arg_value(&args, "param");
+
+    let p: supertool_core::db::nginx::NginxHttpParam =
+            serde_json::from_value(param).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_http_param(&p).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_stream =====
+        "add_nginx_stream" => {
+            let stream = arg_value(&args, "stream");
+
+    let s: supertool_core::db::nginx::NginxStream =
+            serde_json::from_value(stream).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_stream(&s).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_stream =====
+        "update_nginx_stream" => {
+            let stream = arg_value(&args, "stream");
+
+    let s: supertool_core::db::nginx::NginxStream =
+            serde_json::from_value(stream).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_stream(&s).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_cert =====
+        "add_nginx_cert" => {
+            let cert = arg_value(&args, "cert");
+
+    let c: supertool_core::db::nginx::NginxCert =
+            serde_json::from_value(cert).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_cert(&c).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_cert =====
+        "update_nginx_cert" => {
+            let cert = arg_value(&args, "cert");
+
+    let c: supertool_core::db::nginx::NginxCert =
+            serde_json::from_value(cert).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_cert(&c).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_template =====
+        "add_nginx_template" => {
+            let template = arg_value(&args, "template");
+
+    let t: supertool_core::db::nginx::NginxTemplate =
+            serde_json::from_value(template).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_template(&t).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_template =====
+        "update_nginx_template" => {
+            let template = arg_value(&args, "template");
+
+    let t: supertool_core::db::nginx::NginxTemplate =
+            serde_json::from_value(template).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_template(&t).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: save_basic_settings =====
+        "save_basic_settings" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let settings: Vec<Value> = from_args_or_default(&args, "settings");
+
+    let items: Vec<supertool_core::db::nginx::NginxBasicSetting> = settings
+            .into_iter()
+            .map(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = state.core.save_basic_settings(&preset_id, &items).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_param =====
+        "add_nginx_param" => {
+            let param = arg_value(&args, "param");
+
+    let p: supertool_core::db::nginx::NginxParam =
+            serde_json::from_value(param).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_param(&p).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_param =====
+        "update_nginx_param" => {
+            let param = arg_value(&args, "param");
+
+    let p: supertool_core::db::nginx::NginxParam =
+            serde_json::from_value(param).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_param(&p).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_deny_allow =====
+        "add_nginx_deny_allow" => {
+            let deny_allow = arg_value(&args, "denyAllow");
+
+    let d: supertool_core::db::nginx::NginxDenyAllow =
+            serde_json::from_value(deny_allow).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_deny_allow(&d).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_deny_allow =====
+        "update_nginx_deny_allow" => {
+            let deny_allow = arg_value(&args, "denyAllow");
+
+    let d: supertool_core::db::nginx::NginxDenyAllow =
+            serde_json::from_value(deny_allow).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_deny_allow(&d).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_password =====
+        "add_nginx_password" => {
+            let password = arg_value(&args, "password");
+
+    let pw: supertool_core::db::nginx::NginxPassword =
+            serde_json::from_value(password).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_password(&pw).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_password =====
+        "update_nginx_password" => {
+            let password = arg_value(&args, "password");
+
+    let pw: supertool_core::db::nginx::NginxPassword =
+            serde_json::from_value(password).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_password(&pw).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== servers :: sftp_upload_file =====
+        "sftp_upload_file" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let remote_path = arg_str(&args, "remotePath")?;
+            let local_path = arg_str(&args, "localPath")?;
+
+    state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_upload_to_remote(&server_id, &local_path, &remote_path)
+            .await
+
+        },
+        // ===== servers :: sftp_download_file =====
+        "sftp_download_file" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let remote_path = arg_str(&args, "remotePath")?;
+            let local_path = arg_str(&args, "localPath")?;
+
+    state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_download_to_local(&server_id, &remote_path, &local_path)
+            .await
+
+        },
+        // ===== servers :: sftp_upload_folder =====
+        "sftp_upload_folder" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let remote_path = arg_str(&args, "remotePath")?;
+            let local_path = arg_str(&args, "localPath")?;
+
+    state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_upload_dir_recursive(&server_id, &local_path, &remote_path)
+            .await
+
+        },
+        // ===== servers :: sftp_upload_folder_zip =====
+        "sftp_upload_folder_zip" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let local_dir = arg_str(&args, "localDir")?;
+            let remote_dir = arg_str(&args, "remoteDir")?;
+
+    state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_upload_dir_as_zip(&server_id, &local_dir, &remote_dir)
+            .await
+
+        },
+        // ===== servers :: list_sftp_dir =====
+        "list_sftp_dir" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let path = arg_str(&args, "path")?;
+
+        state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_list_dir(&server_id, &path).await
+
+        },
+        // ===== servers :: open_sftp_file_editor =====
+        "open_sftp_file_editor" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let file_path = arg_str(&args, "filePath")?;
+
+        state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_download_file(&server_id, &file_path).await
+
+        },
+        // ===== servers :: sftp_create_dir =====
+        "sftp_create_dir" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let path = arg_str(&args, "path")?;
+
+        state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_create_dir(&server_id, &path).await
+
+        },
+            _ => return Err(NOT_FOUND.into()),
+        }
+    }
+    .await;
+    match result {
+        Err(e) if e == NOT_FOUND => None,
+        other => Some(other),
+    }
+}

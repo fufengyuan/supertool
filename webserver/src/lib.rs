@@ -7,6 +7,7 @@ pub mod auth;
 pub mod config;
 pub mod dispatch;
 pub mod dispatch_generated;
+pub mod dispatch_verbatim;
 pub mod error;
 pub mod ownership;
 pub mod state;

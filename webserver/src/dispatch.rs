@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use supertool_core::logic::wireguard::WireGuardManager;
 
-use crate::{auth::CurrentUser, dispatch_generated, error::AppError, ownership, state::AppState};
+use crate::{auth::CurrentUser, dispatch_generated, dispatch_verbatim, error::AppError, ownership, state::AppState};
 
 // ========== 数据隔离：个人数据表登记 ==========
 // 运维配置（servers/cicd/db/nginx/git 等）不登记 = 全员共享可见。
@@ -265,6 +265,10 @@ async fn dispatch_command(
 ) -> Result<Value, String> {
     // 先走脚本自动生成的直通命令表（gen_dispatch_v2.py 维护）
     if let Some(result) = dispatch_generated::dispatch_generated(state, user, cmd, args.clone()).await {
+        return result;
+    }
+    // 再走逐字移植表（gen_verbatim.py：nginx/git/servers/es/logs/ssh 等非流式命令，函数体原样搬运）
+    if let Some(result) = dispatch_verbatim::dispatch_verbatim(state, user, cmd, args.clone()).await {
         return result;
     }
     match cmd {

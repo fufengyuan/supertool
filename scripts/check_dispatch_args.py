@@ -17,6 +17,7 @@ COMMANDS_DIR = 'tauri/src/commands'
 DISPATCH_FILES = [
     'webserver/src/dispatch.rs',
     'webserver/src/dispatch_generated.rs',
+    'webserver/src/dispatch_verbatim.rs',
 ]
 
 
