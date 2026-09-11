@@ -14,7 +14,7 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 ## Web 端约定（2026-09-11）
 
 - **架构分层**：前端 → `webserver/` (Axum HTTP) → `core/` (业务逻辑) → SQLite。webserver 是薄 HTTP 层，不写业务逻辑。
-- **通用 invoke API**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。分发两级：`webserver/src/dispatch_generated.rs`（脚本 `scripts/gen_dispatch_v2.py` 从 tauri/src/commands 解析「纯直通命令」自动生成，勿手改，重跑生成即覆盖）→ 未命中回落 `webserver/src/dispatch.rs`（手写复杂命令）。当前覆盖约 123/368 命令；db_read 闭包/es_client/shell 多步命令需手写或下沉共享 commands 层。**给生成表加命令前先跑 gen_dispatch_v2.py，再核对下方数据隔离登记**。
+- **通用 invoke API**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。分发两级：`webserver/src/dispatch_generated.rs`（脚本 `scripts/gen_dispatch_v2.py` 从 tauri/src/commands 解析「纯直通命令」自动生成，勿手改，重跑生成即覆盖）→ 未命中回落 `webserver/src/dispatch.rs`（手写复杂命令）。当前覆盖约 151/368 命令；db_read 闭包/es_client/shell 多步命令需手写或下沉共享 commands 层。**给生成表加命令前先跑 gen_dispatch_v2.py，再核对下方数据隔离登记**。生成器已支持 rustfmt 多行换行的 `core\n .method(...)\n .await` 直通调用（点号归一化）。
 - **参数 key 铁律**：前端复用同一套 `tauri-api.ts`，invoke 的 args key = tauri 命令签名参数名的 camelCase。dispatch 取参必须用同名 key，写错会静默读 Null（曾致 update_todo/delete_server 等 5 处更新失效）。用 `scripts/` 里的签名交叉校验脚本核对。
 - **认证**：JWT（scrypt 密码哈希 + 7 天有效期），中间件校验，注入 `CurrentUser`。用户表 `web_users`（注意：LAN 模块已有 `users` 表，不要重名）。
 - **前端双模式**：`src/utils/tauri-api.ts` 内 `isTauri()` 检测环境，Tauri 走 `invoke()`，Web 走 `fetch('/api/invoke')`；`listen` Web 端走 `/ws?token=`（ws.rs 握手校验 JWT），回调口径与 Tauri EventObject 一致（`(e)=>handler(e.payload)` 风格，勿多剥一层）。
