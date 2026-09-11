@@ -49,12 +49,12 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 ## 4. 命令映射现状与演进路线
 
 - 全量 **368** 个 Tauri 命令（29 模块）。
-- Web 端已实现 **~158**：手写 `dispatch.rs`（~85，含 Git仓库/CICD配置+读侧部署历史/WireGuard VPN 的 db_read 闭包直调移植 + AppState 挂 WireGuardManager 单例）+ 脚本自动生成 `dispatch_generated.rs`（~73 纯直通命令，含 rustfmt 多行换行归一化修复后新收的 MFA 三命令）。其余返回 `NOT_IMPLEMENTED`。
-- **刻意不开放（非能力缺口，是决策）**：`read_log_file`（Web 多用户下任意文件路径读取=安全洞，读日志走结构化 `get_deploy_step_logs`）；真实 `deploy/cancel_deploy/rollback`（写侧全逻辑在 tauri crate、依赖 AppHandle 流式 emit + SSH 构建环境，归终端/部署流里程碑）；`git_raw_command` 等 git 命令（参数是服务器本地路径，Web 用户无本地仓库，且含任意 shell 执行面，需产品决策）。database/nginx/es 命令可移植但需真实 DB/SSH 服务器才能端到端验证。
-- **生成器 `scripts/gen_dispatch_v2.py`**：解析 tauri command 函数体，只收录「语句序列 = 可选 `let params = json!({...})` 组参 + 恰好一条 `core.xxx().await` 调用」的纯直通命令（core 与 `.method`/`.await` 之间允许任意换行缩进——rustfmt 风格），参数按类型映射提取（实参引用与 json 值白名单严格校验，任何不满足者跳过手写）。产物勿手改，重跑即覆盖；`dispatch_generated` 用哨兵错误串表示"未命中"，回落手写 dispatch。
-- **参数 key 校验 `scripts/check_dispatch_args.py`**：交叉比对 dispatch 取参 key 与 tauri 命令签名（camelCase），防 Web 模式静默丢参。已修复 5 处历史错误（update_todo 的 params、delete_server 的 serverId、update_note/update_note_group 的 updates、get_accounting_stats 的 params）。
-- **不能全覆盖的原因**：约 1/3 命令调用模式杂（`core.db_read/db_write` 闭包 / db_pool / es_client / 多 core 组合 / 带 AppHandle emit / 同步 shell Command）；这些须手写或走终态方案。
-- **终态方案**：把 `tauri/src/commands/` 业务处理下沉为共享 `commands` 层（参数去 `State<'_, CoreService>` 化），Tauri 与 webserver 各包薄适配。分模块迁移。
+- Web 端已实现 **~246/368**（目标=与桌面完全一致不缩水）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植**）→ `dispatch.rs`（手写复杂命令）。
+- **逐字移植生成器 `scripts/gen_verbatim.py`（第七轮新增，是"不缩水"的正解）**：不重新翻译逻辑——函数体原样复制，仅 `core.`→`state.core.`、业务参数按 TYPE_MAP 从 camelCase args 绑定、剥顶层 log:: 语句。三重安全闸门：① BANNED_IN_BODY 正则拦 emit/AppHandle/crate::私有池/本地helper ② 返回类型必须 `Result<Value>` ③ 参数类型必须在 TYPE_MAP。**编译器兜底**：漏判的私有符号引用直接编译失败（实测靠此揪出 get_es/stop_stream_by_id）。本轮收 nginx 全量+git 大部分+servers 非进度+ssh 共 88 命令，端到端铁证：真 git 仓库 `git_current_branch`→`{branch:main}`、`git_log`→真实 commits。
+- **剩余 database(51)/es(17)/cicd写侧(27)/logs流式 未收口**：卡点是 tauri 侧**私有 static 池与 helper 需先下沉 core**（ES_POOL/REDIS 池/DEPLOY_QUEUES/SQL helper 群），非命令逻辑问题。下沉后这些模块同样可逐字/近逐字移植。cicd deploy 写侧另需 WS 双向流。
+- **刻意不开放（安全）**：`read_log_file`（任意路径读取，多用户=安全洞，实测拒绝 `/etc/passwd`）、`git_raw_command`（任意 shell）。database 命令下沉后 `db_connect` 属真实连库，多用户越权风险需加归属/白名单（待产品定）。
+- **生成器 `scripts/gen_dispatch_v2.py`**：解析 tauri command 函数体，只收录「语句序列 = 可选 `let params = json!({...})` 组参 + 恰好一条 `core.xxx().await` 调用」的纯直通命令（core 与 `.method`/`.await` 之间允许任意换行缩进——rustfmt 风格），参数按类型映射提取（实参引用与 json 值白名单严格校验，任何不满足者跳过手写）。产物勿手改，重跑即覆盖；`dispatch_generated` 用哨兵错误串表示"未命中"，回落后续链。
+- **参数 key 校验 `scripts/check_dispatch_args.py`**：交叉比对三张 dispatch 表取参 key 与 tauri 命令签名（camelCase），防 Web 模式静默丢参。已修复 5 处历史错误（update_todo 的 params、delete_server 的 serverId、update_note/update_note_group 的 updates、get_accounting_stats 的 params）。
 - **数据隔离联动**：往生成表加个人数据命令（如 get_todos、create_repeat_instance、delete_many）必须同步登记 `dispatch.rs` 的隔离三表 + 特判后置认领，否则隔离失效。gen 脚本会跳过与手写重复的命令，避免覆盖已登记的隔离。
 
 ## 5. 前端双模式

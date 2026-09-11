@@ -14,7 +14,10 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 ## Web 端约定（2026-09-11）
 
 - **架构分层**：前端 → `webserver/` (Axum HTTP) → `core/` (业务逻辑) → SQLite。webserver 是薄 HTTP 层，不写业务逻辑。
-- **通用 invoke API**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。分发两级：`webserver/src/dispatch_generated.rs`（脚本 `scripts/gen_dispatch_v2.py` 从 tauri/src/commands 解析「纯直通命令」自动生成，勿手改，重跑生成即覆盖）→ 未命中回落 `webserver/src/dispatch.rs`（手写复杂命令）。当前覆盖约 158/368 命令；db_read 闭包/es_client/shell 多步命令需手写或下沉共享 commands 层。**给生成表加命令前先跑 gen_dispatch_v2.py，再核对下方数据隔离登记**。生成器已支持 rustfmt 多行换行的 `core\n .method(...)\n .await` 直通调用（点号归一化）。**Web 端刻意不开放**：`read_log_file`（任意路径读取=多用户安全洞）、真实 `deploy/cancel_deploy/rollback`（依赖流式 deploy-progress 事件+SSH构建环境，归终端/部署流里程碑）；`git_raw_command` 等 git 写操作是服务器本地路径+任意 shell，需产品决策不移植。
+- **通用 invoke API（目标：与桌面端功能完全一致、不缩水）**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。分发**三级链**：`dispatch_generated.rs`（`gen_dispatch_v2.py`：纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（`gen_verbatim.py`：**逐字移植**，函数体原样搬运仅重写 `core.`→`state.core.`、按 TYPE_MAP 绑参）→ `dispatch.rs`（手写：db 闭包命令、特殊逻辑）。三者用哨兵错误串区分未命中。**加命令优先跑两个生成器**，编译器是私有符号的兜底裁决（引用 emit/AppHandle/私有池/本地 helper 的直接编译报错）。当前覆盖约 246/368。
+  - 给生成表加命令前先跑脚本，再核对数据隔离登记（个人数据命令漏登记=隔离失效）。
+  - **仍未收口的硬骨头（database/es/cicd 写侧/logs 流式）**：卡点不是命令逻辑，是 `tauri/src/commands/` 里的**私有 static 池/helper 需先下沉到 core**——database.rs 的 ES_POOL/REDIS_CONFIGS/REDIS_DB_CONNS + ~17 个 SQL 拼接 helper（CONNECTION_POOL 已在 `core::db_pool` 可 pub 复用）、cicd.rs 的 DEPLOY_QUEUES/CANCELLED_DEPLOYS/build_deploy_config/emit_deploy_progress、logs.rs 的 ACTIVE_STREAMS。搬完这些模块也能逐字/近逐字移植。cicd deploy 写侧还需 WS 双向流承载 deploy-progress。
+  - **Web 端刻意不开放（安全决策）**：`read_log_file`（任意路径读取=多用户安全洞）、`git_raw_command`（任意 shell）。`db_connect` 等数据库命令下沉后需注意：连接配置是 host:port，多用户下越权连库要加归属/白名单（待定）。
 - **参数 key 铁律**：前端复用同一套 `tauri-api.ts`，invoke 的 args key = tauri 命令签名参数名的 camelCase。dispatch 取参必须用同名 key，写错会静默读 Null（曾致 update_todo/delete_server 等 5 处更新失效）。用 `scripts/` 里的签名交叉校验脚本核对。
 - **认证**：JWT（scrypt 密码哈希 + 7 天有效期），中间件校验，注入 `CurrentUser`。用户表 `web_users`（注意：LAN 模块已有 `users` 表，不要重名）。
 - **前端双模式**：`src/utils/tauri-api.ts` 内 `isTauri()` 检测环境，Tauri 走 `invoke()`，Web 走 `fetch('/api/invoke')`；`listen` Web 端走 `/ws?token=`（ws.rs 握手校验 JWT），回调口径与 Tauri EventObject 一致（`(e)=>handler(e.payload)` 风格，勿多剥一层）。
