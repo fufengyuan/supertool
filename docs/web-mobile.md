@@ -6,7 +6,7 @@
 
 ```
 浏览器（桌面/手机）
-  │ HTTP(POST /api/invoke) + WS(占位)
+  │ HTTP(POST /api/invoke) + WS(事件桥)
   ▼
 webserver/（Axum 0.7，独立 crate，仅依赖 supertool-core）
   ├─ lib.rs          路由总装：/api/*（鉴权）、/api/auth/*（公开）、/ws、静态资源
@@ -14,7 +14,8 @@ webserver/（Axum 0.7，独立 crate，仅依赖 supertool-core）
   ├─ ownership.rs    数据隔离（web_ownership 表，非侵入式）
   ├─ dispatch.rs     通用命令分发（cmd→CoreService 方法映射，~60 核心命令）
   ├─ static_files.rs rust_embed 嵌入 dist/ + SPA fallback
-  ├─ ws.rs           WebSocket 占位（echo）
+  ├─ ws.rs            WS 事件通道（token 鉴权 + EventBus 广播）
+  ├─ events.rs       EventBus + 写命令→Tauri 同名事件映射
   └─ state.rs/config.rs/error.rs
   ▼
 core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
@@ -57,10 +58,17 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 
 ## 5. 前端双模式
 
-- `src/utils/tauri-api.ts`：`isTauri()`（判 `window.__TAURI_INTERNALS__`）分流；Web 走 `fetch('/api/invoke')`；`listen` Web 端降级 no-op（后续 WS/SSE 接管）；token 存 localStorage（`supertool_token`）。
+- `src/utils/tauri-api.ts`：`isTauri()`（判 `window.__TAURI_INTERNALS__`）分流；Web 走 `fetch('/api/invoke')`；`listen` Web 端走 /ws 事件桥（见下）；token 存 localStorage（`supertool_token`）。
 - 路由守卫（`src/router/index.ts`）：Web 模式无 token → `/login`。Tauri 模式直接放行。
 - 登录页 `src/views/auth/LoginPage.vue`：无用户时自动切注册（首用户=admin）。
 - main.ts 的 Tauri 日志桥接在 Web 模式短路。
+
+## 5.5 WS 事件桥（2026-09-11 实现）
+
+- 浏览器 WS 无法带 Authorization 头 → 握手走 `GET /ws?token=<jwt>`，与 REST 同一 `verify_token`；失败返回 401 拒升级。
+- 后端：`events.rs` `EventBus`（tokio broadcast）+ `write_events_for(cmd)` 映射；dispatch 写命令成功后广播桌面端**同名同 payload** 事件（todos-changed / tags-changed / data-changed{type:cicd}）。未命中映射的命令不广播。
+- 前端：`webListen` 单连接多路复用，收 `{event,payload}` 帧构造 `{event, payload}` 事件对象分发，回调口径与 Tauri `EventObject` 完全一致；断线 3s 自动重连（有活跃监听者时）。**跨用户广播**：任何登录用户的写操作都会推给所有连接（与桌面全局 emit 语义一致，前端 handler 通常只做 refetch）。
+- 待扩展：终端/部署进度/日志流属会话级双向流，在 ws.rs 加消息路由（勿复用全局 EventBus）。
 
 ## 6. 移动端适配
 
@@ -78,8 +86,8 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 ## 8. 遗留 TODO 清单
 
 1. 命令映射：待补的大头是 database(51)/git(57)/nginx(63)/es(17)/cicd(17)/logs(11) 等复杂命令——生成器只收纯直通，这些需手写适配或下沉共享 commands 层（terminal/lan/floating/sftp 属桌面原生能力，Web 端需 WS/上传方案替代，不映射）
-2. WebSocket：终端（xterm.js）、日志流、部署进度事件流；事件总线（data-changed 等 Tauri emit 的镜像推送）
+2. WebSocket 会话层：终端（xterm.js）、日志流、部署进度事件流（事件总线镜像推送已完成 ✅）
 3. 页面移动端精调（13 页）
 4. 文件类：备份导出下载、记账小票上传、导入上传
 5. 安全：限流 / 安全头 / 命令白名单
-6. `listen` 事件在 Web 端接 WS/SSE（目前 no-op，跨页刷新依赖轮询的页面不受影响）
+6. ~~listen 接 WS~~（已完成：事件桥 WS，页面写操作后自动刷新恢复）
