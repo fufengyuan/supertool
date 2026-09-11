@@ -246,7 +246,7 @@
 defineOptions({ name: 'Dashboard' })
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue';
 import { useRouter } from 'vue-router';
-import { invoke } from '@tauri-apps/api/core';
+import { tauriCall } from '@/utils/tauri-api';
 import { useTodoStore } from '../../stores/todoStore';
 import { useProjectStore } from '../../stores/projectStore';
 import { useToast } from '../../composables/useToast';
@@ -322,7 +322,7 @@ const recentTodos = computed(() => {
 const serverStats = ref({ total: 0, online: 0, offline: 0 });
 const loadServerStats = async () => {
   try {
-    const servers = await invoke<{ id: string; name: string; host: string }[]>('get_all_servers');
+    const servers = await tauriCall<{ id: string; name: string; host: string }[]>('get_all_servers');
     serverStats.value.total = servers.length;
     serverStats.value.online = 0;
     serverStats.value.offline = 0;
@@ -359,7 +359,7 @@ const numProjectActive = useCountUp(computed(() => projectStats.value.active));
 const numAlertToday = useCountUp(computed(() => alertStats.value.today));
 const loadAlertStats = async () => {
   try {
-    const alerts = await invoke<{ id: string; alertType: string; sentAt: string }[]>('get_alert_history');
+    const alerts = await tauriCall<{ id: string; alertType: string; sentAt: string }[]>('get_alert_history');
     const today = new Date().toDateString();
     alertStats.value.total = alerts.length;
     alertStats.value.today = alerts.filter(a => new Date(a.sentAt).toDateString() === today).length;
@@ -373,7 +373,7 @@ const loadAlertStats = async () => {
 const recentDeployments = ref<{ id: string; status: string; configName?: string; createdAt: string }[]>([]);
 const loadRecentDeployments = async () => {
   try {
-    const logs = await invoke<{ id: string; status: string; configId: string; configName?: string; createdAt: string }[]>('get_all_deploy_logs', { limit: 10 });
+    const logs = await tauriCall<{ id: string; status: string; configId: string; configName?: string; createdAt: string }[]>('get_all_deploy_logs', { limit: 10 });
     recentDeployments.value = logs.map(h => ({
       id: h.id,
       status: h.status,
