@@ -479,6 +479,72 @@ async fn dispatch_command(
             Ok(json!({ "success": true }))
         }
 
+        // ===== SSH（connect_server / get_server_monitor：从 DB 取配置 + core.ssh_connect / exec_ssh_commands_independent）=====
+        "connect_server" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let server = state.core.get_server_by_id(&server_id).await?;
+            let data = server.as_object().ok_or("服务器数据格式错误")?;
+            let config = json!({
+                "id": data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": data.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "host": data.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+                "port": data.get("port").and_then(|v| v.as_u64()).unwrap_or(22),
+                "username": data.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                "password": data.get("password").and_then(|v| v.as_str()),
+                "sshKeyPath": data.get("sshKeyPath").and_then(|v| v.as_str()),
+            });
+            state.core.ssh_connect(config).await?;
+            Ok(json!({ "success": true, "serverId": server_id }))
+        }
+        "get_server_monitor" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let commands: Vec<String> = serde_json::from_value(arg_value(&args, "commands")).unwrap_or_default();
+            let server = state.core.get_server_by_id(&server_id).await?;
+            let data = server.as_object().ok_or("服务器数据格式错误")?;
+            let config = json!({
+                "id": data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": data.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "host": data.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+                "port": data.get("port").and_then(|v| v.as_u64()).unwrap_or(22),
+                "username": data.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                "password": data.get("password").and_then(|v| v.as_str()),
+                "sshKeyPath": data.get("sshKeyPath").and_then(|v| v.as_str()),
+            });
+            state.core.exec_ssh_commands_independent(config, commands).await
+        }
+
+        // ===== SFTP（list_sftp_dir / sftp_create_dir / delete_sftp_file，纯 core 调用）=====
+        "list_sftp_dir" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let path = arg_str(&args, "path")?;
+            state.core.ensure_ssh_connected(&server_id).await?;
+            state.core.sftp_list_dir(&server_id, &path).await
+        }
+        "sftp_create_dir" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let path = arg_str(&args, "path")?;
+            state.core.ensure_ssh_connected(&server_id).await?;
+            state.core.sftp_create_dir(&server_id, &path).await
+        }
+        "delete_sftp_file" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let file_path = arg_str(&args, "filePath")?;
+            let is_dir = arg_bool(&args, "isDir");
+            if is_dir {
+                let escaped = file_path.replace('\'', "'\\''");
+                let result = state.core.exec_ssh_command(&server_id, &format!("rm -rf '{}'", escaped)).await?;
+                if !result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Err(format!(
+                        "删除失败: {}",
+                        result.get("error").and_then(|v| v.as_str()).unwrap_or("未知错误")
+                    ));
+                }
+                Ok(json!({ "success": true }))
+            } else {
+                state.core.sftp_delete_file(&server_id, &file_path).await
+            }
+        }
+
         // ===== WireGuard / VPN（数据面与桌面端共用 core::logic::wireguard；
         // 桌面端 connect 内部提权调起 tunnel 子进程，Web 服务器进程同样可发起）=====
         "wireguard_get_all" => {
