@@ -2147,6 +2147,19 @@ function detectLevel(content: string): string {
   return 'info'
 }
 
+/** 校验 YYYY-MM-DD 是否为真实存在的日期（2026-02-30 形状合法但不存在）。
+ *  与后端 core::log_presets::normalize_search_date 的严格度对齐，避免前端放行、
+ *  后端报错两步提示。 */
+function isRealDate(value: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!m) {return false}
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) {return false}
+  // 用本地 Date 回读三个字段做规范化校验：溢出日期会被自动进位（2 月 30 → 3 月 2）
+  const dt = new Date(y, mo - 1, d)
+  return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d
+}
+
 // 从日志行中解析时间戳，返回毫秒时间戳或 null
 // 支持常见格式：2026-05-29 10:30:15, 2026-05-29T10:30:15, May 29 10:30:15 等
 // 性能：流式高吞吐热点，使用预编译正则 + 一次匹配（替代多次 head.match 调用）
@@ -2378,8 +2391,10 @@ async function doSearch() {
   let searchDateParam: string | undefined
   let searchDaysParam: number | undefined
   if (searchScope.value === 'date') {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(searchDate.value)) {
-      toast.warning('请选择搜索日期')
+    // 正则只保证形状，还需校验真实日历日（2026-02-30 形状合法但不存在），
+    // 否则后端 core 层会拒绝并报错，用户看到的提示更晚也更含糊
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(searchDate.value) || !isRealDate(searchDate.value)) {
+      toast.warning('日期格式应为 YYYY-MM-DD 且必须是真实存在的日期')
       return
     }
     searchDateParam = searchDate.value
@@ -2441,7 +2456,15 @@ async function doSearch() {
         : searchScope.value === 'days'
           ? `最近 ${searchDaysParam} 天`
           : `日期 ${searchDateParam}`
-      toast.success(`搜索完成（${scopeLabel}）：${totalMatches} 个匹配，${logLines.value.length} 行结果${truncated ? '（结果过多，已截断显示前 ' + SEARCH_MAX_LINES + ' 行）' : ''}`)
+      // 后端输出截断（单次 SSH 输出超上限）：结果不完整，必须明确告知——
+      // 否则「只搜到几条」会被误读成「线上只发生了几次」
+      if (result?.truncated) {
+        toast.error(`${scopeLabel}搜索输出超单次传输上限已被截断，结果不完整！请缩小范围或降低上下文行数`)
+      } else if (totalMatches === 0) {
+        toast.info(`搜索完成（${scopeLabel}）：未找到匹配。检索范围：${result?.scope?.serverCount ?? 0} 台服务器`)
+      } else {
+        toast.success(`搜索完成（${scopeLabel}）：${totalMatches} 个匹配，${logLines.value.length} 行结果${truncated ? '（结果过多，已截断显示前 ' + SEARCH_MAX_LINES + ' 行）' : ''}`)
+      }
       // 搜索完成后更新匹配索引
       nextTick(() => updateMatchIndices())
     } else {
