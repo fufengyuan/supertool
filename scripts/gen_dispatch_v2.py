@@ -92,7 +92,9 @@ def strip_comments_and_logs(body: str) -> str:
     return kept
 
 
-CORE_CALL_RE = re.compile(r'^(?:&mut )?core\.(\w+)\((.*)\)(\?)?$', re.S)
+CORE_CALL_RE = re.compile(r'^(?:&mut )?core\s*\.\s*(\w+)\s*\((.*)\)(\?)?$', re.S)
+# rustfmt 换行风格：core 与 .method 之间、) 与 .await 之间可能隔着换行缩进，匹配前先归一化
+DOT_WS_RE = re.compile(r'\s*\.\s*')
 
 
 def split_args(arg_str: str):
@@ -179,7 +181,9 @@ def analyze_fn(fn_name, params_raw, body):
         s2 = s.rstrip(';').strip()
         if s2.startswith('Ok('):
             continue
-        m = re.match(r'^(?:let (?:mut )?\w+ = )?((?:&mut )?core\.\w+\(.*\)(?:\.await)?(?:\?)?)$', s2, re.S)
+        # rustfmt 换行风格（core\n .method(...)\n .await）归一化后再匹配 core 调用
+        s2n = DOT_WS_RE.sub('.', s2)
+        m = re.match(r'^(?:let (?:mut )?\w+ = )?((?:&mut )?core\s*\.\s*\w+\(.*\)(?:\.await)?(?:\?)?)$', s2n, re.S)
         if m:
             core_stmts.append(m.group(1))
             continue

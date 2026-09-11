@@ -159,6 +159,14 @@ pub async fn dispatch_generated(
             let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             serde_json::to_value(state.core.log_tail(&preset_id, lines).await?).map_err(|e| e.to_string())
         },
+        // ===== mfa :: generate_totp =====
+        "generate_totp" => {
+            let secret = arg_str(&args, "secret")?;
+            let digits = args.get("digits").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let period = args.get("period").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let algorithm = arg_str(&args, "algorithm")?;
+            serde_json::to_value(state.core.generate_totp(&secret, digits, period, &algorithm).await?).map_err(|e| e.to_string())
+        },
         // ===== nginx :: get_all_nginx_presets =====
         "get_all_nginx_presets" => {
             serde_json::to_value(state.core.get_all_nginx_presets().await?).map_err(|e| e.to_string())
@@ -191,6 +199,12 @@ pub async fn dispatch_generated(
         "get_nginx_config_versions" => {
             let preset_id = arg_str(&args, "presetId")?;
             serde_json::to_value(state.core.get_nginx_config_versions(&preset_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: set_active_nginx_version =====
+        "set_active_nginx_version" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let version_id = arg_str(&args, "versionId")?;
+            serde_json::to_value(state.core.set_current_nginx_version(&preset_id, &version_id).await?).map_err(|e| e.to_string())
         },
         // ===== nginx :: get_servers_by_preset =====
         "get_servers_by_preset" => {
@@ -271,6 +285,13 @@ pub async fn dispatch_generated(
         "delete_nginx_template" => {
             let id = arg_str(&args, "id")?;
             serde_json::to_value(state.core.delete_nginx_template(&id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: preview_nginx_server =====
+        "preview_nginx_server" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let server = arg_value(&args, "server");
+            let locations = arg_value(&args, "locations");
+            serde_json::to_value(state.core.preview_nginx_server(&preset_id, server, locations).await?).map_err(|e| e.to_string())
         },
         // ===== nginx :: get_basic_settings =====
         "get_basic_settings" => {

@@ -13,6 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use supertool_core::logic::wireguard::WireGuardManager;
 
 use crate::{auth::CurrentUser, dispatch_generated, error::AppError, ownership, state::AppState};
 
@@ -347,6 +348,228 @@ async fn dispatch_command(
         "save_weekly_report" => { state.core.save_weekly_report(arg_value(&args, "report")).await }
 
         // ===== 审计（TODO: 待实现） =====
+
+        // ===== Git 仓库（db 闭包直调，移植自 tauri/commands/git_repo.rs）=====
+        "get_git_repos" => {
+            state.core.db_read(|conn| supertool_core::db::git_repo::get_all(conn).map_err(|e| e.to_string()))?
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+        "add_git_repo" => {
+            let data = arg_value(&args, "data");
+            let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let path = data.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let remote = data.get("remote").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let branch = data.get("branch").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if path.is_empty() {
+                return Ok(json!({ "success": false, "error": "仓库路径不能为空" }));
+            }
+            state.core.db_write(|conn| {
+                supertool_core::db::git_repo::add(conn, &id, &name, &path, remote.as_deref(), branch.as_deref())
+                    .map_err(|e| e.to_string())
+            })??;
+            Ok(json!({ "success": true }))
+        }
+        "update_git_repo" => {
+            let id = arg_str(&args, "id")?;
+            let data = arg_value(&args, "data");
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let path = data.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let remote = data.get("remote").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let branch = data.get("branch").and_then(|v| v.as_str()).map(|s| s.to_string());
+            state.core.db_write(|conn| {
+                supertool_core::db::git_repo::update(conn, &id, &name, &path, remote.as_deref(), branch.as_deref())
+                    .map_err(|e| e.to_string())
+            })??;
+            Ok(json!({ "success": true }))
+        }
+        "delete_git_repo" => {
+            let id = arg_str(&args, "id")?;
+            state.core.db_write(|conn| supertool_core::db::git_repo::delete(conn, &id).map_err(|e| e.to_string()))??;
+            Ok(json!({ "success": true }))
+        }
+
+        // ===== CI/CD 配置（db 闭包直调，移植自 tauri/commands/cicd.rs；deploy 等需事件流的命令暂不开放）=====
+        "get_cicd_configs" => {
+            let configs = state.core.db_read(|conn| supertool_core::db::cicd::get_all_cicd_configs(conn).map_err(|e| e.to_string()))??;
+            serde_json::to_value(&configs).map_err(|e| e.to_string())
+        }
+        "get_cicd_config_by_id" => {
+            let id = arg_str(&args, "id")?;
+            let config = state.core.db_read(|conn| supertool_core::db::cicd::get_cicd_config_by_config_id(conn, &id).map_err(|e| e.to_string()))??;
+            match config {
+                Some(c) => serde_json::to_value(&c).map_err(|e| e.to_string()),
+                None => Ok(Value::Null),
+            }
+        }
+        "get_cicd_groups" => {
+            let groups = state.core.db_read(|conn| supertool_core::db::cicd::get_cicd_groups(conn).map_err(|e| e.to_string()))??;
+            serde_json::to_value(&groups).map_err(|e| e.to_string())
+        }
+        "save_cicd_config" => {
+            // 与桌面端同构：sanitize 兜底 + upsert；modules 数组处理桌面端未用，此处同样忽略
+            let config = arg_value(&args, "config");
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut cicd_config: supertool_core::db::cicd::CicdConfig =
+                serde_json::from_value(config).map_err(|e| format!("解析配置失败: {}", e))?;
+            supertool_core::db::cicd::sanitize_cicd_config_conditional(&mut cicd_config);
+            let result = state.core.db_write(|conn| {
+                let existing = match supertool_core::db::cicd::get_cicd_config_by_config_id(conn, &cicd_config.id) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e.to_string()),
+                };
+                if existing.is_some() {
+                    cicd_config.updated_at = now.clone();
+                    if let Err(e) = supertool_core::db::cicd::update_cicd_config(conn, &cicd_config) {
+                        return Err(e.to_string());
+                    }
+                } else {
+                    cicd_config.created_at = now.clone();
+                    cicd_config.updated_at = now.clone();
+                    if let Err(e) = supertool_core::db::cicd::add_cicd_config(conn, &cicd_config) {
+                        return Err(e.to_string());
+                    }
+                }
+                match supertool_core::db::cicd::get_cicd_config_by_config_id(conn, &cicd_config.id) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e.to_string()),
+                }
+            });
+            match result {
+                Ok(Ok(Some(c))) => serde_json::to_value(&c).map_err(|e| e.to_string()),
+                Ok(Ok(None)) => Err("保存配置失败".to_string()),
+                Ok(Err(e)) | Err(e) => Err(e),
+            }
+        }
+        "delete_cicd_config" => {
+            let id = arg_str(&args, "id")?;
+            let result = state.core.db_write(|conn| -> Result<Value, String> {
+                conn.execute("DELETE FROM deploy_modules WHERE configId = ?", [&id])
+                    .map_err(|e| e.to_string())?;
+                supertool_core::db::cicd::delete_cicd_config(conn, &id).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id }))
+            });
+            match result {
+                Ok(Ok(v)) => Ok(v),
+                Ok(Err(e)) | Err(e) => Err(e),
+            }
+        }
+
+        // ===== WireGuard / VPN（数据面与桌面端共用 core::logic::wireguard；
+        // 桌面端 connect 内部提权调起 tunnel 子进程，Web 服务器进程同样可发起）=====
+        "wireguard_get_all" => {
+            let configs = state.core.db_read(|conn| supertool_core::db::wireguard::get_all(conn).map_err(|e| e.to_string()))?
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(configs).map_err(|e| e.to_string())
+        }
+        "wireguard_get_by_id" => {
+            let id = arg_str(&args, "id")?;
+            let config = state.core.db_read(|conn| supertool_core::db::wireguard::get_by_id(conn, &id).map_err(|e| e.to_string()))?
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(config).map_err(|e| e.to_string())
+        }
+        "wireguard_add" => {
+            let data = arg_value(&args, "data");
+            let g = |k: &str| data.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let go = |k: &str| data.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+            let gi = |k: &str| data.get(k).and_then(|v| v.as_i64());
+            let name = g("name");
+            let private_key = g("privateKey");
+            let public_key = g("publicKey");
+            let address = if data.get("address").and_then(|v| v.as_str()).is_some() { g("address") } else { "10.0.0.2/32".to_string() };
+            let dns = go("dns");
+            let mtu = gi("mtu");
+            let peer_public_key = g("peerPublicKey");
+            let peer_endpoint = g("peerEndpoint");
+            let peer_allowed_ips = if data.get("peerAllowedIPs").and_then(|v| v.as_str()).is_some() { g("peerAllowedIPs") } else { "0.0.0.0/0".to_string() };
+            let peer_keepalive = gi("peerPersistentKeepalive");
+            let preshared_key = go("presharedKey");
+            let id = state.core.db_write(|conn| {
+                supertool_core::db::wireguard::add(
+                    conn, &name, &private_key, &public_key, &address,
+                    dns.as_deref(), mtu, &peer_public_key, &peer_endpoint,
+                    &peer_allowed_ips, peer_keepalive, preshared_key.as_deref(),
+                ).map_err(|e| e.to_string())
+            })?
+            .map_err(|e| e.to_string())?;
+            Ok(json!({ "id": id }))
+        }
+        "wireguard_update" => {
+            let data = arg_value(&args, "data");
+            let g = |k: &str| data.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let go = |k: &str| data.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+            let gi = |k: &str| data.get(k).and_then(|v| v.as_i64());
+            let id = g("id");
+            let name = g("name");
+            let private_key = g("privateKey");
+            let public_key = g("publicKey");
+            let address = g("address");
+            let dns = go("dns");
+            let mtu = gi("mtu");
+            let peer_public_key = g("peerPublicKey");
+            let peer_endpoint = g("peerEndpoint");
+            let peer_allowed_ips = g("peerAllowedIPs");
+            let peer_keepalive = gi("peerPersistentKeepalive");
+            let preshared_key = go("presharedKey");
+            state.core.db_write(|conn| {
+                supertool_core::db::wireguard::update(
+                    conn, &id, &name, &private_key, &public_key, &address,
+                    dns.as_deref(), mtu, &peer_public_key, &peer_endpoint,
+                    &peer_allowed_ips, peer_keepalive, preshared_key.as_deref(),
+                ).map_err(|e| e.to_string())
+            })?
+            .map_err(|e| e.to_string())?;
+            Ok(json!({ "success": true }))
+        }
+        "wireguard_delete" => {
+            let id = arg_str(&args, "id")?;
+            state.core.db_write(|conn| supertool_core::db::wireguard::delete(conn, &id).map_err(|e| e.to_string()))?
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "success": true }))
+        }
+        "wireguard_parse_conf" => {
+            let content = arg_str(&args, "content")?;
+            let cfg_name = arg_str_opt(&args, "name").unwrap_or_else(|| "导入配置".to_string());
+            let parsed = WireGuardManager::parse_conf(&content, &cfg_name)?;
+            serde_json::to_value(&parsed).map_err(|e| e.to_string())
+        }
+        "wireguard_generate_keypair" => {
+            let mgr = WireGuardManager::new();
+            let (private, public) = mgr.generate_keypair()?;
+            Ok(json!({ "privateKey": private, "publicKey": public }))
+        }
+        "wireguard_derive_public_key" => {
+            let private_key = arg_str(&args, "privateKey")?;
+            let public = WireGuardManager::public_key_from_private(&private_key)?;
+            Ok(json!({ "publicKey": public }))
+        }
+        "wireguard_connect" => {
+            let config_id = arg_str(&args, "configId")?;
+            let config_name = arg_str(&args, "configName")?;
+            let private_key = arg_str(&args, "privateKey")?;
+            let peer_public_key = arg_str(&args, "peerPublicKey")?;
+            let peer_endpoint = arg_str(&args, "peerEndpoint")?;
+            let preshared_key = arg_str_opt(&args, "presharedKey");
+            let address = arg_str_opt(&args, "address");
+            let mtu = args.get("mtu").and_then(|v| v.as_i64());
+            match state.wg.connect(
+                &config_id, &config_name, &private_key, &peer_public_key, &peer_endpoint,
+                preshared_key.as_deref(), address.as_deref(), mtu,
+            ).await {
+                Ok(_) => Ok(json!({ "success": true })),
+                Err(e) => {
+                    state.wg.reset_state_if_connecting();
+                    Err(e)
+                }
+            }
+        }
+        "wireguard_disconnect" => {
+            state.wg.disconnect().await.map(|_| json!({ "success": true }))
+        }
+        "wireguard_get_status" => {
+            let status = state.wg.get_status();
+            serde_json::to_value(status).map_err(|e| e.to_string())
+        }
 
         // ===== 未实现 =====
         _ => Err(format!("Web 端暂未实现命令: {}", cmd)),
