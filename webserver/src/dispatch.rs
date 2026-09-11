@@ -545,6 +545,44 @@ async fn dispatch_command(
             }
         }
 
+        // ===== Nginx 部署（带审批逻辑，纯 core 调用）=====
+        "deploy_nginx_config" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let config_path = arg_str(&args, "configPath")?;
+            let content = arg_str(&args, "content")?;
+            let confirmed = args.get("confirmed").and_then(|v| v.as_bool());
+            let approval = state.core.get_setting("nginx_requires_approval").await?;
+            let approval_enabled = approval.as_str().map(|s| s == "true").unwrap_or(false);
+            if approval_enabled && confirmed != Some(true) {
+                return Ok(json!({
+                    "success": false,
+                    "requiresApproval": true,
+                    "message": "Nginx 已开启部署审批，请确认后再次部署"
+                }));
+            }
+            let result = state.core.deploy_nginx_config(&server_id, &config_path, &content).await?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        "deploy_nginx_config_decomposed" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let config_path = arg_str(&args, "configPath")?;
+            let main_content = arg_str(&args, "mainContent")?;
+            let sub_files: Vec<supertool_core::logic::nginx_generator::NginxSubFile> =
+                serde_json::from_value(arg_value(&args, "subFiles")).map_err(|e| format!("解析子文件失败: {}", e))?;
+            let confirmed = args.get("confirmed").and_then(|v| v.as_bool());
+            let approval = state.core.get_setting("nginx_requires_approval").await?;
+            let approval_enabled = approval.as_str().map(|s| s == "true").unwrap_or(false);
+            if approval_enabled && confirmed != Some(true) {
+                return Ok(json!({
+                    "success": false,
+                    "requiresApproval": true,
+                    "message": "Nginx 已开启部署审批，请确认后再次部署"
+                }));
+            }
+            let result = state.core.deploy_nginx_config_decomposed(&server_id, &config_path, &main_content, sub_files).await?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+
         // ===== WireGuard / VPN（数据面与桌面端共用 core::logic::wireguard；
         // 桌面端 connect 内部提权调起 tunnel 子进程，Web 服务器进程同样可发起）=====
         "wireguard_get_all" => {
