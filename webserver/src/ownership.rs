@@ -174,3 +174,15 @@ pub fn visible_ids(state: &AppState, table: &str, user: &CurrentUser) -> Option<
         .collect::<HashSet<String>>();
     Some(rows)
 }
+
+/// 某行对当前用户是否可见（owner 本人 / 公开 / admin / 无主记录不视为可见——
+/// 与列表过滤口径一致：无 ownership 记录的数据只有 admin 能操作）。
+pub fn is_any_visible(state: &AppState, table: &str, row_id: &str, user: &CurrentUser) -> bool {
+    if is_admin(user) {
+        return true;
+    }
+    match visible_ids(state, table, user) {
+        Some(set) => set.contains(row_id),
+        None => true,
+    }
+}

@@ -23,7 +23,7 @@ use crate::{auth::CurrentUser, dispatch_generated, error::AppError, ownership, s
 /// 个人数据「列表读取」命令 → 表名。读完后按可见 id 过滤。
 fn personal_list_table(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "get_all_todos" => Some("todos"),
+        "get_all_todos" | "get_todos" => Some("todos"),
         "get_all_notes" => Some("notes"),
         "get_accounting_records" => Some("accounting_records"),
         "get_all_mfa_secrets" => Some("mfa_secrets"),
@@ -156,6 +156,24 @@ pub async fn invoke_handler(
             }
         }
     }
+    // ===== 前置：批量删除（delete_many）逐 id 校验可见性 =====
+    if cmd == "delete_many" {
+        if let Some(ids) = args.get("ids").and_then(|v| v.as_array()) {
+            for id in ids {
+                let id_s = match id.as_str() {
+                    Some(s) => s.to_string(),
+                    None => continue,
+                };
+                if !ownership::is_any_visible(state_ref, "todos", &id_s, &user) {
+                    return Ok(Json(InvokeResponse {
+                        success: false,
+                        data: None,
+                        error: Some(format!("无权删除待办 {}（非本人创建）", id_s)),
+                    }));
+                }
+            }
+        }
+    }
 
     let result = dispatch_command(state_ref, &user, cmd, args).await;
 
@@ -176,6 +194,12 @@ pub async fn invoke_handler(
             if cmd == "save_weekly_report" {
                 if let Some(id) = extract_result_id(&data) {
                     ownership::claim_if_absent(state_ref, "weekly_reports", &id, &user.id);
+                }
+            }
+            // 重复待办生成新实例：返回带 id 则认领给操作者
+            if cmd == "create_repeat_instance" {
+                if let Some(id) = extract_result_id(&data) {
+                    ownership::claim_if_absent(state_ref, "todos", &id, &user.id);
                 }
             }
             Ok(Json(InvokeResponse { success: true, data: Some(data), error: None }))
