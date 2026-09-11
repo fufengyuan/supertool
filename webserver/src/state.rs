@@ -1,11 +1,15 @@
 use std::sync::Arc;
 use supertool_core::CoreService;
 
+use crate::events::EventBus;
+
 /// 全局应用状态，跨请求共享
 pub struct AppState {
     pub core: CoreService,
     pub data_dir: std::path::PathBuf,
     pub jwt_secret: String,
+    /// Web 端事件广播（镜像桌面端 Tauri emit）
+    pub events: EventBus,
 }
 
 impl AppState {
@@ -14,6 +18,7 @@ impl AppState {
             core,
             data_dir,
             jwt_secret,
+            events: EventBus::new(),
         })
     }
 }

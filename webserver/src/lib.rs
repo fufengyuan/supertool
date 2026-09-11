@@ -11,6 +11,7 @@ pub mod error;
 pub mod ownership;
 pub mod state;
 pub mod static_files;
+pub mod events;
 pub mod ws;
 
 use axum::{

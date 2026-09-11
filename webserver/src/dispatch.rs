@@ -202,6 +202,10 @@ pub async fn invoke_handler(
                     ownership::claim_if_absent(state_ref, "todos", &id, &user.id);
                 }
             }
+            // ===== 后置 3：写命令成功后广播 Tauri 同名事件（Web 端刷新驱动） =====
+            for (event, payload_json) in crate::events::write_events_for(cmd) {
+                state_ref.events.emit_json(event, payload_json);
+            }
             Ok(Json(InvokeResponse { success: true, data: Some(data), error: None }))
         }
         Err(e) => Ok(Json(InvokeResponse { success: false, data: None, error: Some(e) })),
@@ -345,12 +349,6 @@ async fn dispatch_command(
         // ===== 审计（TODO: 待实现） =====
 
         // ===== 未实现 =====
-        _ => {
-            Ok(json!({
-                "success": false,
-                "error": format!("Web 端暂未实现命令: {}", cmd),
-                "code": "NOT_IMPLEMENTED"
-            }))
-        }
+        _ => Err(format!("Web 端暂未实现命令: {}", cmd)),
     }
 }

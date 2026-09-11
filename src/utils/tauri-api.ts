@@ -38,14 +38,89 @@ export function setToken(token: string | null) {
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
 /**
- * 事件监听 — Tauri 模式走原生事件，Web 模式走 no-op（Web 端后续用 SSE/WC 替代）
+ * 事件监听 — Tauri 模式走原生事件，Web 模式走 /ws（后端把桌面端 emit 的同名事件
+ * 经 EventBus 广播）。回调签名与 Tauri 原生 listen 完全一致：收到 EventObject，
+ * 调用方自己取 `.payload`（全文件既有调用均为 `(event) => handler(event.payload)` 风格）。
  */
 async function listen(event: string, callback: (payload: any) => void): Promise<UnlistenFn> {
   if (isTauri()) {
-    return tauriListen(event, (e) => callback(e.payload))
+    return tauriListen(event, callback)
   }
-  // Web 模式：返回空取消函数，事件永远不会触发
-  return () => {}
+  return webListen(event, callback)
+}
+
+// ============ Web 模式 WS 事件总线（单连接多路复用） ============
+
+type WebHandler = (event: {event: string; payload: any}) => void
+const webHandlers = new Map<string, Set<WebHandler>>()
+let webWs: WebSocket | null = null
+let webWsRetryTimer: ReturnType<typeof setTimeout> | null = null
+
+function wsUrl(): string {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+  const base = API_BASE || `${proto}://${location.host}`
+  const httpBase = base.startsWith('http') ? base : `${location.protocol}//${base}`
+  const token = getToken() || ''
+  return `${httpBase.replace(/^http/, 'ws')}/ws?token=${encodeURIComponent(token)}`
+}
+
+function dispatchWebEvent(event: string, payload: unknown) {
+  const set = webHandlers.get(event)
+  if (!set) {return}
+  // 构造成与 Tauri EventObject 同形的对象，保持调用方 `.payload` 取值口径
+  const eventObject = {event, payload}
+  for (const cb of [...set]) {
+    try {cb(eventObject)} catch (e) {console.error(`[webListen] ${event} handler error`, e)}
+  }
+}
+
+function ensureWsConnected() {
+  if (webWs && (webWs.readyState === WebSocket.OPEN || webWs.readyState === WebSocket.CONNECTING)) {return}
+  try {
+    webWs = new WebSocket(wsUrl())
+  } catch (e) {
+    scheduleWsRetry()
+    return
+  }
+  webWs.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data)
+      if (msg && typeof msg.event === 'string') {dispatchWebEvent(msg.event, msg.payload)}
+    } catch {/* 忽略非 JSON 帧 */}
+  }
+  webWs.onclose = () => {
+    webWs = null
+    scheduleWsRetry()
+  }
+  webWs.onerror = () => {
+    webWs?.close()
+  }
+}
+
+function scheduleWsRetry() {
+  if (webWsRetryTimer || webHandlers.size === 0) {return}
+  webWsRetryTimer = setTimeout(() => {
+    webWsRetryTimer = null
+    if (webHandlers.size > 0) {ensureWsConnected()}
+  }, 3000)
+}
+
+function webListen(event: string, callback: WebHandler): UnlistenFn {
+  let set = webHandlers.get(event)
+  if (!set) {
+    set = new Set()
+    webHandlers.set(event, set)
+  }
+  set.add(callback)
+  ensureWsConnected()
+  return () => {
+    const s = webHandlers.get(event)
+    if (s) {
+      s.delete(callback)
+      if (s.size === 0) {webHandlers.delete(event)}
+    }
+    // 所有监听者退订后保持连接（后续事件仍可能到达，重连成本低）；不主动 close
+  }
 }
 
 // ============ 日志脱敏 ============
