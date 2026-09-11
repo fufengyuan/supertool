@@ -54,7 +54,8 @@ TYPE_MAP = {
     "f64": 'let {p} = args.get("{k}").and_then(|v| v.as_f64()).unwrap_or(0.0);',
     "serde_json::Value": 'let {p} = arg_value(&args, "{k}");',
     "Value": 'let {p} = arg_value(&args, "{k}");',
-    "Option<serde_json::Value>": 'let {p} = args.get("{k}").cloned();',
+    "Option<serde_json::Value>": 'let {p}: Option<Value> = args.get("{k}").cloned();',
+    "Option<Value>": 'let {p}: Option<Value> = args.get("{k}").cloned();',
     "Vec<String>": 'let {p}: Vec<String> = from_args_or_default(&args, "{k}");',
     "Vec<serde_json::Value>": 'let {p}: Vec<Value> = from_args_or_default(&args, "{k}");',
     "Option<Vec<String>>": 'let {p}: Option<Vec<String>> = from_args_or_none(&args, "{k}");',
@@ -87,10 +88,11 @@ def snake_to_camel(s):
 CORE_MODES = {
     # 模块名（core 文件名去 .rs） -> (core 源路径, core 调用前缀)
     "database": ("core/src/commands_database.rs", "supertool_core::commands_database"),
+    "es": ("core/src/commands_es.rs", "supertool_core::commands_es"),
 }
 
 CORE_FN_RE = re.compile(
-    r"pub async fn (\w+)\s*\(([^)]*)\)\s*->\s*Result<\s*serde_json::Value\s*,\s*String\s*>\s*\{",
+    r"pub async fn (\w+)\s*\(([^)]*)\)\s*->\s*Result<\s*(?:serde_json::)?Value\s*,\s*String\s*>\s*\{",
     re.S,
 )
 

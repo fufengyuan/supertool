@@ -1330,6 +1330,115 @@ pub async fn dispatch_verbatim(
             let config: supertool_core::db_pool::DbConnectionConfig = serde_json::from_value(arg_value(&args, "config")).map_err(|e| format!("解析连接配置失败: {}", e))?;
             supertool_core::commands_database::db_test(config).await
         },
+        // ===== core::es :: es_cluster_health =====
+        "es_cluster_health" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_es::es_cluster_health(id).await
+        },
+        // ===== core::es :: es_nodes =====
+        "es_nodes" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_es::es_nodes(id).await
+        },
+        // ===== core::es :: es_cluster_stats =====
+        "es_cluster_stats" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_es::es_cluster_stats(id).await
+        },
+        // ===== core::es :: es_list_indices =====
+        "es_list_indices" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_es::es_list_indices(id).await
+        },
+        // ===== core::es :: es_index_info =====
+        "es_index_info" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            supertool_core::commands_es::es_index_info(id, index).await
+        },
+        // ===== core::es :: es_index_mapping =====
+        "es_index_mapping" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            supertool_core::commands_es::es_index_mapping(id, index).await
+        },
+        // ===== core::es :: es_create_index =====
+        "es_create_index" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let body: Option<Value> = args.get("body").cloned();
+            supertool_core::commands_es::es_create_index(id, index, body).await
+        },
+        // ===== core::es :: es_update_index_settings =====
+        "es_update_index_settings" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let settings = arg_value(&args, "settings");
+            supertool_core::commands_es::es_update_index_settings(id, index, settings).await
+        },
+        // ===== core::es :: es_delete_index =====
+        "es_delete_index" => {
+            let id = arg_str(&args, "id")?;
+            let indices = arg_str(&args, "indices")?;
+            supertool_core::commands_es::es_delete_index(id, indices).await
+        },
+        // ===== core::es :: es_aliases =====
+        "es_aliases" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_es::es_aliases(id).await
+        },
+        // ===== core::es :: es_update_aliases =====
+        "es_update_aliases" => {
+            let id = arg_str(&args, "id")?;
+            let actions = arg_value(&args, "actions");
+            supertool_core::commands_es::es_update_aliases(id, actions).await
+        },
+        // ===== core::es :: es_reindex =====
+        "es_reindex" => {
+            let id = arg_str(&args, "id")?;
+            let source = arg_str(&args, "source")?;
+            let dest = arg_str(&args, "dest")?;
+            supertool_core::commands_es::es_reindex(id, source, dest).await
+        },
+        // ===== core::es :: es_search =====
+        "es_search" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let body = arg_value(&args, "body");
+            let from = args.get("from").and_then(|v| v.as_u64());
+            let size = args.get("size").and_then(|v| v.as_u64());
+            supertool_core::commands_es::es_search(id, index, body, from, size).await
+        },
+        // ===== core::es :: es_get_document =====
+        "es_get_document" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let doc_id = arg_str(&args, "docId")?;
+            supertool_core::commands_es::es_get_document(id, index, doc_id).await
+        },
+        // ===== core::es :: es_index_document =====
+        "es_index_document" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let doc_id = arg_str_opt(&args, "docId");
+            let body = arg_value(&args, "body");
+            supertool_core::commands_es::es_index_document(id, index, doc_id, body).await
+        },
+        // ===== core::es :: es_update_document =====
+        "es_update_document" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let doc_id = arg_str(&args, "docId")?;
+            let body = arg_value(&args, "body");
+            supertool_core::commands_es::es_update_document(id, index, doc_id, body).await
+        },
+        // ===== core::es :: es_delete_document =====
+        "es_delete_document" => {
+            let id = arg_str(&args, "id")?;
+            let index = arg_str(&args, "index")?;
+            let doc_id = arg_str(&args, "docId")?;
+            supertool_core::commands_es::es_delete_document(id, index, doc_id).await
+        },
             _ => return Err(NOT_FOUND.into()),
         }
     }

@@ -2,6 +2,7 @@
 /// Shared business logic, database operations, and models used by both
 /// the Tauri GUI and the CLI (stool).
 pub mod commands_database;
+pub mod commands_es;
 pub mod db;
 pub mod db_ops;
 pub mod db_pool;
