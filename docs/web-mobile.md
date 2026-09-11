@@ -47,10 +47,13 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 
 ## 4. 命令映射现状与演进路线
 
-- 全量 **368** 个 Tauri 命令（29 模块，`scripts/gen_dispatch.py` 解析统计）。
-- Web 端已实现 **~60** 核心命令（覆盖左侧菜单页面的列表/新建/编辑/删除）；其余返回 `NOT_IMPLEMENTED`。
-- **不能用脚本暴力生成**：command 调用模式五花八门（`core.method` 直调 / `core.db_read|db_write` 通用 CRUD / db_pool / es_client / 多 core 调用组合 / 带 AppHandle emit）。只有 ~120 个是纯 1:1 转发。
-- **终态方案**：把 `tauri/src/commands/` 的业务处理逻辑下沉为共享 `commands` 层（参数去 `State<'_, CoreService>` 化），Tauri 与 webserver 各自包一层薄适配。分模块迁移，一次一类。
+- 全量 **368** 个 Tauri 命令（29 模块）。
+- Web 端已实现 **~123**：手写 `dispatch.rs`（~53 复杂命令）+ 脚本自动生成 `dispatch_generated.rs`（~70 纯直通命令）。其余返回 `NOT_IMPLEMENTED`。
+- **生成器 `scripts/gen_dispatch_v2.py`**：解析 tauri command 函数体，只收录「语句序列 = 可选 `let params = json!({...})` 组参 + 恰好一条 `core.xxx().await` 调用」的纯直通命令，参数按类型映射提取（实参引用与 json 值白名单严格校验，任何不满足者跳过手写）。产物勿手改，重跑即覆盖；`dispatch_generated` 用哨兵错误串表示"未命中"，回落手写 dispatch。
+- **参数 key 校验 `scripts/check_dispatch_args.py`**：交叉比对 dispatch 取参 key 与 tauri 命令签名（camelCase），防 Web 模式静默丢参。已修复 5 处历史错误（update_todo 的 params、delete_server 的 serverId、update_note/update_note_group 的 updates、get_accounting_stats 的 params）。
+- **不能全覆盖的原因**：约 1/3 命令调用模式杂（`core.db_read/db_write` 闭包 / db_pool / es_client / 多 core 组合 / 带 AppHandle emit / 同步 shell Command）；这些须手写或走终态方案。
+- **终态方案**：把 `tauri/src/commands/` 业务处理下沉为共享 `commands` 层（参数去 `State<'_, CoreService>` 化），Tauri 与 webserver 各包薄适配。分模块迁移。
+- **数据隔离联动**：往生成表加个人数据命令（如 get_todos、create_repeat_instance、delete_many）必须同步登记 `dispatch.rs` 的隔离三表 + 特判后置认领，否则隔离失效。gen 脚本会跳过与手写重复的命令，避免覆盖已登记的隔离。
 
 ## 5. 前端双模式
 
@@ -74,7 +77,7 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 
 ## 8. 遗留 TODO 清单
 
-1. 命令映射：共享 commands 层迁移（按模块：projects→todos→servers→notes→accounting→weekly→audit→settings 已完成核心；待 database/es/git/logs/cicd/nginx/wireguard/terminal/lan/assistant/alert/fetch/backup）
+1. 命令映射：待补的大头是 database(51)/git(57)/nginx(63)/es(17)/cicd(17)/logs(11) 等复杂命令——生成器只收纯直通，这些需手写适配或下沉共享 commands 层（terminal/lan/floating/sftp 属桌面原生能力，Web 端需 WS/上传方案替代，不映射）
 2. WebSocket：终端（xterm.js）、日志流、部署进度事件流；事件总线（data-changed 等 Tauri emit 的镜像推送）
 3. 页面移动端精调（13 页）
 4. 文件类：备份导出下载、记账小票上传、导入上传
