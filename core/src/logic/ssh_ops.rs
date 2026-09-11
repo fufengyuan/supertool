@@ -168,6 +168,8 @@ impl super::CoreService {
                     "output": result.output,
                     "success": result.success,
                     "exitCode": result.exit_code,
+                    // 输出被截断时必须回传：调用方不能把不完整输出当完整结果用
+                    "truncated": result.truncated,
                 }),
             );
         }

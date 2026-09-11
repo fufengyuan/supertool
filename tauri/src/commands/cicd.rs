@@ -1180,6 +1180,7 @@ async fn execute_remote_restart(
                 output: String::new(),
                 error_output: "未返回结果".to_string(),
                 exit_code: None,
+                truncated: false,
             });
 
         if !result.success {

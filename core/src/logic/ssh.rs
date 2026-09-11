@@ -24,7 +24,16 @@ pub struct ExecResult {
     pub output: String,
     pub error_output: String,
     pub exit_code: Option<u32>,
+    /// 输出是否因超过 `MAX_COMMAND_OUTPUT` 被截断。
+    /// 调用方必须显式检查：截断意味着结果不完整，静默接受会让用户把「没搜到」
+    /// 误判为「线上没发生」（日志搜索曾因此误报只命中 1 条）。
+    pub truncated: bool,
 }
+
+/// 单条远程命令的输出上限（字节）。原为 1MB —— 日志搜索带 `-C` 上下文时极易撞顶，
+/// 且截断发生在第一个文件中途，导致 `find ... -exec` 的后续文件完全未被扫描，
+/// 表现为「带了时间参数反而只搜到 1 条」。提到 16MB 并配合 `truncated` 标记回传。
+pub const MAX_COMMAND_OUTPUT: usize = 16 * 1024 * 1024;
 
 /// SFTP 文件信息
 #[derive(Debug, Serialize)]
@@ -460,11 +469,17 @@ impl SshService {
         // 分块读取 + 大小限制 + TCP 超时保护（30s read_timeout 已设）
         let mut output = String::new();
         let mut buf = [0u8; 8192];
-        const MAX_OUTPUT: usize = 1_000_000; // 1MB 上限
+        let mut truncated = false;
 
         loop {
-            if output.len() >= MAX_OUTPUT {
-                output.push_str("\n--- [输出超过 1MB, 截断] ---");
+            if output.len() >= MAX_COMMAND_OUTPUT {
+                output.push_str("\n--- [输出超过上限, 截断] ---");
+                truncated = true;
+                log::warn!(
+                    "[SSH] exec_command 输出超 {} 字节已截断（server={}），结果可能不完整",
+                    MAX_COMMAND_OUTPUT,
+                    server_id
+                );
                 break;
             }
             match channel.read(&mut buf) {
@@ -497,6 +512,7 @@ impl SshService {
             output,
             error_output: String::new(),
             exit_code: exit_code.map(|c| c as u32),
+            truncated,
         })
     }
 
@@ -543,6 +559,7 @@ impl SshService {
                         output: String::new(),
                         error_output: format!("执行失败: {}", e),
                         exit_code: None,
+                        truncated: false,
                     },
                 );
                 continue;
@@ -550,10 +567,11 @@ impl SshService {
 
             let mut output = String::new();
             let mut buf = [0u8; 8192];
-            const MAX_OUTPUT: usize = 1_000_000;
+            let mut truncated = false;
             loop {
-                if output.len() >= MAX_OUTPUT {
-                    output.push_str("\n--- [输出超过 1MB, 截断] ---");
+                if output.len() >= MAX_COMMAND_OUTPUT {
+                    output.push_str("\n--- [输出超过上限, 截断] ---");
+                    truncated = true;
                     break;
                 }
                 match channel.read(&mut buf) {
@@ -580,6 +598,7 @@ impl SshService {
                     output,
                     error_output: String::new(),
                     exit_code: exit_code.map(|c| c as u32),
+                    truncated,
                 },
             );
         }
