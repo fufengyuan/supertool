@@ -418,6 +418,75 @@ async fn dispatch_command(
             Ok(json!({ "success": true }))
         }
 
+        // ===== 版本号 / 记账附件 / AI会话（纯 core，安全收）=====
+        "get_app_version" => {
+            Ok(json!(env!("CARGO_PKG_VERSION")))
+        }
+        "upload_accounting_receipt" => {
+            let file_name = arg_str(&args, "fileName")?;
+            let base64_data = arg_str(&args, "base64Data")?;
+            let app_path = state.core.get_app_path().await?;
+            let app_dir = std::path::PathBuf::from(app_path.as_str().unwrap_or("."));
+            let receipt_dir = app_dir.join("accounting-receipts");
+            std::fs::create_dir_all(&receipt_dir).map_err(|_| "创建存储目录失败".to_string())?;
+            let id = uuid::Uuid::new_v4().to_string().replace("-", "")[..8].to_string();
+            let ext_raw = file_name.rsplit('.').next().unwrap_or("png");
+            let ext: String = ext_raw.chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect();
+            let ext = if ext.is_empty() { "png".to_string() } else { ext };
+            let safe_name = format!(
+                "{}_{}.{}",
+                chrono::Utc::now().format("%Y%m%d%H%M%S"),
+                id, ext
+            );
+            let file_path = receipt_dir.join(&safe_name);
+            let clean_data = if let Some(pos) = base64_data.find(',') {
+                base64_data[pos + 1..].to_string()
+            } else {
+                base64_data.clone()
+            };
+            const MAX_RECEIPT_BYTES: usize = 20 * 1024 * 1024;
+            if clean_data.len() > MAX_RECEIPT_BYTES * 2 {
+                return Err("附件超过 20MB 大小限制".to_string());
+            }
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &clean_data)
+                .map_err(|_| "附件数据格式错误".to_string())?;
+            if bytes.len() > MAX_RECEIPT_BYTES {
+                return Err("附件超过 20MB 大小限制".to_string());
+            }
+            std::fs::write(&file_path, &bytes).map_err(|_| "保存附件失败".to_string())?;
+            let is_pdf = ext.eq_ignore_ascii_case("pdf");
+            Ok(json!({
+                "path": file_path.to_string_lossy(),
+                "name": file_name,
+                "type": if is_pdf { "pdf" } else { "image" },
+                "size": bytes.len() as i64,
+            }))
+        }
+        "get_accounting_receipt_file" => {
+            let file_path = arg_str(&args, "filePath")?;
+            let app_path = state.core.get_app_path().await?;
+            let app_dir = std::path::PathBuf::from(app_path.as_str().unwrap_or("."));
+            let receipt_dir = app_dir.join("accounting-receipts");
+            let canonical_dir = receipt_dir.canonicalize().map_err(|_| "存储目录不存在".to_string())?;
+            let canonical_file = std::path::Path::new(&file_path)
+                .canonicalize()
+                .map_err(|_| "文件不存在".to_string())?;
+            if !canonical_file.starts_with(&canonical_dir) {
+                return Ok(json!({ "success": false, "error": "非法文件路径" }));
+            }
+            let path = canonical_file;
+            if !path.exists() {
+                return Ok(json!({ "success": false, "error": "文件不存在" }));
+            }
+            let bytes = std::fs::read(&path).map_err(|_| "读取文件失败".to_string())?;
+            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+            Ok(json!({ "success": true, "base64": b64, "name": path.file_name().and_then(|n| n.to_str()).unwrap_or(""), "size": bytes.len() as i64 }))
+        }
+        "list_assistant_sessions" => {
+            let with_messages = args.get("withMessages").and_then(|v| v.as_bool());
+            state.core.list_assistant_sessions_full(with_messages.unwrap_or(false)).await
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }
