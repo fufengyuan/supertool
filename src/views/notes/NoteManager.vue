@@ -86,7 +86,7 @@
 
     <div class="flex flex-1 min-h-0 max-md:flex-col">
       <!-- 左侧：笔记卡片列表 -->
-      <aside class="w-72 min-w-[220px] max-w-[320px] shrink-0 border-r border-base-content/10 bg-base-100 flex flex-col max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:max-h-[38vh] max-md:border-r-0 max-md:border-b">
+      <aside class="w-72 min-w-[220px] max-w-[320px] shrink-0 border-r border-base-content/10 bg-base-100 flex flex-col max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:border-r-0" :class="selectedNote ? 'max-md:hidden' : ''">
         <div class="flex-1 overflow-y-auto p-2 space-y-1.5 max-md:flex max-md:flex-row max-md:gap-1.5 max-md:space-y-0">
           <div
             v-for="note in filteredNotes"
@@ -118,10 +118,17 @@
       </aside>
 
       <!-- 右侧：编辑器 -->
-      <main class="flex-1 min-w-0 bg-base-100 flex flex-col">
+      <main class="flex-1 min-w-0 bg-base-100 flex flex-col" :class="selectedNote ? '' : 'max-md:hidden'">
         <template v-if="selectedNote">
           <!-- 工具栏 -->
           <div class="shrink-0 flex items-center gap-0.5 px-3 py-1.5 border-b border-base-content/10 flex-wrap">
+            <button
+              class="md:hidden shrink-0 w-7 h-7 mr-1 flex items-center justify-center rounded-lg hover:bg-base-200 text-base-content/70"
+              title="返回笔记列表"
+              @click="selectedNote = null"
+            >
+              <SvgIcon name="chevronLeft" size="16" />
+            </button>
             <template v-if="!showRawMd">
               <button class="toolbar-btn" title="加粗 (Ctrl+B)" @mousedown.prevent @click="execCmd('bold')"><b>B</b></button>
               <button class="toolbar-btn" title="斜体 (Ctrl+I)" @mousedown.prevent @click="execCmd('italic')"><i>I</i></button>

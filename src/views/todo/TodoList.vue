@@ -31,12 +31,12 @@
           style="background-image: url('data:image/svg+xml,%3Csvg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'14\\' height=\\'14\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'%239ca3af\\' stroke-width=\\'2\\' stroke-linecap=\\'round\\'%3E%3Ccircle cx=\\'11\\' cy=\\'11\\' r=\\'8\\'/%3E%3Cline x1=\\'21\\' y1=\\'21\\' x2=\\'16.65\\' y2=\\'16.65\\'/%3E%3C/svg%3E'); background-position: 10px center; background-repeat: no-repeat;"
           @keydown.escape="searchQueryValue = ''"
         />
-        <select v-model="filterValue" class="select">
+        <select v-model="filterValue" class="select max-md:flex-1 max-md:min-w-0">
           <option value="all">全部</option>
           <option value="active">进行中</option>
           <option value="completed">已完成</option>
         </select>
-        <select v-model="sortValue" class="select">
+        <select v-model="sortValue" class="select max-md:flex-1 max-md:min-w-0">
           <option value="">默认排序</option>
           <option value="priority">按优先级</option>
           <option value="dueDate">按截止日期</option>
