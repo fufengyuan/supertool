@@ -49,14 +49,14 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 ## 4. 命令映射现状与演进路线
 
 - 全量 **368** 个 Tauri 命令（29 模块）。
-- Web 端已实现 **~318/368**（86%）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植**）→ `dispatch.rs`（手写复杂命令）。
+- Web 端已实现 **~348/368**（94.5%）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植 + core 模块直调**）→ `dispatch.rs`（手写复杂命令/带 sink 命令）。
 - **逐字移植生成器 `scripts/gen_verbatim.py`（第七轮新增，是"不缩水"的正解）**：不重新翻译逻辑——函数体原样复制，仅 `core.`→`state.core.`、业务参数按 TYPE_MAP 从 camelCase args 绑定、剥顶层 log:: 语句。三重安全闸门：① BANNED_IN_BODY 正则拦 emit/AppHandle/crate::私有池/本地helper ② 返回类型必须 `Result<Value>` ③ 参数类型必须在 TYPE_MAP。**编译器兜底**：漏判的私有符号引用直接编译失败（实测靠此揪出 get_es/stop_stream_by_id）。支持两种 core 直调模式：纯参数直达（database/es）+ 带 `&CoreService` 首参（cicd 下沉后）。
-- **共享命令层下沉（database/es/cicd 已完成）**：
-  - `core/src/commands_database.rs`（51命令+24helper，3452行）——tauri 薄壳，QA 回归 51/51 签名一致 + 50 函数体逐字一致 + 173 测试全过
-  - `core/src/commands_es.rs`（17命令薄壳）
-  - `core/src/commands_cicd.rs`（27命令+deploy/cancel/rollback 写侧）——**deploy 的 emit 改造成 DeploySink 回调结构体**（progress/log_id_created/notification/tray_notify），webserver 传 WS 闭包广播，桌面端传 app.emit 闭包，事件名/payload 逐字节一致。端到端验证：deploy 触发后收到完整事件序列（deploy-log-id-created → deploy-progress ×N → deploy-notification）。
-  - ES_POOL → core::es，REDIS_CONFIGS/REDIS_DB_CONNS/redis_conn_for → core::db_pool（两端共享同一连接池）
-- **剩余未收口**：logs 流式（logs_start_stream/logs_stop_stream 需 WS）、sftp 进度（sftp_*_with_progress 需 WS）、servers 个别命令（connect_server/get_server_monitor 调 tauri 本地 helper）、nginx deploy 命令（参数类型复杂）。
+- **共享命令层下沉（7 模块已完成）**：
+  - `core/src/commands_database.rs`（51命令+24helper，3452行）——tauri 薄壳，QA 回归 51/51 签名一致 + 173 测试全过
+  - `core/src/commands_es.rs`（17命令）、`core/src/commands_cicd.rs`（27命令含 deploy/cancel/rollback 写侧 + DeploySink WS 流式）
+  - `core/src/commands_alert.rs`（13命令）、`core/src/commands_git_sync.rs`（5命令）、`core/src/commands_data_backup.rs`（6命令，对话框逻辑留 tauri 壳、core 提供 path_str 无对话框版供 Web 用）、`core/src/commands_logs.rs`（12命令含流式 LogStreamSink）
+  - 连接池两端共享：ES_POOL→core::es，REDIS 池→core::db_pool
+- **剩余未收口（25 命令，分类）**：GUI 专用 12（floating_todo 悬浮窗 4 / terminal PTY 7 / install_cli / image_remove_bg，terminal 需 WS 双向 PTY 里程碑）、安全/提权 7（加密密钥读/轮换、git_raw_command、git_get_file_at_revision、wireguard_passwordless_*）、SFTP 进度 2（需 WS 或 core 回调）、fetch_page_content_js（webview JS 渲染 GUI 专用）、export_data（对话框版，Web 走 core 无对话框版）、read_log_cache_file（任意路径=安全洞）。
 - **生成器 `scripts/gen_dispatch_v2.py`**：解析 tauri command 函数体，只收录「语句序列 = 可选 `let params = json!({...})` 组参 + 恰好一条 `core.xxx().await` 调用」的纯直通命令（core 与 `.method`/`.await` 之间允许任意换行缩进——rustfmt 风格），参数按类型映射提取（实参引用与 json 值白名单严格校验，任何不满足者跳过手写）。产物勿手改，重跑即覆盖；`dispatch_generated` 用哨兵错误串表示"未命中"，回落后续链。
 - **参数 key 校验 `scripts/check_dispatch_args.py`**：交叉比对三张 dispatch 表取参 key 与 tauri 命令签名（camelCase），防 Web 模式静默丢参。已修复 5 处历史错误（update_todo 的 params、delete_server 的 serverId、update_note/update_note_group 的 updates、get_accounting_stats 的 params）。
 - **数据隔离联动**：往生成表加个人数据命令（如 get_todos、create_repeat_instance、delete_many）必须同步登记 `dispatch.rs` 的隔离三表 + 特判后置认领，否则隔离失效。gen 脚本会跳过与手写重复的命令，避免覆盖已登记的隔离。
