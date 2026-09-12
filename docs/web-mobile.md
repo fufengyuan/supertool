@@ -49,7 +49,7 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 ## 4. 命令映射现状与演进路线
 
 - 全量 **368** 个 Tauri 命令（29 模块）。
-- Web 端已实现 **~348/368**（94.5%）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植 + core 模块直调**）→ `dispatch.rs`（手写复杂命令/带 sink 命令）。
+- Web 端已实现 **~351/368**（95%）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植 + core 模块直调**）→ `dispatch.rs`（手写复杂命令/带 sink 命令）。剩余 22 个均属合理不开放（GUI 专用/安全/终端 PTY）。
 - **逐字移植生成器 `scripts/gen_verbatim.py`（第七轮新增，是"不缩水"的正解）**：不重新翻译逻辑——函数体原样复制，仅 `core.`→`state.core.`、业务参数按 TYPE_MAP 从 camelCase args 绑定、剥顶层 log:: 语句。三重安全闸门：① BANNED_IN_BODY 正则拦 emit/AppHandle/crate::私有池/本地helper ② 返回类型必须 `Result<Value>` ③ 参数类型必须在 TYPE_MAP。**编译器兜底**：漏判的私有符号引用直接编译失败（实测靠此揪出 get_es/stop_stream_by_id）。支持两种 core 直调模式：纯参数直达（database/es）+ 带 `&CoreService` 首参（cicd 下沉后）。
 - **共享命令层下沉（7 模块已完成）**：
   - `core/src/commands_database.rs`（51命令+24helper，3452行）——tauri 薄壳，QA 回归 51/51 签名一致 + 173 测试全过
