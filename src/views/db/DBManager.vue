@@ -3,6 +3,14 @@
     <!-- Header bar -->
     <div class="flex items-center justify-between px-4 py-2 bg-base-100 border-b border-base-content/10 gap-3 max-md:flex-wrap">
       <div class="flex items-center gap-3 min-w-0">
+        <button
+          v-if="db.activeConnection.value"
+          class="md:hidden shrink-0 w-7 h-7 flex items-center justify-center rounded-lg hover:bg-base-200 text-base-content/70"
+          title="返回连接列表"
+          @click="db.activeConnectionId.value = null"
+        >
+          <SvgIcon name="chevronLeft" size="16" />
+        </button>
         <h2 class="text-sm font-semibold text-base-content m-0 whitespace-nowrap flex items-center gap-2">
           <span class="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
             <SvgIcon name="database" size="14" />
@@ -69,8 +77,11 @@
     </div>
 
     <div class="flex flex-1 overflow-hidden min-w-0 max-md:flex-col">
-      <!-- Left sidebar: Connection tree -->
-      <aside class="w-72 min-w-[260px] max-w-[500px] border-r border-base-content/10 bg-base-100 flex flex-col overflow-hidden max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:max-h-[42vh] max-md:border-r-0 max-md:border-b">
+      <!-- Left sidebar: Connection tree（移动端选中连接后隐藏，让工作区占满） -->
+      <aside
+        class="w-72 min-w-[260px] max-w-[500px] border-r border-base-content/10 bg-base-100 flex flex-col overflow-hidden max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:border-r-0"
+        :class="db.activeConnection.value ? 'max-md:hidden' : ''"
+      >
         <div class="flex items-center justify-between px-3 py-2.5 border-b border-base-content/10">
           <div class="flex items-center gap-2 text-xs font-semibold text-base-content/70">
             <SvgIcon name="server" size="14" class="text-base-content/40" />
@@ -124,8 +135,8 @@
         />
       </aside>
 
-      <!-- Main area -->
-      <main class="flex-1 flex flex-col overflow-hidden min-w-0">
+      <!-- Main area（移动端未选连接时隐藏，避免与列表空状态重复） -->
+      <main class="flex-1 flex flex-col overflow-hidden min-w-0" :class="db.activeConnection.value ? '' : 'max-md:hidden'">
         <!-- No connection selected -->
         <div v-if="!db.activeConnection.value" class="flex-1 flex items-center justify-center p-8 bg-gradient-to-b from-base-100 to-base-200">
           <div class="flex flex-col items-center gap-5 max-w-[320px] text-center">
