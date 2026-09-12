@@ -1,7 +1,7 @@
 <template>
   <div class="flex flex-col h-full overflow-hidden bg-base-200">
     <!-- 顶部栏 -->
-    <header class="shrink-0 flex items-center gap-3 px-4 py-2.5 border-b border-base-content/10 bg-base-100 z-10">
+    <header class="shrink-0 flex items-center gap-3 px-4 py-2.5 border-b border-base-content/10 bg-base-100 z-10 flex-wrap">
       <div class="flex items-center gap-2 shrink-0">
         <span class="w-8 h-8 rounded-lg bg-primary/15 text-primary flex items-center justify-center">
           <SvgIcon name="file" size="15" />
@@ -10,14 +10,14 @@
         <span class="text-[11px] text-base-content/40 hidden sm:inline">{{ filteredNotes.length }} 篇</span>
       </div>
 
-      <div class="flex-1"></div>
+      <div class="flex-1 max-md:hidden"></div>
 
       <!-- 搜索 -->
-      <div class="relative shrink-0">
+      <div class="relative shrink-0 max-md:flex-1 max-md:min-w-0">
         <SvgIcon name="search" size="13" class="absolute left-2.5 top-1/2 -translate-y-1/2 text-base-content/40 pointer-events-none" />
         <input
           v-model="searchQuery"
-          class="input input-sm w-44 lg:w-56 pl-8 rounded-lg bg-base-200/60 border-base-content/10"
+          class="input input-sm w-44 lg:w-56 pl-8 rounded-lg bg-base-200/60 border-base-content/10 max-md:w-full"
           placeholder="搜索标题或内容..."
         />
         <button v-if="searchQuery" class="absolute right-2 top-1/2 -translate-y-1/2 btn btn-ghost btn-xs btn-circle" @click="searchQuery = ''">
@@ -84,14 +84,14 @@
       <div class="flex-1"></div>
     </div>
 
-    <div class="flex flex-1 min-h-0">
+    <div class="flex flex-1 min-h-0 max-md:flex-col">
       <!-- 左侧：笔记卡片列表 -->
-      <aside class="w-72 min-w-[220px] max-w-[320px] shrink-0 border-r border-base-content/10 bg-base-100 flex flex-col">
-        <div class="flex-1 overflow-y-auto p-2 space-y-1.5">
+      <aside class="w-72 min-w-[220px] max-w-[320px] shrink-0 border-r border-base-content/10 bg-base-100 flex flex-col max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:max-h-[38vh] max-md:border-r-0 max-md:border-b">
+        <div class="flex-1 overflow-y-auto p-2 space-y-1.5 max-md:flex max-md:flex-row max-md:gap-1.5 max-md:space-y-0">
           <div
             v-for="note in filteredNotes"
             :key="note.id"
-            class="group/card flex h-[78px] flex-col overflow-hidden px-3 py-2.5 rounded-xl border border-base-content/10 cursor-pointer transition-all duration-150 hover:border-primary/40 hover:shadow-sm"
+            class="group/card flex h-[78px] flex-col overflow-hidden px-3 py-2.5 rounded-xl border border-base-content/10 cursor-pointer transition-all duration-150 hover:border-primary/40 hover:shadow-sm max-md:w-[220px] max-md:shrink-0"
             :class="{ '!border-primary/60 bg-primary/5': selectedNote?.id === note.id }"
             @click="selectNote(note)"
           >
@@ -110,7 +110,7 @@
             <p class="m-0 max-h-[30px] overflow-hidden text-[11px] text-base-content/50 leading-[15px] line-clamp-2 break-all">{{ getPreview(note.content) }}</p>
           </div>
 
-          <div v-if="filteredNotes.length === 0" class="flex flex-col items-center justify-center py-16 text-base-content/30 gap-2">
+          <div v-if="filteredNotes.length === 0" class="flex flex-col items-center justify-center py-16 text-base-content/30 gap-2 max-md:py-6 max-md:w-full max-md:shrink-0">
             <SvgIcon name="file" size="36" :strokeWidth="1.5" class="opacity-40" />
             <p class="text-xs m-0">{{ searchQuery ? '没有匹配的笔记' : notes.length === 0 ? '点击「新建笔记」开始记录' : '该分组下暂无笔记' }}</p>
           </div>

@@ -35,8 +35,8 @@
     </div>
 
     <!-- Config List + Log -->
-    <div class="flex flex-1 overflow-hidden gap-4 mx-5 mb-5 mt-3 min-h-0">
-      <div class="w-[420px] shrink-0 flex flex-col bg-base-100 rounded-box overflow-hidden">
+    <div class="flex flex-1 overflow-hidden gap-4 mx-5 mb-5 mt-3 min-h-0 max-md:flex-col max-md:mx-3 max-md:mb-3">
+      <div class="w-[420px] shrink-0 flex flex-col bg-base-100 rounded-box overflow-hidden max-md:w-full max-md:max-h-[45vh]">
         <div class="flex items-center justify-between px-4 py-2.5 text-xs font-semibold text-base-content/60 border-b border-base-200">
           <span>WireGuard 配置 ({{ wgConfigs.length }})</span>
           <div class="flex gap-1">

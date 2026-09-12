@@ -30,7 +30,7 @@
           {{ root.name }} <span class="text-[10px] opacity-70 tabular-nums">{{ countByEnv(root.id) }}</span>
         </button>
       </div>
-      <div class="flex-1 relative flex items-center min-w-[220px]">
+      <div class="flex-1 relative flex items-center basis-full md:basis-auto min-w-0 md:min-w-[220px]">
         <SvgIcon name="search" size="14" class="absolute left-3 text-base-content/50 pointer-events-none" />
         <input v-model="searchQuery" placeholder="搜索名称 / 主机 / 用户…" class="input input-bordered input-sm w-full pl-8" />
       </div>
@@ -64,8 +64,8 @@
     </div>
 
     <!-- 列表视图：一行一台，主机/用户/所属分组/状态同屏可扫 -->
-    <div v-else class="bg-base-100 border border-base-content/10 rounded-xl overflow-hidden">
-      <table class="w-full text-xs">
+    <div v-else class="bg-base-100 border border-base-content/10 rounded-xl overflow-x-auto md:overflow-hidden">
+      <table class="w-full text-xs min-w-[720px] md:min-w-0">
         <thead>
           <tr class="text-[11px] text-base-content/50 bg-base-200/60">
             <th class="text-left font-medium px-3 py-2">名称</th>

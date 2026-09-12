@@ -76,10 +76,10 @@
       <div
         v-for="repo in filteredRepos"
         :key="repo.id"
-        class="flex items-center gap-4 px-4 py-3 bg-base-100 border border-base-content/10 rounded-lg transition-all duration-150 cursor-pointer hover:border-primary/40 hover:bg-primary/5"
+        class="flex items-center gap-4 px-4 py-3 bg-base-100 border border-base-content/10 rounded-lg transition-all duration-150 cursor-pointer hover:border-primary/40 hover:bg-primary/5 max-md:flex-col max-md:items-start max-md:gap-2"
         @dblclick="openRepo(repo)"
       >
-        <div class="flex-1 min-w-0">
+        <div class="flex-1 min-w-0 max-md:w-full">
           <div class="flex items-center gap-2 mb-1">
             <SvgIcon name="gitBranch" :size="16" class="text-primary shrink-0" />
             <span class="text-sm font-semibold text-base-content truncate">{{ repo.name }}</span>
@@ -90,7 +90,7 @@
           </div>
         </div>
 
-        <div class="flex flex-col gap-1 min-w-[160px] max-w-[240px]">
+        <div class="flex flex-col gap-1 min-w-[160px] max-w-[240px] max-md:w-full max-md:min-w-0 max-md:max-w-none">
           <div v-if="repo.remote" class="flex items-center gap-1.5 text-xs text-base-content/50 truncate" :title="repo.remote">
             <SvgIcon name="link" :size="12" />
             <span class="truncate">{{ repo.remote }}</span>

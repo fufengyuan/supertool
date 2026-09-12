@@ -22,12 +22,12 @@
     </div>
 
     <!-- 顶部工具栏：搜索 + 排序 + 添加按钮 -->
-    <div class="flex items-center justify-between gap-3 py-1 pb-2 flex-shrink-0">
-      <div class="flex items-center gap-2 flex-1 min-w-0">
+    <div class="flex items-center justify-between gap-3 py-1 pb-2 flex-shrink-0 flex-wrap">
+      <div class="flex items-center gap-2 flex-1 min-w-0 max-md:flex-wrap max-md:w-full">
         <input
           v-model="searchQueryValue"
           placeholder="搜索任务…"
-          class="input flex-1 min-w-[180px] max-w-[520px] text-[13px] ps-8 bg-[length:14px]"
+          class="input flex-1 min-w-[180px] max-w-[520px] text-[13px] ps-8 bg-[length:14px] max-md:min-w-0 max-md:max-w-none max-md:basis-full"
           style="background-image: url('data:image/svg+xml,%3Csvg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'14\\' height=\\'14\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'%239ca3af\\' stroke-width=\\'2\\' stroke-linecap=\\'round\\'%3E%3Ccircle cx=\\'11\\' cy=\\'11\\' r=\\'8\\'/%3E%3Cline x1=\\'21\\' y1=\\'21\\' x2=\\'16.65\\' y2=\\'16.65\\'/%3E%3C/svg%3E'); background-position: 10px center; background-repeat: no-repeat;"
           @keydown.escape="searchQueryValue = ''"
         />

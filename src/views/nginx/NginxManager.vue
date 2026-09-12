@@ -1,8 +1,8 @@
 <template>
   <div>
-    <div class="flex gap-4">
+    <div class="flex gap-4 max-md:flex-col">
       <!-- 左侧：预设列表 -->
-      <div class="w-80 shrink-0">
+      <div class="w-80 shrink-0 max-md:w-full">
         <div class="bg-base-100 border border-base-content/10 rounded-xl">
           <div class="p-4">
             <div class="flex justify-between items-center mb-3">

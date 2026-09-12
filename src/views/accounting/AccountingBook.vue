@@ -318,7 +318,7 @@
     <!-- Record Form Modal -->
     <Teleport to="body">
       <div v-if="showRecordForm" class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000]" @click.self="closeRecordForm">
-        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[720px] max-h-[90vh] flex flex-col shadow-2xl max-sm:!w-[95vw]">
+        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[95vw] md:w-[720px] max-h-[90vh] flex flex-col shadow-2xl">
           <div class="flex items-center justify-between px-5 py-4 border-b border-base-content/10">
             <h3 class="m-0 text-base font-semibold text-base-content">{{ editingRecord ? '编辑凭证' : '新增凭证' }}</h3>
             <button @click="closeRecordForm" class="w-7 h-7 border-none bg-transparent text-base-content/60 text-xl cursor-pointer rounded-lg flex items-center justify-center hover:bg-primary/10 hover:text-primary">×</button>
@@ -509,7 +509,7 @@
 
       <!-- Category Manager Modal -->
       <div v-if="showCategoryManager" class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000]" @click.self="showCategoryManager = false">
-        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[560px] max-h-[80vh] flex flex-col shadow-2xl max-sm:!w-[95vw]">
+        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[95vw] md:w-[560px] max-h-[80vh] flex flex-col shadow-2xl">
           <div class="flex items-center justify-between px-5 py-4 border-b border-base-content/10">
             <h3 class="m-0 text-base font-semibold text-base-content">分类管理</h3>
             <button @click="showCategoryManager = false" class="w-7 h-7 border-none bg-transparent text-base-content/60 text-xl cursor-pointer rounded-lg flex items-center justify-center hover:bg-primary/10 hover:text-primary">×</button>
@@ -552,7 +552,7 @@
 
       <!-- Quick Templates Modal -->
       <div v-if="showTemplates" class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000]" @click.self="showTemplates = false">
-        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[560px] max-h-[80vh] flex flex-col shadow-2xl max-sm:!w-[95vw]">
+        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[95vw] md:w-[560px] max-h-[80vh] flex flex-col shadow-2xl">
           <div class="flex items-center justify-between px-5 py-4 border-b border-base-content/10">
             <h3 class="m-0 text-base font-semibold text-base-content"><SvgIcon name="zap" :size="14" class="inline-block align-text-bottom" />  快捷记账模板</h3>
             <button @click="showTemplates = false" class="w-7 h-7 border-none bg-transparent text-base-content/60 text-xl cursor-pointer rounded-lg flex items-center justify-center hover:bg-primary/10 hover:text-primary">×</button>
@@ -583,7 +583,7 @@
 
       <!-- Budget Manager Modal -->
       <div v-if="showBudgetManager" class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000]" @click.self="showBudgetManager = false">
-        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[560px] max-h-[80vh] flex flex-col shadow-2xl max-sm:!w-[95vw]">
+        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[95vw] md:w-[560px] max-h-[80vh] flex flex-col shadow-2xl">
           <div class="flex items-center justify-between px-5 py-4 border-b border-base-content/10">
             <h3 class="m-0 text-base font-semibold text-base-content"><SvgIcon name="cd" :size="14" class="inline-block align-text-bottom" />  预算管理</h3>
             <button @click="showBudgetManager = false" class="w-7 h-7 border-none bg-transparent text-base-content/60 text-xl cursor-pointer rounded-lg flex items-center justify-center hover:bg-primary/10 hover:text-primary">×</button>
@@ -616,7 +616,7 @@
 
       <!-- Template Editor Modal -->
       <div v-if="showTemplateEditor" class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000]" @click.self="showTemplateEditor = false">
-        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[560px] max-h-[80vh] flex flex-col shadow-2xl max-sm:!w-[95vw]">
+        <div class="bg-base-100 border border-base-content/10 rounded-xl w-[95vw] md:w-[560px] max-h-[80vh] flex flex-col shadow-2xl">
           <div class="flex items-center justify-between px-5 py-4 border-b border-base-content/10">
             <h3 class="m-0 text-base font-semibold text-base-content">{{ editingTemplate ? '编辑模板' : '保存为模板' }}</h3>
             <button @click="showTemplateEditor = false" class="w-7 h-7 border-none bg-transparent text-base-content/60 text-xl cursor-pointer rounded-lg flex items-center justify-center hover:bg-primary/10 hover:text-primary">×</button>

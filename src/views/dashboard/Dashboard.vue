@@ -13,7 +13,7 @@
     </div>
 
     <!-- 核心数据卡片 -->
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
       <!-- 待办统计 -->
       <div 
         class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:bg-base-200/50 transition-all"

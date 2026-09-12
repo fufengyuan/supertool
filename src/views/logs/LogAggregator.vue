@@ -1,8 +1,8 @@
 <template>
   <div :class="['h-full flex flex-col bg-base-200 text-base-content', isFullscreen ? 'fixed inset-0 z-[9999] p-2' : '']">
-    <div class="flex gap-4 flex-1 min-h-0">
+    <div class="flex gap-4 flex-1 min-h-0 max-md:flex-col">
       <!-- 左侧：预设列表（按分组展示）- 全屏时隐藏 -->
-      <div v-show="!isFullscreen" class="w-[220px] flex flex-col gap-3 overflow-y-auto">
+      <div v-show="!isFullscreen" class="w-[220px] flex flex-col gap-3 overflow-y-auto max-md:w-full max-md:max-h-[34vh] max-md:shrink-0">
         <div class="bg-base-100 rounded-box p-2">
           <h3 class="text-xs text-base-content/70 mb-2 font-medium">查询预设</h3>
 
@@ -71,7 +71,7 @@
       <!-- 右侧：日志输出 -->
       <div class="flex-1 flex flex-col min-h-0 bg-base-100 rounded-box overflow-hidden relative">
         <!-- 查询模式切换栏 -->
-        <div class="flex items-center gap-3 px-3 py-2 border-b border-base-content/10 bg-base-100">
+        <div class="flex items-center gap-3 px-3 py-2 border-b border-base-content/10 bg-base-100 flex-wrap">
           <div class="flex gap-0.5 bg-base-200 rounded-lg p-0.5">
             <button
               :class="['btn btn-sm rounded text-xs transition-all', queryMode === 'stream' ? 'btn-primary' : 'btn-ghost text-base-content/60']"
@@ -300,7 +300,7 @@
 
     <!-- 预设表单弹窗 -->
     <div v-if="showPresetForm" class="fixed inset-0 bg-black/50 flex items-center justify-center z-[1000]">
-      <div class="bg-base-100 p-5 rounded-2xl w-[680px] max-h-[80vh] overflow-y-auto relative">
+      <div class="bg-base-100 p-5 rounded-2xl w-[95vw] md:w-[680px] max-h-[80vh] overflow-y-auto relative">
         <button @click="showPresetForm = false" class="absolute top-3 right-3 btn btn-ghost btn-sm btn-square rounded-full" title="关闭">
           <SvgIcon name="x" size="16" />
         </button>
@@ -383,7 +383,7 @@
 
     <!-- 离线日志查看弹窗 -->
     <dialog ref="fullLogDialog" class="modal">
-      <div class="modal-box max-w-[96vw] w-[1500px] h-[92vh] p-0 bg-[#1e1e1e] text-[#d4d4d4] flex flex-col">
+      <div class="modal-box max-w-[96vw] w-[96vw] md:w-[1500px] h-[92vh] p-0 bg-[#1e1e1e] text-[#d4d4d4] flex flex-col">
         <div class="flex items-center gap-3 px-4 py-2.5 border-b border-white/10 bg-[#252526]">
           <SvgIcon name="fileText" size="16" class="text-primary" />
           <h3 class="text-sm font-semibold flex-1 truncate" :title="fullLogActiveSession ? `${fullLogActiveSession.serverName} · ${fullLogActiveSession.fileName}` : '离线日志'">
@@ -441,7 +441,7 @@
               <span>{{ fullLogLoadingText }}</span>
             </div>
             <!-- 下载进度面板 -->
-            <div v-if="fullLogSessions.length > 0" class="w-[700px] max-w-[90%] bg-[#2d2d2d] rounded-lg p-4 border border-white/10">
+            <div v-if="fullLogSessions.length > 0" class="w-[95vw] md:w-[700px] max-w-[90%] bg-[#2d2d2d] rounded-lg p-4 border border-white/10">
               <!-- 总进度 -->
               <div class="mb-3">
                 <div class="flex justify-between items-center mb-1.5">
@@ -555,7 +555,7 @@
 
     <!-- 历史日志文件选择器（SFTP 浏览 + 多选 + 子目录导航） -->
     <dialog ref="fullLogFilePickerDialog" class="modal">
-      <div class="modal-box max-w-[96vw] w-[1100px] h-[80vh] p-0 flex flex-col">
+      <div class="modal-box max-w-[96vw] w-[96vw] md:w-[1100px] h-[80vh] p-0 flex flex-col">
         <!-- 顶部：标题 + 路径导航 -->
         <div class="flex items-center gap-2 px-4 py-2.5 border-b border-base-content/10">
           <SvgIcon name="folder" size="16" class="text-primary" />

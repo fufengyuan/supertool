@@ -14,11 +14,12 @@
       <DeployPanel />
     </div>
 
-    <div v-else class="flex h-full overflow-hidden bg-base-200">
+    <div v-else class="flex h-full overflow-hidden bg-base-200 max-md:flex-col">
       <!-- Left Sidebar: Config List -->
       <aside :class="[
         'border-r border-base-content/10 bg-base-100 flex flex-col flex-shrink-0 transition-all duration-300 overflow-hidden',
-        sidebarCollapsed ? 'w-[52px] min-w-[52px] border-r-transparent hover:border-r-base-content/10' : 'w-[300px] min-w-[260px] max-w-[360px]'
+        sidebarCollapsed ? 'w-[52px] min-w-[52px] border-r-transparent hover:border-r-base-content/10' : 'w-[300px] min-w-[260px] max-w-[360px]',
+        'max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:max-h-[40vh] max-md:border-r-0 max-md:border-b'
       ]">
         <div :class="sidebarCollapsed ? 'flex flex-col items-center px-2 pt-3' : 'flex items-center justify-between px-5 pt-4 pb-3'">
           <h3 v-show="!sidebarCollapsed" class="m-0 text-base font-bold text-base-content flex items-center gap-1.5"><SvgIcon name="rocket" :size="16" /> 部署配置</h3>

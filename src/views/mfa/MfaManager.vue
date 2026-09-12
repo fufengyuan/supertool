@@ -129,7 +129,7 @@
               <p v-if="batchUriCount > 1" class="mt-2 text-xs text-primary">识别到 <strong>{{ batchUriCount }}</strong> 条 otpauth:// 链接，点击下方「批量导入」一次全部添加</p>
             </div>
 
-            <div class="mb-4 grid grid-cols-2 gap-3">
+            <div class="mb-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label class="mb-1.5 block text-sm font-medium text-base-content/70">名称 <span class="text-error">*</span></label>
                 <input v-model="form.name" class="input input-bordered w-full rounded-lg" placeholder="GitHub、AWS..." />
@@ -142,7 +142,7 @@
 
             <details class="mb-4 overflow-hidden rounded-lg border border-base-content/10">
               <summary class="cursor-pointer select-none px-4 py-2.5 text-xs font-medium text-base-content/60 transition-colors hover:bg-base-200">高级选项</summary>
-              <div class="grid grid-cols-3 gap-3 border-t border-base-content/10 px-4 py-3">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-base-content/10 px-4 py-3">
                 <div>
                   <label class="mb-1.5 block text-xs font-medium text-base-content/70">位数</label>
                   <select v-model.number="form.digits" class="select select-bordered w-full rounded-lg select-sm">

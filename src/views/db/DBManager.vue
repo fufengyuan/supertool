@@ -1,7 +1,7 @@
 <template>
   <div class="flex flex-col h-full min-h-0 max-w-full overflow-hidden bg-base-200">
     <!-- Header bar -->
-    <div class="flex items-center justify-between px-4 py-2 bg-base-100 border-b border-base-content/10 gap-3">
+    <div class="flex items-center justify-between px-4 py-2 bg-base-100 border-b border-base-content/10 gap-3 max-md:flex-wrap">
       <div class="flex items-center gap-3 min-w-0">
         <h2 class="text-sm font-semibold text-base-content m-0 whitespace-nowrap flex items-center gap-2">
           <span class="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
@@ -16,7 +16,7 @@
           <span class="opacity-60 uppercase text-[9px]">{{ db.activeConnection.value.type }}</span>
         </span>
       </div>
-      <div class="flex gap-1.5 shrink-0" v-if="db.activeConnection.value">
+      <div class="flex gap-1.5 shrink-0 max-md:w-full max-md:overflow-x-auto" v-if="db.activeConnection.value">
         <template v-if="db.activeConnection.value.type === 'redis'">
           <button @click="openRedisManager" class="btn btn-primary btn-sm gap-1.5" title="Redis 管理器">
             <SvgIcon name="key" size="14" />
@@ -68,9 +68,9 @@
       </div>
     </div>
 
-    <div class="flex flex-1 overflow-hidden min-w-0">
+    <div class="flex flex-1 overflow-hidden min-w-0 max-md:flex-col">
       <!-- Left sidebar: Connection tree -->
-      <aside class="w-72 min-w-[260px] max-w-[500px] border-r border-base-content/10 bg-base-100 flex flex-col overflow-hidden">
+      <aside class="w-72 min-w-[260px] max-w-[500px] border-r border-base-content/10 bg-base-100 flex flex-col overflow-hidden max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:max-h-[42vh] max-md:border-r-0 max-md:border-b">
         <div class="flex items-center justify-between px-3 py-2.5 border-b border-base-content/10">
           <div class="flex items-center gap-2 text-xs font-semibold text-base-content/70">
             <SvgIcon name="server" size="14" class="text-base-content/40" />
