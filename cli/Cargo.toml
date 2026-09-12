@@ -1,6 +1,6 @@
 [package]
 name = "stool"
-version = "6.99.0"
+version = "6.100.0"
 edition = "2024"
 description = "SuperTool CLI - Direct CoreService access for task, project, server, and log management"
 

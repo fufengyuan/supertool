@@ -487,6 +487,26 @@ async fn dispatch_command(
             state.core.list_assistant_sessions_full(with_messages.unwrap_or(false)).await
         }
 
+        // ===== CI/CD 读侧（返回非 Value 故手写）=====
+        "get_deploy_modules" => {
+            let config_id = arg_str(&args, "configId")?;
+            let modules = supertool_core::commands_cicd::get_deploy_modules_core(&state.core, config_id).await?;
+            serde_json::to_value(modules).map_err(|e| e.to_string())
+        }
+        "test_email_config" => {
+            let smtp_host = arg_str(&args, "smtpHost")?;
+            let smtp_port = args.get("smtpPort").and_then(|v| v.as_i64()).unwrap_or(0);
+            let smtp_username = arg_str_opt(&args, "smtpUsername");
+            let smtp_password = arg_str_opt(&args, "smtpPassword");
+            let from_email = arg_str(&args, "fromEmail")?;
+            let to_email = arg_str(&args, "toEmail")?;
+            let smtp_encryption = arg_str(&args, "smtpEncryption")?;
+            let result = supertool_core::commands_alert::test_email_config_core(
+                smtp_host, smtp_port, smtp_username, smtp_password, from_email, to_email, smtp_encryption,
+            ).await?;
+            Ok(json!({ "success": true, "message": result }))
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }
