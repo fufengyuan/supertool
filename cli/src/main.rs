@@ -259,7 +259,12 @@ async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    // with_connect_info：让 handler 能拿到客户端 IP（登录/注册限流按 IP 计数）
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }
