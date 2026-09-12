@@ -3,6 +3,7 @@
 mod assistant;
 mod auto_backup;
 mod commands;
+mod embedded_web;
 mod system_logger;
 mod tray_notification;
 #[cfg(test)]
@@ -248,6 +249,18 @@ fn main() {
             let core = CoreService::new(database, supertool_dir.clone());
             app.manage(core.clone());
             log::info!("[CoreService] 初始化完成");
+
+            // 内置 Web 服务：桌面端启动时顺带起本机 Web 服务（127.0.0.1），
+            // 桌面端 + Web 端共用同一份数据；桌面端也借此支持多用户 IM。
+            {
+                let core_for_web = core.clone();
+                let dir_for_web = supertool_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::embedded_web::start_embedded_web(core_for_web, dir_for_web).await {
+                        log::error!("[EmbeddedWeb] 内置 Web 服务启动失败: {}", e);
+                    }
+                });
+            }
 
             // 加载用户自定义加密密钥（设置页可修改；未设置时用内置默认密钥）
             let key_path = supertool_core::logic::data_dir::encryption_key_path();

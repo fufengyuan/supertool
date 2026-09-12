@@ -113,7 +113,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { getTauriAPI, getToken } from '../../utils/tauri-api'
+import { getTauriAPI, getToken, getImHttpBase, ensureImToken } from '../../utils/tauri-api'
 
 const props = defineProps<{
   peer: any | null                      // conversation object
@@ -278,11 +278,12 @@ async function cancelUpload() {
 async function downloadFile(m: any) {
   if (!m.fileId) return
   try {
-    // 用 GET 受保护路由（带 Bearer token）
-    const token = getToken()
+    // 用 GET 受保护路由（带 Bearer token）；桌面端指向本机内置服务
+    const token = await ensureImToken() ?? getToken()
     const headers: Record<string, string> = {}
     if (token) headers['Authorization'] = `Bearer ${token}`
-    const res = await fetch(`/api/im/file/${m.fileId}`, { headers })
+    const base = getImHttpBase()
+    const res = await fetch(`${base}/api/im/file/${m.fileId}`, { headers })
     if (!res.ok) {
       alert('下载失败: HTTP ' + res.status)
       return

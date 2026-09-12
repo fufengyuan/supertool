@@ -1,6 +1,6 @@
 [package]
 name = "supertool"
-version = "6.109.0"
+version = "6.110.0"
 description = "SuperTool - Tauri 2.0 Migration"
 authors = ["fufengyuan"]
 edition = "2024"
@@ -20,6 +20,7 @@ tauri-plugin-store = "=2.3.0"
 
 # Database
 supertool-core = { path = "../core" }
+supertool-webserver = { path = "../webserver" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 mysql_async = "0.35"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
@@ -40,6 +41,9 @@ scrypt = "0.11"
 
 # Async
 tokio = { version = "1", features = ["full"] }
+
+# 内置 Web 服务（embedded_web.rs 用 axum serve 起本机服务，与 webserver 同版本）
+axum = { version = "0.7", features = ["ws"] }
 
 # SSH (later: openssh crate)
 # For now: exec via shell

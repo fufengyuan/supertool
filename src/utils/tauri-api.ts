@@ -37,6 +37,129 @@ export function setToken(token: string | null) {
 /** Web 模式下的 API base（默认同源） */
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
+// ============ 多用户 IM 通道（桌面端走本机内置 Web 服务，Web 端走同源 /api） ============
+// 桌面端启动时顺带起了 127.0.0.1:14999 的本机 Web 服务（embedded_web.rs），
+// 桌面端 IM 调用走该本机服务（HTTP + WS 定向推送）；Web 端走正常同源路径。
+const EMBEDDED_WEB_BASE = 'http://127.0.0.1:14999'
+const IM_TOKEN_KEY = 'supertool_im_token'
+
+function getImHttpBase(): string {
+  // Tauri 桌面端 → 本机内置服务；Web 端 → 同源 API_BASE
+  if (isTauri()) return EMBEDDED_WEB_BASE
+  return API_BASE || ''
+}
+
+function getImToken(): string | null {
+  return localStorage.getItem(IM_TOKEN_KEY)
+}
+function setImToken(token: string | null) {
+  if (token) localStorage.setItem(IM_TOKEN_KEY, token)
+  else localStorage.removeItem(IM_TOKEN_KEY)
+}
+
+/** 桌面端：确保有本机 Web 服务的 JWT（自动用内置桌面账号登录）；Web 端返回现有 token */
+async function ensureImToken(): Promise<string | null> {
+  // Web 端复用主 token（同源）
+  if (!isTauri()) return getToken()
+  // 桌面端：已有 im token 直接用
+  let tok = getImToken()
+  if (tok) return tok
+  // 否则自动登录本机内置服务（内置账号 desktop / 密码，首启自动注册）
+  try {
+    const base = EMBEDDED_WEB_BASE
+    const hasRes = await fetch(`${base}/api/auth/has-users`).then(r => r.json())
+    let loginBody
+    if (hasRes?.data?.hasUsers) {
+      loginBody = JSON.stringify({ username: 'desktop', password: 'desktop-embedded' })
+    } else {
+      // 无用户：注册桌面账号（首用户=admin）
+      loginBody = JSON.stringify({ username: 'desktop', password: 'desktop-embedded' })
+      await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: loginBody })
+      loginBody = JSON.stringify({ username: 'desktop', password: 'desktop-embedded' })
+    }
+    const loginRes = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: loginBody }).then(r => r.json())
+    if (loginRes?.success) {
+      tok = loginRes.data?.token ?? null
+      setImToken(tok)
+      return tok
+    }
+    // 已有用户但 desktop 不存在：注册后重登
+    const regRes = await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'desktop', password: 'desktop-embedded' }) }).then(r => r.json())
+    if (regRes?.success) {
+      const l2 = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'desktop', password: 'desktop-embedded' }) }).then(r => r.json())
+      tok = l2?.data?.token ?? null
+      setImToken(tok)
+      return tok
+    }
+    console.error('[IM] 桌面端自动登录本机服务失败', loginRes, regRes)
+    return null
+  } catch (e) {
+    console.error('[IM] 桌面端无法连本机 Web 服务（内置服务未启动？）', e)
+    return null
+  }
+}
+
+/** IM 专用 invoke：桌面端走本机服务 HTTP，Web 端走同源 */
+async function imInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<TauriResponse> {
+  const base = getImHttpBase()
+  const token = await ensureImToken()
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (token) headers['Authorization'] = `Bearer ${token}`
+  try {
+    const res = await fetch(`${base}/api/invoke`, { method: 'POST', headers, body: JSON.stringify({ cmd: command, args }) })
+    const data = await res.json()
+    if (isStandardResponse(data)) return data as unknown as TauriResponse
+    return { success: true, data: data as unknown as T }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** IM 专用 tauriCall：imInvoke 后解 data，失败抛错（与 tauriCall 语义一致） */
+async function imCall<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  const res = await imInvoke<T>(command, args)
+  if (!res.success) throw new Error(res.error || `IPC call failed: ${command}`)
+  return res.data as T
+}
+
+// IM 专用 WS：桌面端连本机服务，Web 端连同源 /ws（独立于主 webWs，避免干扰）
+const imWsHandlers = new Map<string, Set<(payload: any) => void>>()
+let imWs: WebSocket | null = null
+let imWsRetryTimer: ReturnType<typeof setTimeout> | null = null
+function imWsUrl(): string {
+  const httpBase = getImHttpBase()
+  const base = httpBase || `${location.protocol}//${location.host}`
+  return `${base.replace(/^http/, 'ws')}/ws?token=${encodeURIComponent(getImToken() || '')}`
+}
+function imConnect() {
+  if (imWs && (imWs.readyState === WebSocket.OPEN || imWs.readyState === WebSocket.CONNECTING)) return
+  imWs = new WebSocket(imWsUrl())
+  imWs.onmessage = (ev) => {
+    try {
+      const frame = JSON.parse(ev.data as string)
+      const handlers = imWsHandlers.get(frame.event)
+      handlers?.forEach(h => { try { h(frame.payload) } catch { /* noop */ } })
+    } catch { /* noop */ }
+  }
+  imWs.onclose = () => {
+    if (imWsRetryTimer) clearTimeout(imWsRetryTimer)
+    imWsRetryTimer = setTimeout(imConnect, 3000)
+  }
+}
+/** IM 事件监听：桌面端连本机 WS，Web 端连同源 /ws（定向推送 im:message 等） */
+async function imListen(event: string, handler: (payload: any) => void): Promise<UnlistenFn> {
+  if (isTauri()) {
+    const token = await ensureImToken()
+    if (!token) { console.warn('[IM] 桌面端无本机 token，无法监听', event); return () => {} }
+    imConnect()
+    if (!imWsHandlers.has(event)) imWsHandlers.set(event, new Set())
+    imWsHandlers.get(event)!.add(handler)
+    return () => { imWsHandlers.get(event)?.delete(handler) }
+  }
+  return webListen(event, (e) => handler(e.payload))
+}
+
+
 /**
  * 事件监听 — Tauri 模式走原生事件，Web 模式走 /ws（后端把桌面端 emit 的同名事件
  * 经 EventBus 广播）。回调签名与 Tauri 原生 listen 完全一致：收到 EventObject，
@@ -251,7 +374,7 @@ async function tauriCall<T>(command: string, args: Record<string, unknown> = {},
   return res.data as T
 }
 
-export { tauriInvoke, tauriCall }
+export { tauriInvoke, tauriCall, getImHttpBase, ensureImToken, getImToken, setImToken }
 
 // ============ 项目 ============
 
@@ -986,12 +1109,12 @@ export function useLanAPI() {
 export function useImAPI() {
   return {
     imGetUsers: async (): Promise<any[]> => {
-      const res = await tauriInvoke<any>('im_get_users')
+      const res = await imInvoke<any>('im_get_users')
       // 后端返回 { success, data: { success, data:[{id,username,online}] } } → res.data.data
       return res.success ? (res.data?.data ?? []) : []
     },
     imGetConversations: async (): Promise<any[]> => {
-      const res = await tauriInvoke<any>('im_get_conversations')
+      const res = await imInvoke<any>('im_get_conversations')
       // 后端返回 { success, data: { success, data:Imlist } } → res.data.data
       if (res.success && res.data) {
         return Array.isArray(res.data) ? res.data : (res.data.data ?? [])
@@ -999,7 +1122,7 @@ export function useImAPI() {
       return []
     },
     imGetMessages: async (conversationId: string, beforeId?: string, limit = 50): Promise<any> => {
-      const res = await tauriInvoke<any>('im_get_messages', { conversationId, beforeId: beforeId ?? null, limit })
+      const res = await imInvoke<any>('im_get_messages', { conversationId, beforeId: beforeId ?? null, limit })
       // 后端返回 { success, data: { success, data:[...], hasMore } } → res.data.data / res.data.hasMore
       if (res.success && res.data) {
         return { messages: res.data.data ?? [], hasMore: res.data.hasMore ?? false }
@@ -1008,40 +1131,40 @@ export function useImAPI() {
     },
     imSendMessage: async (toUserId: string, content: string): Promise<any> => {
       // 返回 { success, data: { success, message:{...}, receiverId,... } } → 展开 message
-      const data = await tauriCall<any>('im_send_message', { toUserId, content })
+      const data = await imCall<any>('im_send_message', { toUserId, content })
       return data
     },
     imMarkRead: async (conversationId: string, upToMessageId: string): Promise<any> => {
-      return tauriCall('im_mark_read', { conversationId, upToMessageId })
+      return imCall('im_mark_read', { conversationId, upToMessageId })
     },
     imGetOnlineUsers: async (): Promise<string[]> => {
-      const res = await tauriInvoke<any>('im_get_online_users')
+      const res = await imInvoke<any>('im_get_online_users')
       return res.success ? (res.data?.data ?? []) : []
     },
     imSendFileStart: async (toUserId: string, fileName: string, fileSize: number, mime?: string): Promise<any> => {
-      return tauriCall('im_send_file_start', { toUserId, fileName, fileSize, mime: mime ?? '' })
+      return imCall('im_send_file_start', { toUserId, fileName, fileSize, mime: mime ?? '' })
     },
     imSendFileChunk: async (fileId: string, index: number, chunkBase64: string): Promise<any> => {
-      return tauriCall('im_send_file_chunk', { fileId, index, chunkBase64 })
+      return imCall('im_send_file_chunk', { fileId, index, chunkBase64 })
     },
     imSendFileComplete: async (fileId: string, sha256: string): Promise<any> => {
-      return tauriCall('im_send_file_complete', { fileId, sha256 })
+      return imCall('im_send_file_complete', { fileId, sha256 })
     },
     imSendFileCancel: async (fileId: string): Promise<any> => {
-      return tauriCall('im_send_file_cancel', { fileId })
+      return imCall('im_send_file_cancel', { fileId })
     },
     imGetFile: async (fileId: string): Promise<any> => {
-      return tauriCall('im_get_file', { fileId })
+      return imCall('im_get_file', { fileId })
     },
-    // 事件监听（Web 走 WS 定向通道，Tauri 走 listen）
+    // 事件监听（桌面端连本机 WS，Web 端走 WS 定向通道）
     imOnMessage: async (handler: (data: any) => void): Promise<() => void> => {
-      return listen('im:message', (event) => handler(event.payload))
+      return imListen('im:message', handler)
     },
     imOnFile: async (handler: (data: any) => void): Promise<() => void> => {
-      return listen('im:file', (event) => handler(event.payload))
+      return imListen('im:file', handler)
     },
     imOnRead: async (handler: (data: any) => void): Promise<() => void> => {
-      return listen('im:read', (event) => handler(event.payload))
+      return imListen('im:read', handler)
     },
   }
 }
