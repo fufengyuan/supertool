@@ -6,11 +6,12 @@
 //! - 管理员可以看到所有数据
 
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     middleware::Next,
     response::IntoResponse,
     Json,
 };
+use std::net::SocketAddr;
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -187,11 +188,27 @@ pub fn verify_token(token: &str, secret: &str) -> Result<Claims, AppError> {
     Ok(token_data.claims)
 }
 
+/// 从 ConnectInfo 提取客户端 IP 字符串（拿不到则用占位符，仍可限流）
+fn client_ip(addr: Option<&SocketAddr>) -> String {
+    addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
+}
+
 /// 登录
 pub async fn login_handler(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<LoginRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    let ip = client_ip(connect_info.as_ref().map(|c| &c.0));
+    // 双 key 限流：同 IP、同 IP+用户名 任一超限即拒
+    let ip_key = format!("login:ip:{ip}");
+    let user_key = format!("login:user:{ip}:{}", req.username);
+    if state.login_limiter.is_limited(&ip_key) || state.login_limiter.is_limited(&user_key) {
+        return Err(AppError::TooManyRequests(
+            "尝试过于频繁，请稍后再试".into(),
+        ));
+    }
+
     let db = state.core.db().lock().map_err(|_| AppError::Internal("数据库锁失败".into()))?;
 
     let user = db
@@ -209,13 +226,24 @@ pub async fn login_handler(
                 ))
             },
         )
-        .map_err(|_| AppError::Unauthorized("用户名或密码错误".into()))?;
+        .map_err(|_| {
+            // 用户名不存在也算一次失败尝试（防用户名枚举 + 计入限流）
+            state.login_limiter.check_and_record(&ip_key);
+            state.login_limiter.check_and_record(&user_key);
+            AppError::Unauthorized("用户名或密码错误".into())
+        })?;
 
     let (user_id, username, password_hash, role, created_at) = user;
 
     if !verify_password(&req.password, &password_hash) {
+        // 密码错误 → 计入失败限流
+        state.login_limiter.check_and_record(&ip_key);
+        state.login_limiter.check_and_record(&user_key);
         return Err(AppError::Unauthorized("用户名或密码错误".into()));
     }
+
+    // 登录成功 → 清空该用户名的失败计数（不影响 IP 计数，防单账号爆破）
+    state.login_limiter.reset(&user_key);
 
     let token = generate_token(&user_id, &username, &role, &state.jwt_secret)?;
 
@@ -236,8 +264,18 @@ pub async fn login_handler(
 /// 注册（首次注册自动成为管理员）
 pub async fn register_handler(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    let ip = client_ip(connect_info.as_ref().map(|c| &c.0));
+    let ip_key = format!("register:ip:{ip}");
+    // 记录本次尝试并判断是否超限（注册是敏感动作，每次尝试都计数）
+    if !state.register_limiter.check_and_record(&ip_key) {
+        return Err(AppError::TooManyRequests(
+            "尝试过于频繁，请稍后再试".into(),
+        ));
+    }
+
     if req.username.is_empty() || req.password.is_empty() {
         return Err(AppError::BadRequest("用户名和密码不能为空".into()));
     }

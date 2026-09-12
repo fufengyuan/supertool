@@ -145,6 +145,15 @@ pub async fn invoke_handler(
         _ => {}
     }
 
+    // ===== 前置：高危命令 admin-only 白名单（集中判定）=====
+    if crate::security::requires_admin(cmd) && user.role != crate::auth::UserRole::Admin {
+        return Ok(Json(InvokeResponse {
+            success: false,
+            data: None,
+            error: Some(format!("无权执行该操作（仅管理员）：{}", cmd)),
+        }));
+    }
+
     // ===== 前置：个人数据「按 id 修改」校验权限 =====
     if let Some(table) = personal_write_id_table(cmd) {
         if let Some(row_id) = extract_row_id(cmd, &args) {

@@ -10,6 +10,8 @@ pub mod dispatch_generated;
 pub mod dispatch_verbatim;
 pub mod error;
 pub mod ownership;
+pub mod ratelimit;
+pub mod security;
 pub mod state;
 pub mod static_files;
 pub mod events;
@@ -49,6 +51,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/api", api_routes)
         .merge(public_routes)
         .merge(static_routes)
+        // 全局安全响应头（含静态资源、健康检查，统一加，不影响可用性；不加 HSTS）
+        .layer(axum::middleware::from_fn(
+            security::security_headers_middleware,
+        ))
         .with_state(state)
 }
 
