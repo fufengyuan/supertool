@@ -355,6 +355,69 @@ async fn dispatch_command(
             supertool_core::commands_cicd::delete_cicd_config_core(&state.core, id, &data_changed).await
         }
 
+        // ===== 告警检查（带 sink：alert:notification 走 WS 广播）=====
+        "trigger_alert_check" => {
+            let events = state.events.clone();
+            let alert_sink: supertool_core::commands_alert::AlertNotifySink = Some(std::sync::Arc::new(move |payload| {
+                let json_str = serde_json::to_string(&payload).unwrap_or_default();
+                events.emit_json("alert:notification", &json_str);
+            }));
+            supertool_core::commands_alert::trigger_alert_check_core(&state.core, alert_sink).await
+        }
+
+        // ===== 日志流式（带 sink：logs:line/logs:error/logs:server-end 走 WS 广播，与桌面端事件同名同 payload）=====
+        "logs_start_stream" => {
+            let params = arg_value(&args, "params");
+            let events = state.events.clone();
+            let sink: supertool_core::commands_logs::LogStreamSink = Some(std::sync::Arc::new(move |event_name, stream_id, payload| {
+                // 广播时在 event 前加流标记复用同一事件名，与桌面端 listen("logs:line") 一致
+                let _ = stream_id;
+                let json_str = serde_json::to_string(&payload).unwrap_or_default();
+                events.emit_json(event_name, &json_str);
+            }));
+            supertool_core::commands_logs::logs_start_stream_core(&state.core, params, sink).await
+        }
+
+        // ===== 告警写命令（Result<(),String> 返回，生成器只收 Value 故手写）=====
+        "add_alert_service" => {
+            let service: supertool_core::db::alert::AlertService =
+                serde_json::from_value(arg_value(&args, "service")).map_err(|e| format!("解析服务失败: {}", e))?;
+            supertool_core::commands_alert::add_alert_service_core(&state.core, service).await?;
+            Ok(json!({ "success": true }))
+        }
+        "update_alert_service" => {
+            let service: supertool_core::db::alert::AlertService =
+                serde_json::from_value(arg_value(&args, "service")).map_err(|e| format!("解析服务失败: {}", e))?;
+            supertool_core::commands_alert::update_alert_service_core(&state.core, service).await?;
+            Ok(json!({ "success": true }))
+        }
+        "add_alert_resource" => {
+            let resource: supertool_core::db::alert::AlertResource =
+                serde_json::from_value(arg_value(&args, "resource")).map_err(|e| format!("解析资源失败: {}", e))?;
+            supertool_core::commands_alert::add_alert_resource_core(&state.core, resource).await?;
+            Ok(json!({ "success": true }))
+        }
+        "update_alert_resource" => {
+            let resource: supertool_core::db::alert::AlertResource =
+                serde_json::from_value(arg_value(&args, "resource")).map_err(|e| format!("解析资源失败: {}", e))?;
+            supertool_core::commands_alert::update_alert_resource_core(&state.core, resource).await?;
+            Ok(json!({ "success": true }))
+        }
+        "save_email_config" => {
+            let smtp_host = arg_str_opt(&args, "smtpHost");
+            let smtp_port = args.get("smtpPort").and_then(|v| v.as_i64()).unwrap_or(0);
+            let smtp_username = arg_str_opt(&args, "smtpUsername");
+            let smtp_password = arg_str_opt(&args, "smtpPassword");
+            let from_email = arg_str_opt(&args, "fromEmail");
+            let to_email = arg_str_opt(&args, "toEmail");
+            let smtp_encryption = arg_str(&args, "smtpEncryption")?;
+            supertool_core::commands_alert::save_email_config_core(
+                &state.core, smtp_host, smtp_port, smtp_username, smtp_password,
+                from_email, to_email, smtp_encryption,
+            ).await?;
+            Ok(json!({ "success": true }))
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }

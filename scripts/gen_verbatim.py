@@ -40,6 +40,7 @@ BANNED_IN_BODY = [
 # 形参类型 → 提取器（{p}=Rust 变量名 {k}=JSON key）。与 v2 保持一致。
 TYPE_MAP = {
     "String": 'let {p} = arg_str(&args, "{k}")?;',
+    "str": 'let {p} = arg_str(&args, "{k}")?;',
     "Option<String>": 'let {p} = arg_str_opt(&args, "{k}");',
     "i64": 'let {p} = arg_i64(&args, "{k}");',
     "Option<i64>": 'let {p} = args.get("{k}").and_then(|v| v.as_i64());',
@@ -90,6 +91,10 @@ CORE_MODES = {
     "database": ("core/src/commands_database.rs", "supertool_core::commands_database"),
     "es": ("core/src/commands_es.rs", "supertool_core::commands_es"),
     "cicd": ("core/src/commands_cicd.rs", "supertool_core::commands_cicd"),
+    "alert": ("core/src/commands_alert.rs", "supertool_core::commands_alert"),
+    "git_sync": ("core/src/commands_git_sync.rs", "supertool_core::commands_git_sync"),
+    "data_backup": ("core/src/commands_data_backup.rs", "supertool_core::commands_data_backup"),
+    "logs": ("core/src/commands_logs.rs", "supertool_core::commands_logs"),
 }
 
 CORE_FN_RE = re.compile(
@@ -128,7 +133,7 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
                 break
             name, typ = pm.group(1), pm.group(2).strip()
             # core 引用首参：不绑 args，调用时传 &state.core
-            if typ in ("&CoreService", "&supertool_core::logic::CoreService") or "CoreService" in typ and name == "core":
+            if "CoreService" in typ and name == "core":
                 needs_core_ref = True
                 continue
             # sink 等进程内回调参数：webserver 端走 WS/广播另接，跳过该命令（手写）
@@ -139,17 +144,29 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
         if not ok:
             skipped.append(f"{fn_name}(sink/特殊参)")
             continue
-        # 参数类型都必须在 TYPE_MAP
-        if any(typ not in TYPE_MAP for _, typ in params):
-            skipped.append(f"{fn_name}(参数类型)")
+        # 参数类型都必须在 TYPE_MAP（&str 等引用类型映射到 String 绑定，调用时传 &）
+        for _, typ in params:
+            base = typ.lstrip("&").strip()
+            if base not in TYPE_MAP and typ not in TYPE_MAP:
+                skipped.append(f"{fn_name}(参数类型)")
+                ok = False
+                break
+        if not ok:
             continue
         # 命令名：core 函数若带 _core 后缀，命令名去掉后缀（deploy_core → deploy）
         cmd_name = fn_name[:-5] if fn_name.endswith("_core") else fn_name
         lines = [f'        "{cmd_name}" => {{']
         for name, typ in params:
             key = snake_to_camel(name)
-            lines.append("            " + TYPE_MAP[typ].format(p=name, k=key))
+            base = typ.lstrip("&").strip()
+            lines.append("            " + TYPE_MAP[base].format(p=name, k=key))
         args_passed = ", ".join(n for n, _ in params)
+        # 引用类型参数传 &（&str → &p；但 &CoreService 已在 needs_core_ref 处理）
+        ref_params = [n for n, t in params if t.startswith("&")]
+        if ref_params:
+            args_passed = ", ".join(
+                f"&{n}" if n in ref_params else n for n, _ in params
+            )
         if needs_core_ref:
             args_passed = f"&state.core, {args_passed}" if args_passed else "&state.core"
         lines.append(f"            {call_prefix}::{fn_name}({args_passed}).await")

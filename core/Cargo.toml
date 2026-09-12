@@ -1,6 +1,6 @@
 [package]
 name = "supertool-core"
-version = "6.97.0"
+version = "6.98.0"
 edition = "2024"
 
 [dependencies]
@@ -42,6 +42,7 @@ libc = "0.2"
 socket2 = "0.5"
 if-addrs = "0.13"
 shellexpand = "3.1.2"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -925,15 +925,6 @@ pub async fn dispatch_verbatim(
             .await
 
         },
-        // ===== servers :: list_sftp_dir =====
-        "list_sftp_dir" => {
-            let server_id = arg_str(&args, "serverId")?;
-            let path = arg_str(&args, "path")?;
-
-        state.core.ensure_ssh_connected(&server_id).await?;
-        state.core.sftp_list_dir(&server_id, &path).await
-
-        },
         // ===== servers :: open_sftp_file_editor =====
         "open_sftp_file_editor" => {
             let server_id = arg_str(&args, "serverId")?;
@@ -941,15 +932,6 @@ pub async fn dispatch_verbatim(
 
         state.core.ensure_ssh_connected(&server_id).await?;
         state.core.sftp_download_file(&server_id, &file_path).await
-
-        },
-        // ===== servers :: sftp_create_dir =====
-        "sftp_create_dir" => {
-            let server_id = arg_str(&args, "serverId")?;
-            let path = arg_str(&args, "path")?;
-
-        state.core.ensure_ssh_connected(&server_id).await?;
-        state.core.sftp_create_dir(&server_id, &path).await
 
         },
         // ===== core::database :: db_connect =====
@@ -1503,6 +1485,109 @@ pub async fn dispatch_verbatim(
         "get_deploy_step_logs" => {
             let deploy_log_id = arg_str(&args, "deployLogId")?;
             supertool_core::commands_cicd::get_deploy_step_logs_core(&state.core, deploy_log_id).await
+        },
+        // ===== core::git_sync :: git_sync_status_core =====
+        "git_sync_status" => {
+            supertool_core::commands_git_sync::git_sync_status_core(&state.core).await
+        },
+        // ===== core::git_sync :: git_sync_configure_core =====
+        "git_sync_configure" => {
+            let params = arg_value(&args, "params");
+            supertool_core::commands_git_sync::git_sync_configure_core(&state.core, params).await
+        },
+        // ===== core::git_sync :: git_sync_init_core =====
+        "git_sync_init" => {
+            supertool_core::commands_git_sync::git_sync_init_core(&state.core).await
+        },
+        // ===== core::git_sync :: git_sync_pull_core =====
+        "git_sync_pull" => {
+            supertool_core::commands_git_sync::git_sync_pull_core(&state.core).await
+        },
+        // ===== core::git_sync :: git_sync_push_core =====
+        "git_sync_push" => {
+            supertool_core::commands_git_sync::git_sync_push_core(&state.core).await
+        },
+        // ===== core::data_backup :: export_all_data_core =====
+        "export_all_data" => {
+            let path_str = arg_str(&args, "pathStr")?;
+            supertool_core::commands_data_backup::export_all_data_core(&state.core, &path_str).await
+        },
+        // ===== core::data_backup :: import_json_core =====
+        "import_json" => {
+            let path_str = arg_str(&args, "pathStr")?;
+            let import_mode = arg_str_opt(&args, "importMode");
+            supertool_core::commands_data_backup::import_json_core(&state.core, &path_str, import_mode).await
+        },
+        // ===== core::data_backup :: import_all_data_core =====
+        "import_all_data" => {
+            let data = arg_value(&args, "data");
+            let mode = arg_str(&args, "mode")?;
+            supertool_core::commands_data_backup::import_all_data_core(&state.core, data, mode).await
+        },
+        // ===== core::data_backup :: get_app_path_core =====
+        "get_app_path" => {
+            supertool_core::commands_data_backup::get_app_path_core(&state.core).await
+        },
+        // ===== core::data_backup :: export_csv_core =====
+        "export_csv" => {
+            supertool_core::commands_data_backup::export_csv_core(&state.core).await
+        },
+        // ===== core::logs :: get_log_presets_core =====
+        "get_log_presets" => {
+            supertool_core::commands_logs::get_log_presets_core(&state.core).await
+        },
+        // ===== core::logs :: add_log_preset_core =====
+        "add_log_preset" => {
+            let preset = arg_value(&args, "preset");
+            supertool_core::commands_logs::add_log_preset_core(&state.core, preset).await
+        },
+        // ===== core::logs :: update_log_preset_core =====
+        "update_log_preset" => {
+            let id = arg_str(&args, "id")?;
+            let updates = arg_value(&args, "updates");
+            supertool_core::commands_logs::update_log_preset_core(&state.core, id, updates).await
+        },
+        // ===== core::logs :: delete_log_preset_core =====
+        "delete_log_preset" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_logs::delete_log_preset_core(&state.core, id).await
+        },
+        // ===== core::logs :: log_search_core =====
+        "log_search" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let keyword = arg_str(&args, "keyword")?;
+            let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let date = arg_str_opt(&args, "date");
+            let days = args.get("days").and_then(|v| v.as_u64());
+            let regex = args.get("regex").and_then(|v| v.as_bool());
+            supertool_core::commands_logs::log_search_core(&state.core, preset_id, keyword, lines, date, days, regex).await
+        },
+        // ===== core::logs :: log_tail_core =====
+        "log_tail" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            supertool_core::commands_logs::log_tail_core(&state.core, preset_id, lines).await
+        },
+        // ===== core::logs :: logs_load_more_core =====
+        "logs_load_more" => {
+            let stream_id = arg_str(&args, "streamId")?;
+            let preset_id = arg_str(&args, "presetId")?;
+            let current_count = args.get("currentCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let batch_size = args.get("batchSize").and_then(|v| v.as_u64()).map(|v| v as usize);
+            supertool_core::commands_logs::logs_load_more_core(&state.core, stream_id, preset_id, current_count, batch_size).await
+        },
+        // ===== core::logs :: log_context_core =====
+        "log_context" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let server_id = arg_str(&args, "serverId")?;
+            let line_num = args.get("lineNum").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let context_lines = args.get("contextLines").and_then(|v| v.as_u64()).map(|v| v as usize);
+            supertool_core::commands_logs::log_context_core(&state.core, preset_id, server_id, line_num, context_lines).await
+        },
+        // ===== core::logs :: logs_stop_stream_core =====
+        "logs_stop_stream" => {
+            let stream_id = arg_str(&args, "streamId")?;
+            supertool_core::commands_logs::logs_stop_stream_core(stream_id).await
         },
             _ => return Err(NOT_FOUND.into()),
         }

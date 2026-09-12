@@ -1,4 +1,12 @@
-use serde_json::json;
+//! data_backup 命令的 tauri 薄壳：业务实现已下沉 `supertool_core::commands_data_backup`。
+//! 桌面端 IPC 契约（命令名 / 参数名 / 参数序 / 返回值）逐字节不变。
+//!
+//! ## 对话框保留在薄壳
+//! export_all_data / export_data / import_json 依赖 `app.dialog()` 弹系统文件选择框
+//! （GUI 专用交互，core 不依赖 tauri）。薄壳保留原对话框逻辑，对话框选完路径后
+//! 调用 core 的 `*_core` 实现完成实际工作。
+
+use supertool_core::commands_data_backup as core_backup;
 use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command(rename_all = "camelCase")]
@@ -7,36 +15,8 @@ pub async fn export_all_data(
     core: tauri::State<'_, supertool_core::logic::CoreService>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] export_all_data() called");
-    let data = core.export_all_tables().await?;
-    let data_json =
-        serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败: {}", e))?;
 
-    // Compute stats for user feedback
-    let table_count = data.as_object().map(|o| o.len()).unwrap_or(0);
-    let total_items: usize = data
-        .as_object()
-        .map(|o| {
-            o.values()
-                .filter_map(|v| v.as_array().map(|a| a.len()))
-                .sum()
-        })
-        .unwrap_or(0);
-
-    // 提取导出错误作为警告（不计入 table_count）
-    let warnings: Vec<String> = data
-        .get("_exportErrors")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let default_name = format!(
-        "supertool-backup-{}.stbackup",
-        chrono::Local::now().format("%Y-%m-%d")
-    );
+    let default_name = supertool_core::commands_data_backup::backup_default_name();
 
     let (tx, rx) = std::sync::mpsc::channel();
     app.dialog()
@@ -56,12 +36,7 @@ pub async fn export_all_data(
         .to_string_lossy()
         .to_string();
 
-    // 打包 all-data.json + receipts/，统一走 core（曾内联一份相同 ZIP 逻辑）
-    supertool_core::logic::backup::write_backup_zip(&data_json, std::path::Path::new(&path_str))?;
-
-    Ok(
-        json!({ "success": true, "path": path_str, "tableCount": table_count, "totalItems": total_items, "warnings": warnings }),
-    )
+    core_backup::export_all_data_core(&core, &path_str).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -80,8 +55,6 @@ pub async fn import_json(
     import_mode: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] import_json() called");
-    let mode = import_mode.unwrap_or_else(|| "merge".to_string());
-    log::info!("[Tauri CMD] import_mode = {}", mode);
 
     let (tx, rx) = std::sync::mpsc::channel();
     app.dialog()
@@ -99,60 +72,7 @@ pub async fn import_json(
         .to_string_lossy()
         .to_string();
 
-    log::info!("[Backup] Importing from: {}", path_str);
-
-    let zip_data = std::fs::read(&path_str).map_err(|e| format!("读取文件失败: {}", e))?;
-    log::info!("[Backup] ZIP file size: {} bytes", zip_data.len());
-    log::info!("[Backup] Import mode: {}", mode);
-
-    // 解包 all-data.json + receipts/，统一走 core 的 read_backup_zip
-    let (all_data_json, receipts) =
-        supertool_core::logic::backup::read_backup_zip(&zip_data)
-            .map_err(|e| format!("ZIP解析失败: {}", e))?;
-    log::info!("[Backup] ZIP decode ok, receipts: {}", receipts.len());
-
-    let data: serde_json::Value =
-        serde_json::from_str(&all_data_json).map_err(|e| format!("JSON解析失败: {}", e))?;
-
-    // Extract receipt files
-    let data_dir = supertool_core::logic::data_dir::resolve_data_dir();
-    let receipt_dir = data_dir.join("accounting-receipts");
-    for (name, content) in receipts {
-        let filename = std::path::Path::new(&name)
-            .file_name()
-            .ok_or("无效的收据文件路径")?;
-        if !receipt_dir.exists() {
-            std::fs::create_dir_all(&receipt_dir)
-                .map_err(|e| format!("创建收据目录失败: {}", e))?;
-        }
-        std::fs::write(receipt_dir.join(filename), content)
-            .map_err(|e| format!("写入收据文件失败: {}", e))?;
-    }
-
-    let (imported, skipped, import_errors, path_rewritten) = core.import_all_tables(data, &mode).await?;
-
-    log::info!(
-        "[Backup] Import complete: imported={}, skipped={}, pathRewritten={}",
-        imported,
-        skipped,
-        path_rewritten
-    );
-    if !import_errors.is_empty() {
-        log::warn!(
-            "[Backup] Import completed with {} errors:",
-            import_errors.len()
-        );
-        for e in &import_errors {
-            log::warn!("  - {}", e);
-        }
-    }
-    Ok(json!({
-        "success": import_errors.is_empty(),
-        "importedCount": imported,
-        "skippedCount": skipped,
-        "errors": import_errors,
-        "pathRewritten": path_rewritten,
-    }))
+    core_backup::import_json_core(&core, &path_str, import_mode).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -162,14 +82,7 @@ pub async fn import_all_data(
     mode: String,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] import_all_data() called");
-    let (imported, skipped, import_errors, path_rewritten) = core.import_all_tables(data, &mode).await?;
-    Ok(json!({
-        "success": import_errors.is_empty(),
-        "importedCount": imported,
-        "skippedCount": skipped,
-        "errors": import_errors,
-        "pathRewritten": path_rewritten,
-    }))
+    core_backup::import_all_data_core(&core, data, mode).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -177,8 +90,7 @@ pub async fn get_app_path(
     core: tauri::State<'_, supertool_core::logic::CoreService>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] get_app_path() called");
-    let result = core.get_app_path().await?;
-    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+    core_backup::get_app_path_core(&core).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -186,7 +98,5 @@ pub async fn export_csv(
     core: tauri::State<'_, supertool_core::logic::CoreService>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] export_csv() called");
-    // 统一走 core 的 export_todos_csv（GUI/CLI 曾各写一份相同的待办 CSV 拼接逻辑）
-    let csv = core.export_todos_csv().await?;
-    Ok(json!({ "success": true, "csv": csv }))
+    core_backup::export_csv_core(&core).await
 }
