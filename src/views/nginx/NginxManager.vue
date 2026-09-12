@@ -1,8 +1,8 @@
 <template>
   <div>
     <div class="flex gap-4 max-md:flex-col">
-      <!-- 左侧：预设列表 -->
-      <div class="w-80 shrink-0 max-md:w-full">
+      <!-- 左侧：预设列表（移动端选中预设后隐藏） -->
+      <div class="w-80 shrink-0 max-md:w-full" :class="currentPreset ? 'max-md:hidden' : ''">
         <div class="bg-base-100 border border-base-content/10 rounded-xl">
           <div class="p-4">
             <div class="flex justify-between items-center mb-3">
@@ -58,12 +58,20 @@
       </div>
 
       <!-- 右侧：选项卡布局 -->
-      <div class="flex-1 flex flex-col gap-3 min-w-0">
+      <div class="flex-1 flex flex-col gap-3 min-w-0" :class="currentPreset ? '' : 'max-md:hidden'">
         <!-- 工具栏 -->
         <div class="bg-base-100 border border-base-content/10 rounded-xl p-3">
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-3">
-              <span v-if="currentPreset" class="font-semibold text-sm text-base-content">{{ currentPreset.name }}</span>
+              <button
+                v-if="currentPreset"
+                class="md:hidden shrink-0 w-7 h-7 flex items-center justify-center rounded-lg hover:bg-base-200 text-base-content/70"
+                title="返回预设列表"
+                @click="currentPreset = null"
+              >
+                <SvgIcon name="chevronLeft" size="16" />
+              </button>
+              <span v-if="currentPreset" class="font-semibold text-sm text-base-content truncate max-md:max-w-[45vw]">{{ currentPreset.name }}</span>
               <span v-else class="text-xs text-base-content/50">请先选择预设</span>
               <!-- 状态信息 -->
               <div v-if="currentPreset" class="flex items-center gap-2 text-xs text-base-content/50 border-l border-base-content/10 pl-3">

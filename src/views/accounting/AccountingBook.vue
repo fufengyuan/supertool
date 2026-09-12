@@ -1,9 +1,9 @@
 <template>
   <div class="flex flex-col h-full gap-4">
     <!-- Header -->
-    <div class="flex items-center justify-between shrink-0">
-      <h2 class="text-xl font-bold text-base-content"><SvgIcon name="book" :size="14" class="inline-block align-text-bottom" /> 企业记账</h2>
-      <div class="flex gap-2">
+    <div class="flex items-center justify-between shrink-0 gap-2 max-md:flex-wrap">
+      <h2 class="text-xl font-bold text-base-content shrink-0 whitespace-nowrap"><SvgIcon name="book" :size="14" class="inline-block align-text-bottom" /> 企业记账</h2>
+      <div class="flex gap-2 max-md:w-full max-md:overflow-x-auto max-md:pb-1">
         <button @click="showTemplates = true" class="btn btn-ghost btn-sm" title="快捷模板">
           <SvgIcon name="zap" :size="14" class="inline-block align-text-bottom" />  快捷记账
         </button>
