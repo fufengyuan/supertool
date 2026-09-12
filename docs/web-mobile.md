@@ -77,7 +77,8 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 
 ## 6. 移动端适配
 
-- 断点 `md`(768px)。桌面=侧边栏不变；移动=隐藏侧栏，**底部 5 Tab**（首页/任务/服务器/笔记/记账）+「更多」抽屉（全部 13 菜单项 + 更多功能/设置 + 用户信息/退出）。
+- 断点 `md`(768px)。桌面=侧边栏不变；移动=隐藏侧栏，**底部横向滚动 Tab**——与桌面侧栏**同一份菜单数据源**（`navGroups` 拍平为 `flatNavItems`，13 项：12 菜单 + 更多功能），名称/顺序/图标零差异（2026-09-12 重构，删除了旧"5 固定 Tab + 更多抽屉"双轨导航）。滚动条隐藏但可滚（`.mobile-nav-scroll`）。
+- 退出登录入口在 **设置页 → 通用 → 账户卡片**（仅 Web 模式渲染，`v-if="webUser"`）。
 - 全局样式（styles.css）：移动触控目标 ≥44px、iOS 输入 16px 防聚焦缩放、`100dvh`、安全区域 `env(safe-area-inset-bottom)`、双击禁选仅桌面生效。
 - main 区移动端 `pb-20` 给底部 Tab 让位。
 - **页面级适配（2026-09-12 完成）**：13 个主页面全部加响应式。两类根因统一处理：① 固定像素侧栏 → `max-md:hidden md:w-XXX` 或同页 `max-md:flex-col` 上下堆叠（未新造未接线按钮，侧栏交互全保留）；② `overflow-hidden` 包裹超宽表格 → `overflow-x-auto md:overflow-hidden` + 表格 `min-w-[Npx] md:min-w-0`。弹窗一律 `w-[95vw] md:w-[Npx]`（**修正了 `max-sm:!w-[95vw]` 在 641-767px 失效的陷阱**）。
