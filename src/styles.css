@@ -1,5 +1,7 @@
 @import "tailwindcss";
-@plugin "daisyui";
+@plugin "daisyui" {
+  themes: cupcake --default, sunset --prefersdark;
+}
 @plugin "@tailwindcss/typography";
 
 /* ============================================================
