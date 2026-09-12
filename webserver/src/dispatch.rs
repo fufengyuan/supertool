@@ -1167,10 +1167,13 @@ async fn dispatch_command(
             let to_user_id = arg_str(&args, "toUserId")?;
             let content = arg_str(&args, "content")?;
             let result = core_im::im_send_message_core(&state.core, me, me_name, &to_user_id, &content)?;
-            // 在线则定向推送 im:message
+            // 定向推送 im:message：接收方 + 发送方自己（多端同步：A 手机发 → A 电脑实时出现）
+            let msg_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
             if state.events.is_online(&to_user_id) {
-                let msg_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
                 state.events.emit_to_user(&to_user_id, "im:message", &msg_json);
+            }
+            if state.events.is_online(me) {
+                state.events.emit_to_user(me, "im:message", &msg_json);
             }
             Ok(result)
         },
@@ -1231,10 +1234,13 @@ async fn dispatch_command(
             let file_id = arg_str(&args, "fileId")?;
             let sha256 = arg_str(&args, "sha256")?;
             let result = core_im::im_send_file_complete_core(&state.core, me, me_name, &file_id, &sha256)?;
-            // 接收方在线：推 im:message + im:file(completed)
+            // 接收方在线：推 im:message + im:file(completed)；同时回显发送方（多端同步）
             let receiver = result.get("receiverId").and_then(|v| v.as_str()).unwrap_or("");
             let msg_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
             state.events.emit_to_user(receiver, "im:message", &msg_json);
+            if state.events.is_online(me) {
+                state.events.emit_to_user(me, "im:message", &msg_json);
+            }
             if state.events.is_online(receiver) {
                 let file_id = result.get("file").and_then(|f| f.get("id")).and_then(|v| v.as_str()).unwrap_or("");
                 let file_name = result.get("file").and_then(|f| f.get("fileName")).and_then(|v| v.as_str()).unwrap_or("");

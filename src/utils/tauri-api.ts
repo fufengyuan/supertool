@@ -981,6 +981,60 @@ export function useLanAPI() {
   }
 }
 
+// ============ 多用户 IM（服务器中转，跨网）============
+
+export function useImAPI() {
+  return {
+    imGetUsers: async (): Promise<any[]> => {
+      const res = await tauriInvoke<any>('im_get_users')
+      return res.success ? (res.data?.users ?? []) : []
+    },
+    imGetConversations: async (): Promise<any[]> => {
+      const res = await tauriInvoke<any>('im_get_conversations')
+      return res.success ? (res.data ?? []) : []
+    },
+    imGetMessages: async (conversationId: string, beforeId?: string, limit = 50): Promise<any> => {
+      const res = await tauriInvoke<any>('im_get_messages', { conversationId, beforeId: beforeId ?? null, limit })
+      return res.success ? (res.data ?? { messages: [], hasMore: false }) : { messages: [], hasMore: false }
+    },
+    imSendMessage: async (toUserId: string, content: string): Promise<any> => {
+      return tauriCall('im_send_message', { toUserId, content })
+    },
+    imMarkRead: async (conversationId: string, upToMessageId: string): Promise<any> => {
+      return tauriCall('im_mark_read', { conversationId, upToMessageId })
+    },
+    imGetOnlineUsers: async (): Promise<string[]> => {
+      const res = await tauriInvoke<any>('im_get_online_users')
+      return res.success ? (res.data?.online ?? []) : []
+    },
+    imSendFileStart: async (toUserId: string, fileName: string, fileSize: number, mime?: string): Promise<any> => {
+      return tauriCall('im_send_file_start', { toUserId, fileName, fileSize, mime: mime ?? '' })
+    },
+    imSendFileChunk: async (fileId: string, index: number, chunkBase64: string): Promise<any> => {
+      return tauriCall('im_send_file_chunk', { fileId, index, chunkBase64 })
+    },
+    imSendFileComplete: async (fileId: string, sha256: string): Promise<any> => {
+      return tauriCall('im_send_file_complete', { fileId, sha256 })
+    },
+    imSendFileCancel: async (fileId: string): Promise<any> => {
+      return tauriCall('im_send_file_cancel', { fileId })
+    },
+    imGetFile: async (fileId: string): Promise<any> => {
+      return tauriCall('im_get_file', { fileId })
+    },
+    // 事件监听（Web 走 WS 定向通道，Tauri 走 listen）
+    imOnMessage: async (handler: (data: any) => void): Promise<() => void> => {
+      return listen('im:message', (event) => handler(event.payload))
+    },
+    imOnFile: async (handler: (data: any) => void): Promise<() => void> => {
+      return listen('im:file', (event) => handler(event.payload))
+    },
+    imOnRead: async (handler: (data: any) => void): Promise<() => void> => {
+      return listen('im:read', (event) => handler(event.payload))
+    },
+  }
+}
+
 // ============ Todo ============
 
 export function useTodosAPI() {
@@ -2001,6 +2055,21 @@ export interface TauriAPI {
   openFileFolder: (filePath: string) => Promise<any>
   saveTempFile: (base64Data: string, fileName: string) => Promise<string | null>
   loadLocalFileAsBase64: (filePath: string) => Promise<string>
+  // ===== 多用户 IM =====
+  imGetUsers: () => Promise<any[]>
+  imGetConversations: () => Promise<any[]>
+  imGetMessages: (conversationId: string, beforeId?: string, limit?: number) => Promise<any>
+  imSendMessage: (toUserId: string, content: string) => Promise<any>
+  imMarkRead: (conversationId: string, upToMessageId: string) => Promise<any>
+  imGetOnlineUsers: () => Promise<string[]>
+  imSendFileStart: (toUserId: string, fileName: string, fileSize: number, mime?: string) => Promise<any>
+  imSendFileChunk: (fileId: string, index: number, chunkBase64: string) => Promise<any>
+  imSendFileComplete: (fileId: string, sha256: string) => Promise<any>
+  imSendFileCancel: (fileId: string) => Promise<any>
+  imGetFile: (fileId: string) => Promise<any>
+  imOnMessage: (handler: (data: any) => void) => Promise<() => void>
+  imOnFile: (handler: (data: any) => void) => Promise<() => void>
+  imOnRead: (handler: (data: any) => void) => Promise<() => void>
   connectServer: (serverId: string) => Promise<any>
   disconnectServer: (serverId: string) => Promise<any>
   isServerConnected: (serverId: string) => Promise<any>
@@ -2253,6 +2322,7 @@ export function getTauriAPI(): TauriAPI {
   const nginx = useNginxAPI()
   const alert = useAlertAPI()
   const lan = useLanAPI()
+  const im = useImAPI()
 
   cachedAPI = {
     // Projects
@@ -2943,6 +3013,8 @@ export function getTauriAPI(): TauriAPI {
     exportWordReport: async (params: Record<string, unknown>) => tauriCall("export_word_report", { params }),
     // LAN
     ...lan,
+    // IM（多用户即时通信）
+    ...im,
     // Git Operations
     gitStatus: async (repoPath: string) => tauriCall('git_status', { repoPath }),
     gitCurrentBranch: async (repoPath: string) => tauriCall('git_current_branch', { repoPath }),

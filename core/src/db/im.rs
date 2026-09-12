@@ -115,8 +115,11 @@ pub fn normalize_pair(a: &str, b: &str) -> (String, String) {
 }
 
 pub fn conversation_id(a: &str, b: &str) -> String {
-    // 会话 id 由 (a,b) 稳定派生，便于幂等 upsert
-    format!("im_conv_{}_{}", a, b)
+    // 会话 id 由 (a,b) 稳定派生，便于幂等 upsert。
+    // 必须归一化（较小 id 固定在前），与 upsert_conversation/get_conversation 的
+    // normalize_pair 一致，否则发送方 UUID > 接收方时消息落错会话（QA Bug #1）。
+    let (min, max) = normalize_pair(a, b);
+    format!("im_conv_{}_{}", min, max)
 }
 
 // =================== Conversation queries ===================
@@ -286,50 +289,88 @@ pub fn insert_message(
     Ok(())
 }
 
-/// 分页取会话消息（beforeId 为游标：只取早于该消息 id 的；倒序翻页）。
+/// 分页取会话消息（beforeId 为游标：只取早于该消息的；倒序翻页）。
 /// before_id 为空时取最新 limit 条。
+///
+/// 翻页用 SQLite 隐式 `rowid` 做单调游标（插入序=真实时间序，且无秒级并列歧义）：
+/// UUID id 不按时间排序、created_at 秒级可并列，故不能用它们做游标。
+/// `before_id` 是前端回传的一条消息 id：先解析它的 rowid，再取 rowid 更小的。
 pub fn get_messages(
     conn: &Connection,
     conversation_id: &str,
     before_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<ImMessage>, String> {
-    let lim = limit.min(200);
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, conversation_id, sender_id, sender_name, type, content, file_id, status, created_at
-             FROM im_messages
-             WHERE conversation_id = ?1
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?2",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query_map(params![conversation_id, lim as i64], |row| {
-            Ok(ImMessage {
-                id: row.get(0)?,
-                conversation_id: row.get(1)?,
-                sender_id: row.get(2)?,
-                sender_name: row.get(3)?,
-                msg_type: row.get(4)?,
-                content: row.get(5)?,
-                file_id: row.get(6)?,
-                status: row.get(7)?,
-                created_at: row.get(8)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
+    let lim = limit.min(200).max(1);
+
+    // 解析游标 rowid（before_id 对应的那条消息）
+    let cursor_rowid: Option<i64> = match before_id {
+        Some(bid) if !bid.is_empty() => conn
+            .query_row(
+                "SELECT rowid FROM im_messages WHERE id = ?1",
+                params![bid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?,
+        _ => None,
+    };
+
     let mut list = Vec::new();
-    while let Some(r) = rows.next() {
-        let msg = r.map_err(|e| e.to_string())?;
-        if let Some(bid) = before_id {
-            if msg.id >= bid.to_string() {
-                continue; // 跳过游标及之后（因为是倒序取，游标之后=更新）
-            }
+    if let Some(cursor) = cursor_rowid {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, sender_id, sender_name, type, content, file_id, status, created_at
+                 FROM im_messages
+                 WHERE conversation_id = ?1 AND rowid < ?2
+                 ORDER BY rowid DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![conversation_id, cursor, lim as i64], |row| {
+                Ok(row_to_message(row)?)
+            })
+            .map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next() {
+            list.push(r.map_err(|e| e.to_string())?);
         }
-        list.push(msg);
+    } else {
+        // 无游标：取最新 limit 条
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, sender_id, sender_name, type, content, file_id, status, created_at
+                 FROM im_messages
+                 WHERE conversation_id = ?1
+                 ORDER BY rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![conversation_id, lim as i64], |row| {
+                Ok(row_to_message(row)?)
+            })
+            .map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next() {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
     }
     Ok(list)
+}
+
+/// 从结果行构造 ImMessage（两类查询共用列序）
+fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<ImMessage> {
+    Ok(ImMessage {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        sender_id: row.get(2)?,
+        sender_name: row.get(3)?,
+        msg_type: row.get(4)?,
+        content: row.get(5)?,
+        file_id: row.get(6)?,
+        status: row.get(7)?,
+        created_at: row.get(8)?,
+    })
 }
 
 /// 取最新一条消息摘要（会话列表 last_msg）
@@ -337,7 +378,7 @@ pub fn last_message(conn: &Connection, conversation_id: &str) -> Result<Option<I
     conn.query_row(
         "SELECT id, conversation_id, sender_id, sender_name, type, content, file_id, status, created_at
          FROM im_messages WHERE conversation_id = ?1
-         ORDER BY created_at DESC, id DESC LIMIT 1",
+         ORDER BY rowid DESC LIMIT 1",
         params![conversation_id],
         |row| {
             Ok(ImMessage {
@@ -533,6 +574,9 @@ mod tests {
 
     #[test]
     fn conversation_upsert_is_unique_per_pair() {
+        // Bug #1：conversation_id 必须归一化（乱序对派生出同一 id）
+        assert_eq!(conversation_id("b", "a"), conversation_id("a", "b"));
+
         let conn = test_conn();
         let now = "2026-01-01T00:00:00Z";
         let c1 = upsert_conversation(&conn, "user_a", "A", "user_b", "B", now).unwrap();
@@ -581,5 +625,44 @@ mod tests {
         mark_read(&conn, &cid, "im_msg_2").unwrap();
         let unread2 = unread_count(&conn, &cid, "user_b").unwrap();
         assert_eq!(unread2, 2);
+    }
+
+    #[test]
+    fn pagination_stable_with_same_timestamp() {
+        // QA 翻页次级问题：created_at 秒级并列 + UUID id 乱序 → 游标跳错。
+        // 修复后翻页用 rowid（插入序），同秒插入的多条也应稳定分页。
+        let conn = test_conn();
+        let now = "2026-01-01T00:00:00Z";
+        upsert_conversation(&conn, "user_a", "A", "user_b", "B", now).unwrap();
+        let cid = conversation_id("user_a", "user_b");
+        // 全部同一 created_at；id 故意乱序（UUID 不按时间）
+        let ids = ["m_c", "m_a", "m_e", "m_b", "m_d"];
+        for (i, id) in ids.iter().enumerate() {
+            let msg = ImMessage {
+                id: id.to_string(),
+                conversation_id: cid.clone(),
+                sender_id: "user_a".into(),
+                sender_name: "A".into(),
+                msg_type: "text".into(),
+                content: format!("msg {}", i),
+                file_id: None,
+                status: "sent".into(),
+                created_at: now.to_string(),
+            };
+            insert_message(&conn, &msg).unwrap();
+        }
+        // 最新在前（按插入序倒序：m_d, m_b, m_e, m_a, m_c）
+        let page1 = get_messages(&conn, &cid, None, 3).unwrap();
+        assert_eq!(page1.len(), 3);
+        assert_eq!(page1[0].id, "m_d");
+        assert_eq!(page1[2].id, "m_e");
+        // 第二页：before 第一页最旧的一条 (m_e) → 剩下 2 条，不重不漏
+        let page2 = get_messages(&conn, &cid, Some("m_e"), 3).unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].id, "m_a");
+        assert_eq!(page2[1].id, "m_c");
+        // 第三页空
+        let page3 = get_messages(&conn, &cid, Some("m_c"), 3).unwrap();
+        assert!(page3.is_empty());
     }
 }
