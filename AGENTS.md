@@ -14,11 +14,11 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 ## Web 端约定（2026-09-11）
 
 - **架构分层**：前端 → `webserver/` (Axum HTTP) → `core/` (业务逻辑) → SQLite。webserver 是薄 HTTP 层，不写业务逻辑。
-- **通用 invoke API（目标：与桌面端功能完全一致、不缩水）**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。分发**三级链**：`dispatch_generated.rs`（`gen_dispatch_v2.py`：纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（`gen_verbatim.py`：函数体逐字移植 / core 模块直调）→ `dispatch.rs`（手写：带 sink/回调的特殊命令）。三者用哨兵错误串区分未命中。当前覆盖约 351/368（95%）。
+- **通用 invoke API（目标：与桌面端功能完全一致、不缩水）**：`POST /api/invoke` body=`{cmd, args}`，格式与 Tauri invoke 完全一致。分发**三级链**：`dispatch_generated.rs`（`gen_dispatch_v2.py`：纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（`gen_verbatim.py`：函数体逐字移植 / core 模块直调）→ `dispatch.rs`（手写：带 sink/回调的特殊命令）。三者用哨兵错误串区分未命中。当前覆盖约 357/368（97%）。
   - **共享命令层下沉已完成**：`database`（51命令）→ `core/src/commands_database.rs`，`es`（17命令）→ `commands_es.rs`，`cicd`（27命令含 deploy）→ `commands_cicd.rs`，`alert`（13命令）→ `commands_alert.rs`，`git_sync`（5命令）→ `commands_git_sync.rs`，`data_backup`（6命令）→ `commands_data_backup.rs`，`logs`（12命令含流式）→ `commands_logs.rs`，`fetch`（1命令含 SSRF 防护）→ `commands_fetch.rs`，tauri 全部薄壳化，Web/CLI/桌面共用同一份实现。
   - **emit 事件改造成回调 sink**：`ProgressSink`（db compare）/`DeploySink`（cicd）/`AlertNotifySink`（alert）/`LogStreamSink`（logs 流式）。core 拿 sink，webserver 传 WS 闭包广播（events.rs emit_json）、桌面包 app.emit 闭包，事件名/payload 逐字节一致。
   - **审计脚本 `check_dispatch_args.py` 以 core 签名为契约基准**（Web 调 core 而非 tauri 壳；tauri 壳可能带 AppHandle/对话框 GUI 差异）。用 `split_top` 顶层括号切分，避免泛型 `State<...>` 被逗号切开误判。**新增 core 直调命令自动带上 core 签名审计**。
-  - **Web 端刻意不开放（安全/GUI 边界）**：加密密钥（get_encryption_key/rotate_encryption_key，多用户风险）、任意路径（read_log_file/read_log_cache_file/git_raw_command/git_get_file_at_revision）、提权安装（install_cli/wireguard_passwordless_*）、GUI 专用（floating_todo 悬浮窗/terminal PTY/image_remove_bg）。terminal 若 Web 端要做需 WS 双向 PTY 里程碑。
+  - **Web 端刻意不开放（安全/GUI 边界）**：加密密钥（get_encryption_key/rotate_encryption_key，多用户风险）、任意路径（read_log_file/read_log_cache_file/git_raw_command/git_get_file_at_revision）、提权安装（install_cli/wireguard_passwordless_*）、GUI 专用（floating_todo 悬浮窗/image_remove_bg/fetch_page_content_js）。**终端已收口（2026-09-12）**：`create/read/write/resize/close/is_active` 6 命令直调 core PTY 池——无需 WS，桌面端 xterm 本就是 200ms 轮询拉模式，HTTP 语义等价，前端零改动。
   - 给生成表加命令先跑两个生成器，再核对数据隔离登记（个人数据命令漏登记=隔离失效）。
 - **参数 key 铁律**：前端复用同一套 `tauri-api.ts`，invoke 的 args key = tauri 命令签名参数名的 camelCase。dispatch 取参必须用同名 key，写错会静默读 Null（曾致 update_todo/delete_server 等 5 处更新失效）。用 `scripts/` 里的签名交叉校验脚本核对。
 - **认证**：JWT（scrypt 密码哈希 + 7 天有效期），中间件校验，注入 `CurrentUser`。用户表 `web_users`（注意：LAN 模块已有 `users` 表，不要重名）。
