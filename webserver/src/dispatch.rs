@@ -507,6 +507,54 @@ async fn dispatch_command(
             Ok(json!({ "success": true, "message": result }))
         }
 
+        // ===== SFTP 进度（core 带回调 + WS 广播进度事件，与桌面端 sftp:upload/download-progress 同 payload）=====
+        "sftp_upload_file_with_progress" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let server_name = arg_str(&args, "serverName")?;
+            let upload_id = arg_str(&args, "uploadId")?;
+            let remote_path = arg_str(&args, "remotePath")?;
+            let local_path = arg_str(&args, "localPath")?;
+            let file_name = arg_str(&args, "fileName")?;
+            state.core.ensure_ssh_connected(&server_id).await?;
+            let events = state.events.clone();
+            let (uid, sid, sname, fname) = (upload_id.clone(), server_id.clone(), server_name.clone(), file_name.clone());
+            let progress_cb: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync> = std::sync::Arc::new(move |uploaded, total| {
+                let percent = if total > 0 { (uploaded * 100 / total) as u8 } else { 0 };
+                let payload = format!(
+                    r#"{{"uploadId":"{}","serverId":"{}","serverName":"{}","fileName":"{}","uploaded":{},"total":{},"percent":{}}}"#,
+                    uid, sid, sname, fname, uploaded, total, percent
+                );
+                events.emit_json("sftp:upload-progress", &payload);
+            });
+            state.core.sftp_upload_to_remote_with_progress(&server_id, &local_path, &remote_path, progress_cb).await
+        }
+        "sftp_download_file_with_progress" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let server_name = arg_str(&args, "serverName")?;
+            let download_id = arg_str(&args, "downloadId")?;
+            let remote_path = arg_str(&args, "remotePath")?;
+            let local_path = arg_str(&args, "localPath")?;
+            let file_name = arg_str(&args, "fileName")?;
+            state.core.ensure_ssh_connected(&server_id).await?;
+            let events = state.events.clone();
+            let (did, sid, sname, fname) = (download_id.clone(), server_id.clone(), server_name.clone(), file_name.clone());
+            let progress_cb: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync> = std::sync::Arc::new(move |downloaded, total| {
+                let payload = format!(
+                    r#"{{"downloadId":"{}","serverId":"{}","serverName":"{}","fileName":"{}","downloaded":{},"total":{}}}"#,
+                    did, sid, sname, fname, downloaded, total
+                );
+                events.emit_json("sftp:download-progress", &payload);
+            });
+            state.core.sftp_download_to_local_with_progress(&server_id, &remote_path, &local_path, progress_cb).await
+        }
+
+        // ===== 网页抓取（core SSRF 防护版）=====
+        "fetch_page_content" => {
+            let url = arg_str(&args, "url")?;
+            let content = supertool_core::commands_fetch::fetch_page_content_core(url).await?;
+            Ok(json!({ "success": true, "content": content }))
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }

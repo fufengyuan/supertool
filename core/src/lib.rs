@@ -6,6 +6,7 @@ pub mod commands_cicd;
 pub mod commands_data_backup;
 pub mod commands_database;
 pub mod commands_es;
+pub mod commands_fetch;
 pub mod commands_git_sync;
 pub mod commands_logs;
 pub mod db;
