@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use supertool_core::commands_lan as core_lan;
+use supertool_core::commands_im as core_im;
 use supertool_core::logic::wireguard::WireGuardManager;
 
 use crate::{auth::CurrentUser, dispatch_generated, dispatch_verbatim, error::AppError, ownership, state::AppState};
@@ -1123,6 +1124,157 @@ async fn dispatch_command(
             let user_id = arg_str(&args, "userId")?;
             lan_cmd(core_lan::lan_get_all_unread_counts(user_id))
         }
+
+        // ===== IM 用户即时通讯（core 命令 + dispatch 定向推送；sender/接收方取 CurrentUser）=====
+        "im_get_users" => {
+            let result = core_im::im_get_users_core(&state.core)?;
+            // 合并在线状态
+            let online = state.events.online_users();
+            let mut data = result
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for u in data.iter_mut() {
+                if let Some(id) = u.get("id").and_then(|v| v.as_str()) {
+                    let is_online = online.contains(id);
+                    u.as_object_mut()
+                        .map(|m| m.insert("online".into(), serde_json::json!(is_online)));
+                }
+            }
+            Ok(json!({ "success": true, "data": data }))
+        },
+        "im_get_online_users" => {
+            let online = state.events.online_users();
+            let arr: Vec<String> = online.into_iter().collect();
+            Ok(json!({ "success": true, "data": arr }))
+        },
+        "im_get_conversations" => {
+            let me = &user.id;
+            let me_name = &user.username;
+            core_im::im_get_conversations_core(&state.core, me, me_name)
+        },
+        "im_get_messages" => {
+            let me = &user.id;
+            let conversation_id = arg_str(&args, "conversationId")?;
+            let before_id = arg_str_opt(&args, "beforeId");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            core_im::im_get_messages_core(&state.core, me, &conversation_id, before_id.as_deref(), limit)
+        },
+        "im_send_message" => {
+            let me = &user.id;
+            let me_name = &user.username;
+            let to_user_id = arg_str(&args, "toUserId")?;
+            let content = arg_str(&args, "content")?;
+            let result = core_im::im_send_message_core(&state.core, me, me_name, &to_user_id, &content)?;
+            // 在线则定向推送 im:message
+            if state.events.is_online(&to_user_id) {
+                let msg_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+                state.events.emit_to_user(&to_user_id, "im:message", &msg_json);
+            }
+            Ok(result)
+        },
+        "im_mark_read" => {
+            let me = &user.id;
+            let conversation_id = arg_str(&args, "conversationId")?;
+            let up_to = arg_str(&args, "upToMessageId")?;
+            let result = core_im::im_mark_read_core(&state.core, me, &conversation_id, &up_to)?;
+            // 通知对方已读
+            if let Some(other) = result.get("otherUserId").and_then(|v| v.as_str()) {
+                let payload = json!({
+                    "conversationId": conversation_id,
+                    "messageId": up_to,
+                    "readerUserId": me,
+                });
+                let s = serde_json::to_string(&payload).unwrap_or_default();
+                state.events.emit_to_user(other, "im:read", &s);
+            }
+            Ok(result)
+        },
+        "im_send_file_start" => {
+            let me = &user.id;
+            let me_name = &user.username;
+            let to_user_id = arg_str(&args, "toUserId")?;
+            let file_name = arg_str(&args, "fileName")?;
+            let file_size = args.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mime = arg_str_opt(&args, "mime");
+            let result = core_im::im_send_file_start_core(&state.core, me, me_name, &to_user_id, &file_name, file_size, mime.as_deref())?;
+            // 预先通知对方 im:file(action=preparing)
+            let other_online = state.events.is_online(&to_user_id);
+            if other_online {
+                let file_id = result.get("fileId").and_then(|v| v.as_str()).unwrap_or("");
+                let file_name = result.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
+                let file_size = result.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0);
+                let payload = json!({
+                    "action": "preparing",
+                    "fileId": file_id,
+                    "fileName": file_name,
+                    "fileSize": file_size,
+                    "fromUserId": me,
+                    "fromUserName": me_name,
+                });
+                let s = serde_json::to_string(&payload).unwrap_or_default();
+                state.events.emit_to_user(&to_user_id, "im:file", &s);
+            }
+            Ok(result)
+        },
+        "im_send_file_chunk" => {
+            let me = &user.id;
+            let file_id = arg_str(&args, "fileId")?;
+            let index = args.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+            let chunk = arg_str(&args, "chunkBase64")?;
+            core_im::im_send_file_chunk_core(&state.core, me, &file_id, index, &chunk)
+        },
+        "im_send_file_complete" => {
+            let me = &user.id;
+            let me_name = &user.username;
+            let file_id = arg_str(&args, "fileId")?;
+            let sha256 = arg_str(&args, "sha256")?;
+            let result = core_im::im_send_file_complete_core(&state.core, me, me_name, &file_id, &sha256)?;
+            // 接收方在线：推 im:message + im:file(completed)
+            let receiver = result.get("receiverId").and_then(|v| v.as_str()).unwrap_or("");
+            let msg_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+            state.events.emit_to_user(receiver, "im:message", &msg_json);
+            if state.events.is_online(receiver) {
+                let file_id = result.get("file").and_then(|f| f.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+                let file_name = result.get("file").and_then(|f| f.get("fileName")).and_then(|v| v.as_str()).unwrap_or("");
+                let file_size = result.get("file").and_then(|f| f.get("fileSize")).and_then(|v| v.as_i64()).unwrap_or(0);
+                let payload = json!({
+                    "action": "completed",
+                    "fileId": file_id,
+                    "fileName": file_name,
+                    "fileSize": file_size,
+                    "fromUserId": me,
+                    "fromUserName": me_name,
+                });
+                let s = serde_json::to_string(&payload).unwrap_or_default();
+                state.events.emit_to_user(receiver, "im:file", &s);
+            }
+            Ok(result)
+        },
+        "im_send_file_cancel" => {
+            let me = &user.id;
+            let file_id = arg_str(&args, "fileId")?;
+            let result = core_im::im_send_file_cancel_core(&state.core, me, &file_id)?;
+            Ok(result)
+        },
+        "im_get_file" => {
+            let me = &user.id;
+            let file_id = arg_str(&args, "fileId")?;
+            let result = core_im::im_get_file_core(&state.core, me, &file_id)?;
+            // 附下载链接（GET /api/im/file/:id）
+            if let Some(data) = result.get("data") {
+                let mut data = data.clone();
+                let id_owned = data.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                if let Some(id) = id_owned {
+                    data.as_object_mut()
+                        .map(|m| m.insert("downloadUrl".into(), json!({ "path": format!("/api/im/file/{}", id) })));
+                }
+                Ok(json!({ "success": true, "data": data }))
+            } else {
+                Ok(result)
+            }
+        },
 
         // ===== 未实现 =====
         _ => Err(format!("Web 端暂未实现命令: {}", cmd)),

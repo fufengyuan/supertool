@@ -50,6 +50,11 @@ pub fn lan_temp_dir() -> PathBuf {
     resolve_data_dir().join("lan_temp")
 }
 
+/// Get the IM file storage directory
+pub fn im_dir() -> PathBuf {
+    resolve_data_dir().join("im")
+}
+
 /// Get the CI/CD workspace directory
 pub fn cicd_workspace_dir() -> PathBuf {
     resolve_data_dir().join("cicd-workspace")

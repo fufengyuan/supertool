@@ -8,6 +8,7 @@ pub mod cicd;
 pub mod cicd_tables;
 pub mod database;
 pub mod git_repo;
+pub mod im;
 pub mod lan;
 pub mod nginx;
 
@@ -759,6 +760,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
 
     cicd_tables::init_cicd_tables(conn)?;
     lan::init_lan_tables(conn)?;
+    im::init_im_tables(conn)?;
     // AI 助手技能库：建表 + 内置技能 seed（缺 id 才插，不覆盖用户改动）
     assistant_skills::init_assistant_skills_table(conn)?;
     assistant_skills::seed_builtin_skills(conn)?;

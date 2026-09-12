@@ -8,6 +8,7 @@ pub mod commands_database;
 pub mod commands_es;
 pub mod commands_fetch;
 pub mod commands_git_sync;
+pub mod commands_im;
 pub mod commands_lan;
 pub mod commands_logs;
 pub mod db;

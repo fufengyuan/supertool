@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod dispatch_generated;
 pub mod dispatch_verbatim;
 pub mod error;
+pub mod im_download;
 pub mod ownership;
 pub mod ratelimit;
 pub mod security;
@@ -31,6 +32,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/invoke", post(dispatch::invoke_handler))
         .route("/auth/me", get(auth::me_handler))
         .route("/auth/logout", post(auth::logout_handler))
+        .route("/im/file/:fileId", get(im_download::im_download_handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
