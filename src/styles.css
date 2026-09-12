@@ -56,6 +56,15 @@ body {
   padding-top: env(safe-area-inset-top, 0);
 }
 
+/* 移动端底部导航横向滚动：隐藏滚动条但保留滚动能力 */
+.mobile-nav-scroll {
+  scrollbar-width: none;           /* Firefox */
+  -ms-overflow-style: none;        /* IE/Edge legacy */
+}
+.mobile-nav-scroll::-webkit-scrollbar {
+  display: none;                   /* Chrome/Safari */
+}
+
 /* 允许全局文本选择（页面查找、复制功能需要） */
 /* 双击阻止由 JS 事件处理，不在此禁用选择 */
 

@@ -85,6 +85,26 @@
           </select>
         </div>
       </div>
+
+      <!-- Account（Web 模式：登录用户信息 + 退出登录） -->
+      <div v-if="webUser" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
+        <h2 class="flex items-center gap-2 text-base font-semibold text-base-content m-0 mb-4">
+          <SvgIcon name="user" size="16" />
+          账户
+        </h2>
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-9 h-9 rounded-full bg-primary/20 flex items-center justify-center text-primary font-bold shrink-0">
+              {{ webUser.username?.[0]?.toUpperCase() || 'U' }}
+            </div>
+            <div class="min-w-0">
+              <div class="text-sm font-medium truncate">{{ webUser.username }}</div>
+              <div class="text-xs text-base-content/60">{{ webUser.role === 'admin' ? '管理员' : '普通用户' }}</div>
+            </div>
+          </div>
+          <button class="btn btn-ghost btn-sm text-error" @click="webLogout">退出登录</button>
+        </div>
+      </div>
     </div>
 
     <!-- ==================== Notifications Tab ==================== -->
@@ -160,13 +180,13 @@ import DataBackup from '@/views/backup/DataBackup.vue'
 import EncryptionKeyCard from './EncryptionKeyCard.vue'
 import DiskCleaner from '@/components/DiskCleaner.vue'
 import AuditView from '@/views/audit/AuditView.vue'
-import { ref, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useSettingsStore } from '@/utils/settings'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from '@/utils/theme'
 import { useLanguage } from '@/utils/i18n'
-import { getTauriAPI } from '@/utils/tauri-api'
+import { getTauriAPI, isTauri, setToken } from '@/utils/tauri-api'
 import { appConfigDir } from '@tauri-apps/api/path'
 
 const route = useRoute()
@@ -182,6 +202,24 @@ const initialTab = (route.query?.tab as SettingsTab) || 'general'
 const tab = ref<SettingsTab>(['general', 'notifications', 'shortcuts', 'about', 'ai', 'data'].includes(initialTab) ? initialTab : 'general')
 const appVersion = ref(__APP_VERSION__ || '')
 const dataDir = ref('')
+
+// ===== Web 模式账户（登录用户信息 + 退出登录；桌面端无登录概念，不渲染）=====
+const router = useRouter()
+const webUser = computed(() => {
+  if (isTauri()) return null
+  try {
+    const token = localStorage.getItem('supertool_token')
+    if (!token) return null
+    const payload = JSON.parse(atob(token.split('.')[1]))
+    return { username: payload.username as string, role: payload.role as string }
+  } catch {
+    return null
+  }
+})
+function webLogout() {
+  setToken(null)
+  router.push('/login')
+}
 
 async function loadAppInfo() {
   try {

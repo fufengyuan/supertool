@@ -154,94 +154,30 @@
       </aside>
     </div>
 
-    <!-- 移动端：底部 Tab 导航 -->
+    <!-- 移动端：底部 Tab 导航（与桌面侧栏同一份菜单，横向滚动，无差异） -->
     <nav class="md:hidden fixed bottom-0 left-0 right-0 bg-base-100 border-t border-base-300 z-50 pb-safe">
-      <div class="flex justify-around items-center h-16">
+      <div class="flex items-stretch h-16 overflow-x-auto mobile-nav-scroll">
         <button
-          v-for="item in mobileBottomTabs"
+          v-for="item in flatNavItems"
           :key="item.path"
-          class="flex flex-col items-center justify-center flex-1 h-full gap-0.5 transition-colors"
-          :class="route.path === item.path || (item.path === '/' && route.path === '/') ? 'text-primary' : 'text-base-content/60'"
+          class="flex flex-col items-center justify-center shrink-0 min-w-[64px] px-2 h-full gap-0.5 transition-colors"
+          :class="route.path === item.path ? 'text-primary' : 'text-base-content/60'"
           @click="onMobileNavClick(item.viewId, item.path)"
         >
           <component :is="iconMap[item.viewId]" :size="22" stroke-width="1.8" />
-          <span class="text-[10px] font-medium">{{ item.label }}</span>
+          <span class="text-[10px] font-medium whitespace-nowrap">{{ item.label }}</span>
         </button>
+        <!-- 与桌面侧栏底部「更多功能」入口对齐 -->
         <button
-          class="flex flex-col items-center justify-center flex-1 h-full gap-0.5 text-base-content/60"
-          @click="mobileDrawerOpen = true"
+          class="flex flex-col items-center justify-center shrink-0 min-w-[64px] px-2 h-full gap-0.5 transition-colors"
+          :class="route.path === '/more' ? 'text-primary' : 'text-base-content/60'"
+          @click="onMobileNavClick('more', '/more')"
         >
-          <SvgIcon name="menu" :size="22" stroke-width="1.8" />
-          <span class="text-[10px] font-medium">更多</span>
+          <SvgIcon name="grid" :size="22" stroke-width="1.8" />
+          <span class="text-[10px] font-medium whitespace-nowrap">更多功能</span>
         </button>
       </div>
     </nav>
-
-    <!-- 移动端：抽屉菜单 -->
-    <div v-if="mobileDrawerOpen" class="md:hidden fixed inset-0 z-[60]" @click.self="mobileDrawerOpen = false">
-      <!-- 遮罩 -->
-      <div class="absolute inset-0 bg-black/50 transition-opacity" @click="mobileDrawerOpen = false"></div>
-      <!-- 抽屉内容 -->
-      <div class="absolute left-0 top-0 bottom-0 w-72 max-w-[80%] bg-base-100 shadow-2xl overflow-y-auto transform transition-transform">
-        <div class="sticky top-0 bg-base-100 border-b border-base-300 p-4 flex items-center justify-between z-10">
-          <span class="text-lg font-bold">SuperTool</span>
-          <button class="btn btn-ghost btn-sm btn-circle" @click="mobileDrawerOpen = false">
-            <SvgIcon name="x" size="18" />
-          </button>
-        </div>
-        <!-- 用户信息（Web 模式） -->
-        <div v-if="!isTauri()" class="p-4 border-b border-base-300">
-          <div class="flex items-center gap-3">
-            <div class="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center text-primary font-bold">
-              {{ currentUser?.username?.[0]?.toUpperCase() || 'U' }}
-            </div>
-            <div class="flex-1 min-w-0">
-              <div class="font-medium truncate">{{ currentUser?.username || '未登录' }}</div>
-              <div class="text-xs text-base-content/60">{{ currentUser?.role || '' }}</div>
-            </div>
-            <button class="btn btn-ghost btn-sm" @click="mobileLogout">退出</button>
-          </div>
-        </div>
-        <!-- 导航分组 -->
-        <nav class="p-2">
-          <template v-for="(group, groupKey) in navGroups" :key="groupKey">
-            <div class="py-2 pl-2">
-              <span class="text-xs font-bold text-base-content/60 uppercase tracking-wider">{{ groupLabels[groupKey as keyof typeof groupLabels] }}</span>
-            </div>
-            <button
-              v-for="item in group"
-              :key="item.path"
-              class="flex items-center gap-3 w-full py-2.5 px-3 rounded-lg hover:bg-base-200 transition-colors"
-              :class="route.path === item.path ? 'bg-base-200 font-bold' : ''"
-              @click="onMobileNavClick(item.viewId, item.path)"
-            >
-              <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-                <component :is="iconMap[item.viewId]" size="20" stroke-width="1.8" />
-              </span>
-              <span class="text-sm">{{ item.label }}</span>
-            </button>
-          </template>
-          <!-- 更多功能入口 -->
-          <div class="py-2 pl-2 mt-2">
-            <span class="text-xs font-bold text-base-content/60 uppercase tracking-wider">更多</span>
-          </div>
-          <button class="flex items-center gap-3 w-full py-2.5 px-3 rounded-lg hover:bg-base-200 transition-colors"
-            @click="onMobileNavClick('more', '/more')">
-            <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-              <SvgIcon name="grid" size="20" stroke-width="1.8" />
-            </span>
-            <span class="text-sm">更多功能</span>
-          </button>
-          <button class="flex items-center gap-3 w-full py-2.5 px-3 rounded-lg hover:bg-base-200 transition-colors"
-            @click="onMobileNavClick('settings', '/settings')">
-            <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-              <IconSettings size="20" stroke-width="1.8" />
-            </span>
-            <span class="text-sm">设置</span>
-          </button>
-        </nav>
-      </div>
-    </div>
   </div>
   <!-- 页面内查找组件 -->
   <PageFind />
@@ -268,7 +204,7 @@ import { getIntroForPath } from '@/features/featureIntro'
 import { navChipStyle, navIconStyle } from '@/features/navIconColors'
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { getTauriAPI, isTauri, setToken } from '@/utils/tauri-api'
+import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useAppStore } from '@/stores/appStore'
 import { useLanStore } from '@/stores/lanStore'
 import { useTabStore } from '@/stores/tabStore'
@@ -304,7 +240,6 @@ import {
   IconPhoto,
   IconBrain,
   IconCpu,
-  IconSettings,
   IconKey,
   IconMessage2,
   IconTools,
@@ -388,16 +323,10 @@ const showLan = ref(false)
 const settingsStore = useSettingsStore()
 
 // ===== 移动端适配 =====
-const mobileDrawerOpen = ref(false)
-
-// 移动端底部 Tab（5 个核心页面）
-const mobileBottomTabs = [
-  { path: '/', label: '首页', viewId: 'dashboard' },
-  { path: '/todo', label: '任务', viewId: 'todo' },
-  { path: '/servers', label: '服务器', viewId: 'servers' },
-  { path: '/notes', label: '笔记', viewId: 'notes' },
-  { path: '/accounting', label: '记账', viewId: 'accounting' },
-]
+// 底部滚动 Tab 与桌面侧栏共用同一份 navGroups（拍平），菜单集合/顺序/命名零差异。
+const flatNavItems = computed(() =>
+  (Object.values(navGroups) as Array<Array<{ path: string; label: string; viewId: string }>>).flat()
+)
 
 const groupLabels: Record<string, string> = {
   business: '业务',
@@ -406,33 +335,9 @@ const groupLabels: Record<string, string> = {
   security: '安全',
 }
 
-// 当前登录用户（Web 模式）
-const currentUser = computed(() => {
-  if (isTauri()) return null
-  try {
-    const token = localStorage.getItem('supertool_token')
-    if (!token) return null
-    // 简单解析 JWT payload
-    const payload = JSON.parse(atob(token.split('.')[1]))
-    return {
-      username: payload.username,
-      role: payload.role,
-    }
-  } catch {
-    return null
-  }
-})
-
 function onMobileNavClick(viewId: string, path: string) {
-  mobileDrawerOpen.value = false
   router.push(path)
   appStore.recordNavClick(viewId)
-}
-
-function mobileLogout() {
-  setToken(null)
-  mobileDrawerOpen.value = false
-  router.push('/login')
 }
 const { toggleTheme: toggleThemeSetting, applyTheme } = useTheme()
 // 统一主题系统：settingsStore.theme 为 cupcake/sunset（深色主题即 sunset）
