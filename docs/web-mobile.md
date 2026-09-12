@@ -99,4 +99,14 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 3. ~~页面移动端精调（13 页）~~ ✅ **已完成**（375/414/768 实测无溢出）。
 4. 文件类：备份导出下载（桌面弹框，Web 走 core path 版）、导入上传。
 5. ~~安全：限流 / 安全头 / 命令白名单~~ ✅ **已完成**（限流 + 安全头 + admin-only 白名单）。
-6. ~~listen 接 WS~~（已完成：事件桥 WS，页面写操作后自动刷新恢复）
+6. ~_listen 接 WS~~（已完成：事件桥 WS，页面写操作后自动刷新恢复）
+7. ~~多用户 IM~~ ✅ **已完成（2026-09-12）**：手机/电脑登录不同账号互发消息和文件（服务器中转、跨网、替代微信）→ `/messages` 页。
+
+## 9. 多用户 IM（2026-09-12）
+
+- **定位**：用户级（JWT 账号），与 LAN（设备级）并存。服务器中转——WebSocket 连 SuperTool 服务器，消息/文件存库再定向推给对方，手机 4G/家、电脑公司都可互发，跨网可用。
+- **数据**：3 表 `im_conversations`/`im_messages`/`im_files`（core/src/db/im.rs，新表 `im_` 前缀与 LAN 隔离）。
+- **定向推送**：EventBus 扩展 per-user 通道（`HashMap<user_id, broadcast::Sender>`），`im:*` 事件按用户定向，存量全局广播不动；WS 握手按 JWT `sub` 注册/注销（弱引用 conn_id）。
+- **命令 11 个**：im_get_users / get_conversations / get_messages(翻页) / send_message / mark_read / get_online_users / send_file_start·chunk·complete·cancel / get_file。
+- **文件**：≤100MB，1MB base64 分片、按 (fileId,index) 幂等、断点续传(receivedIndexes)、sha256 校验；存储 `data_dir/im/<fileId>.<ext>`（禁用户原始名防穿越）；下载 `GET /api/im/file/:fileId`（会话成员校验）。
+- **桌面端决策**：桌面端不挂 im_*（无 WS 通道/无 web_users 身份/不连 webserver 3 条硬阻断），LAN 服务桌面内网、IM 服务 Web 跨网，功能分工清晰。前端 ImView 在桌面端提示 IM 需 Web 登录。
