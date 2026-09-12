@@ -3,7 +3,6 @@
 mod assistant;
 mod auto_backup;
 mod commands;
-mod lan;
 mod system_logger;
 mod tray_notification;
 #[cfg(test)]

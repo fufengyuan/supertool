@@ -13,6 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use supertool_core::commands_lan as core_lan;
 use supertool_core::logic::wireguard::WireGuardManager;
 
 use crate::{auth::CurrentUser, dispatch_generated, dispatch_verbatim, error::AppError, ownership, state::AppState};
@@ -266,6 +267,39 @@ fn arg_opt_u64(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(|v| v.as_u64())
 }
 
+/// LAN 懒启动：初始化节点 + 注入 EventBus 事件桥（幂等，重复调用无副作用）。
+/// 用户身份：Web 端用数据目录超工具库的 my_user_id/my_user_name（与桌面端互通）。
+fn lan_ensure(state: &AppState) {
+    // 已初始化则直接注入 emitter（服务可能已被 auto-start）
+    if core_lan::get_lan_service().is_some() {
+        let events = state.events.clone();
+        let _ = core_lan::set_lan_emitter(move |event: &str, payload: serde_json::Value| {
+            let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string());
+            events.emit_json(event, &json_str);
+        });
+        return;
+    }
+    // 首次：初始化节点并启动，随后注入 emitter
+    let db_path = state.data_dir.join("supertool.db");
+    let _ = core_lan::init_lan_service_with_db(db_path.to_string_lossy().as_ref());
+    if core_lan::get_lan_service().is_none() {
+        let _ = core_lan::init_lan_node_from_db(None);
+    }
+    let events = state.events.clone();
+    let _ = core_lan::set_lan_emitter(move |event: &str, payload: serde_json::Value| {
+        let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string());
+        events.emit_json(event, &json_str);
+    });
+    // 启动（失败进入后台自动重连）
+    let _ = core_lan::auto_start_lan_core(None);
+}
+
+/// LAN 命令透传（命令体 eager 求值后原样返回；lan_ensure 已在 dispatch 顶部执行）
+#[allow(clippy::too_many_arguments)]
+fn lan_cmd(result: Result<Value, String>) -> Result<Value, String> {
+    result
+}
+
 async fn dispatch_command(
     state: &AppState,
     user: &CurrentUser,
@@ -279,6 +313,11 @@ async fn dispatch_command(
     // 再走逐字移植表（gen_verbatim.py：nginx/git/servers/es/logs/ssh 等非流式命令，函数体原样搬运）
     if let Some(result) = dispatch_verbatim::dispatch_verbatim(state, user, cmd, args.clone()).await {
         return result;
+    }
+    // LAN 命令懒启动：注入 EventBus 事件桥并初始化节点（幂等）。
+    // 事件名/payload 与桌面端逐字节一致，WS 前端 listen 即收到。
+    if cmd.starts_with("lan_") {
+        lan_ensure(state);
     }
     match cmd {
         // ===== 数据库结构对比（带进度：core 命令 + WS 广播 db:compare-progress，与桌面端事件同名同 payload）=====
@@ -939,6 +978,150 @@ async fn dispatch_command(
         "wireguard_get_status" => {
             let status = state.wg.get_status();
             serde_json::to_value(status).map_err(|e| e.to_string())
+        }
+
+        // ===== LAN 局域网（全局单例 + EventBus 事件桥；命令名/payload 与桌面端一致）=====
+        "lan_get_user_info" => lan_cmd(core_lan::lan_get_user_info()),
+        "lan_stop" => lan_cmd(core_lan::lan_stop()),
+        "lan_set_status" => {
+            let status = arg_str(&args, "status")?;
+            lan_cmd(core_lan::lan_set_status(status))
+        }
+        "lan_refresh_discovery" => lan_cmd(core_lan::lan_refresh_discovery()),
+        "lan_broadcast_message" => {
+            let message = arg_str(&args, "message")?;
+            lan_cmd(core_lan::lan_broadcast_message(message))
+        }
+        "lan_get_status" => lan_cmd(core_lan::lan_get_status()),
+        "lan_get_network_info" => lan_cmd(core_lan::lan_get_network_info()),
+        "lan_get_receive_path" => lan_cmd(core_lan::lan_get_receive_path().map(|p| json!({ "path": p }))),
+        "lan_get_peers" => lan_cmd(core_lan::lan_get_peers()),
+        "lan_set_nick_name" => {
+            let name = arg_str(&args, "name")?;
+            lan_cmd(core_lan::lan_set_nick_name(name))
+        }
+        "lan_set_avatar" => {
+            let avatar = arg_str(&args, "avatar")?;
+            lan_cmd(core_lan::lan_set_avatar(avatar))
+        }
+        "lan_upload_avatar" => {
+            let file_path = arg_str(&args, "filePath")?;
+            lan_cmd(core_lan::lan_upload_avatar(file_path))
+        }
+        "lan_get_avatar_path" => {
+            let avatar = arg_str(&args, "avatar")?;
+            lan_cmd(core_lan::lan_get_avatar_path(avatar))
+        }
+        "lan_set_receive_path" => {
+            let path = arg_str(&args, "path")?;
+            lan_cmd(core_lan::lan_set_receive_path(path))
+        }
+        "lan_show_open_dialog_for_dirs" => lan_cmd(core_lan::lan_show_open_dialog_for_dirs()),
+        "lan_send_message" => {
+            let peer_id = arg_str(&args, "peerId")?;
+            let content = arg_str(&args, "content")?;
+            lan_cmd(core_lan::lan_send_message(peer_id, content))
+        }
+        "lan_send_file" => {
+            let peer_id = arg_str(&args, "peerId")?;
+            let file_path = arg_str(&args, "filePath")?;
+            let file_name = arg_str(&args, "fileName")?;
+            let resume_offset = args.get("resumeOffset").and_then(|v| v.as_u64());
+            let file_id = arg_str_opt(&args, "fileId");
+            lan_cmd(core_lan::lan_send_file(peer_id, file_path, file_name, resume_offset, file_id))
+        }
+        "lan_screenshot" => lan_cmd(core_lan::lan_screenshot()),
+        "lan_save_temp_file" => {
+            let base64_data = arg_str(&args, "base64Data")?;
+            let file_name = arg_str(&args, "fileName")?;
+            lan_cmd(core_lan::lan_save_temp_file(base64_data, file_name))
+        }
+        "lan_load_local_file_as_base64" => {
+            let file_path = arg_str(&args, "filePath")?;
+            lan_cmd(core_lan::lan_load_local_file_as_base64(file_path))
+        }
+        "lan_open_file" => {
+            let file_path = arg_str(&args, "filePath")?;
+            lan_cmd(core_lan::lan_open_file(file_path))
+        }
+        "lan_open_file_folder" => {
+            let file_path = arg_str(&args, "filePath")?;
+            lan_cmd(core_lan::lan_open_file_folder(file_path))
+        }
+        "lan_get_messages_between" => {
+            let user_id1 = arg_str(&args, "user_id1")?;
+            let user_id2 = arg_str(&args, "user_id2")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            lan_cmd(core_lan::lan_get_messages_between(user_id1, user_id2, limit, offset))
+        }
+        "lan_check_network_permission" => lan_cmd(core_lan::lan_check_network_permission()),
+        "lan_get_permission_status" => lan_cmd(core_lan::lan_get_permission_status()),
+        "lan_get_message_history" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize);
+            lan_cmd(core_lan::lan_get_message_history(limit, offset))
+        }
+        "lan_get_file_transfer_history" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize);
+            lan_cmd(core_lan::lan_get_file_transfer_history(limit, offset))
+        }
+        "lan_get_logs" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize);
+            lan_cmd(core_lan::lan_get_logs(limit, offset))
+        }
+        "lan_mark_messages_read" => {
+            let peer_id = arg_str(&args, "peerId")?;
+            lan_cmd(core_lan::lan_mark_messages_read(peer_id))
+        }
+        "lan_get_unread_count" => {
+            let peer_id = arg_str(&args, "peerId")?;
+            lan_cmd(core_lan::lan_get_unread_count(peer_id))
+        }
+        "lan_read_image_file" => {
+            let file_path = arg_str(&args, "filePath")?;
+            lan_cmd(core_lan::lan_read_image_file(file_path))
+        }
+        "lan_set_peer_remark" => {
+            let peer_id = arg_str(&args, "peerId")?;
+            let remark = arg_str(&args, "remark")?;
+            lan_cmd(core_lan::lan_set_peer_remark(peer_id, remark))
+        }
+        "lan_get_peer_remarks" => lan_cmd(core_lan::lan_get_peer_remarks()),
+        "lan_assign_task" => {
+            let peer_id = arg_str(&args, "peerId")?;
+            let task = arg_value(&args, "task");
+            lan_cmd(core_lan::lan_assign_task(peer_id, task.to_string()))
+        }
+        "lan_sync_task_status" => {
+            let task = arg_str(&args, "task")?;
+            lan_cmd(core_lan::lan_sync_task_status(task))
+        }
+        "lan_broadcast_task_update" => {
+            let task = arg_str(&args, "task")?;
+            lan_cmd(core_lan::lan_broadcast_task_update(task))
+        }
+        "lan_broadcast_task_status_change" => {
+            let task = arg_str(&args, "task")?;
+            lan_cmd(core_lan::lan_broadcast_task_status_change(task))
+        }
+        "lan_broadcast_task_comment" => {
+            let data = arg_value(&args, "data");
+            lan_cmd(core_lan::lan_broadcast_task_comment(data.to_string()))
+        }
+        "lan_broadcast_collaboration_started" => {
+            let data = arg_value(&args, "data");
+            lan_cmd(core_lan::lan_broadcast_collaboration_started(data.to_string()))
+        }
+        "lan_broadcast_collaboration_ended" => {
+            let data = arg_value(&args, "data");
+            lan_cmd(core_lan::lan_broadcast_collaboration_ended(data.to_string()))
+        }
+        "lan_get_all_unread_counts" => {
+            let user_id = arg_str(&args, "userId")?;
+            lan_cmd(core_lan::lan_get_all_unread_counts(user_id))
         }
 
         // ===== 未实现 =====
