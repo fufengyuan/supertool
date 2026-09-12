@@ -80,19 +80,21 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 - 断点 `md`(768px)。桌面=侧边栏不变；移动=隐藏侧栏，**底部 5 Tab**（首页/任务/服务器/笔记/记账）+「更多」抽屉（全部 13 菜单项 + 更多功能/设置 + 用户信息/退出）。
 - 全局样式（styles.css）：移动触控目标 ≥44px、iOS 输入 16px 防聚焦缩放、`100dvh`、安全区域 `env(safe-area-inset-bottom)`、双击禁选仅桌面生效。
 - main 区移动端 `pb-20` 给底部 Tab 让位。
-- **页面级适配待做**：Dashboard/服务器/CI/CD/日志/数据库/笔记/记账等表格与多列布局需逐页加响应式（`max-md:` 降单列、表格转卡片或横滚）。
+- **页面级适配（2026-09-12 完成）**：13 个主页面全部加响应式。两类根因统一处理：① 固定像素侧栏 → `max-md:hidden md:w-XXX` 或同页 `max-md:flex-col` 上下堆叠（未新造未接线按钮，侧栏交互全保留）；② `overflow-hidden` 包裹超宽表格 → `overflow-x-auto md:overflow-hidden` + 表格 `min-w-[Npx] md:min-w-0`。弹窗一律 `w-[95vw] md:w-[Npx]`（**修正了 `max-sm:!w-[95vw]` 在 641-767px 失效的陷阱**）。
+- **真实浏览器验收**：agent-browser 375/414/768 三档逐页测 `scrollWidth == innerWidth`，13 页全部无横向溢出（2026-09-12）。已适配范式：`DevTools.vue`（全响应式）。
+- 待验证：真实窄屏触控手感（本机 Chrome 移动视口已过，未做 iOS Safari / Android 实机）。
 
-## 7. 安全审查结论（第一阶段）
+## 7. 安全审查结论
 
 - ✅ 参数化 SQL、鉴权全覆盖、scrypt、Bearer header（天然免疫 CSRF）
-- ⚠️ 待加固：登录/注册限流（brute-force）、HTTP 安全头、dispatch 白名单（命令越权——尤其本地文件/shell 类命令上线前必须按角色过滤）
-- ⚠️ Web 端命令执行的是**服务端**的 SSH/文件/部署，用户输入的服务器地址等属高危——多用户实例部署前需评估命令白名单与审批策略
+- ✅ **已加固（2026-09-12）**：登录/注册内存限流（自研零重依赖，带 `retain` 清理防泄漏；登录按 IP+用户名 10 次/5min、注册按 IP 5 次/5min，超限 429）、HTTP 安全头（`nosniff`/`X-Frame-Options: DENY`/`Referrer-Policy`/CSP；本地 http 不加 HSTS）、敏感命令 admin-only 白名单（集中在 `webserver/src/security.rs::requires_admin`，非 admin 返 403）。
+- ⚠️ 待评估：Web 端命令执行的是**服务端**的 SSH/文件/部署——多用户实例部署前需评估命令白名单粒度与审批策略（当前已按 admin/user 分级，日常功能不误伤）。
 
 ## 8. 遗留 TODO 清单
 
-1. 命令映射：待补的大头是 database(51)/git(57)/nginx(63)/es(17)/cicd(17)/logs(11) 等复杂命令——生成器只收纯直通，这些需手写适配或下沉共享 commands 层（terminal/lan/floating/sftp 属桌面原生能力，Web 端需 WS/上传方案替代，不映射）
-2. WebSocket 会话层：终端（xterm.js）、日志流、部署进度事件流（事件总线镜像推送已完成 ✅）
-3. 页面移动端精调（13 页）
-4. 文件类：备份导出下载、记账小票上传、导入上传
-5. 安全：限流 / 安全头 / 命令白名单
+1. ~~命令映射~~ ✅ **已完成 351/368（95%）**：7 模块下沉 core（database/es/cicd/alert/git_sync/data_backup/logs/fetch），tauri 薄壳化，生成器三级链。剩余 22 个属合理边界（GUI 专用/安全/终端 PTY）。
+2. WebSocket 会话层：终端（xterm.js + PTY 双向流）、日志流（events 桥已完成 ✅）—— 终端是唯一剩余功能缺口。
+3. ~~页面移动端精调（13 页）~~ ✅ **已完成**（375/414/768 实测无溢出）。
+4. 文件类：备份导出下载、记账小票上传（upload_accounting_receipt 已通 ✅）、导入上传。
+5. ~~安全：限流 / 安全头 / 命令白名单~~ ✅ **已完成**（限流 + 安全头 + admin-only 白名单）。
 6. ~~listen 接 WS~~（已完成：事件桥 WS，页面写操作后自动刷新恢复）
