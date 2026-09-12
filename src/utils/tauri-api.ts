@@ -987,25 +987,36 @@ export function useImAPI() {
   return {
     imGetUsers: async (): Promise<any[]> => {
       const res = await tauriInvoke<any>('im_get_users')
-      return res.success ? (res.data?.users ?? []) : []
+      // 后端返回 { success, data: { success, data:[{id,username,online}] } } → res.data.data
+      return res.success ? (res.data?.data ?? []) : []
     },
     imGetConversations: async (): Promise<any[]> => {
       const res = await tauriInvoke<any>('im_get_conversations')
-      return res.success ? (res.data ?? []) : []
+      // 后端返回 { success, data: { success, data:Imlist } } → res.data.data
+      if (res.success && res.data) {
+        return Array.isArray(res.data) ? res.data : (res.data.data ?? [])
+      }
+      return []
     },
     imGetMessages: async (conversationId: string, beforeId?: string, limit = 50): Promise<any> => {
       const res = await tauriInvoke<any>('im_get_messages', { conversationId, beforeId: beforeId ?? null, limit })
-      return res.success ? (res.data ?? { messages: [], hasMore: false }) : { messages: [], hasMore: false }
+      // 后端返回 { success, data: { success, data:[...], hasMore } } → res.data.data / res.data.hasMore
+      if (res.success && res.data) {
+        return { messages: res.data.data ?? [], hasMore: res.data.hasMore ?? false }
+      }
+      return { messages: [], hasMore: false }
     },
     imSendMessage: async (toUserId: string, content: string): Promise<any> => {
-      return tauriCall('im_send_message', { toUserId, content })
+      // 返回 { success, data: { success, message:{...}, receiverId,... } } → 展开 message
+      const data = await tauriCall<any>('im_send_message', { toUserId, content })
+      return data
     },
     imMarkRead: async (conversationId: string, upToMessageId: string): Promise<any> => {
       return tauriCall('im_mark_read', { conversationId, upToMessageId })
     },
     imGetOnlineUsers: async (): Promise<string[]> => {
       const res = await tauriInvoke<any>('im_get_online_users')
-      return res.success ? (res.data?.online ?? []) : []
+      return res.success ? (res.data?.data ?? []) : []
     },
     imSendFileStart: async (toUserId: string, fileName: string, fileSize: number, mime?: string): Promise<any> => {
       return tauriCall('im_send_file_start', { toUserId, fileName, fileSize, mime: mime ?? '' })

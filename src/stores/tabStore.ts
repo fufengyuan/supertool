@@ -40,6 +40,7 @@ interface RouteInfo {
 export const KNOWN_ROUTES: Record<string, RouteInfo> = {
   '/':        { label: '综合看板', viewId: 'dashboard',      componentNames: ['Dashboard'] },
   '/todo':      { label: '任务',    viewId: 'todo',             componentNames: ['TodoList'] },
+  '/messages':  { label: '消息',    viewId: 'im',               componentNames: ['ImView', 'ConversationList', 'ChatWindow'] },
   '/weekly':    { label: '周报',    viewId: 'weekly-report',    componentNames: ['WeeklyReport'] },
   '/projects':  { label: '项目',    viewId: 'projects',         componentNames: ['ProjectList', 'ProjectDetail'] },
   '/accounting':{ label: '记账本',  viewId: 'accounting',       componentNames: ['AccountingBook'] },
@@ -98,7 +99,7 @@ export const VIEW_ID_TO_PATH: Record<string, string> = {
   devtools: '/devtools', notes: '/notes', git: '/git',
   mfa: '/mfa', vpn: '/vpn', 'data-backup': '/backup',
   'disk-cleaner': '/disk-cleaner', report: '/report', settings: '/settings',
-  'image-processor': '/image',
+  'image-processor': '/image', im: '/messages',
 }
 
 // ============ Store ============

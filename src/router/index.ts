@@ -24,6 +24,11 @@ const routes = [
         component: () => import('../views/todo/TodoList.vue'),
       },
       {
+        path: 'messages',
+        name: 'Messages',
+        component: () => import('../views/im/ImView.vue'),
+      },
+      {
         path: 'weekly',
         name: 'WeeklyReport',
         component: () => import('../views/weekly/WeeklyReport.vue'),
