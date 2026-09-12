@@ -1,61 +1,87 @@
 <template>
   <div class="auth-page">
+    <!-- 背景装饰光斑（daisyUI v5 主题色，tailwind 类） -->
+    <div class="auth-blob auth-blob-1" aria-hidden="true"></div>
+    <div class="auth-blob auth-blob-2" aria-hidden="true"></div>
+
     <div class="auth-card">
-      <div class="auth-logo">⚡</div>
-      <h1 class="auth-title">SuperTool</h1>
-      <p class="auth-subtitle">{{ isLogin ? '登录你的账号' : '创建管理员账号' }}</p>
+      <!-- 品牌区 -->
+      <div class="flex items-center gap-3.5 mb-6">
+        <div class="auth-logo">
+          <SvgIcon name="server" :size="28" stroke-width="1.9" />
+        </div>
+        <div>
+          <h1 class="text-xl font-bold leading-tight m-0">SuperTool</h1>
+          <p class="text-[13px] opacity-60 mt-0.5">{{ isLogin ? '登录以继续' : '创建管理员账号' }}</p>
+        </div>
+      </div>
 
-      <form class="auth-form" @submit.prevent="handleSubmit">
-        <div class="form-group">
-          <label class="form-label">用户名</label>
-          <input
-            v-model="form.username"
-            type="text"
-            class="input input-bordered w-full"
-            placeholder="请输入用户名"
-            autocomplete="username"
-          />
+      <form class="flex flex-col gap-4" @submit.prevent="handleSubmit">
+        <div>
+          <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">用户名</label>
+          <label class="auth-field">
+            <SvgIcon name="name" :size="16" class="shrink-0 opacity-45" />
+            <input
+              v-model="form.username"
+              type="text"
+              placeholder="请输入用户名"
+              autocomplete="username"
+              class="auth-input"
+            />
+          </label>
         </div>
 
-        <div class="form-group">
-          <label class="form-label">密码</label>
-          <input
-            v-model="form.password"
-            type="password"
-            class="input input-bordered w-full"
-            placeholder="请输入密码"
-            autocomplete="current-password"
-          />
+        <div>
+          <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">密码</label>
+          <label class="auth-field">
+            <SvgIcon name="lock" :size="16" class="shrink-0 opacity-45" />
+            <input
+              v-model="form.password"
+              :type="showPassword ? 'text' : 'password'"
+              placeholder="请输入密码"
+              autocomplete="current-password"
+              class="auth-input"
+            />
+            <button
+              type="button"
+              class="auth-eye"
+              :title="showPassword ? '隐藏密码' : '显示密码'"
+              @click="showPassword = !showPassword"
+            >
+              <SvgIcon :name="showPassword ? 'unlock' : 'lock'" :size="15" />
+            </button>
+          </label>
         </div>
 
-        <div v-if="!isLogin" class="form-group">
-          <label class="form-label">确认密码</label>
-          <input
-            v-model="form.confirmPassword"
-            type="password"
-            class="input input-bordered w-full"
-            placeholder="请再次输入密码"
-            autocomplete="new-password"
-          />
+        <div v-if="!isLogin">
+          <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">确认密码</label>
+          <label class="auth-field">
+            <SvgIcon name="check" :size="16" class="shrink-0 opacity-45" />
+            <input
+              v-model="form.confirmPassword"
+              :type="showPassword ? 'text' : 'password'"
+              placeholder="请再次输入密码"
+              autocomplete="new-password"
+              class="auth-input"
+            />
+          </label>
         </div>
 
-        <div v-if="error" class="alert alert-error text-sm">
-          {{ error }}
+        <div v-if="error" class="alert alert-error text-[13px] py-2.5 rounded-lg">
+          <SvgIcon name="x" :size="15" class="shrink-0" />
+          <span>{{ error }}</span>
         </div>
 
-        <button
-          type="submit"
-          class="btn btn-primary w-full"
-          :disabled="loading"
-        >
-          <span v-if="loading" class="loading loading-spinner"></span>
-          {{ isLogin ? '登录' : '注册' }}
+        <button type="submit" class="btn btn-primary w-full h-12 text-[15px] tracking-wide mt-1" :disabled="loading">
+          <span v-if="loading" class="loading loading-spinner loading-sm"></span>
+          <span>{{ loading ? '请稍候…' : (isLogin ? '登 录' : '注 册') }}</span>
         </button>
       </form>
 
-      <div class="auth-footer">
-        <button class="link text-sm" @click="toggleMode">
-          {{ isLogin ? '没有账号？注册' : '已有账号？登录' }}
+      <div class="mt-5 pt-4 border-t border-base-content/8 text-center text-[13.5px]">
+        <span class="opacity-60">{{ isLogin ? '还没有账号？' : '已经有账号了？' }}</span>
+        <button class="link link-primary font-semibold no-underline ml-1" @click="toggleMode">
+          {{ isLogin ? '立即注册' : '去登录' }}
         </button>
       </div>
     </div>
@@ -65,12 +91,14 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { setToken, isTauri } from '@/utils/tauri-api'
 
 const router = useRouter()
 const isLogin = ref(true)
 const loading = ref(false)
 const error = ref('')
+const showPassword = ref(false)
 
 const form = ref({
   username: '',
@@ -79,16 +107,13 @@ const form = ref({
 })
 
 onMounted(() => {
-  // Tauri 模式下不需要登录
   if (isTauri()) {
     router.replace('/')
     return
   }
-  // 已登录直接跳首页
   if (localStorage.getItem('supertool_token')) {
     router.replace('/')
   }
-  // 检查是否有用户注册过，决定默认显示登录还是注册
   checkHasUsers()
 })
 
@@ -96,7 +121,8 @@ async function checkHasUsers() {
   try {
     const res = await fetch('/api/auth/has-users')
     const data = await res.json()
-    if (data.hasUsers === false) {
+    const hasUsers = data?.data?.hasUsers ?? data?.hasUsers
+    if (hasUsers === false) {
       isLogin.value = false
     }
   } catch {
@@ -149,62 +175,134 @@ function toggleMode() {
 
 <style scoped>
 .auth-page {
+  position: relative;
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-  padding: 20px;
+  padding: 24px 20px;
+  padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  background: var(--color-base-200);
+  overflow: hidden;
+}
+
+/* 背景装饰光斑 */
+.auth-blob {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(72px);
+  pointer-events: none;
+}
+.auth-blob-1 {
+  width: 300px;
+  height: 300px;
+  top: -110px;
+  right: -70px;
+  background: var(--color-primary);
+  opacity: 0.22;
+}
+.auth-blob-2 {
+  width: 260px;
+  height: 260px;
+  bottom: -90px;
+  left: -80px;
+  background: var(--color-secondary, var(--color-primary));
+  opacity: 0.14;
 }
 
 .auth-card {
-  background: var(--fallback-b1, oklch(var(--b1)));
-  border-radius: 16px;
-  padding: 40px 32px;
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 400px;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+  padding: 30px 26px 22px;
+  border-radius: 20px;
+  background: var(--color-base-100);
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 8%, transparent);
+  box-shadow: 0 16px 44px -14px rgba(0, 0, 0, 0.22), 0 2px 8px -3px rgba(0, 0, 0, 0.08);
 }
 
+/* 品牌 logo */
 .auth-logo {
-  font-size: 48px;
-  text-align: center;
-  margin-bottom: 8px;
-}
-
-.auth-title {
-  text-align: center;
-  font-size: 24px;
-  font-weight: 700;
-  margin-bottom: 4px;
-}
-
-.auth-subtitle {
-  text-align: center;
-  font-size: 14px;
-  opacity: 0.7;
-  margin-bottom: 24px;
-}
-
-.auth-form {
+  flex-shrink: 0;
+  width: 50px;
+  height: 50px;
   display: flex;
-  flex-direction: column;
-  gap: 16px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  color: var(--color-primary-content);
+  background: linear-gradient(135deg, var(--color-primary), color-mix(in oklab, var(--color-primary) 68%, black));
+  box-shadow: 0 8px 18px -6px color-mix(in oklab, var(--color-primary) 60%, transparent);
 }
 
-.form-group {
+/* 输入框容器 */
+.auth-field {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 9px;
+  height: 46px;
+  padding: 0 13px;
+  border-radius: 11px;
+  background: var(--color-base-200);
+  border: 1.5px solid transparent;
+  transition: border-color 0.16s, background 0.16s;
+  cursor: text;
+}
+.auth-field:focus-within {
+  border-color: var(--color-primary);
+  background: var(--color-base-100);
+}
+.auth-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 16px; /* iOS 聚焦防缩放 */
+  color: var(--color-base-content);
+}
+.auth-input::placeholder {
+  color: color-mix(in oklab, var(--color-base-content) 42%, transparent);
 }
 
-.form-label {
-  font-size: 13px;
-  font-weight: 500;
+/* 密码可见切换 */
+.auth-eye {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  opacity: 0.5;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: inherit;
+  transition: opacity 0.15s, background 0.15s;
+}
+.auth-eye:hover {
+  opacity: 0.9;
+  background: color-mix(in oklab, var(--color-base-content) 10%, transparent);
 }
 
-.auth-footer {
-  margin-top: 20px;
-  text-align: center;
+/* 移动端微调 */
+@media (max-width: 420px) {
+  .auth-page {
+    align-items: flex-start;
+    padding-top: 11vh;
+  }
+  .auth-card {
+    padding: 24px 20px 18px;
+    border-radius: 18px;
+  }
+  .auth-logo {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+  }
 }
 </style>

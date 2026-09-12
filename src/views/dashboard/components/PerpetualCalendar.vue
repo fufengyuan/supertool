@@ -39,7 +39,7 @@
           {{ m }} 月
         </div>
         <!-- 星期头 -->
-        <div class="grid grid-cols-7 mb-0.5 text-center text-[10px] font-medium">
+        <div class="grid grid-cols-7 mb-0.5 text-center text-[11px] sm:text-[10px] font-medium">
           <div v-for="w in weekDays" :key="w" class="py-0.5" :class="w === '六' || w === '日' ? 'text-rose-400 dark:text-rose-400/60' : 'text-base-content/60'">{{ w }}</div>
         </div>
         <!-- 日期网格 -->
@@ -56,7 +56,7 @@
               @click="selectDay(day)"
             >
               <span
-                class="text-[11px] leading-tight font-medium"
+                class="text-[12px] sm:text-[11px] leading-tight font-medium"
                 :class="{
                   'text-rose-400 dark:text-rose-400/70 font-medium': (day.isSunday || day.isSaturday) && !day.isToday,
                   'text-base-content': !day.isSunday && !day.isSaturday && !day.isToday,
@@ -66,20 +66,20 @@
               >{{ day.day }}</span>
               <span
                 v-if="day.lunarDay === '初一'"
-                class="text-[8px] font-medium leading-tight mt-[1px]"
+                class="text-[9px] sm:text-[8px] font-medium leading-tight mt-[1px]"
                 :class="day.isToday ? 'text-white/80' : 'text-primary dark:text-primary/80'"
               >{{ day.lunarMonth }}</span>
               <span
                 v-else-if="day.isOfficialHoliday"
-                class="text-[7px] font-semibold text-white bg-emerald-500 dark:bg-emerald-600 rounded-sm px-0.5 leading-tight mt-[1px] truncate max-w-full"
+                class="text-[9px] sm:text-[7px] font-semibold text-white bg-emerald-500 dark:bg-emerald-600 rounded-sm px-0.5 leading-tight mt-[1px] truncate max-w-full"
               >{{ day.festivals[0] ?? '' }}</span>
               <span
                 v-else-if="day.jieQi"
-                class="text-[7px] font-semibold text-emerald-600 dark:text-emerald-400 leading-tight mt-[1px]"
+                class="text-[9px] sm:text-[7px] font-semibold text-emerald-600 dark:text-emerald-400 leading-tight mt-[1px]"
               >{{ day.jieQi }}</span>
               <span
                 v-else
-                class="text-[7px] leading-tight mt-[1px]"
+                class="text-[9px] sm:text-[7px] leading-tight mt-[1px]"
                 :class="day.isToday ? 'text-white/70' : 'text-base-content/50'"
               >{{ day.lunarDay }}</span>
             </div>
