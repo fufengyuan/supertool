@@ -20,7 +20,7 @@
         <div>
           <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">用户名</label>
           <label class="auth-field">
-            <SvgIcon name="name" :size="16" class="shrink-0 opacity-45" />
+            <SvgIcon name="user" :size="16" class="shrink-0 opacity-45" />
             <input
               v-model="form.username"
               type="text"
@@ -34,7 +34,7 @@
         <div>
           <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">密码</label>
           <label class="auth-field">
-            <SvgIcon name="lock" :size="16" class="shrink-0 opacity-45" />
+            <SvgIcon name="key" :size="16" class="shrink-0 opacity-45" />
             <input
               v-model="form.password"
               :type="showPassword ? 'text' : 'password'"
@@ -48,7 +48,7 @@
               :title="showPassword ? '隐藏密码' : '显示密码'"
               @click="showPassword = !showPassword"
             >
-              <SvgIcon :name="showPassword ? 'unlock' : 'lock'" :size="15" />
+              <SvgIcon :name="showPassword ? 'eyeOff' : 'eye'" :size="16" />
             </button>
           </label>
         </div>
@@ -56,7 +56,7 @@
         <div v-if="!isLogin">
           <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">确认密码</label>
           <label class="auth-field">
-            <SvgIcon name="check" :size="16" class="shrink-0 opacity-45" />
+            <SvgIcon name="key" :size="16" class="shrink-0 opacity-45" />
             <input
               v-model="form.confirmPassword"
               :type="showPassword ? 'text' : 'password'"
@@ -183,7 +183,9 @@ function toggleMode() {
   justify-content: center;
   padding: 24px 20px;
   padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
-  background: var(--color-base-200);
+  background: linear-gradient(160deg,
+    color-mix(in oklab, var(--color-primary) 8%, var(--color-base-100)),
+    var(--color-base-100) 42%);
   overflow: hidden;
 }
 
@@ -291,17 +293,13 @@ function toggleMode() {
 
 /* 移动端微调 */
 @media (max-width: 420px) {
-  .auth-page {
-    align-items: flex-start;
-    padding-top: 11vh;
-  }
   .auth-card {
-    padding: 24px 20px 18px;
+    padding: 26px 20px 20px;
     border-radius: 18px;
   }
   .auth-logo {
-    width: 44px;
-    height: 44px;
+    width: 46px;
+    height: 46px;
     border-radius: 12px;
   }
 }

@@ -1,8 +1,16 @@
 <template>
   <div class="flex flex-col h-full bg-base-100 min-w-0">
     <!-- 顶部：对方名 + 在线态 -->
-    <div class="flex items-center justify-between px-4 py-2.5 border-b border-base-200 shrink-0 bg-base-100 z-10">
-      <div class="flex items-center gap-2 min-w-0">
+    <div class="flex items-center gap-2 px-3 md:px-4 py-2.5 border-b border-base-200 shrink-0 bg-base-100 z-10">
+      <!-- 移动端返回按钮 -->
+      <button
+        class="md:hidden shrink-0 w-8 h-8 flex items-center justify-center rounded-lg hover:bg-base-200 text-base-content/70"
+        title="返回会话列表"
+        @click="emit('back')"
+      >
+        <SvgIcon name="chevronLeft" :size="18" />
+      </button>
+      <div class="flex items-center gap-2 min-w-0 flex-1">
         <div class="w-8 h-8 rounded-full shrink-0 flex items-center justify-center text-xs font-semibold"
           :class="peerOnline ? 'bg-success/15 text-success' : 'bg-base-200 text-base-content/60'">
           {{ (peer?.otherUserName || '?')[0]?.toUpperCase() }}
@@ -120,7 +128,7 @@ const props = defineProps<{
   currentUserId: string
   onlineUsers: string[]
 }>()
-const emit = defineEmits<{ (e: 'refresh-conversations'): void; (e: 'mark-read', convId: string, msgId: string): void }>()
+const emit = defineEmits<{ (e: 'refresh-conversations'): void; (e: 'mark-read', convId: string, msgId: string): void; (e: 'back'): void }>()
 
 const api = getTauriAPI()
 const messages = ref<any[]>([])

@@ -1,7 +1,10 @@
 <template>
   <div class="flex h-full min-h-0 bg-base-200 overflow-hidden max-md:flex-col">
-    <!-- 左侧会话列表 -->
-    <div class="w-64 md:w-72 shrink-0 max-md:w-full max-md:h-[38vh] max-md:border-b max-md:border-base-200">
+    <!-- 左侧会话列表：移动端选中会话后隐藏（只留聊天窗） -->
+    <div
+      class="w-64 md:w-72 shrink-0 max-md:w-full max-md:h-full"
+      :class="activeConversation ? 'max-md:hidden' : ''"
+    >
       <ConversationList
         :conversations="conversations"
         :active-id="activeConversation?.id ?? ''"
@@ -11,14 +14,15 @@
       />
     </div>
 
-    <!-- 右侧聊天窗 -->
-    <div class="flex-1 min-w-0">
+    <!-- 右侧聊天窗：移动端未选会话时隐藏 -->
+    <div class="flex-1 min-w-0" :class="activeConversation ? '' : 'max-md:hidden'">
       <ChatWindow
         :peer="activeConversation"
         :current-user-id="currentUserId"
         :online-users="onlineUsers"
         @refresh-conversations="loadConversations"
         @mark-read="markRead"
+        @back="activeConversation = null"
       />
     </div>
 
