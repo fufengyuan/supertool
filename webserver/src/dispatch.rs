@@ -564,6 +564,39 @@ async fn dispatch_command(
             Ok(json!({ "success": true, "content": content }))
         }
 
+        // ===== SSH PTY 终端（前端 xterm 轮询 readTerminal 拉模式，HTTP 与桌面 IPC 等价；会话状态在 core 单例）=====
+        "create_terminal" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let terminal_id = arg_str(&args, "terminalId")?;
+            let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+            let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
+            state.core.ssh_create_terminal(&server_id, &terminal_id, rows, cols).await
+        }
+        "read_terminal" => {
+            let terminal_id = arg_str(&args, "terminalId")?;
+            state.core.ssh_read_terminal(&terminal_id).await
+        }
+        "write_to_terminal" => {
+            let terminal_id = arg_str(&args, "terminalId")?;
+            let data = arg_str(&args, "data")?;
+            state.core.ssh_write_to_terminal(&terminal_id, &data).await
+        }
+        "resize_terminal" => {
+            let terminal_id = arg_str(&args, "terminalId")?;
+            let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+            let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
+            state.core.ssh_resize_terminal(&terminal_id, rows, cols).await
+        }
+        "close_terminal" => {
+            let terminal_id = arg_str(&args, "terminalId")?;
+            state.core.ssh_close_terminal(&terminal_id).await
+        }
+        "is_terminal_active" => {
+            let terminal_id = arg_str(&args, "terminalId")?;
+            let active = state.core.ssh_is_terminal_active(&terminal_id).await;
+            Ok(json!({ "success": true, "active": active }))
+        }
+
         // ===== 设置 =====
         "get_setting" => { let key = arg_str(&args, "key")?; state.core.get_setting(&key).await }
         "set_setting" => { let key = arg_str(&args, "key")?; let value = arg_str(&args, "value")?; state.core.set_setting(&key, &value).await }
