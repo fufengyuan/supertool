@@ -49,7 +49,8 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 ## 4. 命令映射现状与演进路线
 
 - 全量 **368** 个 Tauri 命令（29 模块）。
-- Web 端已实现 **~351/368**（95%）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植 + core 模块直调**）→ `dispatch.rs`（手写复杂命令/带 sink 命令）。剩余 22 个均属合理不开放（GUI 专用/安全/终端 PTY）。
+- Web 端已实现 **~357/368**（97%）。三级调度链：`dispatch_generated.rs`（gen_dispatch_v2.py，纯 `core.method()` 直通）→ `dispatch_verbatim.rs`（gen_verbatim.py，**函数体逐字移植 + core 模块直调**）→ `dispatch.rs`（手写复杂命令/带 sink 命令）。剩余 11 个均属合理边界（GUI 悬浮窗/安全/提权）。
+- **SSH 终端（2026-09-12 收口）**：`create/read/write/resize/close/is_active` 6 命令直调 core PTY 会话（`logic/ssh.rs` 终端池单例，Web 与桌面共享）。**前端 xterm `TerminalPanel.vue` 零改动**——桌面端本就是 200ms 轮询 `readTerminal` 拉模式（非阻塞读缓冲），Web 走 HTTP invoke 语义等价。真 SSH 端到端验证：本机 sshd(2222+密钥) 容器替代，`echo STOOL_WEB_PTY_42` 回显确认命令真实执行、resize/active/close 全过。
 - **逐字移植生成器 `scripts/gen_verbatim.py`（第七轮新增，是"不缩水"的正解）**：不重新翻译逻辑——函数体原样复制，仅 `core.`→`state.core.`、业务参数按 TYPE_MAP 从 camelCase args 绑定、剥顶层 log:: 语句。三重安全闸门：① BANNED_IN_BODY 正则拦 emit/AppHandle/crate::私有池/本地helper ② 返回类型必须 `Result<Value>` ③ 参数类型必须在 TYPE_MAP。**编译器兜底**：漏判的私有符号引用直接编译失败（实测靠此揪出 get_es/stop_stream_by_id）。支持两种 core 直调模式：纯参数直达（database/es）+ 带 `&CoreService` 首参（cicd 下沉后）。
 - **共享命令层下沉（7 模块已完成）**：
   - `core/src/commands_database.rs`（51命令+24helper，3452行）——tauri 薄壳，QA 回归 51/51 签名一致 + 173 测试全过
@@ -93,9 +94,9 @@ core/（CoreService，唯一业务逻辑层，三端共用：Tauri/CLI/Web）
 
 ## 8. 遗留 TODO 清单
 
-1. ~~命令映射~~ ✅ **已完成 351/368（95%）**：7 模块下沉 core（database/es/cicd/alert/git_sync/data_backup/logs/fetch），tauri 薄壳化，生成器三级链。剩余 22 个属合理边界（GUI 专用/安全/终端 PTY）。
-2. WebSocket 会话层：终端（xterm.js + PTY 双向流）、日志流（events 桥已完成 ✅）—— 终端是唯一剩余功能缺口。
+1. ~~命令映射~~ ✅ **已完成 357/368（97%）**：7 模块下沉 core + 终端 6 命令，tauri 薄壳化，生成器三级链。剩余 11 个属合理边界（GUI 悬浮窗 4/安全提权 7）。
+2. ~~WebSocket 会话层：终端~~ ✅ **终端已收口**（无需 WS：前端本来就是 200ms 轮询拉模式，HTTP 等价）；日志流（events 桥已完成 ✅）。
 3. ~~页面移动端精调（13 页）~~ ✅ **已完成**（375/414/768 实测无溢出）。
-4. 文件类：备份导出下载、记账小票上传（upload_accounting_receipt 已通 ✅）、导入上传。
+4. 文件类：备份导出下载（桌面弹框，Web 走 core path 版）、导入上传。
 5. ~~安全：限流 / 安全头 / 命令白名单~~ ✅ **已完成**（限流 + 安全头 + admin-only 白名单）。
 6. ~~listen 接 WS~~（已完成：事件桥 WS，页面写操作后自动刷新恢复）
