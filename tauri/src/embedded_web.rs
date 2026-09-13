@@ -1,17 +1,22 @@
 //! 桌面端内置 Web 服务
 //!
-//! 启动桌面端时顺带起一个本机 Web 服务（127.0.0.1:14999），使：
+//! 启动桌面端时顺带起一个局域网 Web 服务（0.0.0.0，端口优先 14200），使：
 //! 1. 桌面端 + Web 端共用同一份数据（同一 CoreService / 同一 SQLite）；
-//! 2. 桌面端也能作为 Web 客户端接入多用户 IM（登录本机服务拿 JWT → 调 im_* → WS 定向推送）。
-//! 端口仅绑 127.0.0.1（本机），不对外暴露，安全。
+//! 2. 桌面端也能作为 Web 客户端接入多用户 IM（登录本机服务拿 JWT → 调 im_* → WS 定向推送）；
+//! 3. 手机/其他电脑连 http://<本机IP>:14200 —— 与桌面端同一个 IM 网络（关键：一台机器
+//!    只跑一个服务实例，避免"桌面库/部署库"两个 IM 宇宙分裂导致互不见在线）。
 
 use std::net::{TcpListener, SocketAddr};
 
 use supertool_core::logic::CoreService;
 
-/// 内置 Web 服务起始端口（被占用时自动 +1 探测，最多试 8 个）
-const EMBEDDED_PORT_START: u16 = 14999;
+/// 内置 Web 服务端口优先级：14200（与独立部署地址一致，手机端无需改习惯）→ 14999 → +1 探测
+const PRIMARY_PORT: u16 = 14200;
+const FALLBACK_PORT_START: u16 = 14999;
 const MAX_PORT_PROBE: u16 = 8;
+
+/// 候选绑定地址：0.0.0.0（局域网可访问，手机/其他电脑可连）
+const BIND_HOST: &str = "0.0.0.0";
 
 /// 启动内置 Web 服务（阻塞直到服务退出；通常由 tauri async_runtime::spawn 包裹）
 pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf) -> Result<(), String> {
@@ -48,15 +53,20 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
 
     let state = AppState::new(core, data_dir, secret);
 
-    // 探测空端口并绑定（127.0.0.1 仅本机）
+    // 端口候选：14200 优先（与独立部署地址一致），失败退 14999..+8
+    let mut ports = vec![PRIMARY_PORT];
+    for i in 0..MAX_PORT_PROBE {
+        ports.push(FALLBACK_PORT_START + i);
+    }
+
     let mut last_err = String::new();
-    for port in EMBEDDED_PORT_START..(EMBEDDED_PORT_START + MAX_PORT_PROBE) {
-        let addr: SocketAddr = format!("127.0.0.1:{}", port)
+    for port in ports {
+        let addr: SocketAddr = format!("{}:{}", BIND_HOST, port)
             .parse()
             .map_err(|e| format!("地址解析失败: {}", e))?;
         match TcpListener::bind(addr) {
             Ok(listener) => {
-                log::info!("[EmbeddedWeb] 内置 Web 服务启动: http://{}", addr);
+                log::info!("[EmbeddedWeb] 内置 Web 服务启动: http://{} （局域网可访问，手机连 http://<本机IP>:{}）", addr, port);
                 let app = build_router(state);
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .map_err(|e| format!("TcpListener 转换失败: {}", e))?;

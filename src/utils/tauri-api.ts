@@ -40,12 +40,34 @@ const API_BASE = import.meta.env.VITE_API_BASE || ''
 // ============ 多用户 IM 通道（桌面端走本机内置 Web 服务，Web 端走同源 /api） ============
 // 桌面端启动时顺带起了 127.0.0.1:14999 的本机 Web 服务（embedded_web.rs），
 // 桌面端 IM 调用走该本机服务（HTTP + WS 定向推送）；Web 端走正常同源路径。
-const EMBEDDED_WEB_BASE = 'http://127.0.0.1:14999'
+// 桌面端内置服务端口候选（embedded_web.rs：优先 14200 与独立部署地址一致，退 14999+）
+const EMBEDDED_WEB_CANDIDATES = [
+  'http://127.0.0.1:14200',
+  'http://127.0.0.1:14999',
+  'http://127.0.0.1:15000',
+  'http://127.0.0.1:15001',
+  'http://127.0.0.1:15002',
+]
+let imBaseResolved: string | null = null
+
+async function resolveImBase(): Promise<string | null> {
+  if (imBaseResolved) return imBaseResolved
+  for (const base of EMBEDDED_WEB_CANDIDATES) {
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 800)
+      const r = await fetch(`${base}/api/health`, { signal: ctrl.signal })
+      clearTimeout(timer)
+      if (r.ok) { imBaseResolved = base; return base }
+    } catch { /* 尝试下一个 */ }
+  }
+  return null
+}
 const IM_TOKEN_KEY = 'supertool_im_token'
 
 function getImHttpBase(): string {
-  // Tauri 桌面端 → 本机内置服务；Web 端 → 同源 API_BASE
-  if (isTauri()) return EMBEDDED_WEB_BASE
+  // Tauri 桌面端 → 本机内置服务（已探测缓存）；Web 端 → 同源 API_BASE
+  if (isTauri()) return imBaseResolved || EMBEDDED_WEB_CANDIDATES[0]
   return API_BASE || ''
 }
 
@@ -61,12 +83,17 @@ function setImToken(token: string | null) {
 async function ensureImToken(): Promise<string | null> {
   // Web 端复用主 token（同源）
   if (!isTauri()) return getToken()
-  // 桌面端：已有 im token 直接用
+  // 桌面端：先探测本机服务端口
+  const base = await resolveImBase()
+  if (!base) {
+    console.error('[IM] 桌面端未发现本机内置 Web 服务（候选端口均未响应）')
+    return null
+  }
+  // 已有 im token 直接用
   let tok = getImToken()
   if (tok) return tok
   // 否则自动登录本机内置服务（内置账号 desktop / 密码，首启自动注册）
   try {
-    const base = EMBEDDED_WEB_BASE
     const hasRes = await fetch(`${base}/api/auth/has-users`).then(r => r.json())
     let loginBody
     if (hasRes?.data?.hasUsers) {
