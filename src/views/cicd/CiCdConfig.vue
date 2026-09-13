@@ -15,11 +15,12 @@
     </div>
 
     <div v-else class="flex h-full overflow-hidden bg-base-200 max-md:flex-col">
-      <!-- Left Sidebar: Config List -->
+      <!-- Left Sidebar: Config List（移动端选中配置后隐藏） -->
       <aside :class="[
         'border-r border-base-content/10 bg-base-100 flex flex-col flex-shrink-0 transition-all duration-300 overflow-hidden',
         sidebarCollapsed ? 'w-[52px] min-w-[52px] border-r-transparent hover:border-r-base-content/10' : 'w-[300px] min-w-[260px] max-w-[360px]',
-        'max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:max-h-[40vh] max-md:border-r-0 max-md:border-b'
+        'max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:border-r-0',
+        (selectedConfigId || isNewConfig) ? 'max-md:hidden' : ''
       ]">
         <div :class="sidebarCollapsed ? 'flex flex-col items-center px-2 pt-3' : 'flex items-center justify-between px-5 pt-4 pb-3'">
           <h3 v-show="!sidebarCollapsed" class="m-0 text-base font-bold text-base-content flex items-center gap-1.5"><SvgIcon name="rocket" :size="16" /> 部署配置</h3>
@@ -93,8 +94,8 @@
         </div>
       </aside>
 
-      <!-- Right Main Area -->
-      <main class="flex-1 overflow-y-auto flex flex-col">
+      <!-- Right Main Area（移动端未选配置时隐藏，避免与列表空状态重复） -->
+      <main class="flex-1 overflow-y-auto flex flex-col" :class="(selectedConfigId || isNewConfig) ? '' : 'max-md:hidden'">
         <!-- No config selected -->
         <div v-if="!selectedConfigId && !isNewConfig" class="flex-1 flex flex-col items-center justify-center gap-4 text-base-content/60">
           <div class="opacity-20">
@@ -107,6 +108,15 @@
 
         <!-- Config Wizard: 新建 + 编辑共用 -->
         <div v-else class="flex-1 flex flex-col">
+          <!-- 移动端返回配置列表 -->
+          <div class="md:hidden px-2 pt-2">
+            <button
+              class="btn btn-ghost btn-sm gap-1 text-base-content/70"
+              @click="cancelWizard"
+            >
+              <SvgIcon name="chevronLeft" size="15" /> 配置列表
+            </button>
+          </div>
           <CicdConfigWizard
             :key="isNewConfig ? 'new' : (selectedConfigId || 'none')"
             :git-repos="gitRepos"
