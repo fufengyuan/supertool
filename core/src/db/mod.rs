@@ -18,6 +18,85 @@ pub mod db_connections;
 pub mod wireguard;
 pub use cicd::*;
 
+/// 打开库前自动快照（防升级/迁移/误操作丢数据）。
+///
+/// 规则：文件存在且 > 100KB（有真实数据）才备份；快照命名
+/// `<db>.auto-bak-<YYYYMMDD-HHMMSS>`；同目录保留最近 5 份（超出删最旧）。
+/// 任何失败都静默忽略——绝不能因为备份问题导致主库打不开。
+fn snapshot_before_open(path: &Path) {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return, // 库不存在（新库）→ 无需备份
+    };
+    const MIN_BYTES: u64 = 100 * 1024;
+    if meta.len() < MIN_BYTES {
+        return; // 空库/极小库 → 无需备份
+    }
+    let dir = match path.parent() {
+        Some(d) => d,
+        None => return,
+    };
+    let fname = match path.file_name().and_then(|s| s.to_str()) {
+        Some(f) => f.to_string(),
+        None => return,
+    };
+    // 时间戳（本地时间 yyyymmdd-HHMMSS）；用 SystemTime 手动格式化避免额外依赖
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts = format_ts(now);
+    let bak = dir.join(format!("{}.auto-bak-{}", fname, ts));
+    if std::fs::copy(path, &bak).is_err() {
+        return; // 备份失败不阻塞启动
+    }
+    // 清理：同前缀快照超过 5 份时删最旧
+    let prefix = format!("{}.auto-bak-", fname);
+    let mut baks: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&prefix) {
+                Some(e.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    baks.sort();
+    while baks.len() > 5 {
+        let oldest = baks.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
+    log::info!("[Database] 升级前快照已创建: {}", bak.display());
+}
+
+/// 秒级时间戳 → "YYYYMMDD-HHMMSS"（UTC 简化版，仅用于快照命名去重排序）
+fn format_ts(secs: u64) -> String {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // 以 1970-01-01 为基准累加天数（civil_from_days 算法）
+    let (y, m, d) = civil_from_days(days as i64);
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, h, mi, s)
+}
+
+/// 天数 → (year, month, day)，Howard Hinnant 的 civil_from_days
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 /// Initialize SQLite database with all required tables
 pub fn init_db(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -774,6 +853,9 @@ pub struct Database {
 
 impl Database {
     pub fn new(path: &Path) -> Result<Self> {
+        // 升级前自动快照：库已存在且非空时，先备份一份（防"版本升级/迁移把数据弄丢"）。
+        // 仅在文件存在、体积 > 100KB（有真实数据）时备份，避免空库/新库产生垃圾。
+        snapshot_before_open(path);
         let conn = Connection::open(path)?;
         conn.execute_batch(
             r#"
@@ -891,5 +973,53 @@ impl<T: Serialize> ApiResponse<T> {
             data: None,
             error: Some(msg.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn civil_from_days_epoch() {
+        // 1970-01-01
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        // 2026-09-13 = 距 epoch 20709 天
+        let (y, m, d) = civil_from_days(20709);
+        assert_eq!((y, m, d), (2026, 9, 13));
+    }
+
+    #[test]
+    fn snapshot_skipped_for_missing_or_small() {
+        let dir = std::env::temp_dir().join(format!("st-snap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("t.db");
+        // 不存在 → 不备份
+        snapshot_before_open(&db);
+        assert!(std::fs::read_dir(&dir).unwrap().count() == 0);
+        // 小文件（<100KB）→ 不备份
+        std::fs::write(&db, vec![0u8; 1024]).unwrap();
+        snapshot_before_open(&db);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1); // 只有 t.db
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_created_and_pruned_to_5() {
+        let dir = std::env::temp_dir().join(format!("st-snap2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("t.db");
+        std::fs::write(&db, vec![0u8; 200 * 1024]).unwrap(); // >100KB
+        // 造 8 个不同时间戳的既有快照
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("t.db.auto-bak-2026010{}-000000", i)), b"x").unwrap();
+        }
+        snapshot_before_open(&db);
+        let snaps: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".auto-bak-"))
+            .collect();
+        assert!(snaps.len() <= 5, "快照应prune到<=5，实际 {}", snaps.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
