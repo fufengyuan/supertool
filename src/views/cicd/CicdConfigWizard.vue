@@ -14,8 +14,8 @@
         </div>
       </div>
 
-      <!-- Steps indicator -->
-      <div class="flex items-center gap-0 mb-6 bg-base-100 border border-base-content/10 rounded-xl p-4">
+      <!-- Steps indicator：移动端隐藏标题只留圆圈，桌面端完整 -->
+      <div class="flex items-center gap-0 mb-6 bg-base-100 border border-base-content/10 rounded-xl p-4 max-md:px-3 max-md:overflow-x-auto">
         <template v-for="(s, i) in steps" :key="s.key">
           <div class="flex items-center gap-2 cursor-pointer select-none" :class="i <= step ? 'opacity-100' : 'opacity-40 hover:opacity-70'" @click="goStep(i)">
             <span class="flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold border-2 transition-all"
@@ -23,18 +23,19 @@
               <SvgIcon v-if="i < step" name="check" :size="14" />
               <template v-else>{{ i + 1 }}</template>
             </span>
-            <span class="text-sm font-medium" :class="i === step ? 'text-primary' : ''">{{ s.title }}</span>
+            <span class="text-sm font-medium whitespace-nowrap max-md:hidden" :class="i === step ? 'text-primary' : ''">{{ s.title }}</span>
+            <span class="text-[11px] font-medium whitespace-nowrap md:hidden" :class="i === step ? 'text-primary' : 'text-base-content/50'">{{ s.title.replace(/与.*/, '').replace(/配置/, '') }}</span>
           </div>
-          <div v-if="i < steps.length - 1" class="flex-1 h-px mx-3 transition-colors duration-300" :class="i < step ? 'bg-primary' : 'bg-base-content/10'" />
+          <div v-if="i < steps.length - 1" class="flex-1 h-px mx-2 md:mx-3 min-w-3 transition-colors duration-300" :class="i < step ? 'bg-primary' : 'bg-base-content/10'" />
         </template>
       </div>
 
       <!-- Step panels -->
-      <div class="bg-base-100 border border-base-content/10 rounded-xl p-7">
+      <div class="bg-base-100 border border-base-content/10 rounded-xl p-7 max-md:p-4">
 
         <!-- Step 1: 项目与分支 -->
         <div v-if="step === 0" class="flex flex-col gap-5">
-          <div class="grid grid-cols-2 gap-x-5 gap-y-4">
+          <div class="wizard-grid flex flex-col gap-y-3 md:grid md:grid-cols-2 md:gap-x-5 md:gap-y-4">
             <div class="col-span-2">
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">Git 仓库 <span class="text-error normal-case tracking-normal">*</span></label>
               <select v-model="draft.gitRepoId" class="select select-bordered w-full bg-base-200" @change="onRepoChange">
@@ -108,7 +109,7 @@
             </div>
           </div>
           <template v-if="draft.buildTool === 'maven'">
-            <div class="grid grid-cols-2 gap-x-5 gap-y-4">
+            <div class="wizard-grid flex flex-col gap-y-3 md:grid md:grid-cols-2 md:gap-x-5 md:gap-y-4">
               <div>
                 <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">Maven 路径</label>
                 <input v-model="draft.mavenHome" class="input input-bordered w-full bg-base-200" placeholder="自动检测 / 如 /opt/homebrew/opt/maven" />
@@ -138,7 +139,7 @@
             </div>
           </div>
           <div v-else-if="['npm', 'pnpm', 'yarn'].includes(draft.buildTool)">
-            <div class="grid grid-cols-2 gap-x-5 gap-y-4">
+            <div class="wizard-grid flex flex-col gap-y-3 md:grid md:grid-cols-2 md:gap-x-5 md:gap-y-4">
               <div>
                 <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">{{ draft.buildTool }} 路径</label>
                 <input v-model="draft.nodeHome" class="input input-bordered w-full bg-base-200" placeholder="自动检测 / 如 ~/.nvm/versions/node/v20.x" />
@@ -185,7 +186,7 @@
                       </button>
                     </div>
                     <div v-show="expandedModuleIdx === idx" class="mt-2 pl-8 pr-2 pb-1 flex flex-col gap-2">
-                      <div class="grid grid-cols-2 gap-2">
+                      <div class="wizard-grid grid grid-cols-2 gap-2">
                         <!-- maven 多模块：构建路径统一在模块目录，仅产物路径不同，故隐藏构建目录/构建命令 -->
                         <div v-if="!isMavenModule(m)">
                           <label class="block mb-1 text-[11px] font-medium text-base-content/50 uppercase tracking-wider">构建目录（留空=模块路径）</label>
@@ -278,7 +279,7 @@
 
         <!-- Step 3: 部署目标 -->
         <div v-else-if="step === 2" class="flex flex-col gap-5">
-          <div class="grid grid-cols-2 gap-x-5 gap-y-4">
+          <div class="wizard-grid flex flex-col gap-y-3 md:grid md:grid-cols-2 md:gap-x-5 md:gap-y-4">
             <div class="col-span-2">
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">目标服务器 <span class="text-error normal-case tracking-normal">*</span></label>
               <GroupedServerSelector :servers="servers" :groups="serverGroups" v-model="selectedServerIds" mode="multi" />
@@ -333,7 +334,7 @@
                     <input v-model="env.name" class="input input-bordered bg-base-100 text-sm flex-1 min-w-0" placeholder="环境名，如 测试环境" />
                     <button @click="removeEnv(i)" class="btn btn-ghost btn-sm btn-square text-error hover:bg-error/10" title="删除环境"><SvgIcon name="x" :size="13" /></button>
                   </div>
-                  <div class="grid grid-cols-2 gap-3 px-3 py-3">
+                  <div class="wizard-grid grid grid-cols-2 gap-3 px-3 py-3">
                     <div>
                       <label class="block mb-1 text-xs font-medium text-base-content/60 uppercase tracking-wider">部署路径</label>
                       <input v-model="env.deployPath" class="input input-bordered w-full bg-base-200 text-sm font-mono" placeholder="/opt/app-test" />
@@ -911,3 +912,12 @@ async function finish() {
   }
 }
 </script>
+
+<style scoped>
+@media (max-width: 767.9px) {
+  .wizard-grid { display: flex !important; flex-direction: column !important; }
+}
+@media (min-width: 768px) {
+  .wizard-grid { display: grid !important; }
+}
+</style>
