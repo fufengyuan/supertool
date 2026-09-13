@@ -31,8 +31,10 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("Referrer-Policy", "strict-origin-when-cross-origin"),
     (
         "Content-Security-Policy",
+        // script-src 需要 'unsafe-eval'：vue-i18n 运行时编译消息用 new Function，
+        // 无 eval 会导致重度 i18n 页面（设置页）渲染崩溃（2026-09-13 回归修复）。
         "default-src 'self'; \
-         script-src 'self'; \
+         script-src 'self' 'unsafe-eval'; \
          style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob:; \
          font-src 'self' data:; \
