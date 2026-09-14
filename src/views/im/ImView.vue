@@ -1,5 +1,54 @@
 <template>
   <div class="flex h-full min-h-0 bg-base-200 overflow-hidden max-md:flex-col">
+    <!-- ===== 桌面端身份初始化向导（首次用 IM 时设置身份）===== -->
+    <div v-if="identitySetup" class="flex-1 flex items-center justify-center p-6 overflow-y-auto">
+      <div class="w-full max-w-sm bg-base-100 rounded-2xl border border-base-content/10 shadow-lg p-7">
+        <div class="flex items-center gap-3 mb-2">
+          <div class="w-11 h-11 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0">
+            <SvgIcon name="user" size="22" />
+          </div>
+          <div>
+            <h2 class="text-lg font-bold m-0">设置你的身份</h2>
+            <p class="text-xs text-base-content/55 m-0">用于消息与文件互通（手机/电脑/网页）</p>
+          </div>
+        </div>
+        <p class="text-xs text-base-content/50 leading-relaxed mb-4">
+          这台机器已内置消息服务。创建或登录一个身份后，你就可以和其他登录了 SuperTool 的设备互发消息与文件。
+        </p>
+
+        <form class="flex flex-col gap-3" @submit.prevent="submitIdentity">
+          <div>
+            <label class="block text-[12px] font-medium opacity-70 mb-1">用户名</label>
+            <input v-model="idForm.username" type="text" placeholder="例如：zhangsan"
+              class="input input-bordered w-full h-10 text-[15px]" autocomplete="username" />
+          </div>
+          <div>
+            <label class="block text-[12px] font-medium opacity-70 mb-1">密码</label>
+            <input v-model="idForm.password" type="password" placeholder="至少 6 位"
+              class="input input-bordered w-full h-10 text-[15px]" autocomplete="current-password" />
+          </div>
+          <div v-if="identityMode === 'create'">
+            <label class="block text-[12px] font-medium opacity-70 mb-1">确认密码</label>
+            <input v-model="idForm.confirm" type="password" placeholder="再输入一次密码"
+              class="input input-bordered w-full h-10 text-[15px]" autocomplete="new-password" />
+          </div>
+          <div v-if="idError" class="alert alert-error text-[12.5px] py-2 rounded-lg">{{ idError }}</div>
+          <button type="submit" class="btn btn-primary w-full h-11 font-semibold" :disabled="idLoading">
+            <span v-if="idLoading" class="loading loading-spinner loading-sm"></span>
+            {{ idLoading ? '请稍候…' : (identityMode === 'create' ? '创建身份并进入' : '登录并进入') }}
+          </button>
+        </form>
+
+        <div class="mt-4 pt-3 border-t border-base-content/8 text-center text-[12.5px]">
+          <span class="opacity-60">{{ identityMode === 'create' ? '已有身份？' : '还没有身份？' }}</span>
+          <button class="link link-primary font-semibold no-underline ml-1" @click="toggleIdentityMode">
+            {{ identityMode === 'create' ? '用已有身份登录' : '创建新身份' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <template v-else>
     <!-- 左侧会话列表：移动端选中会话后隐藏（只留聊天窗） -->
     <div
       class="w-64 md:w-72 shrink-0 max-md:w-full max-md:h-full"
@@ -25,6 +74,7 @@
         @back="activeConversation = null"
       />
     </div>
+    </template>
 
     <!-- 全部用户弹窗 -->
     <Modal v-model="showUsersModal" title="全部用户" width="480px">
@@ -84,17 +134,52 @@ const allUsers = ref<any[]>([])
 
 // ===== 当前用户 id =====
 function resolveCurrentUserId(): string {
-  // Web 模式：从 JWT payload 的 sub 取
-  if (!isTauri()) {
-    const token = getToken()
-    if (token) {
-      try {
-        const payload = JSON.parse(atob(token.split('.')[1]))
-        if (payload.sub) return payload.sub
-      } catch { /* ignore */ }
-    }
+  // 统一从当前身份的 JWT sub 解析：Web=主 token，桌面=IM token（本机服务签发）
+  const token = isTauri() ? localStorage.getItem('supertool_im_token') : getToken()
+  if (token) {
+    try {
+      const payload = JSON.parse(atob(token.split('.')[1]))
+      if (payload.sub) return payload.sub
+    } catch { /* ignore */ }
   }
   return ''
+}
+
+// ===== 身份初始化（桌面端方案A：首次用 IM 时设置身份，本机功能不拦）=====
+const identitySetup = ref(false)
+const identityMode = ref<'create' | 'login'>('create')
+const idLoading = ref(false)
+const idError = ref('')
+const idForm = ref({ username: '', password: '', confirm: '' })
+
+function toggleIdentityMode() {
+  identityMode.value = identityMode.value === 'create' ? 'login' : 'create'
+  idError.value = ''
+}
+
+async function submitIdentity() {
+  idError.value = ''
+  const { username, password, confirm } = idForm.value
+  if (!username || !password) { idError.value = '请填写用户名和密码'; return }
+  if (identityMode.value === 'create' && password !== confirm) { idError.value = '两次密码不一致'; return }
+  if (password.length < 6) { idError.value = '密码至少 6 位'; return }
+
+  idLoading.value = true
+  try {
+    const r = identityMode.value === 'create'
+      ? await api.imRegister(username, password)
+      : await api.imLogin(username, password)
+    if (!r.success) { idError.value = r.error || '操作失败'; return }
+    // 成功：解析新身份并进入消息列表
+    identitySetup.value = false
+    currentUserId.value = await api.imCurrentUserId()
+    await Promise.all([loadConversations(), loadOnlineUsers(), loadUsers()])
+    toast.success(`身份已就绪：${username}`)
+  } catch (e: any) {
+    idError.value = e?.message || '操作失败'
+  } finally {
+    idLoading.value = false
+  }
 }
 
 // ===== 数据加载 =====
@@ -195,10 +280,36 @@ const filteredUsers = computed(() => {
 let unsubs: Array<() => void> = []
 onMounted(async () => {
   currentUserId.value = resolveCurrentUserId()
-  // 若 JWT 解析不出（Tauri 模式 IM 后端不可用），提示
-  if (!currentUserId.value) {
-    toast.info('IM 需 Web 登录后使用（桌面端暂未接入 IM 后端）')
+
+  // 桌面端：无本机 IM 身份 → 进入身份初始化向导（不加载会话，等身份就绪后由 submitIdentity 触发）
+  if (isTauri() && !currentUserId.value) {
+    const hasIdentity = await api.imHasIdentity()
+    if (!hasIdentity) {
+      identitySetup.value = true
+      identityMode.value = (await hasAnyUser()) ? 'login' : 'create'
+      return // 不加载会话/事件，等身份就绪
+    }
+    // 有 token 但解析不出 sub（异常）→ 也走向导登录模式
+    identitySetup.value = true
+    identityMode.value = 'login'
+    return
   }
+
+  await initImSession()
+})
+
+/** 库里是否已有任何 IM 用户（决定向导默认是"创建"还是"登录"） */
+async function hasAnyUser(): Promise<boolean> {
+  try {
+    const users = await api.imGetUsers()
+    return (users ?? []).length > 0
+  } catch {
+    return false
+  }
+}
+
+/** 身份就绪后的会话/事件初始化（onMounted 与向导提交共用） */
+async function initImSession() {
   await Promise.all([loadConversations(), loadOnlineUsers(), loadUsers()])
 
   const unsubMsg = await api.imOnMessage(() => { loadConversations() })
@@ -209,7 +320,7 @@ onMounted(async () => {
   // 周期性刷新在线状态（30s）
   const timer = window.setInterval(loadOnlineUsers, 30000)
   ;(window as any).__imTimer = timer
-})
+}
 
 onUnmounted(() => {
   unsubs.forEach(u => u())

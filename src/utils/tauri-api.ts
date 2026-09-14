@@ -79,7 +79,9 @@ function setImToken(token: string | null) {
   else localStorage.removeItem(IM_TOKEN_KEY)
 }
 
-/** 桌面端：确保有本机 Web 服务的 JWT（自动用内置桌面账号登录）；Web 端返回现有 token */
+/** 桌面端：确保有本机 Web 服务的 JWT。
+ *  无 token 时**不自动注册**——身份由 ImView 的「身份初始化向导」引导用户创建/登录（方案A），
+ *  避免"隐式 desktop 账号"造成消息归属混乱。Web 端复用主 token。 */
 async function ensureImToken(): Promise<string | null> {
   // Web 端复用主 token（同源）
   if (!isTauri()) return getToken()
@@ -89,40 +91,28 @@ async function ensureImToken(): Promise<string | null> {
     console.error('[IM] 桌面端未发现本机内置 Web 服务（候选端口均未响应）')
     return null
   }
-  // 已有 im token 直接用
-  let tok = getImToken()
-  if (tok) return tok
-  // 否则自动登录本机内置服务（内置账号 desktop / 密码，首启自动注册）
+  // 有 im token 直接用（无效时 imInvoke 会收到 401 并清理）
+  return getImToken()
+}
+
+/** 免 token 的 IM 认证请求（注册/登录，仅桌面端本机服务） */
+async function imAuthRequest(path: string, body: Record<string, unknown>): Promise<{ success: boolean; token?: string; error?: string }> {
+  const base = await resolveImBase()
+  if (!base) return { success: false, error: '本机内置 Web 服务未启动' }
   try {
-    const hasRes = await fetch(`${base}/api/auth/has-users`).then(r => r.json())
-    let loginBody
-    if (hasRes?.data?.hasUsers) {
-      loginBody = JSON.stringify({ username: 'desktop', password: 'desktop-embedded' })
-    } else {
-      // 无用户：注册桌面账号（首用户=admin）
-      loginBody = JSON.stringify({ username: 'desktop', password: 'desktop-embedded' })
-      await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: loginBody })
-      loginBody = JSON.stringify({ username: 'desktop', password: 'desktop-embedded' })
+    const res = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await res.json()
+    if (data?.success && data?.data?.token) {
+      setImToken(data.data.token)
+      return { success: true, token: data.data.token }
     }
-    const loginRes = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: loginBody }).then(r => r.json())
-    if (loginRes?.success) {
-      tok = loginRes.data?.token ?? null
-      setImToken(tok)
-      return tok
-    }
-    // 已有用户但 desktop 不存在：注册后重登
-    const regRes = await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'desktop', password: 'desktop-embedded' }) }).then(r => r.json())
-    if (regRes?.success) {
-      const l2 = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'desktop', password: 'desktop-embedded' }) }).then(r => r.json())
-      tok = l2?.data?.token ?? null
-      setImToken(tok)
-      return tok
-    }
-    console.error('[IM] 桌面端自动登录本机服务失败', loginRes, regRes)
-    return null
+    return { success: false, error: data?.error || '认证失败' }
   } catch (e) {
-    console.error('[IM] 桌面端无法连本机 Web 服务（内置服务未启动？）', e)
-    return null
+    return { success: false, error: e instanceof Error ? e.message : String(e) }
   }
 }
 
@@ -1193,6 +1183,37 @@ export function useImAPI() {
     imOnRead: async (handler: (data: any) => void): Promise<() => void> => {
       return imListen('im:read', handler)
     },
+    // ===== 身份管理（桌面端初始化向导用；Web 端身份=登录页账号）=====
+    /** 桌面端是否有本机 IM 身份（token） */
+    imHasIdentity: async (): Promise<boolean> => {
+      if (!isTauri()) return !!getToken()
+      return !!getImToken()
+    },
+    /** 桌面端：注册身份（本机服务 web_users）并自动登录 */
+    imRegister: async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
+      const reg = await imAuthRequest('/api/auth/register', { username, password })
+      if (!reg.success) return reg
+      return imAuthRequest('/api/auth/login', { username, password })
+    },
+    /** 桌面端：登录已有身份 */
+    imLogin: async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
+      return imAuthRequest('/api/auth/login', { username, password })
+    },
+    /** 桌面端：退出当前 IM 身份（清 token） */
+    imLogoutIdentity: async (): Promise<void> => {
+      setImToken(null)
+    },
+    /** 当前 IM 身份（从 token 的 JWT sub 解析；桌面/Web 通用） */
+    imCurrentUserId: async (): Promise<string> => {
+      const tok = isTauri() ? getImToken() : getToken()
+      if (!tok) return ''
+      try {
+        const payload = JSON.parse(atob(tok.split('.')[1]))
+        return payload.sub ?? ''
+      } catch {
+        return ''
+      }
+    },
   }
 }
 
@@ -2231,6 +2252,11 @@ export interface TauriAPI {
   imOnMessage: (handler: (data: any) => void) => Promise<() => void>
   imOnFile: (handler: (data: any) => void) => Promise<() => void>
   imOnRead: (handler: (data: any) => void) => Promise<() => void>
+  imHasIdentity: () => Promise<boolean>
+  imRegister: (username: string, password: string) => Promise<{ success: boolean; error?: string }>
+  imLogin: (username: string, password: string) => Promise<{ success: boolean; error?: string }>
+  imLogoutIdentity: () => Promise<void>
+  imCurrentUserId: () => Promise<string>
   connectServer: (serverId: string) => Promise<any>
   disconnectServer: (serverId: string) => Promise<any>
   isServerConnected: (serverId: string) => Promise<any>
