@@ -49,6 +49,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // 静态资源（嵌入编译期）
     let static_routes = static_files::static_router();
 
+    // CORS：桌面端 Tauri webview 的 origin 是 `tauri://localhost`（桌面端 IM 通道从
+    // webview fetch 本机服务 http://127.0.0.1:14200 属跨域 + JSON 触发预检），
+    // 必须显式放行，否则桌面端所有 IM 认证/会话请求在 webview 内部被静默拦截。
+    let cors = tower_http::cors::CorsLayer::new()
+        .allow_origin([
+            axum::http::HeaderValue::from_static("tauri://localhost"),
+            axum::http::HeaderValue::from_static("http://localhost:1420"),
+            axum::http::HeaderValue::from_static("http://127.0.0.1:1420"),
+        ])
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST, axum::http::Method::OPTIONS])
+        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION]);
+
     Router::new()
         .nest("/api", api_routes)
         .merge(public_routes)
@@ -57,6 +69,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn(
             security::security_headers_middleware,
         ))
+        .layer(cors)
         .with_state(state)
 }
 
