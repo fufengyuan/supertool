@@ -1282,6 +1282,13 @@ async fn dispatch_command(
             }
         },
 
+        "im_receive_to_local" => {
+            let me = &user.id;
+            let file_id = arg_str(&args, "fileId")?;
+            let result = core_im::im_receive_to_local_core(&state.core, me, &file_id)?;
+            Ok(json!({ "success": true, "data": result }))
+        },
+
         // ===== 未实现 =====
         _ => Err(format!("Web 端暂未实现命令: {}", cmd)),
     }

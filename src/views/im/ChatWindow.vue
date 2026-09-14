@@ -52,11 +52,24 @@
                 <SvgIcon :name="isImageFile(m.fileName || m.content) ? 'image' : 'file'" size="17" />
               </div>
               <div class="min-w-0 flex-1">
-                <div class="text-xs font-medium truncate">{{ m.fileName || fileLabel(m) }}</div>
+                <div class="text-xs font-medium truncate" :class="isDesktop && getDl(m.fileId) ? 'cursor-pointer underline underline-offset-2' : ''"
+                  :title="isDesktop && getDl(m.fileId) ? '点击打开' : ''"
+                  @click.stop="isDesktop && getDl(m.fileId) && openLocally(getDl(m.fileId))">{{ m.fileName || fileLabel(m) }}</div>
                 <div class="text-[10px] opacity-70 mt-0.5">{{ m.fileSize ? formatSize(m.fileSize) : '' }}</div>
                 <div v-if="m.status" class="text-[10px] opacity-70">{{ m.status }}</div>
               </div>
-              <button v-if="m.fileId" class="btn btn-xs btn-ghost gap-1 shrink-0" :class="m.senderId === currentUserId ? 'hover:bg-primary-content/20' : ''"
+              <!-- 已接收（桌面端已落盘）→ 打开 / 打开文件夹；未接收 → 下载 -->
+              <template v-if="m.fileId && isDesktop && getDl(m.fileId)">
+                <button class="btn btn-xs btn-ghost gap-1 shrink-0 hover:bg-primary-content/20"
+                  title="打开文件" @click.stop="openLocally(getDl(m.fileId))">
+                  <SvgIcon name="externalLink" size="13" />
+                </button>
+                <button class="btn btn-xs btn-ghost gap-1 shrink-0 hover:bg-primary-content/20"
+                  title="打开文件夹" @click.stop="openFolderOf(getDl(m.fileId))">
+                  <SvgIcon name="folder" size="13" />
+                </button>
+              </template>
+              <button v-else-if="m.fileId" class="btn btn-xs btn-ghost gap-1 shrink-0"
                 :title="'下载'" @click.stop="downloadFile(m)">
                 <SvgIcon name="download" size="13" />
               </button>
@@ -121,7 +134,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { getTauriAPI, getToken, getImHttpBase, ensureImToken } from '../../utils/tauri-api'
+import { getTauriAPI, getToken, getImHttpBase, ensureImToken, isTauri } from '../../utils/tauri-api'
 
 const props = defineProps<{
   peer: any | null                      // conversation object
@@ -158,6 +171,14 @@ async function loadMessages(convId: string) {
   messages.value = res?.messages ?? []
   if (res?.hasMore) beforeId.value = messages.value.length ? messages.value[messages.value.length - 1].id : undefined
   else noMore.value = true
+  // 桌面端：历史里未接收的文件自动接收落盘（收完卡片变"打开"）
+  if (isDesktop) {
+    for (const m of messages.value) {
+      if (m.type === 'file' && m.fileId && m.senderId !== props.currentUserId && !getDl(m.fileId)) {
+        receiveFile(m).catch((e: any) => console.error('[IM] 自动接收失败', e))
+      }
+    }
+  }
   nextTick(() => { isScrolledToBottom.value = true; scrollToBottom() })
   // 自动标记已读：最新一条对方消息
   const last = [...(res?.messages ?? [])].reverse().find((m: any) => m.senderId !== props.currentUserId)
@@ -282,11 +303,52 @@ async function cancelUpload() {
   }
 }
 
-// ===== 下载 =====
+// ===== 下载 / 接收 =====
+// 已接收文件落盘记录（fileId → 本地路径），持久化；卡片据此显示「打开/打开文件夹」
+const LS_DL_KEY = 'supertool_im_downloads'
+function loadDlMap(): Record<string, string> {
+  try { return JSON.parse(localStorage.getItem(LS_DL_KEY) || '{}') } catch { return {} }
+}
+function saveDl(fileId: string, path: string) {
+  const m = loadDlMap(); m[fileId] = path
+  localStorage.setItem(LS_DL_KEY, JSON.stringify(m))
+}
+function getDl(fileId: string): string {
+  return loadDlMap()[fileId] || ''
+}
+
+const isDesktop = isTauri()
+
+/** 接收文件到本机 im_received 目录（桌面端：调 im_receive_to_local；同机服务文件直接落盘） */
+async function receiveFile(m: any): Promise<string> {
+  const r = await api.imReceiveToFile(m.fileId, m.fileName || 'file')
+  const path = r?.path
+  if (!path) throw new Error(r?.error || '接收失败')
+  saveDl(m.fileId, path)
+  return path
+}
+
+/** 系统打开文件 / 打开所在文件夹（桌面端走 lan_open_file 系统命令；Web 端退化下载） */
+function openLocally(path: string) {
+  const a = getTauriAPI()
+  a.openFile?.(path)
+}
+function openFolderOf(path: string) {
+  const a = getTauriAPI()
+  a.openFileFolder?.(path)
+}
+
+/** 主入口：下载（Web 浏览器）/ 接收并打开（桌面端） */
 async function downloadFile(m: any) {
   if (!m.fileId) return
   try {
-    // 用 GET 受保护路由（带 Bearer token）；桌面端指向本机内置服务
+    // 桌面端：接收落盘（im_received 目录），按钮变「打开」
+    if (isDesktop) {
+      if (!getDl(m.fileId)) await receiveFile(m)
+      openLocally(getDl(m.fileId))
+      return
+    }
+    // Web 浏览器：GET 下载（带 im token）
     const token = await ensureImToken() ?? getToken()
     const headers: Record<string, string> = {}
     if (token) headers['Authorization'] = `Bearer ${token}`
@@ -317,6 +379,13 @@ onMounted(async () => {
     // 收到的消息可能是 { message: {...} } 包装或裸 message
     const msg = data?.message || data
     if (!msg?.id) return
+    // 桌面端：收到文件消息 → 自动接收落盘（对齐 LAN 体验：收完即"打开"）
+    if (isDesktop && msg.type === 'file' && msg.fileId && msg.senderId !== props.currentUserId && !getDl(msg.fileId)) {
+      receiveFile(msg).then(() => {
+        const target = messages.value.find(m => m.id === msg.id)
+        if (target) target.__received = true // 触发按钮区刷新
+      }).catch((e: any) => console.error('[IM] 自动接收失败', e))
+    }
     // 当前会话 → 直接追加
     if (props.peer && msg.conversationId === props.peer.id) {
       if (!messages.value.some(m => m.id === msg.id)) {

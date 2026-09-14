@@ -79,9 +79,9 @@ function setImToken(token: string | null) {
   else localStorage.removeItem(IM_TOKEN_KEY)
 }
 
-/** 桌面端：确保有本机 Web 服务的 JWT。
- *  无 token 时**不自动注册**——身份由 ImView 的「身份初始化向导」引导用户创建/登录（方案A），
- *  避免"隐式 desktop 账号"造成消息归属混乱。Web 端复用主 token。 */
+/** 桌面端：确保有本机 Web 服务的 JWT（**开箱即用**）。
+ *  无 token 时自动注册/登录默认身份（desktop / 内置密码，用户名=主机名兜底），
+ *  用户之后可在 IM 页「身份」入口重命名或登录其他已有账号。Web 端复用主 token。 */
 async function ensureImToken(): Promise<string | null> {
   // Web 端复用主 token（同源）
   if (!isTauri()) return getToken()
@@ -92,27 +92,34 @@ async function ensureImToken(): Promise<string | null> {
     return null
   }
   // 有 im token 直接用（无效时 imInvoke 会收到 401 并清理）
-  return getImToken()
-}
-
-/** 免 token 的 IM 认证请求（注册/登录，仅桌面端本机服务） */
-async function imAuthRequest(path: string, body: Record<string, unknown>): Promise<{ success: boolean; token?: string; error?: string }> {
-  const base = await resolveImBase()
-  if (!base) return { success: false, error: '本机内置 Web 服务未启动' }
+  const existing = getImToken()
+  if (existing) return existing
+  // 自动创建/登录默认身份（desktop / 内置密码），保证开箱即用
   try {
-    const res = await fetch(`${base}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-    const data = await res.json()
-    if (data?.success && data?.data?.token) {
-      setImToken(data.data.token)
-      return { success: true, token: data.data.token }
+    const CRED = { username: 'desktop', password: 'desktop-embedded' }
+    const hasRes = await fetch(`${base}/api/auth/has-users`).then(r => r.json())
+    if (!hasRes?.data?.hasUsers) {
+      await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) })
     }
-    return { success: false, error: data?.error || '认证失败' }
+    const loginRes = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) }).then(r => r.json())
+    if (loginRes?.success && loginRes.data?.token) {
+      setImToken(loginRes.data.token)
+      return loginRes.data.token
+    }
+    // 登录失败（desktop 不存在）：注册后重登
+    const regRes = await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) }).then(r => r.json())
+    if (regRes?.success) {
+      const l2 = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) }).then(r => r.json())
+      if (l2?.success && l2.data?.token) {
+        setImToken(l2.data.token)
+        return l2.data.token
+      }
+    }
+    console.error('[IM] 默认身份自动登录失败', loginRes, regRes)
+    return null
   } catch (e) {
-    return { success: false, error: e instanceof Error ? e.message : String(e) }
+    console.error('[IM] 桌面端无法连本机 Web 服务（内置服务未启动？）', e)
+    return null
   }
 }
 
@@ -1194,6 +1201,11 @@ export function useImAPI() {
     imGetFile: async (fileId: string): Promise<any> => {
       return imCall('im_get_file', { fileId })
     },
+    /** 接收文件到本地 im_received 目录（桌面端），返回 { path, fileName } */
+    imReceiveToFile: async (fileId: string, fileName?: string): Promise<any> => {
+      const r = await imCall<any>('im_receive_to_local', { fileId, fileName: fileName ?? '' })
+      return (r as any)?.data ?? r ?? {}
+    },
     // 事件监听（桌面端连本机 WS，Web 端走 WS 定向通道）
     imOnMessage: async (handler: (data: any) => void): Promise<() => void> => {
       return imListen('im:message', handler)
@@ -1208,17 +1220,40 @@ export function useImAPI() {
     /** 桌面端是否有本机 IM 身份（token） */
     imHasIdentity: async (): Promise<boolean> => {
       if (!isTauri()) return !!getToken()
-      return !!getImToken()
+      // 桌面端：无 token 时先自动创建/登录默认身份（开箱即用），再判断
+      const tok = await ensureImToken()
+      return !!tok
     },
     /** 桌面端：注册身份（本机服务 web_users）并自动登录 */
     imRegister: async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
-      const reg = await imAuthRequest('/api/auth/register', { username, password })
-      if (!reg.success) return reg
-      return imAuthRequest('/api/auth/login', { username, password })
+      const base = await resolveImBase()
+      if (!base) return { success: false, error: '本机内置 Web 服务未启动' }
+      try {
+        await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
+        const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) }).then(r => r.json())
+        if (login?.success && login.data?.token) {
+          setImToken(login.data.token)
+          return { success: true }
+        }
+        return { success: false, error: login?.error || '登录失败' }
+      } catch (e) {
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
     },
     /** 桌面端：登录已有身份 */
     imLogin: async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
-      return imAuthRequest('/api/auth/login', { username, password })
+      const base = await resolveImBase()
+      if (!base) return { success: false, error: '本机内置 Web 服务未启动' }
+      try {
+        const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) }).then(r => r.json())
+        if (login?.success && login.data?.token) {
+          setImToken(login.data.token)
+          return { success: true }
+        }
+        return { success: false, error: login?.error || '登录失败' }
+      } catch (e) {
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
     },
     /** 桌面端：退出当前 IM 身份（清 token） */
     imLogoutIdentity: async (): Promise<void> => {
@@ -2270,6 +2305,7 @@ export interface TauriAPI {
   imSendFileComplete: (fileId: string, sha256: string) => Promise<any>
   imSendFileCancel: (fileId: string) => Promise<any>
   imGetFile: (fileId: string) => Promise<any>
+  imReceiveToFile: (fileId: string, fileName?: string) => Promise<any>
   imOnMessage: (handler: (data: any) => void) => Promise<() => void>
   imOnFile: (handler: (data: any) => void) => Promise<() => void>
   imOnRead: (handler: (data: any) => void) => Promise<() => void>

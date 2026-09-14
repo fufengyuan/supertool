@@ -50,6 +50,11 @@ pub fn lan_temp_dir() -> PathBuf {
     resolve_data_dir().join("lan_temp")
 }
 
+/// Get the IM received-files directory（IM 收到的文件自动落盘处）
+pub fn im_received_dir() -> PathBuf {
+    resolve_data_dir().join("im_received")
+}
+
 /// Get the IM file storage directory
 pub fn im_dir() -> PathBuf {
     resolve_data_dir().join("im")

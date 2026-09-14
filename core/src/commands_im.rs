@@ -7,6 +7,7 @@
 
 use crate::db::im::{self, ImConversation, ImFile, ImMessage};
 use crate::logic::CoreService;
+use crate::logic::data_dir;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -614,5 +615,79 @@ pub fn im_get_file_core(
             "uploaderId": rec.uploader_id,
             "storagePath": rec.storage_path,
         }
+    }))
+}
+/// 接收方：把服务器上的 IM 文件「接收」到本地 im_received 目录（恢复原文件名，重名自动加序号）。
+/// 桌面端与服务器同机，文件本就在 data_dir/im/ 下——复制一份语义化的"已接收"副本，
+/// 与 LAN 收文件的体验对齐（自动落盘 → 打开/打开文件夹）。
+pub fn im_receive_to_local_core(
+    core: &CoreService,
+    me: &str,
+    file_id: &str,
+) -> Result<serde_json::Value, String> {
+    let rec = core
+        .db_read(|conn| im::get_file(conn, file_id))??
+        .ok_or("文件不存在")?;
+
+    // 权限：uploader 本人 或 会话另一方（与 im_get_file_core 一致）
+    let is_uploader = rec.uploader_id == me;
+    if !is_uploader {
+        let conv_id: Option<String> = core
+            .db_read(|conn| {
+                conn.query_row(
+                    "SELECT conversation_id FROM im_messages WHERE file_id = ?1 LIMIT 1",
+                    rusqlite::params![file_id],
+                    |row| row.get(0),
+                )
+                .ok()
+            })?;
+        let cid = conv_id.ok_or("无权接收该文件")?;
+        let (ua, ub) = crate::db::im::conversation_participants(&cid)?;
+        if me != ua && me != ub {
+            return Err("无权接收该文件".to_string());
+        }
+    }
+
+    if rec.status != "completed" {
+        return Err("文件尚未传输完成".to_string());
+    }
+
+    let src = std::path::PathBuf::from(&rec.storage_path);
+    if !src.exists() {
+        return Err("服务器文件已不存在".to_string());
+    }
+
+    // 接收目录：data_dir/im_received/
+    let recv_dir = data_dir::im_received_dir();
+    std::fs::create_dir_all(&recv_dir).map_err(|e| format!("创建接收目录失败: {}", e))?;
+
+    // 目标文件名：原文件名（防路径穿越，取 file_name），重名自动 -2/-3…
+    let safe_name: String = std::path::Path::new(&rec.file_name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{}.bin", file_id));
+    let ext = std::path::Path::new(&safe_name)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let stem = safe_name
+        .strip_suffix(&ext)
+        .unwrap_or(&safe_name)
+        .to_string();
+
+    let mut dest = recv_dir.join(&safe_name);
+    let mut n = 2;
+    while dest.exists() {
+        dest = recv_dir.join(format!("{} ({}).{}", stem, n, ext.trim_start_matches('.')));
+        n += 1;
+    }
+
+    std::fs::copy(&src, &dest).map_err(|e| format!("复制文件失败: {}", e))?;
+    let path_str = dest.to_string_lossy().to_string();
+
+    Ok(serde_json::json!({
+        "success": true,
+        "path": path_str,
+        "fileName": rec.file_name,
     }))
 }

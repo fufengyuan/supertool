@@ -114,6 +114,17 @@ pub fn normalize_pair(a: &str, b: &str) -> (String, String) {
     }
 }
 
+/// 从会话 id（im_conv_<min>_<max>）还原两位参与者 id
+pub fn conversation_participants(conversation_id: &str) -> Result<(String, String), String> {
+    let rest = conversation_id
+        .strip_prefix("im_conv_")
+        .ok_or_else(|| "会话 id 格式非法".to_string())?;
+    let (a, b) = rest
+        .split_once('_')
+        .ok_or_else(|| "会话 id 格式非法".to_string())?;
+    Ok((a.to_string(), b.to_string()))
+}
+
 pub fn conversation_id(a: &str, b: &str) -> String {
     // 会话 id 由 (a,b) 稳定派生，便于幂等 upsert。
     // 必须归一化（较小 id 固定在前），与 upsert_conversation/get_conversation 的
