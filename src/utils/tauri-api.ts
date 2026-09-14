@@ -375,7 +375,28 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
     body: JSON.stringify({ cmd: command, args }),
   })
 
+  // 凭证失效自愈：服务端密钥轮换/数据目录切换后，旧 token 会 InvalidSignature。
+  // 自动清除并跳登录页，避免"页面能开但所有接口报 token 无效"的僵尸状态。
+  if (res.status === 401) {
+    const hadToken = !!token
+    setToken(null)
+    if (hadToken && !location.pathname.startsWith('/login')) {
+      setTimeout(() => { location.href = '/login' }, 600)
+    }
+    return { success: false, error: '登录已过期，请重新登录' }
+  }
+
   const data = await res.json()
+  // 业务层 token 失效（HTTP 200 但 error 含签名/无效字样）同样自愈
+  if (!isStandardResponse(data) && typeof data?.error === 'string'
+      && /token|InvalidSignature|无效/i.test(data.error) && /token|签名/i.test(data.error)) {
+    const hadToken = !!getToken()
+    setToken(null)
+    if (hadToken && !location.pathname.startsWith('/login')) {
+      setTimeout(() => { location.href = '/login' }, 600)
+    }
+    return { success: false, error: '登录已过期，请重新登录' }
+  }
   // Web 端统一返回 { success, data, error }，Tauri 侧可能返回裸值
   // 这里如果是标准响应直接返回，否则包一层
   if (isStandardResponse(data)) {
