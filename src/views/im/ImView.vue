@@ -281,18 +281,15 @@ let unsubs: Array<() => void> = []
 onMounted(async () => {
   currentUserId.value = resolveCurrentUserId()
 
-  // 桌面端：无本机 IM 身份 → 进入身份初始化向导（不加载会话，等身份就绪后由 submitIdentity 触发）
-  if (isTauri() && !currentUserId.value) {
-    const hasIdentity = await api.imHasIdentity()
-    if (!hasIdentity) {
+  // 桌面端：先自动确保默认身份（开箱即用）；失败才落向导让用户手动创建/登录
+  if (isTauri()) {
+    const ok = await api.imHasIdentity()
+    if (!ok) {
       identitySetup.value = true
       identityMode.value = (await hasAnyUser()) ? 'login' : 'create'
-      return // 不加载会话/事件，等身份就绪
+      return
     }
-    // 有 token 但解析不出 sub（异常）→ 也走向导登录模式
-    identitySetup.value = true
-    identityMode.value = 'login'
-    return
+    currentUserId.value = resolveCurrentUserId()
   }
 
   await initImSession()
