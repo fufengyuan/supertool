@@ -372,8 +372,16 @@ mod tests {
         tokio::runtime::Runtime::new().unwrap()
     }
 
+    /// 本模块所有测试都触碰 active key（encrypt/decrypt/try_decrypt），
+    /// 必须先取 TEST_KEY_LOCK 串行执行，否则 test_try_decrypt_builtin_key_fallback
+    /// 切换全局密钥时会与并行运行的往返测试互踩 → aead::Error 偶发失败。
+    fn key_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        rt().block_on(async { lock_test_key().await })
+    }
+
     #[test]
     fn test_encrypt_decrypt() {
+        let _key_guard = key_guard();
         let password = "my_secret_password_123";
         let encrypted = rt().block_on(async { encrypt_password(password).await.unwrap() });
         let decrypted = rt().block_on(async { decrypt_password(&encrypted).await.unwrap() });
@@ -382,11 +390,13 @@ mod tests {
 
     #[test]
     fn test_decrypt_empty() {
+        let _key_guard = key_guard();
         assert_eq!(rt().block_on(async { decrypt_password("").await.unwrap() }), "");
     }
 
     #[test]
     fn test_encrypt_decrypt_unicode() {
+        let _key_guard = key_guard();
         let inputs = vec![
             "密码123",
             "パスワード",
@@ -403,6 +413,7 @@ mod tests {
 
     #[test]
     fn test_encrypt_decrypt_empty_string() {
+        let _key_guard = key_guard();
         let encrypted = rt().block_on(async { encrypt_password("").await.unwrap() });
         let decrypted = rt().block_on(async { decrypt_password(&encrypted).await.unwrap() });
         assert_eq!(decrypted, "");
@@ -410,6 +421,7 @@ mod tests {
 
     #[test]
     fn test_encrypt_decrypt_long_string() {
+        let _key_guard = key_guard();
         let long = "a".repeat(10_000);
         let encrypted = rt().block_on(async { encrypt_password(&long).await.unwrap() });
         let decrypted = rt().block_on(async { decrypt_password(&encrypted).await.unwrap() });
@@ -418,6 +430,7 @@ mod tests {
 
     #[test]
     fn test_encrypt_decrypt_various_lengths() {
+        let _key_guard = key_guard();
         for len in [1, 2, 3, 16, 32, 64, 128, 256, 1024, 4096] {
             let input = "x".repeat(len);
             let encrypted = rt().block_on(async { encrypt_password(&input).await.unwrap() });
@@ -428,6 +441,7 @@ mod tests {
 
     #[test]
     fn test_encrypt_produces_different_output_each_time() {
+        let _key_guard = key_guard();
         // Nonce randomness should produce different ciphertext each time
         let input = "same_password";
         let e1 = rt().block_on(async { encrypt_password(input).await.unwrap() });
@@ -437,12 +451,14 @@ mod tests {
 
     #[test]
     fn test_decrypt_invalid_base64() {
+        let _key_guard = key_guard();
         let result = rt().block_on(async { decrypt_password("not-valid-base64!!").await });
         assert!(result.is_err(), "invalid base64 should fail");
     }
 
     #[test]
     fn test_decrypt_corrupted_data() {
+        let _key_guard = key_guard();
         let original = "secret_data";
         let encrypted = rt().block_on(async { encrypt_password(original).await.unwrap() });
         let mut bytes = BASE64.decode(&encrypted).unwrap();
@@ -457,6 +473,7 @@ mod tests {
 
     #[test]
     fn test_decrypt_short_data() {
+        let _key_guard = key_guard();
         // Data shorter than 13 bytes (12 nonce + 1 ciphertext min) should pass through
         // Use valid base64 with decoded length < 13
         let short_b64 = BASE64.encode(&[0u8; 5]); // 8 chars of valid base64, decodes to 5 bytes
@@ -467,11 +484,13 @@ mod tests {
 
     #[test]
     fn test_try_decrypt_empty() {
+        let _key_guard = key_guard();
         assert_eq!(try_decrypt_password(""), "");
     }
 
     #[test]
     fn test_try_decrypt_plaintext() {
+        let _key_guard = key_guard();
         // If it can't be decrypted, it returns as-is
         let result = try_decrypt_password("already_plain");
         assert_eq!(result, "already_plain");
@@ -479,6 +498,7 @@ mod tests {
 
     #[test]
     fn test_try_decrypt_valid_roundtrip() {
+        let _key_guard = key_guard();
         let input = "valid_password_123";
         let encrypted = rt().block_on(async { encrypt_password(input).await.unwrap() });
         let decrypted = try_decrypt_password(&encrypted);
@@ -507,6 +527,7 @@ mod tests {
 
     #[test]
     fn test_encrypt_decrypt_special_chars() {
+        let _key_guard = key_guard();
         let inputs = vec![
             "\t\n\r",
             "line1\nline2\nline3",
