@@ -301,25 +301,43 @@ fn stream_server_logs(
 
 // =================== System Log Cache（core 版） ===================
 
+/// 解析允许基线目录。基线本身也可能经符号链接到达（macOS `/tmp`→`/private/tmp`、
+/// Linux autofs/软链 home、docker 挂载），必须与目标同样 canonicalize 后再做组件级
+/// 前缀比较，否则目标归一成真实路径、基线还是符号路径，starts_with 永远失配，
+/// 合法缓存文件被误拒。基线目录不存在时回退原字符串（保持旧行为：文件不存在先报错）。
+async fn resolve_allowed_base(home: &str) -> String {
+    let allowed = format!("{}/.supertool", home);
+    tokio::fs::canonicalize(&allowed)
+        .await
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or(allowed)
+}
+
+/// 路径穿越门：canonicalize 目标与基线后做组件级 starts_with。
+/// home 作为参数注入（生产传 `$HOME`，单测传 tempdir），避免 set_var 全局态在并行测试互踩。
+/// 原实现对未解析路径做字符串 starts_with，两个绕过被 QA 实测 PoC 成立：
+/// 1) `~/.supertool/../../x` —— 字符串前缀匹配但实际落在缓存目录外；
+/// 2) `$HOME/.supertool_evil/x` —— 无尾分隔符的兄弟目录前缀照样通过。
+/// Path::starts_with 按组件比较（".supertool_evil" ≠ ".supertool"）天然拒绝
+/// 兄弟目录；canonicalize 把 `..` 归约成真实绝对路径后穿越段不再逃过比较。
+async fn ensure_path_allowed(path: &str, home: &str) -> Result<std::path::PathBuf, String> {
+    let expanded = shellexpand::tilde(path).to_string();
+    let canonical = tokio::fs::canonicalize(&expanded)
+        .await
+        .map_err(|_| "文件不存在".to_string())?;
+    let allowed_base = resolve_allowed_base(home).await;
+    if !canonical.starts_with(std::path::PathBuf::from(&allowed_base)) {
+        return Err("仅允许读取 ~/.supertool 缓存目录下的日志文件".to_string());
+    }
+    Ok(canonical)
+}
+
 /// 读取已下载的离线日志本地文件（"复制全部"用，原样输出不做行号加工）。
 /// 仅限 ~/.supertool 下载缓存目录下的文件，防止任意路径读取。
 pub async fn read_log_cache_file_core(path: String) -> Result<String, String> {
     log::info!("[Tauri CMD] read_log_cache_file() called");
     let home = std::env::var("HOME").unwrap_or_default();
-    let allowed = format!("{}/.supertool", home);
-    let expanded = shellexpand::tilde(&path).to_string();
-    // 路径穿越防护：canonicalize 解析 `..` 与符号链接后做「组件级」前缀比较。
-    // 原实现对未解析路径做字符串 starts_with，两个绕过被 QA 实测 PoC 成立：
-    // 1) `~/.supertool/../../x` —— 字符串前缀匹配但实际落在缓存目录外；
-    // 2) `$HOME/.supertool_evil/x` —— 无尾分隔符的兄弟目录前缀照样通过。
-    // Path::starts_with 按组件比较（".supertool_evil" ≠ ".supertool"）天然拒绝
-    // 兄弟目录；canonicalize 把 `..` 归约成真实绝对路径后穿越段不再逃过比较。
-    let canonical = tokio::fs::canonicalize(&expanded)
-        .await
-        .map_err(|_| "文件不存在".to_string())?;
-    if !canonical.starts_with(std::path::Path::new(&allowed)) {
-        return Err("仅允许读取 ~/.supertool 缓存目录下的日志文件".to_string());
-    }
+    let canonical = ensure_path_allowed(&path, &home).await?;
     let content = tokio::fs::read(&canonical)
         .await
         .map_err(|e| format!("读取日志文件失败: {}", e))?;
@@ -330,4 +348,111 @@ pub async fn read_log_cache_file_core(path: String) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&content).to_string())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：基线本身经 symlink 到达时，合法缓存文件必须仍可读。
+    /// 复现 QA 实证场景（macOS /tmp→/private/tmp）：HOME 在 symlink 下，
+    /// 目标 canonicalize 成真实路径，基线若不同步归一则 starts_with 失配误拒。
+    /// 不动 HOME 全局态——home 已参数化，直接传 symlink 路径。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_home_baseline_allows_legal_cache_read() {
+        let real_home = tempfile::tempdir().unwrap();
+        // 真实缓存目录 + 文件
+        let cache_dir = real_home.path().join(".supertool").join("logs");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let file_path = cache_dir.join("cache.log");
+        std::fs::write(&file_path, "hello-cache").unwrap();
+
+        // link_home → real_home（符号链接到达的"HOME"）
+        let link_home = tempfile::tempdir().unwrap();
+        let link_path = link_home.path().join("home_link");
+        std::os::unix::fs::symlink(real_home.path(), &link_path).unwrap();
+
+        // 经 symlink 的 HOME 访问合法缓存文件：必须 Ok（修复前此处 Err）
+        let via_link = format!("{}/.supertool/logs/cache.log", link_path.display());
+        let canonical = ensure_path_allowed(&via_link, &link_path.to_string_lossy())
+            .await
+            .expect("symlink 基线下合法缓存文件不应被误拒");
+        assert_eq!(
+            canonical,
+            std::fs::canonicalize(&file_path).unwrap(),
+            "归一化后应指向同一真实路径"
+        );
+
+        // 直接走真实路径也应 Ok
+        let direct = format!("{}/.supertool/logs/cache.log", real_home.path().display());
+        ensure_path_allowed(&direct, &real_home.path().to_string_lossy())
+            .await
+            .expect("真实路径合法读取");
+    }
+
+    /// 原有安全面不回归：`..` 穿越与兄弟目录前缀仍被拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traversal_and_sibling_still_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let cache_dir = home.path().join(".supertool").join("logs");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("cache.log"), "x").unwrap();
+        // 基线外的敏感文件
+        let outside = home.path().join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+
+        // 1) `..` 穿越：字符串前缀匹配但实际在基线外
+        let traversal = format!(
+            "{}/.supertool/logs/../../secret.txt",
+            home.path().display()
+        );
+        assert!(
+            ensure_path_allowed(&traversal, &home.path().to_string_lossy())
+                .await
+                .is_err(),
+            "`..` 穿越必须被拒"
+        );
+
+        // 2) 兄弟目录：`.supertool_evil` 字符串前缀但组件不同
+        let evil_dir = home.path().join(".supertool_evil");
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        std::fs::write(evil_dir.join("x.log"), "x").unwrap();
+        let sibling = format!("{}/.supertool_evil/x.log", home.path().display());
+        assert!(
+            ensure_path_allowed(&sibling, &home.path().to_string_lossy())
+                .await
+                .is_err(),
+            "兄弟目录必须被拒"
+        );
+
+        // 3) 完全在基线外的绝对路径
+        let outside_abs = format!("{}", outside.display());
+        assert!(
+            ensure_path_allowed(&outside_abs, &home.path().to_string_lossy())
+                .await
+                .is_err(),
+            "基线外路径必须被拒"
+        );
+    }
+
+    /// 基线目录不存在时回退原字符串：目标也必然不存在 → 统一报"文件不存在"，
+    /// 不应 panic 或把基线当空串放行。
+    #[tokio::test]
+    async fn missing_baseline_dir_falls_back() {
+        let home = tempfile::tempdir().unwrap();
+        // 不创建 .supertool：基线 canonicalize 失败 → 回退原字符串
+        let base = resolve_allowed_base(&home.path().to_string_lossy()).await;
+        assert_eq!(
+            base,
+            format!("{}/.supertool", home.path().display()),
+            "基线不存在时应回退原字符串"
+        );
+        // 目标不存在 → "文件不存在"（canonicalize 先失败）
+        let missing = format!("{}/.supertool/logs/none.log", home.path().display());
+        let err = ensure_path_allowed(&missing, &home.path().to_string_lossy())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "文件不存在");
+    }
 }
