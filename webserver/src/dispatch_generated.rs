@@ -82,32 +82,6 @@ pub async fn dispatch_generated(
             let updates = arg_value(&args, "updates");
             serde_json::to_value(state.core.update_budget(&id, updates).await?).map_err(|e| e.to_string())
         },
-        // ===== alert :: get_email_config =====
-        "get_email_config" => {
-            serde_json::to_value(state.core.get_email_config().await?).map_err(|e| e.to_string())
-        },
-        // ===== alert :: get_alert_services =====
-        "get_alert_services" => {
-            serde_json::to_value(state.core.get_alert_services().await?).map_err(|e| e.to_string())
-        },
-        // ===== alert :: delete_alert_service =====
-        "delete_alert_service" => {
-            let id = arg_str(&args, "id")?;
-            serde_json::to_value(state.core.delete_alert_service(&id).await?).map_err(|e| e.to_string())
-        },
-        // ===== alert :: get_alert_resources =====
-        "get_alert_resources" => {
-            serde_json::to_value(state.core.get_alert_resources().await?).map_err(|e| e.to_string())
-        },
-        // ===== alert :: delete_alert_resource =====
-        "delete_alert_resource" => {
-            let id = arg_str(&args, "id")?;
-            serde_json::to_value(state.core.delete_alert_resource(&id).await?).map_err(|e| e.to_string())
-        },
-        // ===== alert :: get_alert_history =====
-        "get_alert_history" => {
-            serde_json::to_value(state.core.get_alert_history().await?).map_err(|e| e.to_string())
-        },
         // ===== assistant_sessions :: get_assistant_session =====
         "get_assistant_session" => {
             let id = arg_str(&args, "id")?;
@@ -124,40 +98,6 @@ pub async fn dispatch_generated(
         "delete_assistant_session" => {
             let id = arg_str(&args, "id")?;
             serde_json::to_value(state.core.delete_assistant_session(&id).await?).map_err(|e| e.to_string())
-        },
-        // ===== data_backup :: get_app_path =====
-        "get_app_path" => {
-            serde_json::to_value(state.core.get_app_path().await?).map_err(|e| e.to_string())
-        },
-        // ===== data_backup :: export_csv =====
-        "export_csv" => {
-            serde_json::to_value(state.core.export_todos_csv().await?).map_err(|e| e.to_string())
-        },
-        // ===== logs :: get_log_presets =====
-        "get_log_presets" => {
-            serde_json::to_value(state.core.get_log_presets().await?).map_err(|e| e.to_string())
-        },
-        // ===== logs :: add_log_preset =====
-        "add_log_preset" => {
-            let preset = arg_value(&args, "preset");
-            serde_json::to_value(state.core.add_log_preset(preset).await?).map_err(|e| e.to_string())
-        },
-        // ===== logs :: update_log_preset =====
-        "update_log_preset" => {
-            let id = arg_str(&args, "id")?;
-            let updates = arg_value(&args, "updates");
-            serde_json::to_value(state.core.update_log_preset(&id, updates).await?).map_err(|e| e.to_string())
-        },
-        // ===== logs :: delete_log_preset =====
-        "delete_log_preset" => {
-            let id = arg_str(&args, "id")?;
-            serde_json::to_value(state.core.delete_log_preset(&id).await?).map_err(|e| e.to_string())
-        },
-        // ===== logs :: log_tail =====
-        "log_tail" => {
-            let preset_id = arg_str(&args, "presetId")?;
-            let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            serde_json::to_value(state.core.log_tail(&preset_id, lines).await?).map_err(|e| e.to_string())
         },
         // ===== mfa :: generate_totp =====
         "generate_totp" => {

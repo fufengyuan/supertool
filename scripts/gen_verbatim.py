@@ -98,9 +98,30 @@ CORE_MODES = {
 }
 
 CORE_FN_RE = re.compile(
-    r"pub async fn (\w+)\s*\(([^)]*)\)\s*->\s*Result<\s*(?:serde_json::)?Value\s*,\s*String\s*>\s*\{",
+    r"pub async fn (\w+)\s*\(([^)]*)\)\s*->\s*Result<\s*(.+?),\s*String\s*>\s*\{",
     re.S,
 )
+
+
+def ret_serializable(rt: str) -> bool:
+    """判断 core 返回类型能否 serde_json::to_value 序列化。
+
+    采取「非序列化类型黑名单」而非白名单：core 模型（AlertService 等）均
+    derive Serialize，逐个枚举不现实；若漏判，serde_json::to_value 的
+    `T: Serialize` 约束会在 cargo check 编译期报错兜底，不会带病上线。
+    黑名单：EsClient（内含 reqwest::Client，非 Serialize）。
+    """
+    t = re.sub(r"\s+", "", rt)
+    if t in NON_SERIALIZABLE_TYPES:
+        return False
+    m = re.match(r"^(?:Option|Vec)<(.+)>$", t, re.S)
+    if m:
+        return ret_serializable(m.group(1))
+    return True
+
+
+# 已知含非 Serialize 字段、不能 to_value 的返回类型
+NON_SERIALIZABLE_TYPES = {"EsClient"}
 
 
 def gen_core_direct(module, src_path, call_prefix, existing, seen):
@@ -118,7 +139,10 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
     for m in CORE_FN_RE.finditer(content):
         fn_name = m.group(1)
         params_raw = m.group(2)
-        if fn_name in existing or fn_name in seen:
+        # 命令名：core 函数若带 _core 后缀，命令名去掉后缀（deploy_core → deploy）。
+        # 去重按命令名（而非函数名）：手写/generated 表存的都是命令名。
+        cmd_name = fn_name[:-5] if fn_name.endswith("_core") else fn_name
+        if cmd_name in existing or cmd_name in seen:
             continue
         # 解析参数
         params = []
@@ -153,13 +177,8 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
                 break
         if not ok:
             continue
-        # 命令名：core 函数若带 _core 后缀，命令名去掉后缀（deploy_core → deploy）
-        cmd_name = fn_name[:-5] if fn_name.endswith("_core") else fn_name
-        lines = [f'        "{cmd_name}" => {{']
-        for name, typ in params:
-            key = snake_to_camel(name)
-            base = typ.lstrip("&").strip()
-            lines.append("            " + TYPE_MAP[base].format(p=name, k=key))
+        # 返回类型处理：Value 直返；其它可序列化类型 serde 包一层；否则跳过
+        ret_inner = m.group(3).strip()
         args_passed = ", ".join(n for n, _ in params)
         # 引用类型参数传 &（&str → &p；但 &CoreService 已在 needs_core_ref 处理）
         ref_params = [n for n, t in params if t.startswith("&")]
@@ -169,7 +188,20 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
             )
         if needs_core_ref:
             args_passed = f"&state.core, {args_passed}" if args_passed else "&state.core"
-        lines.append(f"            {call_prefix}::{fn_name}({args_passed}).await")
+        call_expr = f"{call_prefix}::{fn_name}({args_passed}).await"
+        if ret_inner in ("Value", "serde_json::Value"):
+            body_line = f"            {call_expr}"
+        elif ret_serializable(ret_inner):
+            body_line = f"            serde_json::to_value({call_expr}?).map_err(|e| e.to_string())"
+        else:
+            skipped.append(f"{fn_name}(返回类型 {ret_inner})")
+            continue
+        lines = [f'        "{cmd_name}" => {{']
+        for name, typ in params:
+            key = snake_to_camel(name)
+            base = typ.lstrip("&").strip()
+            lines.append("            " + TYPE_MAP[base].format(p=name, k=key))
+        lines.append(body_line)
         lines.append("        },")
         arms.append(f"        // ===== core::{module} :: {fn_name} =====")
         arms.extend(lines)

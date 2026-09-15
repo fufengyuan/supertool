@@ -1434,17 +1434,6 @@ pub async fn dispatch_verbatim(
         "get_cicd_groups" => {
             supertool_core::commands_cicd::get_cicd_groups_core(&state.core).await
         },
-        // ===== core::cicd :: cancel_deploy_core =====
-        "cancel_deploy" => {
-            let deploy_log_id = arg_str(&args, "deployLogId")?;
-            supertool_core::commands_cicd::cancel_deploy_core(&state.core, deploy_log_id).await
-        },
-        // ===== core::cicd :: rollback_core =====
-        "rollback" => {
-            let config_id = arg_str(&args, "configId")?;
-            let log_id = arg_str(&args, "logId")?;
-            supertool_core::commands_cicd::rollback_core(&state.core, config_id, log_id).await
-        },
         // ===== core::cicd :: get_deploy_logs_core =====
         "get_deploy_logs" => {
             let config_id = arg_str(&args, "configId")?;
@@ -1485,6 +1474,32 @@ pub async fn dispatch_verbatim(
         "get_deploy_step_logs" => {
             let deploy_log_id = arg_str(&args, "deployLogId")?;
             supertool_core::commands_cicd::get_deploy_step_logs_core(&state.core, deploy_log_id).await
+        },
+        // ===== core::alert :: get_email_config_core =====
+        "get_email_config" => {
+            serde_json::to_value(supertool_core::commands_alert::get_email_config_core(&state.core).await?).map_err(|e| e.to_string())
+        },
+        // ===== core::alert :: get_alert_services_core =====
+        "get_alert_services" => {
+            serde_json::to_value(supertool_core::commands_alert::get_alert_services_core(&state.core).await?).map_err(|e| e.to_string())
+        },
+        // ===== core::alert :: delete_alert_service_core =====
+        "delete_alert_service" => {
+            let id = arg_str(&args, "id")?;
+            serde_json::to_value(supertool_core::commands_alert::delete_alert_service_core(&state.core, id).await?).map_err(|e| e.to_string())
+        },
+        // ===== core::alert :: get_alert_resources_core =====
+        "get_alert_resources" => {
+            serde_json::to_value(supertool_core::commands_alert::get_alert_resources_core(&state.core).await?).map_err(|e| e.to_string())
+        },
+        // ===== core::alert :: delete_alert_resource_core =====
+        "delete_alert_resource" => {
+            let id = arg_str(&args, "id")?;
+            serde_json::to_value(supertool_core::commands_alert::delete_alert_resource_core(&state.core, id).await?).map_err(|e| e.to_string())
+        },
+        // ===== core::alert :: get_alert_history_core =====
+        "get_alert_history" => {
+            serde_json::to_value(supertool_core::commands_alert::get_alert_history_core(&state.core).await?).map_err(|e| e.to_string())
         },
         // ===== core::git_sync :: git_sync_status_core =====
         "git_sync_status" => {
@@ -1588,6 +1603,11 @@ pub async fn dispatch_verbatim(
         "logs_stop_stream" => {
             let stream_id = arg_str(&args, "streamId")?;
             supertool_core::commands_logs::logs_stop_stream_core(stream_id).await
+        },
+        // ===== core::logs :: read_log_cache_file_core =====
+        "read_log_cache_file" => {
+            let path = arg_str(&args, "path")?;
+            serde_json::to_value(supertool_core::commands_logs::read_log_cache_file_core(path).await?).map_err(|e| e.to_string())
         },
             _ => return Err(NOT_FOUND.into()),
         }
