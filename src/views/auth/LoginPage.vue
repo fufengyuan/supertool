@@ -93,6 +93,9 @@ import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { setToken, isTauri } from '@/utils/tauri-api'
+import { useToast } from '../../composables/useToast'
+
+const toast = useToast()
 
 const router = useRouter()
 const isLogin = ref(true)
@@ -152,16 +155,31 @@ async function handleSubmit() {
         password: form.value.password,
       }),
     })
-    const data = await res.json()
+    // 非 JSON 响应（网关 502/HTML 错误页等）不吞异常，给出明确提示
+    let data: any
+    try {
+      data = await res.json()
+    } catch {
+      throw new Error(`服务响应异常（HTTP ${res.status}）`)
+    }
 
     if (data.success && data.data?.token) {
+      // 与登录成功同一路径：写 token → 跳主界面（注册接口本身返回 token，自动登录）
       setToken(data.data.token)
+      if (!isLogin.value) {
+        toast.success('注册成功，已自动登录', 5000)
+      }
       router.replace('/')
     } else {
-      error.value = data.error || (isLogin.value ? '登录失败' : '注册失败')
+      const msg = data.error || (isLogin.value ? '登录失败' : '注册失败')
+      error.value = msg
+      // 行内 alert + toast 双通道，10s 不至于一闪而过看不到
+      toast.error(msg, 10000)
     }
   } catch (e: any) {
-    error.value = e.message || '网络错误'
+    const msg = e.message || '网络错误'
+    error.value = msg
+    toast.error(msg, 10000)
   } finally {
     loading.value = false
   }

@@ -402,12 +402,15 @@ async function wgConnect(cfg: WgConfig) {
     await getTauriAPI().wireguardConnect(cfg.id, cfg.name, cfg.privateKey, cfg.peerPublicKey, cfg.peerEndpoint, cfg.presharedKey || undefined, cfg.address, cfg.mtu)
     await loadWgStatus()
   } catch(e:any) {
-    toast.error('连接失败: ' + e.message)
+    // 10s toast（默认 3s 一闪而过看不到报错内容）+ 日志面板自动滚到最新错误行
+    toast.error(`连接失败（${cfg.name}）: ${e.message}`, 10000)
     await loadWgStatus()
+    wgUserScrolledUp.value = false
+    scrollWgToBottom()
   }
 }
 
-async function wgDisconnect() { try { await getTauriAPI().wireguardDisconnect(); await loadWgStatus(); toast.info('已断开') } catch(e:any) { toast.error('断开失败: ' + e.message) } }
+async function wgDisconnect() { try { await getTauriAPI().wireguardDisconnect(); await loadWgStatus(); toast.info('已断开') } catch(e:any) { toast.error('断开失败: ' + e.message, 10000) } }
 
 // ============ 免密授权（仅桌面端） ============
 async function loadWgPasswordless() {
