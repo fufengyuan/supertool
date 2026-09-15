@@ -96,12 +96,10 @@ pub fn requires_admin(cmd: &str) -> bool {
             | "git_sync_push"
             // —— CLI 安装（写宿主）——
             | "install_cli"
-            // —— WireGuard（改网络）——
+            // —— WireGuard（改配置/删配置；连接开关是本机行为，单用户自用为主，不加 admin 门）——
             | "wireguard_add"
             | "wireguard_update"
             | "wireguard_delete"
-            | "wireguard_connect"
-            | "wireguard_disconnect"
             | "wireguard_parse_conf"
     )
 }
@@ -124,9 +122,18 @@ mod tests {
             "db_backup_restore",
             "git_sync_push",
             "install_cli",
-            "wireguard_connect",
+            "wireguard_delete",
         ] {
             assert!(requires_admin(cmd), "{cmd} 应为 admin-only");
+        }
+    }
+
+    /// WG 连接开关是本机行为（改路由但不改配置库），日常账号（user 角色）必须可操作。
+    /// QA 实测：user 角色点「连接」被 admin 门拦截报「无权执行该操作（仅管理员）」。
+    #[test]
+    fn wireguard_connect_disconnect_do_not_require_admin() {
+        for cmd in ["wireguard_connect", "wireguard_disconnect"] {
+            assert!(!requires_admin(cmd), "{cmd} 不应为 admin-only（本机连接开关）");
         }
     }
 
@@ -149,6 +156,8 @@ mod tests {
             "db_get_table_data",
             "wireguard_get_all",
             "wireguard_get_status",
+            "wireguard_connect",
+            "wireguard_disconnect",
             "git_status",
             "log_tail",
         ] {
