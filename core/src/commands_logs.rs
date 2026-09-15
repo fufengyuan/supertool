@@ -308,10 +308,19 @@ pub async fn read_log_cache_file_core(path: String) -> Result<String, String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let allowed = format!("{}/.supertool", home);
     let expanded = shellexpand::tilde(&path).to_string();
-    if !expanded.starts_with(&allowed) {
+    // 路径穿越防护：canonicalize 解析 `..` 与符号链接后做「组件级」前缀比较。
+    // 原实现对未解析路径做字符串 starts_with，两个绕过被 QA 实测 PoC 成立：
+    // 1) `~/.supertool/../../x` —— 字符串前缀匹配但实际落在缓存目录外；
+    // 2) `$HOME/.supertool_evil/x` —— 无尾分隔符的兄弟目录前缀照样通过。
+    // Path::starts_with 按组件比较（".supertool_evil" ≠ ".supertool"）天然拒绝
+    // 兄弟目录；canonicalize 把 `..` 归约成真实绝对路径后穿越段不再逃过比较。
+    let canonical = tokio::fs::canonicalize(&expanded)
+        .await
+        .map_err(|_| "文件不存在".to_string())?;
+    if !canonical.starts_with(std::path::Path::new(&allowed)) {
         return Err("仅允许读取 ~/.supertool 缓存目录下的日志文件".to_string());
     }
-    let content = tokio::fs::read(&expanded)
+    let content = tokio::fs::read(&canonical)
         .await
         .map_err(|e| format!("读取日志文件失败: {}", e))?;
     if content.len() > 256 * 1024 * 1024 {

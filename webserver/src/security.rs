@@ -80,9 +80,10 @@ pub fn requires_admin(cmd: &str) -> bool {
         "export_all_data"
             | "import_all_data"
             | "import_json"
-            // —— 本地文件 / 日志 ——
-            | "read_log_file"
+        // —— 本地文件 / 日志 ——
+        | "read_log_file"
             | "find_log_matches"
+            | "read_log_cache_file"
             // —— 数据库直连 / 备份 ——
             | "db_connect"
             | "db_backup_create"
@@ -117,6 +118,7 @@ mod tests {
             "import_json",
             "read_log_file",
             "find_log_matches",
+            "read_log_cache_file",
             "db_connect",
             "db_backup_create",
             "db_backup_restore",
