@@ -1921,6 +1921,12 @@ export function useWireGuardAPI() {
       if (!res.success) {throw new Error(res.error || '配置解析失败')}
       return res.data
     },
+    wireguardPasswordlessStatus: async (): Promise<{ installed: boolean }> => {
+      const res = await tauriInvoke<any>('wireguard_passwordless_status')
+      return { installed: !!res?.installed }
+    },
+    wireguardPasswordlessInstall: async (): Promise<any> => tauriInvoke('wireguard_passwordless_install'),
+    wireguardPasswordlessUninstall: async (): Promise<any> => tauriInvoke('wireguard_passwordless_uninstall'),
   }
 }
 
@@ -2123,6 +2129,9 @@ export interface TauriAPI {
   wireguardGenerateKeypair: () => Promise<{ privateKey: string; publicKey: string }>
   wireguardDerivePublicKey: (privateKey: string) => Promise<{ publicKey: string }>
   wireguardParseConf: (content: string, name?: string) => Promise<any>
+  wireguardPasswordlessStatus: () => Promise<{ installed: boolean }>
+  wireguardPasswordlessInstall: () => Promise<any>
+  wireguardPasswordlessUninstall: () => Promise<any>
   // Events
   onTaskUpdated: (callback: (data: any) => void) => Promise<UnlistenFn>
   onTaskStatusChanged: (callback: (data: any) => void) => Promise<UnlistenFn>
@@ -2806,6 +2815,9 @@ export function getTauriAPI(): TauriAPI {
     wireguardGenerateKeypair: wireguard.wireguardGenerateKeypair,
     wireguardDerivePublicKey: wireguard.wireguardDerivePublicKey,
     wireguardParseConf: wireguard.wireguardParseConf,
+    wireguardPasswordlessStatus: wireguard.wireguardPasswordlessStatus,
+    wireguardPasswordlessInstall: wireguard.wireguardPasswordlessInstall,
+    wireguardPasswordlessUninstall: wireguard.wireguardPasswordlessUninstall,
     // Nginx
     getNginxPresets: nginx.getNginxPresets,
     addNginxPreset: nginx.addNginxPreset,

@@ -9,16 +9,54 @@
       </div>
     </div>
 
-    <!-- WireGuard Status Bar -->
-    <div v-if="wgStatus.connected" class="flex items-center justify-between px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-success/10 border border-success/30 text-success">
+    <!-- WireGuard Status Bar（点击展开连接详情） -->
+    <div v-if="wgStatus.connected" class="flex items-center justify-between px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-success/10 border border-success/30 text-success cursor-pointer select-none hover:bg-success/15 transition-colors" @click="showWgDetails = !showWgDetails">
       <div class="flex items-center gap-2">
         <span class="w-2.5 h-2.5 rounded-full bg-success"></span>
         <span class="font-medium"><SvgIcon name="check" size="14" />  已连接 — {{ wgStatus.configName }}</span>
         <span class="text-[13px] font-medium opacity-70 font-mono">{{ wgDuration }}</span>
+        <SvgIcon :name="showWgDetails ? 'chevronUp' : 'chevronDown'" size="14" class="opacity-70" />
       </div>
       <div class="flex items-center gap-4">
         <span class="text-[13px] font-medium opacity-80 whitespace-nowrap">↑ {{ formatBytes(wgStatus.bytesSent) }} ↓ {{ formatBytes(wgStatus.bytesReceived) }}</span>
-        <button class="btn btn-sm btn-error" @click="wgDisconnect"><SvgIcon name="power" size="14" class="inline-block" /> 断开</button>
+        <button class="btn btn-sm btn-error" @click.stop="wgDisconnect"><SvgIcon name="power" size="14" class="inline-block" /> 断开</button>
+      </div>
+    </div>
+    <!-- 连接详情面板（对齐官方客户端连接信息） -->
+    <div v-if="wgStatus.connected && showWgDetails" class="px-5 py-3.5 mx-5 mt-1.5 rounded-box text-sm bg-base-100 border border-base-300">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-3 text-xs">
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">接口地址（局域网 IP）</span>
+          <span class="font-mono text-base-content break-all">{{ wgStatus.tunIp || '-' }}</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">远程地址</span>
+          <span class="font-mono text-base-content break-all">{{ wgStatus.peerEndpoint || '-' }}</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">允许 IP</span>
+          <span class="font-mono text-base-content break-all">{{ activeWgConfig()?.peerAllowedIPs || '-' }}</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">DNS</span>
+          <span class="font-mono text-base-content break-all">{{ activeWgConfig()?.dns || '系统默认' }}</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">Keepalive</span>
+          <span class="font-mono text-base-content">{{ activeWgConfig()?.peerPersistentKeepalive ?? 25 }}s</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">最近握手</span>
+          <span class="font-mono text-base-content">{{ fmtAgo(wgStatus.latestHandshake) }}</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">收发流量</span>
+          <span class="font-mono text-base-content">↑ {{ formatBytes(wgStatus.bytesSent) }} ↓ {{ formatBytes(wgStatus.bytesReceived) }}</span>
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">连接时长</span>
+          <span class="font-mono text-base-content">{{ wgDuration || '-' }}</span>
+        </div>
       </div>
     </div>
     <div v-if="wgStatus.state === 'connecting'" class="flex items-center px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-info/10 border border-info/30 text-info">
@@ -38,10 +76,23 @@
     <div class="flex flex-1 overflow-hidden gap-4 mx-5 mb-5 mt-3 min-h-0 max-md:flex-col max-md:mx-3 max-md:mb-3">
       <div class="w-[420px] shrink-0 flex flex-col bg-base-100 rounded-box overflow-hidden max-md:w-full max-md:max-h-[45vh]">
         <div class="flex items-center justify-between px-4 py-2.5 text-xs font-semibold text-base-content/60 border-b border-base-200">
-          <span>WireGuard 配置 ({{ wgConfigs.length }})</span>
+          <div class="flex items-center gap-2">
+            <span>WireGuard 配置 ({{ wgConfigs.length }})</span>
+            <span v-if="wgPasswordless === true" class="flex items-center gap-1 text-[11px] font-normal text-success/80" title="已配置免密 sudo，连接时无需输入系统密码">
+              <span class="w-1.5 h-1.5 rounded-full bg-success"></span> 免密授权已启用
+            </span>
+          </div>
           <div class="flex gap-1">
             <button class="btn btn-xs btn-primary" @click="showWgForm = true; editingWg = null"><SvgIcon name="download" size="14" />  添加</button>
           </div>
+        </div>
+        <!-- 免密授权提示（仅桌面端；未安装时展示琥珀色提示条） -->
+        <div v-if="wgPasswordless === false" class="flex items-center justify-between gap-2 mx-2 mt-2 px-3 py-2 rounded-box bg-warning/10 border border-warning/30 text-warning text-xs">
+          <span class="flex items-center gap-1.5 min-w-0"><SvgIcon name="key" size="14" class="shrink-0" /><span class="truncate">未配置免密授权，每次连接需输入系统密码</span></span>
+          <button class="btn btn-xs btn-warning shrink-0" :disabled="wgPasswordlessLoading" @click="installWgPasswordless">
+            <span v-if="wgPasswordlessLoading" class="loading loading-spinner loading-xs"></span>
+            一键配置免密
+          </button>
         </div>
         <div class="flex-1 overflow-y-auto p-2">
           <div v-for="cfg in wgConfigs" :key="cfg.id" 
@@ -180,7 +231,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'VPNManager' })
 import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
-import { getTauriAPI } from '../../utils/tauri-api'
+import { getTauriAPI, isTauri } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -191,7 +242,7 @@ const toast = useToast()
 
 // ============ WireGuard State ============
 interface WgConfig { id: string; name: string; privateKey: string; publicKey: string; address: string; dns?: string; mtu?: number; peerPublicKey: string; peerEndpoint: string; peerAllowedIPs: string; peerPersistentKeepalive?: number; presharedKey?: string; createdAt: string; updatedAt: string }
-interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string }
+interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null }
 
 const wgConfigs = ref<WgConfig[]>([])
 const wgStatus = ref<WgStatus>({ connected: false, configId: null, configName: null, state: 'disconnected', log: [], bytesSent: 0, bytesReceived: 0 })
@@ -211,6 +262,11 @@ function scrollWgToBottom() {
 }
 let wgPolling: any = null
 let wgDurationTimer: any = null
+
+// 连接详情面板展开状态 + 免密授权状态（仅桌面端查询，Web 保持 null 不渲染）
+const showWgDetails = ref(false)
+const wgPasswordless = ref<boolean | null>(null)
+const wgPasswordlessLoading = ref(false)
 
 // WireGuard form
 const showWgForm = ref(false)
@@ -311,6 +367,7 @@ onMounted(async () => {
   await loadWgStatus()
   wgPolling = setInterval(loadWgStatus, 2000)
   wgDurationTimer = setInterval(updateWgDuration, 1000)
+  if (isTauri()) { loadWgPasswordless() }
 })
 
 onUnmounted(() => {
@@ -351,6 +408,25 @@ async function wgConnect(cfg: WgConfig) {
 }
 
 async function wgDisconnect() { try { await getTauriAPI().wireguardDisconnect(); await loadWgStatus(); toast.info('已断开') } catch(e:any) { toast.error('断开失败: ' + e.message) } }
+
+// ============ 免密授权（仅桌面端） ============
+async function loadWgPasswordless() {
+  try { const r = await getTauriAPI().wireguardPasswordlessStatus(); wgPasswordless.value = !!r?.installed } catch { wgPasswordless.value = null }
+}
+async function installWgPasswordless() {
+  if (wgPasswordlessLoading.value) {return}
+  wgPasswordlessLoading.value = true
+  try {
+    await getTauriAPI().wireguardPasswordlessInstall()
+    await loadWgPasswordless()
+    if (wgPasswordless.value) { toast.success('免密授权已配置') } else { toast.error('未完成配置，请重试') }
+  } catch (e: any) {
+    toast.error('免密配置失败: ' + (e?.message || String(e)))
+  } finally {
+    wgPasswordlessLoading.value = false
+  }
+}
+
 // 列表项状态辅助
 function isActiveWg(cfg: WgConfig): boolean { return wgStatus.value.configId === cfg.id }
 function wgStateDot(cfg: WgConfig): string {
@@ -404,6 +480,21 @@ async function confirmWgDelete() {
 }
 
 function formatBytes(bytes: number): string { if (bytes < 1024) {return bytes + ' B';} if (bytes < 1048576) {return (bytes / 1024).toFixed(1) + ' KB';} return (bytes / 1048576).toFixed(1) + ' MB' }
+
+// 当前活动（连接中/已连接）的配置，供详情面板取 peerAllowedIPs/DNS/Keepalive
+function activeWgConfig(): WgConfig | undefined { return wgConfigs.value.find(c => c.id === wgStatus.value.configId) }
+
+// 最近握手相对时间（RFC3339 → "12秒前"/"3分钟前"），空/无法解析显示"未握手"
+function fmtAgo(iso?: string | null): string {
+  if (!iso) {return '未握手'}
+  const t = new Date(iso).getTime()
+  if (Number.isNaN(t)) {return '未握手'}
+  const s = Math.max(0, Math.floor((Date.now() - t) / 1000))
+  if (s < 60) {return `${s}秒前`}
+  if (s < 3600) {return `${Math.floor(s / 60)}分钟前`}
+  if (s < 86400) {return `${Math.floor(s / 3600)}小时前`}
+  return `${Math.floor(s / 86400)}天前`
+}
 
 function getLogClass(line: string): string {
   if (line.includes('✅') || line.includes('成功') || line.includes('Completed')) {return 'text-[#a6e3a1]'}

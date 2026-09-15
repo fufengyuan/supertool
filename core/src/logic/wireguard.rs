@@ -25,6 +25,12 @@ pub struct WireGuardStatus {
     pub bytes_received: u64,
     #[serde(rename = "latestHandshake")]
     pub latest_handshake: Option<String>,
+    /// 本机 WG 接口地址（局域网 IP，即配置的 Address 去掉掩码位）
+    #[serde(rename = "tunIp")]
+    pub tun_ip: Option<String>,
+    /// 对端远程地址（host:port）
+    #[serde(rename = "peerEndpoint")]
+    pub peer_endpoint: Option<String>,
 }
 
 pub struct WireGuardManager {
@@ -51,6 +57,8 @@ impl WireGuardManager {
                 bytes_sent: 0,
                 bytes_received: 0,
                 latest_handshake: None,
+                tun_ip: None,
+                peer_endpoint: None,
             })),
             tunnel_handle: Mutex::new(None),
             tunnel_status: Arc::new(Mutex::new(wg_tunnel::TunnelStatus::default())),
@@ -135,6 +143,13 @@ impl WireGuardManager {
             status.bytes_received = 0;
             status.connected_since = None;
             status.latest_handshake = None;
+            // 静态配置字段：连接期间固定，供详情面板展示（对齐官方客户端连接信息）
+            status.tun_ip = Some(
+                address
+                    .map(|a| a.split('/').next().unwrap_or(a).to_string())
+                    .unwrap_or_else(|| "10.0.0.2".to_string()),
+            );
+            status.peer_endpoint = Some(peer_endpoint.to_string());
         }
 
         self.add_log(&format!(
@@ -267,6 +282,8 @@ impl WireGuardManager {
         if status.state == "connecting" {
             status.state = "disconnected".to_string();
             status.connected = false;
+            status.tun_ip = None;
+            status.peer_endpoint = None;
         }
     }
 
@@ -298,6 +315,8 @@ impl WireGuardManager {
             status.log.clear();
             status.latest_handshake = None;
             status.connected_since = None;
+            status.tun_ip = None;
+            status.peer_endpoint = None;
         }
         if let Ok(mut ts) = self.tunnel_status.lock() {
             ts.connected = false;
