@@ -354,6 +354,12 @@ pub fn try_decrypt_password(stored: &str) -> String {
     if let Ok(decrypted) = decrypt_password_with_key_sync(stored, &active_key()) {
         return decrypted;
     }
+    // 兜底：内置默认密钥。存量密文可能在未设置自定义密钥的时期写入（builtin 世代），
+    // 用户后来设置/轮换过自定义密钥时 active_key 解不开会原样返回密文。
+    // AES-GCM tag 校验通过才返回（误判概率 2^-128），不会把明文误当密文。
+    if let Ok(decrypted) = decrypt_password_with_key_sync(stored, &ENCRYPTION_KEY) {
+        return decrypted;
+    }
     // 解密失败或已经是明文，原样返回
     stored.to_string()
 }
@@ -477,6 +483,26 @@ mod tests {
         let encrypted = rt().block_on(async { encrypt_password(input).await.unwrap() });
         let decrypted = try_decrypt_password(&encrypted);
         assert_eq!(decrypted, input);
+    }
+
+    #[test]
+    fn test_try_decrypt_builtin_key_fallback() {
+        // 密钥世代错位兜底：密文用内置默认密钥加密，但自定义密钥生效时
+        // try_decrypt_password 仍应解出明文（AES-GCM tag 校验兜底，不误判明文）。
+        let rt = rt();
+        let _guard = rt.block_on(async { lock_test_key().await });
+        rt.block_on(async {
+            set_custom_key_for_test(&BASE64.encode([7u8; 32])).await;
+            // 密文用内置默认密钥（ENCRYPTION_KEY）写入，active_key 是自定义密钥
+            let encrypted = encrypt_password_with_key("builtin_era_secret", &ENCRYPTION_KEY)
+                .await
+                .unwrap();
+            assert_eq!(try_decrypt_password(&encrypted), "builtin_era_secret");
+            // 自定义密钥加密的往返不受影响
+            let encrypted2 = encrypt_password("custom_era_secret").await.unwrap();
+            assert_eq!(try_decrypt_password(&encrypted2), "custom_era_secret");
+            clear_custom_key_for_test().await;
+        });
     }
 
     #[test]
