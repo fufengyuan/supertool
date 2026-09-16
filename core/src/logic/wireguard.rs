@@ -667,23 +667,32 @@ fn current_username() -> Result<String, String> {
 }
 
 /// Check whether passwordless sudo is installed for the current user + stool binary.
+///
+/// 判定数据源是 `sudo -n -l`（非交互列出当前用户真实生效的 sudoers 规则）。
+/// 旧实现直接 `read_to_string("/etc/sudoers.d/supertool-wg")`——该文件是
+/// root:wheel 0440，普通用户进程（桌面端/webserver）读它必然 EACCES，
+/// 导致本函数**恒返回 false**：install 明明写入了正确规则，重查却报
+/// 「未完成配置」，且 connect() 永远走 osascript 弹框慢路径。
+/// `sudo -l` 属于 sudoers 自身的查询语义，-n 非交互、无需密码、权限无关，
+/// 输出的就是 sudo 真正会执行的规则（比读文件更接近事实源）。
 pub fn is_passwordless_installed() -> bool {
-    if !std::path::Path::new(SUDOERS_PATH).exists() {
-        return false;
-    }
-    // 精确匹配：sudoers 规则必须包含当前二进制路径 + 当前参数（--socket）。
-    // 旧规则（--uds/--status 时代）不匹配新命令，视为未装，走 osascript 弹框。
-    let Ok(content) = std::fs::read_to_string(SUDOERS_PATH) else {
+    let Ok(out) = std::process::Command::new("sudo").args(["-n", "-l"]).output() else {
         return false;
     };
-    if !content.contains("wg-tunnel --conf /tmp/supertool-wg-* --socket /tmp/supertool-wg-*") {
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 精确匹配：sudoers 规则必须包含 wg-tunnel 命令形态 + 当前二进制路径。
+    // 旧规则（--uds/--status 时代）不匹配新命令，视为未装，走 osascript 弹框。
+    if !(stdout.contains("wg-tunnel") && stdout.contains("/tmp/supertool-wg-*")) {
         return false;
     }
     if let Ok(exe) = tunnel_binary_path() {
         let exe_canonical = std::fs::canonicalize(&exe)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| exe.clone());
-        if content.contains(&exe_canonical) || content.contains(&exe) {
+        if stdout.contains(&exe_canonical) || stdout.contains(&exe) {
             return true;
         }
     }

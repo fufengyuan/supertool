@@ -980,6 +980,10 @@ async fn dispatch_command(
             let status = state.wg.get_status();
             serde_json::to_value(status).map_err(|e| e.to_string())
         }
+        // 免密 sudo 状态（只读；与桌面端 tauri 命令同形，供 Web 端显示与 QA 验证）
+        "wireguard_passwordless_status" => Ok(json!({
+            "installed": supertool_core::logic::wireguard::is_passwordless_installed(),
+        })),
 
         // ===== LAN 局域网（全局单例 + EventBus 事件桥；命令名/payload 与桌面端一致）=====
         "lan_get_user_info" => lan_cmd(core_lan::lan_get_user_info()),
