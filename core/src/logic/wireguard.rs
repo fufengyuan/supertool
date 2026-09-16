@@ -193,6 +193,16 @@ impl WireGuardManager {
         // ── 一次性提权辅助进程：创建 TUN 设备（需 root）→ 通过 SCM_RIGHTS 传 fd → 退出 ──
         // 隧道转发在本进程内异步运行（boringtun），无常驻子进程。
         //
+        // helper 日志改「每次连接独立、主进程预创建」的文件：
+        // 旧实现固定重定向到 /tmp/supertool-wg.log——该文件由早期以 root 运行的
+        // helper 写下（root:wheel 0644），桌面进程的 sh 重定向打不开它 → 整条
+        // spawn 命令在 shell 层立即失败 → 静默回退 osascript 弹框 → 120s 超时。
+        // 每次连接用与 conf/socket 同源的 ts 命名，且 spawn 前由主进程
+        // File::create（属主=当前用户）；root helper 写已存在文件无碍。
+        let helper_log_path = format!("/tmp/supertool-wg-{}.log", ts);
+        std::fs::File::create(&helper_log_path)
+            .map_err(|e| format!("创建辅助进程日志文件失败（{}）: {}", helper_log_path, e))?;
+        //
         // ── fd 接收与提权 spawn 并行化（时序竞态修复）──
         // 旧顺序：spawn().await（osascript 弹框等用户输密码）→ 之后才开始 accept+recv_fd。
         // 密码框一关闭 helper 立即 connect+sendfd，与父进程 accept 存在时序竞态；
@@ -206,8 +216,16 @@ impl WireGuardManager {
         // 提权 spawn 与 fd 接收并行（osascript 弹密码框期间 fd_task 已在等待）
         let conf_path_for_spawn = conf_path.clone();
         let socket_path_for_spawn = socket_path.clone();
+        let helper_log_for_spawn = helper_log_path.clone();
+        let status_for_spawn = self.status.clone();
         let spawn_task = tokio::spawn(async move {
-            spawn_tunnel_subprocess(&conf_path_for_spawn, &socket_path_for_spawn).await
+            spawn_tunnel_subprocess(
+                &conf_path_for_spawn,
+                &socket_path_for_spawn,
+                &helper_log_for_spawn,
+                &status_for_spawn,
+            )
+            .await
         });
 
         // 等待辅助进程连接并接收 TUN fd（总窗口 120s——osascript 弹密码框等待用户输入
@@ -895,9 +913,25 @@ fn is_fd_not_arrived(err: &str) -> bool {
         || err.contains("os error 11")   // Linux EAGAIN
 }
 
+/// spawn 决策可观测：写 WireGuardStatus 面板日志（连接期间可见，失败后不被清除，
+/// 成功后 connect 会重置面板日志但成功无需排障）+ log::info! 进桌面日志文件（持久）。
+fn push_spawn_log(status: &Arc<Mutex<WireGuardStatus>>, line: &str) {
+    log::info!("[WG spawn] {}", line);
+    if let Ok(mut st) = status.lock() {
+        st.log.push(format!("[spawn] {}", line));
+        // 与 WireGuardManager::add_log 的 500 行上限裁剪对齐
+        if st.log.len() > 500 {
+            let drain_to = st.log.len() - 500;
+            st.log.drain(0..drain_to);
+        }
+    }
+}
+
 async fn spawn_tunnel_subprocess(
     conf_path: &str,
     socket_path: &str,
+    helper_log_path: &str,
+    status: &Arc<Mutex<WireGuardStatus>>,
 ) -> Result<u32, String> {
     #[cfg(target_os = "macos")]
     {
@@ -908,10 +942,11 @@ async fn spawn_tunnel_subprocess(
         // Use `sudo -n` directly. No password prompt, no osascript dialog.
         if is_passwordless_installed() {
             let inner = format!(
-                "sudo -n '{}' wg-tunnel --conf '{}' --socket '{}' </dev/null >/tmp/supertool-wg.log 2>&1 & echo $!",
+                "sudo -n '{}' wg-tunnel --conf '{}' --socket '{}' </dev/null >{} 2>&1 & echo $!",
                 q(&tunnel_exe),
                 q(conf_path),
                 q(socket_path),
+                q(helper_log_path),
             );
             let output = tokio::process::Command::new("sh")
                 .args(["-c", &inner])
@@ -922,18 +957,37 @@ async fn spawn_tunnel_subprocess(
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Ok(pid) = stdout.trim().parse::<u32>() {
+                    push_spawn_log(status, &format!("免密 fast path 启动成功（sudo -n，pid {}）", pid));
                     return Ok(pid);
                 }
+                push_spawn_log(
+                    status,
+                    &format!("fast path sudo -n 成功但 PID 解析失败，回退 osascript：stdout=\"{}\"", stdout.trim()),
+                );
+            } else {
+                // sudo -n 失败原因落日志（可能 sudoers 刚被移除等），便于下次直接定位
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                push_spawn_log(
+                    status,
+                    &format!(
+                        "fast path sudo -n 失败（status={}，stderr={}），回退 osascript 慢路径",
+                        output.status,
+                        stderr.trim()
+                    ),
+                );
             }
             // Fall through to osascript path if -n failed (sudoers got removed)
+        } else {
+            push_spawn_log(status, "免密未配置，直接走 osascript 慢路径（弹授权框）");
         }
 
         // ── Slow path: pop up the macOS auth dialog ──
         let inner = format!(
-            "'{}' wg-tunnel --conf '{}' --socket '{}' </dev/null >/tmp/supertool-wg.log 2>&1 & echo $!",
+            "'{}' wg-tunnel --conf '{}' --socket '{}' </dev/null >{} 2>&1 & echo $!",
             q(&tunnel_exe),
             q(conf_path),
             q(socket_path),
+            q(helper_log_path),
         );
         let escaped = inner.replace('\\', "\\\\").replace('"', "\\\"");
         let osa = format!(
@@ -960,6 +1014,7 @@ async fn spawn_tunnel_subprocess(
             .trim()
             .parse()
             .map_err(|_| format!("无法解析子进程 PID: {}", stdout))?;
+        push_spawn_log(status, &format!("osascript 慢路径启动成功（pid {}）", pid));
         Ok(pid)
     }
 
@@ -1070,5 +1125,64 @@ mod tests {
         assert!(fd >= 0);
         drop(stream);
         unsafe { libc::close(fd) };
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    /// 复现旧 fast path 失败机制：helper 输出重定向目标不可写（旧 /tmp/supertool-wg.log
+    /// 为 root 属主；这里用去掉写权限的文件等价模拟——普通进程无法 chown root），
+    /// 整条 sh 命令在 shell 层重定向失败。
+    #[cfg(unix)]
+    #[test]
+    fn redirect_to_non_writable_file_fails_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wg-root-owned.log");
+        std::fs::write(&log, "legacy").unwrap();
+        // 等价模拟 root:wheel 0644 对普通用户的写拒绝（属主去 w 位）
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 旧模板的 shell 形态（重定向目标不可写）
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("echo helper-output >{} 2>&1", log.display())])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "重定向到不可写文件应在 shell 层失败（旧 bug 机制）"
+        );
+    }
+
+    /// 新机制：主进程 spawn 前预创建每次连接独立的日志文件（属主=当前用户），
+    /// 后台 helper 的重定向写得到——fast path 命令不再因日志文件属主整体失败。
+    #[cfg(unix)]
+    #[test]
+    fn redirect_to_precreated_per_connection_file_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("supertool-wg-1700000000.log");
+        // 主进程预创建（新 connect() 逻辑）
+        std::fs::File::create(&log).unwrap();
+
+        // 与 fast path 相同的 sh 模板形态：后台 helper + 重定向 + echo $!
+        let inner = format!(
+            "'/bin/echo' wg-helper-marker </dev/null >{} 2>&1 & echo $!",
+            log.display()
+        );
+        let out = std::process::Command::new("sh").args(["-c", &inner]).output().unwrap();
+        assert!(out.status.success(), "sh 应成功: {}", String::from_utf8_lossy(&out.stderr));
+        let pid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("应能解析 helper PID");
+        assert!(pid > 0);
+        // 等 helper 写完
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            content.contains("wg-helper-marker"),
+            "helper 输出应落在预创建的独立日志文件，实际: {:?}",
+            content
+        );
     }
 }
