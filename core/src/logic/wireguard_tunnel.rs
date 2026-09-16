@@ -518,21 +518,40 @@ enum RouteOutcome {
 }
 
 /// 执行 route 命令。区分「成功 / 前缀已存在 / 其它失败」，供冲突告警使用。
+///
+/// 加固：**不能只看 exit code**。macOS `route add` 对已存在前缀的行为不完全一致——
+/// 可能 exit 0 但 stderr 有 "File exists"，也可能非 0。故同时检查 stderr：
+/// 含 "exists"（大小写不敏感）即判 Exists；stderr 非空且非预期内容也记 OtherErr
+/// 并把原始 stderr 带进告警，便于定位（避免误判 Added 掩盖真实冲突）。
 fn run_route_cmd(args: &[&str]) -> RouteOutcome {
     match std::process::Command::new("route").args(args).output() {
-        Ok(out) if out.status.success() => {
-            eprintln!("[wg-tunnel] route {} ✓", args.join(" "));
-            RouteOutcome::Added
-        }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            // BSD route 对已存在前缀返回 "File exists"
-            if stderr.contains("File exists") || stderr.contains("already in table") {
-                eprintln!("[wg-tunnel] route {} 已存在", args.join(" "));
-                RouteOutcome::Exists
+            let stderr_trim = stderr.trim();
+            let lower = stderr_trim.to_lowercase();
+            let looks_exists = lower.contains("exists") || lower.contains("already in table");
+            if looks_exists {
+                eprintln!("[wg-tunnel] route {} 已存在（stderr: {}）", args.join(" "), stderr_trim);
+                return RouteOutcome::Exists;
+            }
+            if out.status.success() && stderr_trim.is_empty() {
+                eprintln!("[wg-tunnel] route {} ✓", args.join(" "));
+                RouteOutcome::Added
+            } else if out.status.success() {
+                // exit 0 但 stderr 有非预期内容——保守记 OtherErr 便于排查
+                eprintln!(
+                    "[wg-tunnel] route {} exit 0 但 stderr 非空: {}",
+                    args.join(" "),
+                    stderr_trim
+                );
+                RouteOutcome::OtherErr(stderr_trim.to_string())
             } else {
-                eprintln!("[wg-tunnel] route {} 失败: {}", args.join(" "), stderr.trim());
-                RouteOutcome::OtherErr(stderr.trim().to_string())
+                eprintln!("[wg-tunnel] route {} 失败: {}", args.join(" "), stderr_trim);
+                RouteOutcome::OtherErr(if stderr_trim.is_empty() {
+                    format!("exit status {}", out.status)
+                } else {
+                    stderr_trim.to_string()
+                })
             }
         }
         Err(e) => {
@@ -621,13 +640,19 @@ pub fn read_route_plan(conf_path: &str) -> RoutePlan {
 /// 主进程内运行隧道：接收辅助进程创建的 TUN fd，构造 AsyncDevice，
 /// 在 tokio task 中运行 boringtun 转发循环。状态通过内存 Arc 共享。
 ///
+/// 配置以**已解析的 `TunnelConfig` 传入**（不再是 conf_path）——消除「主进程
+/// 删 conf 文件」与「任务读 conf」之间的调度竞态（旧实现任务体首行
+/// `TunnelConfig::load` 才读文件，而 connect() 在 spawn 后的同步段无 await 就让出，
+/// 多线程 runtime 下删除常先于读取 → 必现 `读取配置文件失败: No such file`）。
+/// `route_sidecar_path` 同样在删除前算好传入，读 helper 写的路由告警。
+///
 /// fd 所有权：入参用 `OwnedFd` 显式持有所有权（而非裸 `RawFd`）。
 /// tun2 以 `raw_fd` 接管时关闭 `close_fd_on_drop`，改由本函数的 `_tun_fd_owner`
 /// 负责在函数返回/任务被 abort（future drop）时关闭 fd——确保 disconnect()
-/// 的 abort 能真正释放 fd → 接口销毁 → 路由随之回收。裸 RawFd 不会自动关闭，
-/// 是 disconnect 后 utun 残留 + lsof 仍见 fd 的根因。
+/// 的 abort 能真正释放 fd → 接口销毁 → 路由随之回收。
 pub async fn run_tunnel_in_process(
-    conf_path: &str,
+    conf: TunnelConfig,
+    route_sidecar_path: &str,
     tun_fd: std::os::fd::OwnedFd,
     status: Arc<Mutex<TunnelStatus>>,
 ) -> Result<(), String> {
@@ -635,7 +660,6 @@ pub async fn run_tunnel_in_process(
     let _tun_fd_owner = &tun_fd;
     let raw_fd = tun_fd.as_raw_fd();
 
-    let conf = TunnelConfig::load(conf_path)?;
     let (tun_ip, netmask, tun_mtu) = conf.tun_config();
     let mut tun_config = Configuration::default();
     tun_config
@@ -655,8 +679,9 @@ pub async fn run_tunnel_in_process(
     // 反查真实接口名（utunN）写入状态，供 UI 展示"实际生效地址以系统接口为准"
     let real_ifname = tun_ifname_from_fd(raw_fd).ok();
 
-    // 读取 helper 写入的路由告警 sidecar（helper 已在创建 TUN 后添加路由）
-    let route_plan = read_route_plan(conf_path);
+    // 读取 helper 写入的路由告警 sidecar；读完即删（临时产物，避免 /tmp 累积）
+    let route_plan = read_route_plan(route_sidecar_path);
+    let _ = std::fs::remove_file(route_sidecar_path);
 
     let (mut tunn, socket) = conf.build_tunnel().await?;
 
@@ -916,9 +941,44 @@ mod tests {
         let json = r#"{"configId":"c","configName":"n","privateKey":"p","peerPublicKey":"k","peerEndpoint":"e:1","address":"172.0.0.2/32","mtu":1420,"peerAllowedIPs":"0.0.0.0/0"}"#;
         let c: TunnelConfig = serde_json::from_str(json).unwrap();
         assert_eq!(c.peer_allowed_ips.as_deref(), Some("0.0.0.0/0"));
+        assert_eq!(c.tun_config().1, "255.255.255.255");
         // 旧 conf（无该字段）也能解析
         let json2 = r#"{"configId":"c","configName":"n","privateKey":"p","peerPublicKey":"k","peerEndpoint":"e:1"}"#;
         let c2: TunnelConfig = serde_json::from_str(json2).unwrap();
         assert_eq!(c2.peer_allowed_ips, None);
+    }
+
+    /// 竞态修复契约：connect() 用同一 conf_json 字符串在后端解析出 TunnelConfig（内存传入
+    /// 任务），与 helper 从文件读到的配置等价——任务不再依赖 conf 文件存活。
+    #[test]
+    fn config_from_json_matches_file_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("race.json");
+        let conf_json = serde_json::json!({
+            "configId": "id1", "configName": "nm", "privateKey": "p", "peerPublicKey": "k",
+            "peerEndpoint": "203.56.169.105:51820", "presharedKey": null,
+            "address": "172.0.0.2/32", "mtu": 1420, "peerAllowedIPs": "0.0.0.0/0",
+        });
+        let text = conf_json.to_string();
+        std::fs::write(&conf, &text).unwrap();
+        // helper 侧：从文件读
+        let from_file = TunnelConfig::load(&conf.to_string_lossy()).unwrap();
+        // connect 侧：从同一字符串解析（删除文件后依然可用）
+        std::fs::remove_file(&conf).unwrap();
+        let from_mem: TunnelConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(from_mem.peer_endpoint, from_file.peer_endpoint);
+        assert_eq!(from_mem.allowed_routes(), from_file.allowed_routes());
+        assert_eq!(from_mem.peer_allowed_ips, from_file.peer_allowed_ips);
+        assert_eq!(
+            from_mem.tun_config().1,
+            from_file.tun_config().1,
+            "内存配置与文件配置的 netmask 应一致"
+        );
+    }
+
+    /// route_plan_path 派生稳定（sidecar 路径在删 conf 前算好，与 conf 同源）
+    #[test]
+    fn route_plan_path_derivation() {
+        assert_eq!(route_plan_path("/tmp/supertool-wg-123.json"), "/tmp/supertool-wg-123.json.routes.json");
     }
 }

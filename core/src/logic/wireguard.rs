@@ -266,15 +266,17 @@ impl WireGuardManager {
             Ok(Ok(fd)) => fd,
             Ok(Err(TunnelStartErr::Spawn(e))) => {
                 let _ = std::fs::remove_file(&socket_path);
+                cleanup_wg_temp_files(&conf_path, &helper_log_path);
                 return Err(e);
             }
             Ok(Err(TunnelStartErr::Fd(e))) => {
                 let _ = std::fs::remove_file(&socket_path);
+                cleanup_wg_temp_files(&conf_path, &helper_log_path);
                 return Err(e);
             }
             Err(_) => {
-                // 读子进程日志帮助排错
-                let log_tail = std::fs::read_to_string("/tmp/supertool-wg.log")
+                // 读 helper 日志（每次连接独立的 /tmp/supertool-wg-{ts}.log）帮助排错
+                let log_tail = std::fs::read_to_string(&helper_log_path)
                     .unwrap_or_default()
                     .lines()
                     .rev()
@@ -285,6 +287,7 @@ impl WireGuardManager {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let _ = std::fs::remove_file(&socket_path);
+                cleanup_wg_temp_files(&conf_path, &helper_log_path);
                 return Err(format!("辅助进程未返回 TUN 设备（120s 超时）{}", if log_tail.trim().is_empty() { String::new() } else { format!("\n辅助进程日志:\n{}", log_tail) }));
             }
         };
@@ -306,13 +309,19 @@ impl WireGuardManager {
             ));
         }
 
-        let conf_path_for_task = conf_path.clone();
         let ts_for_task = tunnel_status.clone();
         let ts_diag = tunnel_status.clone();
         // 显式接管 fd 所有权：避免裸 RawFd 不自动关闭致 disconnect 后接口/fd 残留
         let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(tun_fd) };
+        // 配置在写盘后立刻解析进内存，随任务传入——消除「任务读 conf 文件」与
+        // 「connect 后续删 conf 文件」的调度竞态（详情见 run_tunnel_in_process 注释）。
+        let conf_for_task: wg_tunnel::TunnelConfig =
+            serde_json::from_str(&conf_json.to_string())
+                .map_err(|e| format!("解析隧道配置失败: {}", e))?;
+        // sidecar 路径在删 conf 前算好传入（读 helper 写的路由告警）
+        let route_sidecar_for_task = wg_tunnel::route_plan_path(&conf_path);
         let tunnel_task = tokio::spawn(async move {
-            if let Err(e) = wg_tunnel::run_tunnel_in_process(&conf_path_for_task, owned_fd, ts_for_task).await {
+            if let Err(e) = wg_tunnel::run_tunnel_in_process(conf_for_task, &route_sidecar_for_task, owned_fd, ts_for_task).await {
                 // 诊断：隧道启动/转发循环退出的错误不再吞掉——写桌面日志 + TunnelStatus.log（sync 会镜像到面板）
                 log::error!("[WG] run_tunnel_in_process 失败: {}", e);
                 if let Ok(mut t) = ts_diag.lock() {
@@ -339,7 +348,13 @@ impl WireGuardManager {
         }
         self.add_log("✅ WireGuard 隧道已建立（进程内异步运行）");
 
-        // Clean up the conf file（转发 task 已加载）
+        // 清理 conf 文件——此刻删除是安全的，证明链：
+        //   我们已走到这里 ⇒ 已成功收到 helper 经 SCM_RIGHTS 传来的 TUN fd；
+        //   而 helper 传 fd 之前必然已完成「读 conf → 建 TUN → 加路由 → send_fd」
+        //   全流程（见 run_tunnel::run_tunnel 的顺序）。故 conf 已被读完，可删。
+        //   隧道任务本身不再读 conf（配置已在 spawn 前解析进内存 conf_for_task），
+        //   因此这里删除与任务调度无关，无竞态。
+        //   ⚠️ 请勿提前删除：若在收到 fd 之前删，helper 的 TunnelConfig::load 会失败。
         let _ = std::fs::remove_file(&conf_path);
 
         Ok(true)
@@ -1085,6 +1100,15 @@ async fn sync_tunnel_status(
     }
 }
 
+/// 清理本次连接的临时产物（conf + sidecar + helper 日志），用于 connect 的失败分支。
+/// socket 由调用处单独清理。成功后 conf 由 connect 主流程删除、sidecar 由隧道任务
+/// 读完即删、helper 日志保留供排错（属独立文件，不再有共享属主问题）。
+fn cleanup_wg_temp_files(conf_path: &str, helper_log_path: &str) {
+    let _ = std::fs::remove_file(conf_path);
+    let _ = std::fs::remove_file(wg_tunnel::route_plan_path(conf_path));
+    let _ = std::fs::remove_file(helper_log_path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,5 +1240,32 @@ mod redirect_tests {
             "helper 输出应落在预创建的独立日志文件，实际: {:?}",
             content
         );
+    }
+}
+
+#[cfg(test)]
+mod temp_cleanup_tests {
+    use super::*;
+
+    /// 失败分支清理：conf + sidecar + helper 日志三件都应被删除；不存在时不 panic。
+    #[test]
+    fn cleanup_removes_conf_sidecar_and_helper_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("supertool-wg-1.json");
+        let conf_s = conf.to_string_lossy().to_string();
+        let sidecar = wg_tunnel::route_plan_path(&conf_s);
+        let helper_log = dir.path().join("supertool-wg-1.log").to_string_lossy().to_string();
+        std::fs::write(&conf, "{}").unwrap();
+        std::fs::write(&sidecar, "{}").unwrap();
+        std::fs::write(&helper_log, "log").unwrap();
+
+        cleanup_wg_temp_files(&conf_s, &helper_log);
+
+        assert!(!std::path::Path::new(&conf_s).exists(), "conf 应被删除");
+        assert!(!std::path::Path::new(&sidecar).exists(), "sidecar 应被删除");
+        assert!(!std::path::Path::new(&helper_log).exists(), "helper 日志应被删除");
+
+        // 全部不存在时再调一次不应 panic（清理是 best-effort）
+        cleanup_wg_temp_files(&conf_s, &helper_log);
     }
 }
