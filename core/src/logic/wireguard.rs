@@ -1,6 +1,6 @@
 /// WireGuard 管理器 — boringtun 0.7 + tun2 TUN device for real IP packet forwarding
 use serde::{Deserialize, Serialize};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use crate::logic::wireguard_tunnel as wg_tunnel;
 
@@ -192,22 +192,52 @@ impl WireGuardManager {
 
         // ── 一次性提权辅助进程：创建 TUN 设备（需 root）→ 通过 SCM_RIGHTS 传 fd → 退出 ──
         // 隧道转发在本进程内异步运行（boringtun），无常驻子进程。
+        //
+        // ── fd 接收与提权 spawn 并行化（时序竞态修复）──
+        // 旧顺序：spawn().await（osascript 弹框等用户输密码）→ 之后才开始 accept+recv_fd。
+        // 密码框一关闭 helper 立即 connect+sendfd，与父进程 accept 存在时序竞态；
+        // 且 tokio 流是非阻塞模式，recvmsg 与 helper sendfd 还有微秒级 EAGAIN 竞态
+        // ——用户输完密码后偶发必失败。现在 bind 后 fd_task 立即挂起 accept，
+        // helper 何时连接都能立即接上；EAGAIN 短重试吸收 sendfd 到达延迟。
         let listener = tokio::net::UnixListener::bind(&socket_path)
             .map_err(|e| format!("监听 fd 传递 socket 失败: {}", e))?;
-        let _ = spawn_tunnel_subprocess(&conf_path, &socket_path).await?;
+        let fd_task = tokio::spawn(recv_tun_fd(listener));
 
-        // 等待辅助进程连接并接收 TUN fd（最长 60s——osascript 弹密码框等待用户输入）
+        // 提权 spawn 与 fd 接收并行（osascript 弹密码框期间 fd_task 已在等待）
+        let conf_path_for_spawn = conf_path.clone();
+        let socket_path_for_spawn = socket_path.clone();
+        let spawn_task = tokio::spawn(async move {
+            spawn_tunnel_subprocess(&conf_path_for_spawn, &socket_path_for_spawn).await
+        });
+
+        // 等待辅助进程连接并接收 TUN fd（总窗口 120s——osascript 弹密码框等待用户输入
+        // + helper 启动建 TUN；旧值 60s 且不含 spawn 时长）
         let tun_fd = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(60),
+            tokio::time::Duration::from_secs(120),
             async {
-                let (stream, _) = listener.accept().await.map_err(|e| format!("接受辅助进程连接失败: {}", e))?;
-                wg_tunnel::recv_fd(stream.as_raw_fd())
+                // 错误优先级：先等 spawn 结果——spawn 失败（用户取消授权等）才是根因，
+                // 直接返回；spawn 成功后再等 fd_task，此时 fd 错误才是准确错误。
+                match spawn_task
+                    .await
+                    .unwrap_or_else(|je| Err(format!("spawn 任务异常: {}", je)))
+                {
+                    Err(e) => Err(TunnelStartErr::Spawn(e)),
+                    Ok(_pid) => match fd_task.await {
+                        Ok(Ok(fd)) => Ok(fd),
+                        Ok(Err(e)) => Err(TunnelStartErr::Fd(e)),
+                        Err(je) => Err(TunnelStartErr::Fd(format!("fd 接收任务异常: {}", je))),
+                    },
+                }
             },
         )
         .await
         {
             Ok(Ok(fd)) => fd,
-            Ok(Err(e)) => {
+            Ok(Err(TunnelStartErr::Spawn(e))) => {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(e);
+            }
+            Ok(Err(TunnelStartErr::Fd(e))) => {
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(e);
             }
@@ -224,10 +254,9 @@ impl WireGuardManager {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let _ = std::fs::remove_file(&socket_path);
-                return Err(format!("辅助进程未返回 TUN 设备（30s 超时）{}", if log_tail.trim().is_empty() { String::new() } else { format!("\n辅助进程日志:\n{}", log_tail) }));
+                return Err(format!("辅助进程未返回 TUN 设备（120s 超时）{}", if log_tail.trim().is_empty() { String::new() } else { format!("\n辅助进程日志:\n{}", log_tail) }));
             }
         };
-        drop(listener);
         let _ = std::fs::remove_file(&socket_path);
         self.add_log("TUN 设备已创建（fd 已接收），在进程内启动隧道转发...");
 
@@ -825,6 +854,47 @@ fn tunnel_binary_path() -> Result<String, String> {
 
 /// Spawn `sudo <current_exe> wg-tunnel` via macOS `osascript` (native password dialog).
 /// Returns the spawned PID. The subprocess is detached and lives until stopped.
+/// connect 的 fd 接收阶段错误来源（决定给用户的准确错误信息）
+enum TunnelStartErr {
+    /// 提权 spawn 失败（用户取消授权 / osascript 失败等）——根因优先展示
+    Spawn(String),
+    /// spawn 成功但 fd 接收失败（helper 侧异常）
+    Fd(String),
+}
+
+/// 从 fd 传递 socket 接收 TUN fd：accept 后 recv_fd。
+///
+/// 「fd 数据还没到」有两种表象，都需重试：
+/// 1. Linux 常规 EAGAIN（"Resource temporarily unavailable"）；
+/// 2. macOS 上 tokio 非阻塞流 + recv_fd 内部零长 iov 的 recvmsg：无数据时返回
+///    n=0 且无 cmsg → "未收到 fd（SCM_RIGHTS）"，**不是** EAGAIN（实测探针证实）。
+/// 20ms 短间隔重试直到 fd 落地（外层 120s 总超时兜底），吸收 sendfd 到达延迟。
+async fn recv_tun_fd(listener: tokio::net::UnixListener) -> Result<RawFd, String> {
+    let (stream, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("接受辅助进程连接失败: {}", e))?;
+    let sock = stream.as_raw_fd();
+    loop {
+        match wg_tunnel::recv_fd(sock) {
+            Ok(fd) => return Ok(fd),
+            Err(e) if is_fd_not_arrived(&e) => {
+                tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 判断 recv_fd 的错误是否只是「fd 数据尚未到达」（可安全重试），
+/// 其余（连接重置/坏 fd 等）视为真失败立即返回。
+fn is_fd_not_arrived(err: &str) -> bool {
+    err.contains("未收到 fd")
+        || err.contains("Resource temporarily unavailable")
+        || err.contains("os error 35")   // macOS EAGAIN
+        || err.contains("os error 11")   // Linux EAGAIN
+}
+
 async fn spawn_tunnel_subprocess(
     conf_path: &str,
     socket_path: &str,
@@ -925,5 +995,80 @@ async fn sync_tunnel_status(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 用 crate 自己的 send_fd 走真实 SCM_RIGHTS 路径发送一个 fd
+    fn send_real_fd(socket_path: &str) -> std::os::unix::net::UnixStream {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path).expect("connect");
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        wg_tunnel::send_fd(stream.as_raw_fd(), file.as_raw_fd()).expect("send_fd");
+        stream // 保持发送端存活到接收完成
+    }
+
+    /// 核心竞态回归（工单指定）：bind → fd 接收任务挂起 → 3 秒后 helper 才启动
+    /// ——模拟用户在密码框输入期间 fd_task 先行等待。断言 fd 最终收到。
+    /// （旧实现 fd 接收要等 spawn 返回后才开始，helper 早连接早发送就会踩空。）
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_helper_fd_still_received() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("wg-fd.sock");
+        let sock_str = sock.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // fd 接收任务先行挂起（并行化的关键：不等 spawn）
+        let fd_task = tokio::spawn(recv_tun_fd(listener));
+
+        // 模拟提权链路慢：3 秒后 helper 才启动并发 fd
+        let sock_for_sender = sock_str.clone();
+        let sender_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            send_real_fd(&sock_for_sender)
+        });
+
+        let fd = tokio::time::timeout(std::time::Duration::from_secs(10), fd_task)
+            .await
+            .expect("10s 内应收到 fd（3s 慢 helper 不应超时）")
+            .expect("fd_task 不应 panic")
+            .expect("慢 helper 场景 fd 应被收到");
+        assert!(fd >= 0);
+        let _ = sender_task.await;
+        unsafe { libc::close(fd) }; // 收到的是 /dev/null 的 dup，关闭防泄漏
+    }
+
+    /// 微秒级竞态回归：helper 先 connect（accept 立即返回）后 sendfd（延迟 300ms）。
+    /// tokio 流非阻塞 → 旧实现裸 recvmsg 直接 EAGAIN 失败；现在的重试循环应吸收。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_sendfd_after_connect_still_received() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("wg-fd-late.sock");
+        let sock_str = sock.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let fd_task = tokio::spawn(recv_tun_fd(listener));
+
+        // 先 connect（触发 accept），300ms 后才 sendfd——精确复刻 recvmsg 抢跑窗口
+        let stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let send_stream = stream.try_clone().expect("clone stream");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wg_tunnel::send_fd(send_stream.as_raw_fd(), file.as_raw_fd()).expect("send_fd");
+
+        let fd = tokio::time::timeout(std::time::Duration::from_secs(5), fd_task)
+            .await
+            .expect("5s 内应收到 fd")
+            .expect("fd_task 不应 panic")
+            .expect("延迟 sendfd 场景 fd 应被收到（EAGAIN 重试生效）");
+        assert!(fd >= 0);
+        drop(stream);
+        unsafe { libc::close(fd) };
     }
 }
