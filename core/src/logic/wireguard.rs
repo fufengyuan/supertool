@@ -295,8 +295,15 @@ impl WireGuardManager {
 
         let conf_path_for_task = conf_path.clone();
         let ts_for_task = tunnel_status.clone();
+        let ts_diag = tunnel_status.clone();
         let tunnel_task = tokio::spawn(async move {
-            let _ = wg_tunnel::run_tunnel_in_process(&conf_path_for_task, tun_fd, ts_for_task).await;
+            if let Err(e) = wg_tunnel::run_tunnel_in_process(&conf_path_for_task, tun_fd, ts_for_task).await {
+                // 诊断：隧道启动/转发循环退出的错误不再吞掉——写桌面日志 + TunnelStatus.log（sync 会镜像到面板）
+                log::error!("[WG] run_tunnel_in_process 失败: {}", e);
+                if let Ok(mut t) = ts_diag.lock() {
+                    t.log.push(format!("❌ 隧道启动失败: {}", e));
+                }
+            }
         });
         *self.tunnel_handle.lock().unwrap() = Some(tunnel_task);
 
