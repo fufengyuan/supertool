@@ -184,6 +184,14 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                         println!("  ℹ️  以上范围内的日志中未出现该关键词（检索范围见上方「检索范围」行）");
                     }
                 }
+                // 0 命中自查提示（core 在 totalMatches=0 时注入 hint 字段；文本模式随结论输出）
+                if total == 0 {
+                    if let Some(hint) = resp.get("hint").and_then(|v| v.as_str()) {
+                        if !hint.is_empty() {
+                            println!("  💡 {}", hint);
+                        }
+                    }
+                }
             }
         }
         LogCommands::Tail { preset_id, lines, json } => {

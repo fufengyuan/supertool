@@ -533,14 +533,24 @@ impl super::CoreService {
             "contextLines": lines,
             "historical": date.is_some() || days.is_some(),
         });
-        Ok(json!({
+        let mut resp = json!({
             "presetId": preset_id,
             "keyword": keyword,
             "matches": matches,
             "totalMatches": total_matches,
             "truncated": truncated_any,
             "scope": scope,
-        }))
+        });
+        if total_matches == 0 {
+            // 0 命中防呆：AI/用户拿到空结果常盲目连试或自造参数（--grep 不存在）。
+            // 以独立 hint 字段附加自查顺序，消费方读不到该字段不受影响（新增字段向后兼容）。
+            resp["hint"] = json!(format!(
+                "0 命中。自查：①stool log tail {} 20 确认日志源有输出 \
+                 ②关键词试小写/更短片段 ③历史日志加 --date YYYY-MM-DD 或 --days N",
+                preset_id
+            ));
+        }
+        Ok(resp)
     }
 
     /// Load context lines around a specific line number from a specific server.

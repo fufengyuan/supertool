@@ -197,7 +197,8 @@ fn list_tools() -> Value {
         tool(
             "log_search",
             "在日志预设中搜索关键字（grep，支持 | 多选）。返回含 scope（生效检索范围）与 truncated（输出是否被截断）；\
-             truncated=true 时结果不完整，必须缩小范围后重查，不可据此断言「未发生」",
+             truncated=true 时结果不完整，必须缩小范围后重查，不可据此断言「未发生」。\
+             最简用法: log search <preset_id> 'keyword'；多关键词直接写 a|b（自动OR，无需转义）；历史日志加 --date/--days。无 --grep 等其它参数，勿自创。",
             json!({
                 "preset": { "type": "string", "description": "预设 ID 或序号" },
                 "keyword": { "type": "string", "description": "搜索关键字，支持 | 多选（如 购卡|PrepaidCard）；多关键词共享 lines 配额" },
