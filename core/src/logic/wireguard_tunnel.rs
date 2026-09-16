@@ -161,6 +161,9 @@ pub struct TunnelStatus {
     /// 实际生效的系统接口名（如 utun5），由隧道任务从 fd 反查
     #[serde(rename = "tunInterface")]
     pub tun_interface: Option<String>,
+    /// AllowedIPs 路由添加告警（前缀被占用/失败等），供面板显示"连上了但没路由"
+    #[serde(rename = "routeWarnings")]
+    pub route_warnings: Vec<String>,
     pub log: Vec<String>,
 }
 
@@ -173,6 +176,7 @@ impl TunnelStatus {
             latest_handshake: None,
             connected_since: None,
             tun_interface: None,
+            route_warnings: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -274,6 +278,10 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
 
     let conf = TunnelConfig::load(conf_path)?;
     let (tun_ip, netmask, tun_mtu) = conf.tun_config();
+
+    // 兜底：创建前快照现有 utun 名单，创建后取差集得新接口名
+    let utun_before = snapshot_utun_interfaces();
+
     let mut tun_config = Configuration::default();
     // destination 必须显式设为 tun_ip：tun2 未设时默认 broadaddr=10.0.0.255，
     // 会让系统出现 `inet <ip> --> 10.0.0.255` 的错误目的地址（实测 bug）。
@@ -289,12 +297,33 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
 
     let raw_fd = tun_device.as_raw_fd();
 
-    // ── 按 peerAllowedIPs 添加路由（辅助进程有 root）──
-    // 设备此时已 up，可从 fd 反查接口名（utunN）加路由。
-    if let Ok(ifname) = tun_ifname_from_fd(raw_fd) {
-        add_allowed_routes(&conf, &ifname);
+    // ── 解析接口名：优先 getsockopt(UTUN_OPT_IFNAME)，失败用创建前后差集兜底 ──
+    let ifname = match tun_ifname_from_fd(raw_fd) {
+        Ok(name) => Some(name),
+        Err(e) => {
+            eprintln!("[wg-tunnel] getsockopt(UTUN_OPT_IFNAME) 失败（{e}），改用 utun 差集兜底");
+            match diff_new_utun(&utun_before) {
+                Some(name) => {
+                    eprintln!("[wg-tunnel] 差集兜底得到接口名: {}", name);
+                    Some(name)
+                }
+                None => {
+                    eprintln!("[wg-tunnel] 警告: 两条路径均无法解析 TUN 接口名，跳过 AllowedIPs 路由添加");
+                    None
+                }
+            }
+        }
+    };
+
+    // ── 按 peerAllowedIPs 添加路由（辅助进程有 root），告警写 sidecar 供主进程显示 ──
+    if let Some(ref name) = ifname {
+        let warnings = add_allowed_routes(&conf, name);
+        write_route_plan(conf_path, &warnings);
     } else {
-        eprintln!("[wg-tunnel] 警告: 无法解析 TUN 接口名，跳过 AllowedIPs 路由添加");
+        write_route_plan(
+            conf_path,
+            &["⚠️ 无法解析 TUN 接口名，AllowedIPs 路由未添加（流量不会进入隧道）".to_string()],
+        );
     }
 
     // 用 ManuallyDrop 包裹：send_fd 传走 fd 后不 drop（避免关闭 fd），进程退出由 OS 回收
@@ -311,82 +340,278 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
 }
 
 /// 从 TUN fd 反查接口名（utunN）。
-/// macOS 上用 ioctl(SIOCGIFNAME)：fd 关联的接口名可直接查询，无需接口索引。
-/// 失败返回 Err（调用方跳过路由添加，仅告警）。
+///
+/// macOS utun 标准 API：`getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME)`。
+/// 常量出处：<sys/sys_domain.h> SYSPROTO_CONTROL=2；<net/if_utun.h>
+/// UTUN_OPT_IFNAME=2（已在 Xcode SDK 头文件核对）。
+/// 注意：**不能**用 ioctl(SIOCGIFNAME)——其语义是「按 ifr_index 反查名字」，
+/// 拿 TUN fd 直调、ifreq 全零必然失败（实测已证）。
 fn tun_ifname_from_fd(fd: RawFd) -> Result<String, String> {
-    // macOS <sys/sockio.h>：SIOCGIFNAME = _IOWR('i', 16, struct ifreq) = 0xc0206910。
-    // libc crate 未导出该常量，按定义本地声明（注释给出处，避免魔数失去可读性）。
-    const SIOCGIFNAME: libc::c_ulong = 0xc0206910;
-    unsafe {
-        let mut req: libc::ifreq = std::mem::zeroed();
-        if libc::ioctl(fd, SIOCGIFNAME, &mut req) == 0 {
-            let name = std::ffi::CStr::from_ptr(req.ifr_name.as_ptr())
-                .to_string_lossy()
-                .to_string();
-            if !name.is_empty() {
-                return Ok(name);
-            }
+    const SYSPROTO_CONTROL: libc::c_int = 2;
+    const UTUN_OPT_IFNAME: libc::c_int = 2;
+    let mut buf = [0u8; 64]; // IFNAMSIZ=16，留余量
+    let mut len = buf.len() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SYSPROTO_CONTROL,
+            UTUN_OPT_IFNAME,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char) }
+            .to_string_lossy()
+            .to_string();
+        if !name.is_empty() {
+            return Ok(name);
         }
-        Err(format!(
-            "SIOCGIFNAME 查询接口名失败: {}",
-            std::io::Error::last_os_error()
-        ))
+    }
+    Err(format!(
+        "getsockopt(UTUN_OPT_IFNAME) 失败: {}",
+        std::io::Error::last_os_error()
+    ))
+}
+
+/// 兜底：快照当前系统 utun 接口名单（用于「创建后取差集」得到新接口名）。
+/// 解析 `ifconfig -l` 输出（空格分隔的接口名列表）。
+fn snapshot_utun_interfaces() -> Vec<String> {
+    match std::process::Command::new("ifconfig").arg("-l").output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .filter(|s| s.starts_with("utun"))
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
-/// 按 peerAllowedIPs 为接口添加路由。
-/// - `0.0.0.0/0` → 拆成 `0.0.0.0/1` + `128.0.0.0/1` 两条半默认路由指向 TUN
-///   （不直接替换 default，避免与现有 VPN/LAN 冲突整机断网；半路由更具体能抢流
-///    量，且接口销毁时随接口消失，干净可回滚）。
+/// 兜底：创建后取差集（新出现的 utun* 即本次创建的接口）。
+/// 带短重试：接口 up 到出现在 ifconfig -l 之间可能有极短延迟。
+fn diff_new_utun(before: &[String]) -> Option<String> {
+    for _ in 0..5 {
+        let after = snapshot_utun_interfaces();
+        if let Some(name) = after.into_iter().find(|name| !before.contains(name)) {
+            return Some(name);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+/// 按 peerAllowedIPs 为接口添加路由，返回人类可读告警列表（供主进程显示）。
+///
+/// - `0.0.0.0/0` → 先为对端 endpoint 加主机路由（走物理网关，防环路，见下），
+///   再拆成 `0.0.0.0/1` + `128.0.0.0/1` 两条半默认路由指向 TUN。
 /// - 其它 IPv4 CIDR → `route add -net <cidr> -interface <ifname>`。
-/// - IPv6（含 `::/0`）→ `route add -inet6`；本工具当前主要面向 v4，v6 逐条尝试，
-///   失败仅告警不阻塞（无 v6 需求时用户不会配）。
+/// - IPv6（含 `::/0`）→ `route add -inet6`。
+///
+/// 前缀冲突（`File exists`，典型场景：机器已装 OpenVPN/Tailscale 占用 0/1+128/1）：
+/// 不静默、不抢删（删别人的路由会断别人的网），返回醒目告警让用户决策。
 ///
 /// 生命周期：路由以 `-interface <utunN>` 添加（接口作用域）。接口由主进程隧道任务
-/// 持有的 fd 保活；disconnect() abort 隧道任务 → fd 关闭 → 接口销毁 → 内核自动
-/// 回收这些接口作用域路由，无需显式删除。此行为与现有 LAN（utun4 的 0/1+128/1
-/// 半默认路由，同样不手动清理）一致，已被既有实践验证。
-fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) {
+/// 持有的 fd（OwnedFd）保活；disconnect() abort 隧道任务 → fd 关闭 → 接口销毁 →
+/// 内核自动回收这些接口作用域路由。（更正 d6d83751 旧注释：前提是 fd 真被释放，
+/// 见 run_tunnel_in_process 的 fd 所有权修复。）
+fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
     let routes = conf.allowed_routes();
     if routes.is_empty() {
         eprintln!("[wg-tunnel] peerAllowedIPs 为空，未添加任何路由");
-        return;
+        return warnings;
     }
+
+    let full_tunnel = routes.iter().any(|r| r == "0.0.0.0/0" || r == "::/0");
+
+    // ── 防环路：全流量隧道必须先给对端 endpoint 加走物理网关的主机路由 ──
+    // 否则隧道自身发往 endpoint 的 UDP 包会被 0/1 半默认路由吸回隧道 → 自毁。
+    // 这是 wg-quick 的标准做法。
+    if full_tunnel {
+        if let Some(ep_ip) = peer_endpoint_ip(&conf.peer_endpoint) {
+            match default_gateway() {
+                Some(gw) => {
+                    let res = run_route_cmd(&["-n", "add", "-host", &ep_ip, "-gateway", &gw]);
+                    match res {
+                        RouteOutcome::Added => {
+                            eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} → {gw} ✓（防环路）");
+                        }
+                        RouteOutcome::Exists => {
+                            eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} 已存在（复用）");
+                        }
+                        RouteOutcome::OtherErr(e) => {
+                            warnings.push(format!(
+                                "⚠️ 无法为对端 {ep_ip} 添加防环路主机路由（{e}）；全流量模式下隧道可能自毁"
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    warnings.push(format!(
+                        "⚠️ 未能解析默认网关，无法为对端 {ep_ip} 添加防环路主机路由"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut all_failed = true;
+    let mut added_count = 0usize;
     for cidr in routes {
+        let mut cmds: Vec<Vec<String>> = Vec::new();
         if is_ipv6_cidr(&cidr) {
-            // IPv6：::/0 同样拆半（::/1 + 8000::/1）
             if cidr == "::/0" {
                 for half in ["::/1", "8000::/1"] {
-                    run_route_cmd(&["-n", "add", "-inet6", "-net", half, "-interface", ifname]);
+                    cmds.push(vec!["-n", "add", "-inet6", "-net", half, "-interface", ifname].iter().map(|s| s.to_string()).collect());
                 }
             } else {
-                run_route_cmd(&["-n", "add", "-inet6", "-net", &cidr, "-interface", ifname]);
+                cmds.push(vec!["-n", "add", "-inet6", "-net", &cidr, "-interface", ifname].iter().map(|s| s.to_string()).collect());
             }
         } else if cidr == "0.0.0.0/0" {
-            // 半默认路由（更具体，抢流量；不覆盖 default）
-            run_route_cmd(&["-n", "add", "-net", "0.0.0.0/1", "-interface", ifname]);
-            run_route_cmd(&["-n", "add", "-net", "128.0.0.0/1", "-interface", ifname]);
+            for half in ["0.0.0.0/1", "128.0.0.0/1"] {
+                cmds.push(vec!["-n", "add", "-net", half, "-interface", ifname].iter().map(|s| s.to_string()).collect());
+            }
         } else {
-            run_route_cmd(&["-n", "add", "-net", &cidr, "-interface", ifname]);
+            cmds.push(vec!["-n", "add", "-net", &cidr, "-interface", ifname].iter().map(|s| s.to_string()).collect());
+        }
+
+        for cmd in cmds {
+            let args: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+            match run_route_cmd(&args) {
+                RouteOutcome::Added => {
+                    added_count += 1;
+                    all_failed = false;
+                }
+                RouteOutcome::Exists => {
+                    // 前缀已被其它 VPN 占用——不抢删，醒目告警
+                    let prefix = args
+                        .iter()
+                        .position(|&a| a == "-net")
+                        .and_then(|i| args.get(i + 1))
+                        .copied()
+                        .unwrap_or(&cidr);
+                    warnings.push(format!(
+                        "⚠️ 路由 {prefix} 已被其它 VPN 占用（可能是 OpenVPN/Tailscale），本次未接管；\
+                         如需 WG 全流量，请先断开其它 VPN，或把 AllowedIPs 改为对端具体网段"
+                    ));
+                }
+                RouteOutcome::OtherErr(e) => {
+                    warnings.push(format!("⚠️ 路由 {} 添加失败: {e}", args.join(" ")));
+                }
+            }
+        }
+    }
+
+    if added_count == 0 && all_failed {
+        warnings.push(
+            "⚠️ 所有 AllowedIPs 路由均未生效——隧道虽已连接，但流量不会进入隧道".to_string(),
+        );
+    }
+    warnings
+}
+
+/// 路由命令执行结果
+enum RouteOutcome {
+    Added,
+    Exists,
+    OtherErr(String),
+}
+
+/// 执行 route 命令。区分「成功 / 前缀已存在 / 其它失败」，供冲突告警使用。
+fn run_route_cmd(args: &[&str]) -> RouteOutcome {
+    match std::process::Command::new("route").args(args).output() {
+        Ok(out) if out.status.success() => {
+            eprintln!("[wg-tunnel] route {} ✓", args.join(" "));
+            RouteOutcome::Added
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // BSD route 对已存在前缀返回 "File exists"
+            if stderr.contains("File exists") || stderr.contains("already in table") {
+                eprintln!("[wg-tunnel] route {} 已存在", args.join(" "));
+                RouteOutcome::Exists
+            } else {
+                eprintln!("[wg-tunnel] route {} 失败: {}", args.join(" "), stderr.trim());
+                RouteOutcome::OtherErr(stderr.trim().to_string())
+            }
+        }
+        Err(e) => {
+            eprintln!("[wg-tunnel] route {} 执行失败: {}", args.join(" "), e);
+            RouteOutcome::OtherErr(e.to_string())
         }
     }
 }
 
-/// 执行 route 命令并记录结果（失败仅告警，不阻塞隧道建立——路由失败时隧道
-/// 本身仍应连上，用户可在日志看到具体哪条失败）。
-fn run_route_cmd(args: &[&str]) {
-    match std::process::Command::new("route").args(args).output() {
-        Ok(out) if out.status.success() => {
-            eprintln!("[wg-tunnel] route {} ✓", args.join(" "));
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            eprintln!("[wg-tunnel] route {} 失败: {}", args.join(" "), stderr.trim());
-        }
-        Err(e) => {
-            eprintln!("[wg-tunnel] route {} 执行失败: {}", args.join(" "), e);
+/// 从 "host:port" / "[v6]:port" / "host" 解析出纯 IP 部分（忽略端口）。
+fn peer_endpoint_ip(endpoint: &str) -> Option<String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() {
+        return None;
+    }
+    // [v6]:port
+    if let Some(rest) = ep.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return Some(rest[..end].to_string());
         }
     }
+    // 纯 v6（多个冒号且无方括号）→ 无端口
+    if ep.matches(':').count() > 1 {
+        return Some(ep.to_string());
+    }
+    // host:port → 取 host
+    Some(ep.split(':').next().unwrap_or(ep).to_string())
+}
+
+/// 解析默认网关（`route -n get default` 输出里的 gateway: 字段）。
+fn default_gateway() -> Option<String> {
+    let out = std::process::Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("gateway:") {
+            let gw = rest.trim();
+            if !gw.is_empty() {
+                return Some(gw.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 路由计划 sidecar：helper 把告警写入 `{conf}.routes.json`，主进程读取后面板显示。
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub struct RoutePlan {
+    #[serde(rename = "routeWarnings", default)]
+    pub route_warnings: Vec<String>,
+}
+
+/// sidecar 路径：把 conf 路径的扩展名替换为 `.routes.json`
+pub fn route_plan_path(conf_path: &str) -> String {
+    format!("{}.routes.json", conf_path)
+}
+
+/// helper 侧：写路由告警 sidecar（失败静默——只是可观测性增强）
+pub fn write_route_plan(conf_path: &str, warnings: &[String]) {
+    let plan = RoutePlan {
+        route_warnings: warnings.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&plan) {
+        let _ = std::fs::write(route_plan_path(conf_path), text);
+    }
+}
+
+/// 主进程侧：读 sidecar（不存在/损坏时返回空）
+pub fn read_route_plan(conf_path: &str) -> RoutePlan {
+    std::fs::read_to_string(route_plan_path(conf_path))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -395,11 +620,21 @@ fn run_route_cmd(args: &[&str]) {
 
 /// 主进程内运行隧道：接收辅助进程创建的 TUN fd，构造 AsyncDevice，
 /// 在 tokio task 中运行 boringtun 转发循环。状态通过内存 Arc 共享。
+///
+/// fd 所有权：入参用 `OwnedFd` 显式持有所有权（而非裸 `RawFd`）。
+/// tun2 以 `raw_fd` 接管时关闭 `close_fd_on_drop`，改由本函数的 `_tun_fd_owner`
+/// 负责在函数返回/任务被 abort（future drop）时关闭 fd——确保 disconnect()
+/// 的 abort 能真正释放 fd → 接口销毁 → 路由随之回收。裸 RawFd 不会自动关闭，
+/// 是 disconnect 后 utun 残留 + lsof 仍见 fd 的根因。
 pub async fn run_tunnel_in_process(
     conf_path: &str,
-    tun_fd: RawFd,
+    tun_fd: std::os::fd::OwnedFd,
     status: Arc<Mutex<TunnelStatus>>,
 ) -> Result<(), String> {
+    // 持有 fd 所有权到本函数结束（含 abort 触发的提前 drop）
+    let _tun_fd_owner = &tun_fd;
+    let raw_fd = tun_fd.as_raw_fd();
+
     let conf = TunnelConfig::load(conf_path)?;
     let (tun_ip, netmask, tun_mtu) = conf.tun_config();
     let mut tun_config = Configuration::default();
@@ -410,14 +645,18 @@ pub async fn run_tunnel_in_process(
         .netmask(&netmask)
         .mtu(tun_mtu)
         .up();
-    // 用辅助进程传回的 fd 构造设备（不重新打开 /dev/tun，无需 root）
-    tun_config.raw_fd(tun_fd);
+    // 用辅助进程传回的 fd 构造设备（不重新打开 /dev/tun，无需 root）。
+    // close_fd_on_drop(false)：fd 关闭由上面的 _tun_fd_owner 统一负责，避免双重关闭。
+    tun_config.raw_fd(raw_fd).close_fd_on_drop(false);
 
     let tun_device = tun2::create_as_async(&tun_config)
         .map_err(|e| format!("从 fd 构造 TUN 设备失败: {}", e))?;
 
     // 反查真实接口名（utunN）写入状态，供 UI 展示"实际生效地址以系统接口为准"
-    let real_ifname = tun_ifname_from_fd(tun_fd).ok();
+    let real_ifname = tun_ifname_from_fd(raw_fd).ok();
+
+    // 读取 helper 写入的路由告警 sidecar（helper 已在创建 TUN 后添加路由）
+    let route_plan = read_route_plan(conf_path);
 
     let (mut tunn, socket) = conf.build_tunnel().await?;
 
@@ -433,13 +672,20 @@ pub async fn run_tunnel_in_process(
         s.connected = true;
         s.connected_since = Some(chrono::Utc::now().to_rfc3339());
         s.tun_interface = real_ifname;
+        s.route_warnings = route_plan.route_warnings.clone();
         s.log.push(format!(
             "正在连接 WireGuard: {} -> {}",
             conf.config_name, conf.peer_endpoint
         ));
+        // 路由告警同步进面板日志 + 桌面日志
+        for w in &route_plan.route_warnings {
+            s.log.push(w.clone());
+            log::warn!("[WG] {}", w);
+        }
     }
 
     forwarding_loop(tunn, tun_device, socket, status).await;
+    // 循环退出/任务结束：_tun_fd_owner drop → 关闭 fd → 接口销毁 → 路由由内核回收
     Ok(())
 }
 
@@ -638,6 +884,30 @@ mod tests {
         assert!(is_ipv6_cidr("2001:db8::/32"));
         assert!(!is_ipv6_cidr("0.0.0.0/0"));
         assert!(!is_ipv6_cidr("10.0.0.0/24"));
+    }
+
+    #[test]
+    fn peer_endpoint_ip_parsing() {
+        assert_eq!(peer_endpoint_ip("203.56.169.105:51820").as_deref(), Some("203.56.169.105"));
+        assert_eq!(peer_endpoint_ip("203.56.169.105").as_deref(), Some("203.56.169.105"));
+        assert_eq!(peer_endpoint_ip("[2001:db8::1]:51820").as_deref(), Some("2001:db8::1"));
+        assert_eq!(peer_endpoint_ip("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(peer_endpoint_ip("").as_deref(), None);
+        assert_eq!(peer_endpoint_ip("  ").as_deref(), None);
+    }
+
+    /// route sidecar：写→读往返；文件不存在时返回空（不 panic）
+    #[test]
+    fn route_plan_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("x.json");
+        let conf_s = conf.to_string_lossy().to_string();
+        // 不存在 → 空
+        assert!(read_route_plan(&conf_s).route_warnings.is_empty());
+        write_route_plan(&conf_s, &["⚠️ 前缀被占用".to_string(), "w2".to_string()]);
+        let plan = read_route_plan(&conf_s);
+        assert_eq!(plan.route_warnings.len(), 2);
+        assert!(plan.route_warnings[0].contains("被占用"));
     }
 
     /// 反序列化：conf JSON 用 camelCase peerAllowedIPs；缺失时不报错（default）

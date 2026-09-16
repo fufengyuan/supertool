@@ -1,6 +1,6 @@
 /// WireGuard 管理器 — boringtun 0.7 + tun2 TUN device for real IP packet forwarding
 use serde::{Deserialize, Serialize};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use crate::logic::wireguard_tunnel as wg_tunnel;
 
@@ -34,6 +34,9 @@ pub struct WireGuardStatus {
     /// 实际生效的系统接口名（如 utun5，从系统反查；连接后才有值）
     #[serde(rename = "tunInterface")]
     pub tun_interface: Option<String>,
+    /// AllowedIPs 路由告警（前缀被占用/添加失败等）——"连上了但没路由"的直接可见信号
+    #[serde(rename = "routeWarnings")]
+    pub route_warnings: Vec<String>,
 }
 
 pub struct WireGuardManager {
@@ -63,6 +66,7 @@ impl WireGuardManager {
                 tun_ip: None,
                 peer_endpoint: None,
                 tun_interface: None,
+                route_warnings: vec![],
             })),
             tunnel_handle: Mutex::new(None),
             tunnel_status: Arc::new(Mutex::new(wg_tunnel::TunnelStatus::default())),
@@ -157,6 +161,7 @@ impl WireGuardManager {
             status.peer_endpoint = Some(peer_endpoint.to_string());
             // 真实接口名连接成功后由隧道任务回填（见 run_tunnel_in_process 起点）
             status.tun_interface = None;
+            status.route_warnings.clear();
         }
 
         self.add_log(&format!(
@@ -304,8 +309,10 @@ impl WireGuardManager {
         let conf_path_for_task = conf_path.clone();
         let ts_for_task = tunnel_status.clone();
         let ts_diag = tunnel_status.clone();
+        // 显式接管 fd 所有权：避免裸 RawFd 不自动关闭致 disconnect 后接口/fd 残留
+        let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(tun_fd) };
         let tunnel_task = tokio::spawn(async move {
-            if let Err(e) = wg_tunnel::run_tunnel_in_process(&conf_path_for_task, tun_fd, ts_for_task).await {
+            if let Err(e) = wg_tunnel::run_tunnel_in_process(&conf_path_for_task, owned_fd, ts_for_task).await {
                 // 诊断：隧道启动/转发循环退出的错误不再吞掉——写桌面日志 + TunnelStatus.log（sync 会镜像到面板）
                 log::error!("[WG] run_tunnel_in_process 失败: {}", e);
                 if let Ok(mut t) = ts_diag.lock() {
@@ -347,6 +354,7 @@ impl WireGuardManager {
             status.tun_ip = None;
             status.peer_endpoint = None;
             status.tun_interface = None;
+            status.route_warnings.clear();
         }
     }
 
@@ -381,6 +389,7 @@ impl WireGuardManager {
             status.tun_ip = None;
             status.peer_endpoint = None;
             status.tun_interface = None;
+            status.route_warnings.clear();
         }
         if let Ok(mut ts) = self.tunnel_status.lock() {
             ts.connected = false;
@@ -1063,6 +1072,9 @@ async fn sync_tunnel_status(
             }
             if s.tun_interface.is_none() {
                 s.tun_interface = snapshot.tun_interface.clone();
+            }
+            if !snapshot.route_warnings.is_empty() {
+                s.route_warnings = snapshot.route_warnings.clone();
             }
             if !snapshot.connected {
                 s.connected = false;

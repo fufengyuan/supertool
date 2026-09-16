@@ -40,6 +40,13 @@
           <span class="text-base-content/50">允许 IP</span>
           <span class="font-mono text-base-content break-all">{{ activeWgConfig()?.peerAllowedIPs || '-' }}</span>
         </div>
+        <div class="flex flex-col gap-0.5 sm:col-span-2">
+          <span class="text-base-content/50">路由状态</span>
+          <template v-if="wgStatus.routeWarnings && wgStatus.routeWarnings.length">
+            <span v-for="(w, i) in wgStatus.routeWarnings" :key="i" class="text-warning text-[11px] break-all">⚠️ {{ w }}</span>
+          </template>
+          <span v-else class="text-base-content/60 text-[11px]">已按 AllowedIPs 添加路由</span>
+        </div>
         <div class="flex flex-col gap-0.5">
           <span class="text-base-content/50">DNS</span>
           <span class="font-mono text-base-content break-all">{{ activeWgConfig()?.dns || '系统默认' }}</span>
@@ -245,7 +252,7 @@ const toast = useToast()
 
 // ============ WireGuard State ============
 interface WgConfig { id: string; name: string; privateKey: string; publicKey: string; address: string; dns?: string; mtu?: number; peerPublicKey: string; peerEndpoint: string; peerAllowedIPs: string; peerPersistentKeepalive?: number; presharedKey?: string; createdAt: string; updatedAt: string }
-interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null }
+interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null; routeWarnings?: string[] }
 
 const wgConfigs = ref<WgConfig[]>([])
 const wgStatus = ref<WgStatus>({ connected: false, configId: null, configName: null, state: 'disconnected', log: [], bytesSent: 0, bytesReceived: 0 })
