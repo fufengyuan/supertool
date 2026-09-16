@@ -26,8 +26,11 @@
     <div v-if="wgStatus.connected && showWgDetails" class="px-5 py-3.5 mx-5 mt-1.5 rounded-box text-sm bg-base-100 border border-base-300">
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-3 text-xs">
         <div class="flex flex-col gap-0.5">
-          <span class="text-base-content/50">接口地址（局域网 IP）</span>
+          <span class="text-base-content/50">隧道地址（配置值）</span>
           <span class="font-mono text-base-content break-all">{{ wgStatus.tunIp || '-' }}</span>
+          <span class="text-[10px] text-base-content/40">
+            实际生效地址以系统接口为准{{ wgStatus.tunInterface ? `（${wgStatus.tunInterface}）` : '' }}
+          </span>
         </div>
         <div class="flex flex-col gap-0.5">
           <span class="text-base-content/50">远程地址</span>
@@ -242,7 +245,7 @@ const toast = useToast()
 
 // ============ WireGuard State ============
 interface WgConfig { id: string; name: string; privateKey: string; publicKey: string; address: string; dns?: string; mtu?: number; peerPublicKey: string; peerEndpoint: string; peerAllowedIPs: string; peerPersistentKeepalive?: number; presharedKey?: string; createdAt: string; updatedAt: string }
-interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null }
+interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null }
 
 const wgConfigs = ref<WgConfig[]>([])
 const wgStatus = ref<WgStatus>({ connected: false, configId: null, configName: null, state: 'disconnected', log: [], bytesSent: 0, bytesReceived: 0 })
@@ -399,7 +402,7 @@ async function wgConnect(cfg: WgConfig) {
   // 立即显示「正在连接」状态（connect 最长等 30s UDS，避免期间无反馈）
   wgStatus.value = { ...wgStatus.value, state: 'connecting', connected: false, configId: cfg.id, configName: cfg.name }
   try {
-    await getTauriAPI().wireguardConnect(cfg.id, cfg.name, cfg.privateKey, cfg.peerPublicKey, cfg.peerEndpoint, cfg.presharedKey || undefined, cfg.address, cfg.mtu)
+    await getTauriAPI().wireguardConnect(cfg.id, cfg.name, cfg.privateKey, cfg.peerPublicKey, cfg.peerEndpoint, cfg.presharedKey || undefined, cfg.address, cfg.mtu, cfg.peerAllowedIPs)
     await loadWgStatus()
   } catch(e:any) {
     // 10s toast（默认 3s 一闪而过看不到报错内容）+ 日志面板自动滚到最新错误行

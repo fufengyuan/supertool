@@ -31,6 +31,9 @@ pub struct WireGuardStatus {
     /// 对端远程地址（host:port）
     #[serde(rename = "peerEndpoint")]
     pub peer_endpoint: Option<String>,
+    /// 实际生效的系统接口名（如 utun5，从系统反查；连接后才有值）
+    #[serde(rename = "tunInterface")]
+    pub tun_interface: Option<String>,
 }
 
 pub struct WireGuardManager {
@@ -59,6 +62,7 @@ impl WireGuardManager {
                 latest_handshake: None,
                 tun_ip: None,
                 peer_endpoint: None,
+                tun_interface: None,
             })),
             tunnel_handle: Mutex::new(None),
             tunnel_status: Arc::new(Mutex::new(wg_tunnel::TunnelStatus::default())),
@@ -120,6 +124,7 @@ impl WireGuardManager {
         preshared_key_b64: Option<&str>,
         address: Option<&str>,
         mtu: Option<i64>,
+        peer_allowed_ips: Option<&str>,
     ) -> Result<bool, String> {
         // Disconnect if already connected
         let needs_disconnect = {
@@ -150,6 +155,8 @@ impl WireGuardManager {
                     .unwrap_or_else(|| "10.0.0.2".to_string()),
             );
             status.peer_endpoint = Some(peer_endpoint.to_string());
+            // 真实接口名连接成功后由隧道任务回填（见 run_tunnel_in_process 起点）
+            status.tun_interface = None;
         }
 
         self.add_log(&format!(
@@ -171,6 +178,7 @@ impl WireGuardManager {
             "presharedKey": preshared_key_b64,
             "address": address,
             "mtu": mtu,
+            "peerAllowedIPs": peer_allowed_ips,
         });
         std::fs::write(&conf_path, conf_json.to_string())
             .map_err(|e| format!("写入配置文件失败: {}", e))?;
@@ -338,6 +346,7 @@ impl WireGuardManager {
             status.connected = false;
             status.tun_ip = None;
             status.peer_endpoint = None;
+            status.tun_interface = None;
         }
     }
 
@@ -371,6 +380,7 @@ impl WireGuardManager {
             status.connected_since = None;
             status.tun_ip = None;
             status.peer_endpoint = None;
+            status.tun_interface = None;
         }
         if let Ok(mut ts) = self.tunnel_status.lock() {
             ts.connected = false;
@@ -1050,6 +1060,9 @@ async fn sync_tunnel_status(
             }
             if !snapshot.log.is_empty() {
                 s.log = snapshot.log.clone();
+            }
+            if s.tun_interface.is_none() {
+                s.tun_interface = snapshot.tun_interface.clone();
             }
             if !snapshot.connected {
                 s.connected = false;

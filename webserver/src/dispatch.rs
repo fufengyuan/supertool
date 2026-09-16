@@ -962,9 +962,10 @@ async fn dispatch_command(
             let preshared_key = arg_str_opt(&args, "presharedKey");
             let address = arg_str_opt(&args, "address");
             let mtu = args.get("mtu").and_then(|v| v.as_i64());
+            let peer_allowed_ips = arg_str_opt(&args, "peerAllowedIPs");
             match state.wg.connect(
                 &config_id, &config_name, &private_key, &peer_public_key, &peer_endpoint,
-                preshared_key.as_deref(), address.as_deref(), mtu,
+                preshared_key.as_deref(), address.as_deref(), mtu, peer_allowed_ips.as_deref(),
             ).await {
                 Ok(_) => Ok(json!({ "success": true })),
                 Err(e) => {

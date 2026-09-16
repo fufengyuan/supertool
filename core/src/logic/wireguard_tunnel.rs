@@ -29,6 +29,10 @@ pub struct TunnelConfig {
     pub preshared_key: Option<String>,
     pub address: Option<String>,
     pub mtu: Option<i64>,
+    /// 对端 AllowedIPs（逗号分隔的 CIDR，如 "0.0.0.0/0" 或 "10.0.0.0/24,192.168.1.0/24"）。
+    /// 决定 TUN 上要添加哪些路由——缺了它「连上却访问不了对端」。
+    #[serde(rename = "peerAllowedIPs", default)]
+    pub peer_allowed_ips: Option<String>,
 }
 
 impl TunnelConfig {
@@ -88,12 +92,58 @@ impl TunnelConfig {
         Ok((tunn, socket))
     }
 
+    /// 返回 (tun_ip, netmask, mtu)。
+    /// netmask 由 `address` 的 CIDR 前缀计算（不再硬编码 255.255.255.0）：
+    /// `/32` → 255.255.255.255，`/24` → 255.255.255.0。point-to-point 场景
+    /// 传点对点掩码可避免系统按掩码推算出错误的目的地址（实测出现过
+    /// `--> 10.0.0.255` 这种错值）。
     pub fn tun_config(&self) -> (String, String, u16) {
         let tun_addr = self.address.as_deref().unwrap_or("10.0.0.2/32");
         let tun_ip = tun_addr.split('/').next().unwrap_or("10.0.0.2");
+        let prefix: u8 = tun_addr
+            .split('/')
+            .nth(1)
+            .and_then(|p| p.trim().parse::<u8>().ok())
+            .unwrap_or(32)
+            .min(32);
         let tun_mtu = self.mtu.unwrap_or(1420) as u16;
-        (tun_ip.to_string(), "255.255.255.0".to_string(), tun_mtu)
+        (tun_ip.to_string(), prefix_to_netmask(prefix), tun_mtu)
     }
+
+    /// 解析 peerAllowedIPs 为路由条目列表（CIDR 字符串）。
+    /// 逗号 / 分号 / 空白分隔；剔除空项与显然非法的项。
+    pub fn allowed_routes(&self) -> Vec<String> {
+        self.peer_allowed_ips
+            .as_deref()
+            .unwrap_or("")
+            .split([',', ';', ' ', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.contains('/'))
+            .collect()
+    }
+}
+
+/// CIDR 前缀长度 → 点分十进制 netmask（IPv4）。
+/// 非 0..=32 会被 clamp；纯 IPv6 前缀不走本函数（v4 掩码不适用）。
+fn prefix_to_netmask(prefix: u8) -> String {
+    let prefix = prefix.min(32);
+    let mask: u32 = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    format!(
+        "{}.{}.{}.{}",
+        (mask >> 24) & 0xff,
+        (mask >> 16) & 0xff,
+        (mask >> 8) & 0xff,
+        mask & 0xff
+    )
+}
+
+/// 是否 IPv6 地址（含 '/' 前缀）
+fn is_ipv6_cidr(cidr: &str) -> bool {
+    cidr.split('/').next().map(|ip| ip.contains(':')).unwrap_or(false)
 }
 
 /// Live tunnel status — 主进程内存共享
@@ -108,6 +158,9 @@ pub struct TunnelStatus {
     pub latest_handshake: Option<String>,
     #[serde(rename = "connectedSince")]
     pub connected_since: Option<String>,
+    /// 实际生效的系统接口名（如 utun5），由隧道任务从 fd 反查
+    #[serde(rename = "tunInterface")]
+    pub tun_interface: Option<String>,
     pub log: Vec<String>,
 }
 
@@ -119,6 +172,7 @@ impl TunnelStatus {
             bytes_received: 0,
             latest_handshake: None,
             connected_since: None,
+            tun_interface: None,
             log: Vec::new(),
         }
     }
@@ -221,11 +275,28 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
     let conf = TunnelConfig::load(conf_path)?;
     let (tun_ip, netmask, tun_mtu) = conf.tun_config();
     let mut tun_config = Configuration::default();
-    tun_config.address(&tun_ip).netmask(&netmask).mtu(tun_mtu).up();
+    // destination 必须显式设为 tun_ip：tun2 未设时默认 broadaddr=10.0.0.255，
+    // 会让系统出现 `inet <ip> --> 10.0.0.255` 的错误目的地址（实测 bug）。
+    // point-to-point 场景目的地址即自身。
+    tun_config
+        .address(&tun_ip)
+        .destination(&tun_ip)
+        .netmask(&netmask)
+        .mtu(tun_mtu)
+        .up();
     let tun_device = tun2::create_as_async(&tun_config)
         .map_err(|e| format!("创建 TUN 设备失败: {}", e))?;
 
     let raw_fd = tun_device.as_raw_fd();
+
+    // ── 按 peerAllowedIPs 添加路由（辅助进程有 root）──
+    // 设备此时已 up，可从 fd 反查接口名（utunN）加路由。
+    if let Ok(ifname) = tun_ifname_from_fd(raw_fd) {
+        add_allowed_routes(&conf, &ifname);
+    } else {
+        eprintln!("[wg-tunnel] 警告: 无法解析 TUN 接口名，跳过 AllowedIPs 路由添加");
+    }
+
     // 用 ManuallyDrop 包裹：send_fd 传走 fd 后不 drop（避免关闭 fd），进程退出由 OS 回收
     let _fd_to_send = std::mem::ManuallyDrop::new(tun_device);
 
@@ -237,6 +308,85 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
 
     eprintln!("[wg-tunnel] TUN fd 已传递，辅助进程退出");
     Ok(())
+}
+
+/// 从 TUN fd 反查接口名（utunN）。
+/// macOS 上用 ioctl(SIOCGIFNAME)：fd 关联的接口名可直接查询，无需接口索引。
+/// 失败返回 Err（调用方跳过路由添加，仅告警）。
+fn tun_ifname_from_fd(fd: RawFd) -> Result<String, String> {
+    // macOS <sys/sockio.h>：SIOCGIFNAME = _IOWR('i', 16, struct ifreq) = 0xc0206910。
+    // libc crate 未导出该常量，按定义本地声明（注释给出处，避免魔数失去可读性）。
+    const SIOCGIFNAME: libc::c_ulong = 0xc0206910;
+    unsafe {
+        let mut req: libc::ifreq = std::mem::zeroed();
+        if libc::ioctl(fd, SIOCGIFNAME, &mut req) == 0 {
+            let name = std::ffi::CStr::from_ptr(req.ifr_name.as_ptr())
+                .to_string_lossy()
+                .to_string();
+            if !name.is_empty() {
+                return Ok(name);
+            }
+        }
+        Err(format!(
+            "SIOCGIFNAME 查询接口名失败: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// 按 peerAllowedIPs 为接口添加路由。
+/// - `0.0.0.0/0` → 拆成 `0.0.0.0/1` + `128.0.0.0/1` 两条半默认路由指向 TUN
+///   （不直接替换 default，避免与现有 VPN/LAN 冲突整机断网；半路由更具体能抢流
+///    量，且接口销毁时随接口消失，干净可回滚）。
+/// - 其它 IPv4 CIDR → `route add -net <cidr> -interface <ifname>`。
+/// - IPv6（含 `::/0`）→ `route add -inet6`；本工具当前主要面向 v4，v6 逐条尝试，
+///   失败仅告警不阻塞（无 v6 需求时用户不会配）。
+///
+/// 生命周期：路由以 `-interface <utunN>` 添加（接口作用域）。接口由主进程隧道任务
+/// 持有的 fd 保活；disconnect() abort 隧道任务 → fd 关闭 → 接口销毁 → 内核自动
+/// 回收这些接口作用域路由，无需显式删除。此行为与现有 LAN（utun4 的 0/1+128/1
+/// 半默认路由，同样不手动清理）一致，已被既有实践验证。
+fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) {
+    let routes = conf.allowed_routes();
+    if routes.is_empty() {
+        eprintln!("[wg-tunnel] peerAllowedIPs 为空，未添加任何路由");
+        return;
+    }
+    for cidr in routes {
+        if is_ipv6_cidr(&cidr) {
+            // IPv6：::/0 同样拆半（::/1 + 8000::/1）
+            if cidr == "::/0" {
+                for half in ["::/1", "8000::/1"] {
+                    run_route_cmd(&["-n", "add", "-inet6", "-net", half, "-interface", ifname]);
+                }
+            } else {
+                run_route_cmd(&["-n", "add", "-inet6", "-net", &cidr, "-interface", ifname]);
+            }
+        } else if cidr == "0.0.0.0/0" {
+            // 半默认路由（更具体，抢流量；不覆盖 default）
+            run_route_cmd(&["-n", "add", "-net", "0.0.0.0/1", "-interface", ifname]);
+            run_route_cmd(&["-n", "add", "-net", "128.0.0.0/1", "-interface", ifname]);
+        } else {
+            run_route_cmd(&["-n", "add", "-net", &cidr, "-interface", ifname]);
+        }
+    }
+}
+
+/// 执行 route 命令并记录结果（失败仅告警，不阻塞隧道建立——路由失败时隧道
+/// 本身仍应连上，用户可在日志看到具体哪条失败）。
+fn run_route_cmd(args: &[&str]) {
+    match std::process::Command::new("route").args(args).output() {
+        Ok(out) if out.status.success() => {
+            eprintln!("[wg-tunnel] route {} ✓", args.join(" "));
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!("[wg-tunnel] route {} 失败: {}", args.join(" "), stderr.trim());
+        }
+        Err(e) => {
+            eprintln!("[wg-tunnel] route {} 执行失败: {}", args.join(" "), e);
+        }
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -255,6 +405,8 @@ pub async fn run_tunnel_in_process(
     let mut tun_config = Configuration::default();
     tun_config
         .address(&tun_ip)
+        // 同 helper：显式目的地址=自身，避免 tun2 默认 10.0.0.255 的错误目的地址
+        .destination(&tun_ip)
         .netmask(&netmask)
         .mtu(tun_mtu)
         .up();
@@ -263,6 +415,9 @@ pub async fn run_tunnel_in_process(
 
     let tun_device = tun2::create_as_async(&tun_config)
         .map_err(|e| format!("从 fd 构造 TUN 设备失败: {}", e))?;
+
+    // 反查真实接口名（utunN）写入状态，供 UI 展示"实际生效地址以系统接口为准"
+    let real_ifname = tun_ifname_from_fd(tun_fd).ok();
 
     let (mut tunn, socket) = conf.build_tunnel().await?;
 
@@ -277,6 +432,7 @@ pub async fn run_tunnel_in_process(
         let mut s = status.lock().unwrap();
         s.connected = true;
         s.connected_since = Some(chrono::Utc::now().to_rfc3339());
+        s.tun_interface = real_ifname;
         s.log.push(format!(
             "正在连接 WireGuard: {} -> {}",
             conf.config_name, conf.peer_endpoint
@@ -424,5 +580,75 @@ async fn drain_decapsulate(
             TunnResult::Done => break,
             _ => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with(address: Option<&str>, allowed: Option<&str>) -> TunnelConfig {
+        TunnelConfig {
+            config_id: "c1".into(),
+            config_name: "t".into(),
+            private_key: "x".into(),
+            peer_public_key: "y".into(),
+            peer_endpoint: "1.2.3.4:51820".into(),
+            preshared_key: None,
+            address: address.map(|s| s.to_string()),
+            mtu: Some(1420),
+            peer_allowed_ips: allowed.map(|s| s.to_string()),
+        }
+    }
+
+    /// netmask 由 CIDR 前缀计算（旧实现硬编码 255.255.255.0 是 bug 根因之一）
+    #[test]
+    fn netmask_derived_from_cidr_prefix() {
+        assert_eq!(cfg_with(Some("172.0.0.2/32"), None).tun_config().1, "255.255.255.255");
+        assert_eq!(cfg_with(Some("10.0.0.2/24"), None).tun_config().1, "255.255.255.0");
+        assert_eq!(cfg_with(Some("10.0.0.2/30"), None).tun_config().1, "255.255.255.252");
+        assert_eq!(cfg_with(Some("10.0.0.2/16"), None).tun_config().1, "255.255.0.0");
+        assert_eq!(cfg_with(Some("10.0.0.2/8"), None).tun_config().1, "255.0.0.0");
+        // 无前缀 → 默认 /32（point-to-point 单地址）
+        assert_eq!(cfg_with(Some("172.0.0.2"), None).tun_config().1, "255.255.255.255");
+    }
+
+    #[test]
+    fn tun_ip_is_address_without_prefix() {
+        assert_eq!(cfg_with(Some("172.0.0.2/32"), None).tun_config().0, "172.0.0.2");
+        assert_eq!(cfg_with(None, None).tun_config().0, "10.0.0.2");
+    }
+
+    /// allowed_routes 解析：逗号/分号/空白分隔，剔除空项与不带前缀的项
+    #[test]
+    fn allowed_routes_parsing() {
+        let c = cfg_with(Some("172.0.0.2/32"), Some("0.0.0.0/0"));
+        assert_eq!(c.allowed_routes(), vec!["0.0.0.0/0"]);
+        let c = cfg_with(None, Some("10.0.0.0/24, 192.168.1.0/24;172.16.0.0/12"));
+        assert_eq!(c.allowed_routes(), vec!["10.0.0.0/24", "192.168.1.0/24", "172.16.0.0/12"]);
+        // 空 / None / 无前缀项被剔除
+        assert!(cfg_with(None, None).allowed_routes().is_empty());
+        assert!(cfg_with(None, Some("")).allowed_routes().is_empty());
+        assert!(cfg_with(None, Some("not-a-cidr, , ")).allowed_routes().is_empty());
+    }
+
+    #[test]
+    fn ipv6_detection() {
+        assert!(is_ipv6_cidr("::/0"));
+        assert!(is_ipv6_cidr("2001:db8::/32"));
+        assert!(!is_ipv6_cidr("0.0.0.0/0"));
+        assert!(!is_ipv6_cidr("10.0.0.0/24"));
+    }
+
+    /// 反序列化：conf JSON 用 camelCase peerAllowedIPs；缺失时不报错（default）
+    #[test]
+    fn deserialize_peer_allowed_ips_camelcase() {
+        let json = r#"{"configId":"c","configName":"n","privateKey":"p","peerPublicKey":"k","peerEndpoint":"e:1","address":"172.0.0.2/32","mtu":1420,"peerAllowedIPs":"0.0.0.0/0"}"#;
+        let c: TunnelConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(c.peer_allowed_ips.as_deref(), Some("0.0.0.0/0"));
+        // 旧 conf（无该字段）也能解析
+        let json2 = r#"{"configId":"c","configName":"n","privateKey":"p","peerPublicKey":"k","peerEndpoint":"e:1"}"#;
+        let c2: TunnelConfig = serde_json::from_str(json2).unwrap();
+        assert_eq!(c2.peer_allowed_ips, None);
     }
 }
