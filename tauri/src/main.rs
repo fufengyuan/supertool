@@ -182,6 +182,45 @@ fn main() {
         std::process::exit(0);
     }
 
+    // ── wg-route-cleanup 模式：以 root 删除一条 endpoint 主机路由 ──
+    // 由 WireGuard 管理器在 disconnect 时经免密 sudo 调用（清理防环路主机路由，
+    // 该路由走物理网关、不随 utun 接口销毁）。用法: supertool wg-route-cleanup --host <ip>
+    if args.iter().any(|a| a == "wg-route-cleanup") {
+        let host = args
+            .iter()
+            .position(|a| a == "--host")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        if host.is_empty() {
+            eprintln!("[wg-route-cleanup] 缺少 --host");
+            std::process::exit(2);
+        }
+        match std::process::Command::new("route")
+            .args(["-n", "delete", "-host", &host])
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                eprintln!("[wg-route-cleanup] 已删除 host 路由 {}", host);
+                std::process::exit(0);
+            }
+            Ok(o) => {
+                // 路由本就不存在视为成功（幂等）
+                let stderr = String::from_utf8_lossy(&o.stderr).to_lowercase();
+                if stderr.contains("not in table") || stderr.contains("no such") {
+                    eprintln!("[wg-route-cleanup] host 路由 {} 本不存在", host);
+                    std::process::exit(0);
+                }
+                eprintln!("[wg-route-cleanup] 删除失败: {}", stderr.trim());
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("[wg-route-cleanup] 执行 route 失败: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())

@@ -164,6 +164,15 @@ pub struct TunnelStatus {
     /// AllowedIPs 路由添加告警（前缀被占用/失败等），供面板显示"连上了但没路由"
     #[serde(rename = "routeWarnings")]
     pub route_warnings: Vec<String>,
+    /// 本次实际添加的 endpoint 主机路由 host 列表（走物理网关，不随接口销毁，
+    /// disconnect 需显式删除）
+    #[serde(rename = "endpointRoutes")]
+    pub endpoint_routes: Vec<String>,
+    /// 正在等待首次握手完成（连接建立中，尚不可用）——诚实状态
+    pub handshaking: bool,
+    /// 握手超时失败（无法与对端建立连接）
+    #[serde(rename = "handshakeFailed")]
+    pub handshake_failed: bool,
     pub log: Vec<String>,
 }
 
@@ -177,6 +186,9 @@ impl TunnelStatus {
             connected_since: None,
             tun_interface: None,
             route_warnings: Vec::new(),
+            endpoint_routes: Vec::new(),
+            handshaking: false,
+            handshake_failed: false,
             log: Vec::new(),
         }
     }
@@ -191,6 +203,9 @@ impl Default for TunnelStatus {
 const TUN_MTU: usize = 1500;
 const WG_BUF: usize = 1580;
 const MAX_LOG_LINES: usize = 500;
+/// 首次握手超时：超过此时长仍未完成握手则判失败（诚实状态 + 排查提示）。
+/// WireGuard 正常握手在亚秒级完成，20s 足够覆盖高延迟链路。
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 // ────────────────────────────────────────────────────────────────────────────
 // SCM_RIGHTS：跨进程传递 TUN fd（辅助进程 root 创建 → 主进程）
@@ -315,16 +330,23 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
         }
     };
 
-    // ── 按 peerAllowedIPs 添加路由（辅助进程有 root），告警写 sidecar 供主进程显示 ──
-    if let Some(ref name) = ifname {
-        let warnings = add_allowed_routes(&conf, name);
-        write_route_plan(conf_path, &warnings);
+    // ── 按 peerAllowedIPs 添加路由（辅助进程有 root），结果写 sidecar 供主进程使用 ──
+    let sidecar_path = route_plan_path(conf_path);
+    let plan = if let Some(ref name) = ifname {
+        let result = add_allowed_routes(&conf, name);
+        RoutePlan {
+            route_warnings: result.warnings,
+            endpoint_routes: result.endpoint_routes,
+        }
     } else {
-        write_route_plan(
-            conf_path,
-            &["⚠️ 无法解析 TUN 接口名，AllowedIPs 路由未添加（流量不会进入隧道）".to_string()],
-        );
-    }
+        RoutePlan {
+            route_warnings: vec![
+                "⚠️ 无法解析 TUN 接口名，AllowedIPs 路由未添加（流量不会进入隧道）".to_string(),
+            ],
+            endpoint_routes: Vec::new(),
+        }
+    };
+    write_route_plan(&sidecar_path, &plan);
 
     // 用 ManuallyDrop 包裹：send_fd 传走 fd 后不 drop（避免关闭 fd），进程退出由 OS 回收
     let _fd_to_send = std::mem::ManuallyDrop::new(tun_device);
@@ -414,12 +436,23 @@ fn diff_new_utun(before: &[String]) -> Option<String> {
 /// 持有的 fd（OwnedFd）保活；disconnect() abort 隧道任务 → fd 关闭 → 接口销毁 →
 /// 内核自动回收这些接口作用域路由。（更正 d6d83751 旧注释：前提是 fd 真被释放，
 /// 见 run_tunnel_in_process 的 fd 所有权修复。）
-fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> Vec<String> {
+/// 应用 AllowedIPs 路由的结果
+struct RouteApplyResult {
+    /// 人类可读告警（供面板显示）
+    warnings: Vec<String>,
+    /// 本次**实际添加**的 endpoint 主机路由 host 列表。这些路由走物理网关（非
+    /// `-interface utunN`），**不随接口销毁而消失**，disconnect 必须显式删除。
+    /// 只在 Added（我们成功添加）时记录；Exists（他人已有）不记，避免误删别人的路由。
+    endpoint_routes: Vec<String>,
+}
+
+fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> RouteApplyResult {
     let mut warnings: Vec<String> = Vec::new();
+    let mut endpoint_routes: Vec<String> = Vec::new();
     let routes = conf.allowed_routes();
     if routes.is_empty() {
         eprintln!("[wg-tunnel] peerAllowedIPs 为空，未添加任何路由");
-        return warnings;
+        return RouteApplyResult { warnings, endpoint_routes };
     }
 
     let full_tunnel = routes.iter().any(|r| r == "0.0.0.0/0" || r == "::/0");
@@ -435,9 +468,10 @@ fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> Vec<String> {
                     match res {
                         RouteOutcome::Added => {
                             eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} → {gw} ✓（防环路）");
+                            endpoint_routes.push(ep_ip);
                         }
                         RouteOutcome::Exists => {
-                            eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} 已存在（复用）");
+                            eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} 已存在（复用，不记录清理）");
                         }
                         RouteOutcome::OtherErr(e) => {
                             warnings.push(format!(
@@ -507,7 +541,7 @@ fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> Vec<String> {
             "⚠️ 所有 AllowedIPs 路由均未生效——隧道虽已连接，但流量不会进入隧道".to_string(),
         );
     }
-    warnings
+    RouteApplyResult { warnings, endpoint_routes }
 }
 
 /// 路由命令执行结果
@@ -603,31 +637,41 @@ fn default_gateway() -> Option<String> {
     None
 }
 
-/// 路由计划 sidecar：helper 把告警写入 `{conf}.routes.json`，主进程读取后面板显示。
+/// 路由计划 sidecar：helper 把路由结果写入 `{conf}.routes.json`，主进程读取后
+/// 面板显示告警、并据此在 disconnect 时清理 endpoint 主机路由。
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct RoutePlan {
     #[serde(rename = "routeWarnings", default)]
     pub route_warnings: Vec<String>,
+    /// 本次实际添加的 endpoint 主机路由 host 列表（走物理网关，不随接口销毁，
+    /// disconnect 需显式删除）。见 add_allowed_routes / RouteApplyResult。
+    #[serde(rename = "endpointRoutes", default)]
+    pub endpoint_routes: Vec<String>,
 }
 
-/// sidecar 路径：把 conf 路径的扩展名替换为 `.routes.json`
+/// sidecar 路径：唯一负责从 conf 路径派生 sidecar 全路径的地方。
+/// 调用方一律用它的返回值作为 `read_route_plan` / `write_route_plan` 的入参。
 pub fn route_plan_path(conf_path: &str) -> String {
     format!("{}.routes.json", conf_path)
 }
 
-/// helper 侧：写路由告警 sidecar（失败静默——只是可观测性增强）
-pub fn write_route_plan(conf_path: &str, warnings: &[String]) {
-    let plan = RoutePlan {
-        route_warnings: warnings.to_vec(),
-    };
-    if let Ok(text) = serde_json::to_string(&plan) {
-        let _ = std::fs::write(route_plan_path(conf_path), text);
+/// 写 sidecar 路由结果。
+/// **入参是 sidecar 全路径**（由 `route_plan_path` 生成），本函数直接写入、不拼接后缀。
+/// 与 `read_route_plan` 语义严格一致：两者都接收 sidecar 全路径。
+/// （helper 调用：`write_route_plan(&route_plan_path(conf_path), &plan)`）
+pub fn write_route_plan(sidecar_path: &str, plan: &RoutePlan) {
+    if let Ok(text) = serde_json::to_string(plan) {
+        let _ = std::fs::write(sidecar_path, text);
     }
 }
 
-/// 主进程侧：读 sidecar（不存在/损坏时返回空）
-pub fn read_route_plan(conf_path: &str) -> RoutePlan {
-    std::fs::read_to_string(route_plan_path(conf_path))
+/// 读 sidecar 路由告警（不存在/损坏时返回空）。
+/// **入参是 sidecar 全路径**（由 `route_plan_path` 生成），本函数直接读取、**不再拼接后缀**。
+/// 历史 bug：旧实现内部又调了一次 `route_plan_path`，于是实际读
+/// `xxx.json.routes.json.routes.json` → 永远读不到 → routeWarnings 恒为空。
+/// 语义契约：read/write 都接收 sidecar 全路径，派生只发生在 `route_plan_path`。
+pub fn read_route_plan(sidecar_path: &str) -> RoutePlan {
+    std::fs::read_to_string(sidecar_path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
@@ -694,13 +738,24 @@ pub async fn run_tunnel_in_process(
 
     {
         let mut s = status.lock().unwrap();
-        s.connected = true;
-        s.connected_since = Some(chrono::Utc::now().to_rfc3339());
+        // ── 诚实状态（缺陷2修复）：握手完成前**不置 connected=true** ──
+        // 旧实现在这里立即 connected=true，但此刻只发出握手初始化包、握手尚未完成
+        // （latestHandshake=null、bytesSent=0），随后对端无响应会 CONNECTION_EXPIRED
+        // 自杀——用户看到"已连接"却什么都访问不了，无从排查（本次事故核心教训）。
+        // 改为 handshaking=true，真正的 connected 由 forwarding_loop 检测到握手成功后置位。
+        s.connected = false;
+        s.handshaking = true;
+        s.handshake_failed = false;
         s.tun_interface = real_ifname;
         s.route_warnings = route_plan.route_warnings.clone();
+        s.endpoint_routes = route_plan.endpoint_routes.clone();
         s.log.push(format!(
             "正在连接 WireGuard: {} -> {}",
             conf.config_name, conf.peer_endpoint
+        ));
+        s.log.push(format!(
+            "已创建隧道接口并发出握手初始化，等待与 {} 握手…",
+            conf.peer_endpoint
         ));
         // 路由告警同步进面板日志 + 桌面日志
         for w in &route_plan.route_warnings {
@@ -709,7 +764,8 @@ pub async fn run_tunnel_in_process(
         }
     }
 
-    forwarding_loop(tunn, tun_device, socket, status).await;
+    let endpoint_for_diag = conf.peer_endpoint.clone();
+    forwarding_loop(tunn, tun_device, socket, status, endpoint_for_diag).await;
     // 循环退出/任务结束：_tun_fd_owner drop → 关闭 fd → 接口销毁 → 路由由内核回收
     Ok(())
 }
@@ -719,6 +775,7 @@ async fn forwarding_loop(
     mut tun_device: tun2::AsyncDevice,
     socket: tokio::net::UdpSocket,
     status: Arc<Mutex<TunnelStatus>>,
+    peer_endpoint: String,
 ) {
     let mut tun_read_buf = [0u8; TUN_MTU];
     let mut wg_encap_buf = [0u8; WG_BUF];
@@ -726,6 +783,12 @@ async fn forwarding_loop(
 
     let mut keepalive_timer = tokio::time::interval(tokio::time::Duration::from_secs(25));
     keepalive_timer.tick().await; // skip immediate first tick
+
+    // 握手监控：每 1s 检查 boringtun 是否已完成首次握手（stats().0 = time since last handshake）
+    let mut handshake_timer = tokio::time::interval(tokio::time::Duration::from_secs(1));
+    handshake_timer.tick().await; // skip immediate first tick
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut handshake_done = false;
 
     let mut bytes_sent: u64 = 0;
     let mut bytes_received: u64 = 0;
@@ -804,8 +867,37 @@ async fn forwarding_loop(
                 if let TunnResult::WriteToNetwork(packet) = tunn.update_timers(&mut timer_buf) {
                     let _ = socket.send(packet).await;
                 }
-                if let Ok(mut s) = status.lock() {
+                // 注：不再在此无条件写 latest_handshake（旧实现如此，与"未握手"矛盾）；
+                // latest_handshake 只由下方握手监控在真握手成功时置位。
+            }
+
+            _ = handshake_timer.tick() => {
+                if handshake_done {
+                    continue;
+                }
+                // stats().0 = Option<Duration>：Some 表示已完成过握手
+                let established = tunn.stats().0.is_some();
+                if established {
+                    handshake_done = true;
+                    let mut s = status.lock().unwrap();
+                    s.connected = true;
+                    s.handshaking = false;
+                    s.handshake_failed = false;
+                    s.connected_since = Some(chrono::Utc::now().to_rfc3339());
                     s.latest_handshake = Some(chrono::Utc::now().to_rfc3339());
+                    s.log.push(format!("✅ 已与对端 {} 握手成功，隧道可用", peer_endpoint));
+                    log::info!("[WG] 握手成功: {}", peer_endpoint);
+                } else if tokio::time::Instant::now() >= handshake_deadline {
+                    // 握手超时：诚实报错 + 可执行排查提示，不再假装 connected
+                    {
+                        let mut s = status.lock().unwrap();
+                        s.connected = false;
+                        s.handshaking = false;
+                        s.handshake_failed = true;
+                        s.log.push(handshake_failure_hint(&peer_endpoint));
+                    }
+                    log::warn!("[WG] 握手超时: {}", peer_endpoint);
+                    break;
                 }
             }
         }
@@ -852,6 +944,19 @@ async fn drain_decapsulate(
             _ => break,
         }
     }
+}
+
+/// 首次握手超时时的可执行排查提示（缺陷2：用户看到"已连接"却无从下手）。
+/// 提取为纯函数便于单测（文案是本次事故的核心交付之一，必须稳定可测）。
+fn handshake_failure_hint(peer_endpoint: &str) -> String {
+    let port = peer_endpoint.rsplit(':').next().unwrap_or("端口");
+    format!(
+        "❌ 握手失败：无法与 {} 建立连接。请检查：\
+         ①VPS 云安全组是否放行 UDP {}（WireGuard 用 UDP，极常见漏配）\
+         ②VPS 上 WG 服务是否运行 \
+         ③客户端 peerPublicKey 与 VPS 上的配置是否匹配",
+        peer_endpoint, port
+    )
 }
 
 #[cfg(test)]
@@ -921,18 +1026,60 @@ mod tests {
         assert_eq!(peer_endpoint_ip("  ").as_deref(), None);
     }
 
-    /// route sidecar：写→读往返；文件不存在时返回空（不 panic）
+    /// route sidecar：写→读往返（**用 sidecar 全路径**，与生产语义一致）；
+    /// 文件不存在时返回空（不 panic）
     #[test]
     fn route_plan_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("x.json");
         let conf_s = conf.to_string_lossy().to_string();
+        let sidecar = route_plan_path(&conf_s);
         // 不存在 → 空
-        assert!(read_route_plan(&conf_s).route_warnings.is_empty());
-        write_route_plan(&conf_s, &["⚠️ 前缀被占用".to_string(), "w2".to_string()]);
-        let plan = read_route_plan(&conf_s);
+        assert!(read_route_plan(&sidecar).route_warnings.is_empty());
+        let plan_in = RoutePlan {
+            route_warnings: vec!["⚠️ 前缀被占用".to_string(), "w2".to_string()],
+            endpoint_routes: vec!["203.56.169.105".to_string()],
+        };
+        write_route_plan(&sidecar, &plan_in);
+        let plan = read_route_plan(&sidecar);
         assert_eq!(plan.route_warnings.len(), 2);
         assert!(plan.route_warnings[0].contains("被占用"));
+        assert_eq!(plan.endpoint_routes, vec!["203.56.169.105"]);
+    }
+
+    /// 回归（本 bug 形态）：helper 用 `write_route_plan(&route_plan_path(conf))` 写、
+    /// 主进程用 `read_route_plan(&route_plan_path(conf))` 读，必须读到内容。
+    /// 旧实现 read_route_plan 内部二次拼接 → 读 `x.json.routes.json.routes.json` → 空。
+    #[test]
+    fn read_route_plan_full_sidecar_path_regression() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_s = dir.path().join("supertool-wg-9.json").to_string_lossy().to_string();
+        // helper 侧写入（与 run_tunnel 一致：先派生 sidecar 全路径）
+        let sidecar = route_plan_path(&conf_s);
+        write_route_plan(
+            &sidecar,
+            &RoutePlan {
+                route_warnings: vec![
+                    "⚠️ 路由 0.0.0.0/1 已被其它 VPN 占用".to_string(),
+                    "⚠️ 路由 128.0.0.0/1 已被其它 VPN 占用".to_string(),
+                    "⚠️ 所有 AllowedIPs 路由均未生效——隧道虽已连接，但流量不会进入隧道".to_string(),
+                ],
+                endpoint_routes: vec!["203.56.169.105".to_string()],
+            },
+        );
+        // 主进程侧读取（与 run_tunnel_in_process 一致：传 sidecar 全路径）
+        let plan = read_route_plan(&sidecar);
+        assert_eq!(
+            plan.route_warnings.len(),
+            3,
+            "传入 sidecar 全路径必须能读到 helper 写入的告警（本 bug 的判定点）"
+        );
+        assert!(plan.route_warnings[0].contains("被其它 VPN 占用"));
+        // 反向确认：传 conf 路径（错误用法）读不到——写死这个语义边界，防回归
+        assert!(
+            read_route_plan(&conf_s).route_warnings.is_empty(),
+            "read_route_plan 接收的是 sidecar 全路径，传 conf 路径应为空"
+        );
     }
 
     /// 反序列化：conf JSON 用 camelCase peerAllowedIPs；缺失时不报错（default）
@@ -974,6 +1121,21 @@ mod tests {
             from_file.tun_config().1,
             "内存配置与文件配置的 netmask 应一致"
         );
+    }
+
+    /// 缺陷2：握手失败提示必须含三项可执行排查（UDP/端口、VPS 服务、公钥匹配），
+    /// 且正确抽取端口号。
+    #[test]
+    fn handshake_failure_hint_contains_actionable_checks() {
+        let h = handshake_failure_hint("203.56.169.105:51820");
+        assert!(h.contains("203.56.169.105:51820"));
+        assert!(h.contains("UDP 51820"), "应含 UDP 端口: {}", h);
+        assert!(h.contains("安全组"), "应提示安全组: {}", h);
+        assert!(h.contains("WG 服务"), "应提示服务运行: {}", h);
+        assert!(h.contains("peerPublicKey"), "应提示公钥匹配: {}", h);
+        // 无端口时降级不 panic
+        let h2 = handshake_failure_hint("10.0.0.1");
+        assert!(h2.contains("10.0.0.1"));
     }
 
     /// route_plan_path 派生稳定（sidecar 路径在删 conf 前算好，与 conf 同源）

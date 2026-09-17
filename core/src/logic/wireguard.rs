@@ -37,6 +37,14 @@ pub struct WireGuardStatus {
     /// AllowedIPs 路由告警（前缀被占用/添加失败等）——"连上了但没路由"的直接可见信号
     #[serde(rename = "routeWarnings")]
     pub route_warnings: Vec<String>,
+    /// 本次实际添加的 endpoint 主机路由 host 列表（disconnect 需显式清理）
+    #[serde(rename = "endpointRoutes")]
+    pub endpoint_routes: Vec<String>,
+    /// 握手中（已建接口、尚未完成握手，隧道尚不可用）
+    pub handshaking: bool,
+    /// 握手失败（无法与对端建立连接）
+    #[serde(rename = "handshakeFailed")]
+    pub handshake_failed: bool,
 }
 
 pub struct WireGuardManager {
@@ -67,6 +75,9 @@ impl WireGuardManager {
                 peer_endpoint: None,
                 tun_interface: None,
                 route_warnings: vec![],
+                endpoint_routes: vec![],
+                handshaking: false,
+                handshake_failed: false,
             })),
             tunnel_handle: Mutex::new(None),
             tunnel_status: Arc::new(Mutex::new(wg_tunnel::TunnelStatus::default())),
@@ -162,6 +173,9 @@ impl WireGuardManager {
             // 真实接口名连接成功后由隧道任务回填（见 run_tunnel_in_process 起点）
             status.tun_interface = None;
             status.route_warnings.clear();
+            status.endpoint_routes.clear();
+            status.handshaking = false;
+            status.handshake_failed = false;
         }
 
         self.add_log(&format!(
@@ -215,7 +229,14 @@ impl WireGuardManager {
         let helper_log_path = format!("/tmp/supertool-wg-{}.log", ts);
         std::fs::File::create(&helper_log_path)
             .map_err(|e| format!("创建辅助进程日志文件失败（{}）: {}", helper_log_path, e))?;
-        //
+
+        // sidecar 预创建（属主=当前用户）：sidecar 由 root helper 覆写内容，但若由 root
+        // 首次创建则属主是 root，而 /tmp 有 sticky bit → 普通用户主进程**删不掉**它
+        // （实测残留 13 个）。主进程先以自身属主创建，helper 以 root 覆写（root 可写
+        // 任意文件、且 O_TRUNC 不改属主），之后主进程读/删都成功。
+        // 失败忽略：read_to_string 不依赖属主，最坏是删不掉（不影响功能）。
+        let route_sidecar_path = wg_tunnel::route_plan_path(&conf_path);
+        let _ = std::fs::File::create(&route_sidecar_path);
         // ── fd 接收与提权 spawn 并行化（时序竞态修复）──
         // 旧顺序：spawn().await（osascript 弹框等用户输密码）→ 之后才开始 accept+recv_fd。
         // 密码框一关闭 helper 立即 connect+sendfd，与父进程 accept 存在时序竞态；
@@ -318,8 +339,8 @@ impl WireGuardManager {
         let conf_for_task: wg_tunnel::TunnelConfig =
             serde_json::from_str(&conf_json.to_string())
                 .map_err(|e| format!("解析隧道配置失败: {}", e))?;
-        // sidecar 路径在删 conf 前算好传入（读 helper 写的路由告警）
-        let route_sidecar_for_task = wg_tunnel::route_plan_path(&conf_path);
+        // sidecar 路径已在上面预创建时算好（route_sidecar_path），随任务传入读 helper 写的告警
+        let route_sidecar_for_task = route_sidecar_path.clone();
         let tunnel_task = tokio::spawn(async move {
             if let Err(e) = wg_tunnel::run_tunnel_in_process(conf_for_task, &route_sidecar_for_task, owned_fd, ts_for_task).await {
                 // 诊断：隧道启动/转发循环退出的错误不再吞掉——写桌面日志 + TunnelStatus.log（sync 会镜像到面板）
@@ -339,14 +360,20 @@ impl WireGuardManager {
         });
         *self.poller_handle.lock().unwrap() = Some(poller);
 
-        // Mark as connected（隧道进程内已建立）
+        // ── 诚实状态（缺陷2）：此处**不**置 connected=true ──
+        // 接口已创建、握手初始化已发出，但握手尚未完成。真正的 connected 由隧道
+        // forwarding_loop 检测到握手成功（boringtun stats().0 有值）后置位，经
+        // sync_tunnel_status 镜像到这里。这里只进入 connecting，避免"假装已连接"。
         {
             let mut status = self.status.lock().unwrap();
-            status.state = "connected".to_string();
-            status.connected = true;
-            status.connected_since = Some(chrono::Utc::now().to_rfc3339());
+            status.state = "connecting".to_string();
+            status.connected = false;
+            status.handshaking = true;
+            status.handshake_failed = false;
+            // connected_since 留待握手成功后由 sync 从 TunnelStatus 取
+            status.connected_since = None;
         }
-        self.add_log("✅ WireGuard 隧道已建立（进程内异步运行）");
+        self.add_log("隧道接口已创建，等待与对端握手…");
 
         // 清理 conf 文件——此刻删除是安全的，证明链：
         //   我们已走到这里 ⇒ 已成功收到 helper 经 SCM_RIGHTS 传来的 TUN fd；
@@ -370,6 +397,9 @@ impl WireGuardManager {
             status.peer_endpoint = None;
             status.tun_interface = None;
             status.route_warnings.clear();
+            status.endpoint_routes.clear();
+            status.handshaking = false;
+            status.handshake_failed = false;
         }
     }
 
@@ -380,6 +410,28 @@ impl WireGuardManager {
         }
         if let Some(handle) = self.poller_handle.lock().unwrap().take() {
             handle.abort();
+        }
+
+        // ── 清理 endpoint 主机路由（缺陷1）──
+        // 这些路由走物理网关（`-host ... -gateway`），**不随 utun 接口销毁而消失**，
+        // 必须显式删除，否则断开后路由表残留（实测 `UGHS en0`）。
+        // 只删本次**我们实际添加**的（记录于 endpoint_routes）；接口作用域的
+        // 业务路由（`-interface utunN`）随接口销毁由内核回收，不在此处理。
+        // 直接从 tunnel_status 取（隧道任务启动时同步写入，比 2s 镜像的 status 更及时）。
+        let endpoint_routes: Vec<String> = {
+            let from_tunnel = self
+                .tunnel_status
+                .lock()
+                .map(|t| t.endpoint_routes.clone())
+                .unwrap_or_default();
+            if !from_tunnel.is_empty() {
+                from_tunnel
+            } else {
+                self.status.lock().map(|s| s.endpoint_routes.clone()).unwrap_or_default()
+            }
+        };
+        for host in &endpoint_routes {
+            self.remove_endpoint_route(host);
         }
 
         {
@@ -405,12 +457,72 @@ impl WireGuardManager {
             status.peer_endpoint = None;
             status.tun_interface = None;
             status.route_warnings.clear();
+            status.endpoint_routes.clear();
+            status.handshaking = false;
+            status.handshake_failed = false;
         }
         if let Ok(mut ts) = self.tunnel_status.lock() {
             ts.connected = false;
         }
         self.add_log("✅ 已断开");
         Ok(())
+    }
+
+    /// 删除一条由我们添加的 endpoint 主机路由（disconnect 清理）。
+    /// 该路由走物理网关（`-host ... -gateway`），不随 utun 接口销毁而消失，
+    /// 必须显式删除。`route` 改路由表需 root：
+    /// ①优先 `sudo -n <App> wg-route-cleanup --host <ip>`（免密已配置时无需弹框）；
+    /// ②否则尝试直接 `route -n delete -host <ip>`（普通权限通常失败）；
+    /// ③都失败则记明确告警（残留），不阻塞 disconnect。
+    fn remove_endpoint_route(&self, host: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            // ① 免密 sudo 路径
+            if is_passwordless_installed() {
+                if let Ok(exe) = tunnel_binary_path() {
+                    let out = std::process::Command::new("sudo")
+                        .args(["-n", &exe, "wg-route-cleanup", "--host", host])
+                        .output();
+                    if let Ok(o) = out {
+                        if o.status.success() {
+                            self.add_log(&format!("已清理 endpoint 主机路由 {}", host));
+                            return;
+                        }
+                    }
+                }
+            }
+            // ② 直接删除（有权限时生效）
+            let direct = std::process::Command::new("route")
+                .args(["-n", "delete", "-host", host])
+                .output();
+            match direct {
+                Ok(o) if o.status.success() => {
+                    self.add_log(&format!("已清理 endpoint 主机路由 {}", host));
+                }
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    // 路由本就不存在时视为已清理
+                    if stderr.to_lowercase().contains("not in table")
+                        || stderr.to_lowercase().contains("no such")
+                    {
+                        self.add_log(&format!("endpoint 主机路由 {} 已不存在", host));
+                    } else {
+                        self.add_log(&format!(
+                            "⚠️ 未能清理 endpoint 主机路由 {}（{}）；如其它 VPN 未占用可忽略",
+                            host,
+                            stderr.trim()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.add_log(&format!("⚠️ 清理 endpoint 主机路由 {} 失败: {}", host, e));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = host;
+        }
     }
 }
 
@@ -802,8 +914,9 @@ pub async fn install_passwordless() -> Result<(), String> {
 
     let rule = format!(
         "# SuperTool WireGuard tunnel — auto-generated, safe to remove\n\
-         {} ALL=(root) NOPASSWD: {} wg-tunnel --conf /tmp/supertool-wg-* --socket /tmp/supertool-wg-*\n",
-        user, stool_canonical
+         {} ALL=(root) NOPASSWD: {} wg-tunnel --conf /tmp/supertool-wg-* --socket /tmp/supertool-wg-*\n\
+         {} ALL=(root) NOPASSWD: {} wg-route-cleanup --host *\n",
+        user, stool_canonical, user, stool_canonical
     );
 
     // Write to a temp file first so we don't end up with a half-written sudoers.
@@ -1091,13 +1204,53 @@ async fn sync_tunnel_status(
             if !snapshot.route_warnings.is_empty() {
                 s.route_warnings = snapshot.route_warnings.clone();
             }
-            if !snapshot.connected {
-                s.connected = false;
-                s.state = "disconnected".to_string();
+            if !snapshot.endpoint_routes.is_empty() {
+                s.endpoint_routes = snapshot.endpoint_routes.clone();
+            }
+            // ── 诚实状态镜像（缺陷2）：隧道任务才是 connected 的唯一事实源 ──
+            let outcome = derive_conn_state(
+                snapshot.connected,
+                snapshot.handshaking,
+                snapshot.handshake_failed,
+            );
+            s.connected = outcome.connected;
+            s.state = outcome.state.to_string();
+            if outcome.connected && s.connected_since.is_none() {
+                s.connected_since = snapshot.connected_since.clone();
+            }
+            if outcome.stop_polling {
                 break;
             }
         }
     }
+}
+
+/// 由隧道任务的状态推导 (connected, state, 是否停止轮询)。
+/// 缺陷2核心的纯函数化（可单测）：
+/// - 握手失败 → ("error", false, 停止轮询)
+/// - 已握手 → ("connected", true, 继续)
+/// - 握手中 → ("connecting", false, 继续)——**不假装已连接**
+/// - 其它（隧道已退出）→ ("disconnected", false, 停止轮询)
+fn derive_conn_state(
+    connected: bool,
+    handshaking: bool,
+    handshake_failed: bool,
+) -> ConnStateOutcome {
+    if handshake_failed {
+        ConnStateOutcome { connected: false, state: "error", stop_polling: true }
+    } else if connected {
+        ConnStateOutcome { connected: true, state: "connected", stop_polling: false }
+    } else if handshaking {
+        ConnStateOutcome { connected: false, state: "connecting", stop_polling: false }
+    } else {
+        ConnStateOutcome { connected: false, state: "disconnected", stop_polling: true }
+    }
+}
+
+struct ConnStateOutcome {
+    connected: bool,
+    state: &'static str,
+    stop_polling: bool,
 }
 
 /// 清理本次连接的临时产物（conf + sidecar + helper 日志），用于 connect 的失败分支。
@@ -1267,5 +1420,42 @@ mod temp_cleanup_tests {
 
         // 全部不存在时再调一次不应 panic（清理是 best-effort）
         cleanup_wg_temp_files(&conf_s, &helper_log);
+    }
+}
+
+#[cfg(test)]
+mod conn_state_tests {
+    use super::*;
+
+    /// 缺陷2核心：握手成功前绝不 connected=true（诚实状态机）
+    #[test]
+    fn honest_connection_state_machine() {
+        // 刚建接口、握手中 → connecting，绝不是 connected
+        let o = derive_conn_state(false, true, false);
+        assert!(!o.connected, "握手中不应 connected");
+        assert_eq!(o.state, "connecting");
+        assert!(!o.stop_polling);
+
+        // 握手成功 → connected
+        let o = derive_conn_state(true, false, false);
+        assert!(o.connected);
+        assert_eq!(o.state, "connected");
+        assert!(!o.stop_polling);
+
+        // 握手失败 → error（不假装 connected）
+        let o = derive_conn_state(false, false, true);
+        assert!(!o.connected);
+        assert_eq!(o.state, "error");
+        assert!(o.stop_polling, "失败后应停止轮询");
+
+        // 隧道退出 → disconnected
+        let o = derive_conn_state(false, false, false);
+        assert!(!o.connected);
+        assert_eq!(o.state, "disconnected");
+        assert!(o.stop_polling);
+
+        // 失败优先于其它标志（即使同时 handshaking=true 也判 error）
+        let o = derive_conn_state(false, true, true);
+        assert_eq!(o.state, "error");
     }
 }

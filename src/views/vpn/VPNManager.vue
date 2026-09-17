@@ -72,14 +72,15 @@
     <div v-if="wgStatus.state === 'connecting'" class="flex items-center px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-info/10 border border-info/30 text-info">
       <div class="flex items-center gap-2">
         <span class="w-2.5 h-2.5 rounded-full bg-info animate-pulse"></span>
-        <span class="font-medium"><SvgIcon name="plug" size="14" class="inline-block align-text-bottom" /> 正在连接 {{ wgStatus.configName }}...</span>
+        <span class="font-medium"><SvgIcon name="plug" size="14" class="inline-block align-text-bottom" /> 正在连接 {{ wgStatus.configName }}…（已建隧道接口，等待与对端握手）</span>
       </div>
     </div>
-    <div v-if="wgStatus.state === 'error'" class="flex items-center px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-error/10 border border-error/30 text-error">
+    <div v-if="wgStatus.state === 'error'" class="flex flex-col gap-1 px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-error/10 border border-error/30 text-error">
       <div class="flex items-center gap-2">
         <span class="w-2.5 h-2.5 rounded-full bg-error"></span>
-        <span class="font-medium"><SvgIcon name="x" size="14" />  连接错误 — {{ wgStatus.configName }}</span>
+        <span class="font-medium"><SvgIcon name="x" size="14" />  握手失败 — 未能与对端建立连接（{{ wgStatus.configName }}）</span>
       </div>
+      <span class="text-[11px] opacity-80">请查看下方「连接日志」获取可执行排查提示（常见：VPS 云安全组未放行 UDP 端口 / WG 服务未运行 / 公钥不匹配）</span>
     </div>
 
     <!-- Config List + Log -->
@@ -252,7 +253,7 @@ const toast = useToast()
 
 // ============ WireGuard State ============
 interface WgConfig { id: string; name: string; privateKey: string; publicKey: string; address: string; dns?: string; mtu?: number; peerPublicKey: string; peerEndpoint: string; peerAllowedIPs: string; peerPersistentKeepalive?: number; presharedKey?: string; createdAt: string; updatedAt: string }
-interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null; routeWarnings?: string[] }
+interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null; routeWarnings?: string[]; endpointRoutes?: string[]; handshaking?: boolean; handshakeFailed?: boolean }
 
 const wgConfigs = ref<WgConfig[]>([])
 const wgStatus = ref<WgStatus>({ connected: false, configId: null, configName: null, state: 'disconnected', log: [], bytesSent: 0, bytesReceived: 0 })
