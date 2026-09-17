@@ -422,127 +422,244 @@ fn diff_new_utun(before: &[String]) -> Option<String> {
     None
 }
 
-/// 按 peerAllowedIPs 为接口添加路由，返回人类可读告警列表（供主进程显示）。
-///
-/// - `0.0.0.0/0` → 先为对端 endpoint 加主机路由（走物理网关，防环路，见下），
-///   再拆成 `0.0.0.0/1` + `128.0.0.0/1` 两条半默认路由指向 TUN。
-/// - 其它 IPv4 CIDR → `route add -net <cidr> -interface <ifname>`。
-/// - IPv6（含 `::/0`）→ `route add -inet6`。
-///
-/// 前缀冲突（`File exists`，典型场景：机器已装 OpenVPN/Tailscale 占用 0/1+128/1）：
-/// 不静默、不抢删（删别人的路由会断别人的网），返回醒目告警让用户决策。
-///
-/// 生命周期：路由以 `-interface <utunN>` 添加（接口作用域）。接口由主进程隧道任务
-/// 持有的 fd（OwnedFd）保活；disconnect() abort 隧道任务 → fd 关闭 → 接口销毁 →
-/// 内核自动回收这些接口作用域路由。（更正 d6d83751 旧注释：前提是 fd 真被释放，
-/// 见 run_tunnel_in_process 的 fd 所有权修复。）
-/// 应用 AllowedIPs 路由的结果
+/// 应用 AllowedIPs / endpoint 路由的结果。
 struct RouteApplyResult {
     /// 人类可读告警（供面板显示）
     warnings: Vec<String>,
     /// 本次**实际添加**的 endpoint 主机路由 host 列表。这些路由走物理网关（非
     /// `-interface utunN`），**不随接口销毁而消失**，disconnect 必须显式删除。
-    /// 只在 Added（我们成功添加）时记录；Exists（他人已有）不记，避免误删别人的路由。
     endpoint_routes: Vec<String>,
 }
 
-fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> RouteApplyResult {
-    let mut warnings: Vec<String> = Vec::new();
-    let mut endpoint_routes: Vec<String> = Vec::new();
-    let routes = conf.allowed_routes();
-    if routes.is_empty() {
-        eprintln!("[wg-tunnel] peerAllowedIPs 为空，未添加任何路由");
-        return RouteApplyResult { warnings, endpoint_routes };
+/// 路由视图：从 `route -n get <target>` 解析出的出口信息（纯数据，便于单测）。
+#[derive(Debug, Clone, PartialEq)]
+struct RouteView {
+    gateway: Option<String>,
+    interface: Option<String>,
+}
+
+/// endpoint 主机路由的处置决策（纯数据，便于单测）。
+#[derive(Debug, PartialEq)]
+enum EndpointRouteAction {
+    /// 已指向物理出口 → 复用，不重复添加
+    Reuse,
+    /// 不存在 → 添加
+    Add { ip: String, gateway: String },
+    /// 已存在但指向非物理出口（被其它 VPN 劫持）→ 覆盖（先删再加）
+    Overwrite { ip: String, gateway: String },
+    /// 无法解析对端 IP → 跳过
+    SkipNoEndpoint,
+    /// 无法解析默认路由（物理网关）→ 跳过
+    SkipNoDefault,
+}
+
+/// 决策：如何处置 endpoint 主机路由（**纯函数**，不执行任何命令）。
+///
+/// 关键语义（本缺陷修复点）：endpoint 主机路由**无条件**处置——本函数**完全不看
+/// AllowedIPs**。无论 AllowedIPs 是全流量还是具体网段，隧道自身的 UDP 包都必须能
+/// 到达对端；若系统默认路径被其它 VPN（OpenVPN/Tailscale）劫持，就必须显式把
+/// endpoint 指向物理网关，否则握手响应回不来、20s 超时（真机实测确认）。
+fn plan_endpoint_route(
+    conf: &TunnelConfig,
+    default: Option<&RouteView>,
+    current: Option<&RouteView>,
+) -> EndpointRouteAction {
+    let Some(ep_ip) = peer_endpoint_ip(&conf.peer_endpoint) else {
+        return EndpointRouteAction::SkipNoEndpoint;
+    };
+    let Some(def) = default else {
+        return EndpointRouteAction::SkipNoDefault;
+    };
+    // 已指向物理出口（接口或网关匹配默认路由）→ 复用
+    let already_physical = current
+        .map(|r| {
+            let same_iface = match (&r.interface, &def.interface) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            let same_gw = match (&r.gateway, &def.gateway) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            same_iface || same_gw
+        })
+        .unwrap_or(false);
+    if already_physical {
+        return EndpointRouteAction::Reuse;
     }
+    let Some(gateway) = def.gateway.clone() else {
+        // 默认路由无网关（异常）→ 无法指定物理出口
+        return EndpointRouteAction::SkipNoDefault;
+    };
+    if current.is_some() {
+        // 已存在但指向非物理出口 → 覆盖
+        EndpointRouteAction::Overwrite { ip: ep_ip, gateway }
+    } else {
+        EndpointRouteAction::Add { ip: ep_ip, gateway }
+    }
+}
 
-    let full_tunnel = routes.iter().any(|r| r == "0.0.0.0/0" || r == "::/0");
+/// 规划要执行的 route 动作（纯函数，便于单测）。endpoint 主机路由无条件纳入。
+fn plan_route_actions(
+    conf: &TunnelConfig,
+    ifname: &str,
+    default: Option<&RouteView>,
+    endpoint_current: Option<&RouteView>,
+) -> Vec<RouteAction> {
+    let mut actions: Vec<RouteAction> = Vec::new();
 
-    // ── 防环路：全流量隧道必须先给对端 endpoint 加走物理网关的主机路由 ──
-    // 否则隧道自身发往 endpoint 的 UDP 包会被 0/1 半默认路由吸回隧道 → 自毁。
-    // 这是 wg-quick 的标准做法。
-    if full_tunnel {
-        if let Some(ep_ip) = peer_endpoint_ip(&conf.peer_endpoint) {
-            match default_gateway() {
-                Some(gw) => {
-                    let res = run_route_cmd(&["-n", "add", "-host", &ep_ip, "-gateway", &gw]);
-                    match res {
-                        RouteOutcome::Added => {
-                            eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} → {gw} ✓（防环路）");
-                            endpoint_routes.push(ep_ip);
-                        }
-                        RouteOutcome::Exists => {
-                            eprintln!("[wg-tunnel] endpoint 主机路由 {ep_ip} 已存在（复用，不记录清理）");
-                        }
-                        RouteOutcome::OtherErr(e) => {
-                            warnings.push(format!(
-                                "⚠️ 无法为对端 {ep_ip} 添加防环路主机路由（{e}）；全流量模式下隧道可能自毁"
-                            ));
-                        }
-                    }
-                }
-                None => {
-                    warnings.push(format!(
-                        "⚠️ 未能解析默认网关，无法为对端 {ep_ip} 添加防环路主机路由"
-                    ));
-                }
-            }
+    // ── endpoint 主机路由（无条件，见 plan_endpoint_route 说明）──
+    match plan_endpoint_route(conf, default, endpoint_current) {
+        EndpointRouteAction::Add { ip, gateway } => {
+            actions.push(RouteAction::AddHost { ip, gateway });
         }
+        EndpointRouteAction::Overwrite { ip, gateway } => {
+            actions.push(RouteAction::DeleteHost { ip: ip.clone() });
+            actions.push(RouteAction::AddHost { ip, gateway });
+        }
+        EndpointRouteAction::Reuse | EndpointRouteAction::SkipNoEndpoint
+        | EndpointRouteAction::SkipNoDefault => {}
     }
 
-    let mut all_failed = true;
-    let mut added_count = 0usize;
-    for cidr in routes {
-        let mut cmds: Vec<Vec<String>> = Vec::new();
+    // ── 业务网段路由（按 AllowedIPs）──
+    for cidr in conf.allowed_routes() {
         if is_ipv6_cidr(&cidr) {
             if cidr == "::/0" {
                 for half in ["::/1", "8000::/1"] {
-                    cmds.push(vec!["-n", "add", "-inet6", "-net", half, "-interface", ifname].iter().map(|s| s.to_string()).collect());
+                    actions.push(RouteAction::AddNetV6 { cidr: half.to_string(), ifname: ifname.to_string() });
                 }
             } else {
-                cmds.push(vec!["-n", "add", "-inet6", "-net", &cidr, "-interface", ifname].iter().map(|s| s.to_string()).collect());
+                actions.push(RouteAction::AddNetV6 { cidr, ifname: ifname.to_string() });
             }
         } else if cidr == "0.0.0.0/0" {
+            // 半默认路由（更具体，抢流量；不覆盖 default）
             for half in ["0.0.0.0/1", "128.0.0.0/1"] {
-                cmds.push(vec!["-n", "add", "-net", half, "-interface", ifname].iter().map(|s| s.to_string()).collect());
+                actions.push(RouteAction::AddNet { cidr: half.to_string(), ifname: ifname.to_string() });
             }
         } else {
-            cmds.push(vec!["-n", "add", "-net", &cidr, "-interface", ifname].iter().map(|s| s.to_string()).collect());
+            actions.push(RouteAction::AddNet { cidr, ifname: ifname.to_string() });
         }
+    }
+    actions
+}
 
-        for cmd in cmds {
-            let args: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
-            match run_route_cmd(&args) {
-                RouteOutcome::Added => {
-                    added_count += 1;
-                    all_failed = false;
+/// 待执行的 route 动作（纯数据）
+#[derive(Debug, PartialEq)]
+enum RouteAction {
+    /// 先删除（覆盖被其它 VPN 劫持的 endpoint 主机路由）
+    DeleteHost { ip: String },
+    /// 添加 endpoint 主机路由走物理网关
+    AddHost { ip: String, gateway: String },
+    /// 添加 IPv4 业务网段路由指向 TUN 接口
+    AddNet { cidr: String, ifname: String },
+    /// 添加 IPv6 业务网段路由指向 TUN 接口
+    AddNetV6 { cidr: String, ifname: String },
+}
+
+/// 按 peerAllowedIPs 为接口添加路由，返回告警与本次添加的 endpoint 主机路由。
+///
+/// - **endpoint 主机路由：无条件添加**（不止全流量隧道）——隧道自身 UDP 包必须到达
+///   对端；默认路径被其它 VPN 劫持时必须显式指向物理网关（物理网关取自 `default`
+///   路由，`0/1` 半默认是其它 VPN 的，不能取）。
+/// - `0.0.0.0/0` → 拆成 `0.0.0.0/1` + `128.0.0.0/1` 两条半默认路由指向 TUN。
+/// - 其它 IPv4 CIDR → `route add -net <cidr> -interface <ifname>`。
+/// - IPv6（含 `::/0`）→ `route add -inet6`。
+///
+/// 前缀冲突（`File exists`，机器已装 OpenVPN/Tailscale 占用 0/1+128/1）：不静默、
+/// 不抢删（删别人的路由会断别人的网），返回醒目告警让用户决策。
+///
+/// 生命周期：业务路由以 `-interface <utunN>` 添加（接口作用域），随接口销毁被内核
+/// 回收；endpoint 主机路由走物理网关，不随接口消失，由 disconnect 依 endpoint_routes
+/// 显式删除。
+fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> RouteApplyResult {
+    let default = default_route();
+    let endpoint_current = peer_endpoint_ip(&conf.peer_endpoint)
+        .as_deref()
+        .and_then(route_view);
+    let actions = plan_route_actions(conf, ifname, default.as_ref(), endpoint_current.as_ref());
+    let mut result = apply_route_actions(&actions);
+
+    // 规划阶段无法表达的"环境缺失"告警
+    if let Some(ip) = peer_endpoint_ip(&conf.peer_endpoint) {
+        if default.is_none() {
+            result.warnings.push(format!(
+                "⚠️ 未能解析默认路由，无法为对端 {ip} 指定物理网关；若默认路径被其它 VPN 占用，握手可能失败"
+            ));
+        }
+    } else {
+        result
+            .warnings
+            .push("⚠️ 无法解析对端 IP，未添加 endpoint 主机路由".to_string());
+    }
+    result
+}
+
+/// 执行规划好的 route 动作，汇总告警与 endpoint 主机路由记录。
+fn apply_route_actions(actions: &[RouteAction]) -> RouteApplyResult {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut endpoint_routes: Vec<String> = Vec::new();
+    let mut net_attempted = 0usize;
+    let mut net_added = 0usize;
+
+    for action in actions {
+        match action {
+            RouteAction::DeleteHost { ip } => {
+                // 覆盖前删除被劫持路由；失败不阻塞（随后的 add 仍会尝试并给出结果）
+                let _ = run_route_cmd(&["-n", "delete", "-host", ip]);
+            }
+            RouteAction::AddHost { ip, gateway } => {
+                match run_route_cmd(&["-n", "add", "-host", ip, "-gateway", gateway]) {
+                    RouteOutcome::Added => {
+                        eprintln!("[wg-tunnel] endpoint 主机路由 {ip} → {gateway} ✓（物理出口）");
+                        endpoint_routes.push(ip.clone());
+                    }
+                    RouteOutcome::Exists => {
+                        eprintln!("[wg-tunnel] endpoint 主机路由 {ip} → {gateway} 已存在（复用）");
+                        endpoint_routes.push(ip.clone());
+                    }
+                    RouteOutcome::OtherErr(e) => {
+                        warnings.push(format!(
+                            "⚠️ 无法为对端 {ip} 指定物理网关路由（{e}）；若默认路径被其它 VPN 占用，握手可能失败"
+                        ));
+                    }
                 }
-                RouteOutcome::Exists => {
-                    // 前缀已被其它 VPN 占用——不抢删，醒目告警
-                    let prefix = args
-                        .iter()
-                        .position(|&a| a == "-net")
-                        .and_then(|i| args.get(i + 1))
-                        .copied()
-                        .unwrap_or(&cidr);
-                    warnings.push(format!(
-                        "⚠️ 路由 {prefix} 已被其它 VPN 占用（可能是 OpenVPN/Tailscale），本次未接管；\
+            }
+            RouteAction::AddNet { cidr, ifname } => {
+                net_attempted += 1;
+                match run_route_cmd(&["-n", "add", "-net", cidr, "-interface", ifname]) {
+                    RouteOutcome::Added => net_added += 1,
+                    RouteOutcome::Exists => warnings.push(format!(
+                        "⚠️ 路由 {cidr} 已被其它 VPN 占用（可能是 OpenVPN/Tailscale），本次未接管；\
                          如需 WG 全流量，请先断开其它 VPN，或把 AllowedIPs 改为对端具体网段"
-                    ));
+                    )),
+                    RouteOutcome::OtherErr(e) => {
+                        warnings.push(format!("⚠️ 路由 {cidr} 添加失败: {e}"))
+                    }
                 }
-                RouteOutcome::OtherErr(e) => {
-                    warnings.push(format!("⚠️ 路由 {} 添加失败: {e}", args.join(" ")));
+            }
+            RouteAction::AddNetV6 { cidr, ifname } => {
+                net_attempted += 1;
+                match run_route_cmd(&["-n", "add", "-inet6", "-net", cidr, "-interface", ifname]) {
+                    RouteOutcome::Added => net_added += 1,
+                    RouteOutcome::Exists => warnings.push(format!(
+                        "⚠️ 路由 {cidr} 已被其它 VPN 占用（可能是 OpenVPN/Tailscale），本次未接管"
+                    )),
+                    RouteOutcome::OtherErr(e) => {
+                        warnings.push(format!("⚠️ 路由 {cidr} 添加失败: {e}"))
+                    }
                 }
             }
         }
     }
 
-    if added_count == 0 && all_failed {
+    if net_attempted > 0 && net_added == 0 {
         warnings.push(
             "⚠️ 所有 AllowedIPs 路由均未生效——隧道虽已连接，但流量不会进入隧道".to_string(),
         );
     }
     RouteApplyResult { warnings, endpoint_routes }
 }
+
 
 /// 路由命令执行结果
 enum RouteOutcome {
@@ -615,26 +732,45 @@ fn peer_endpoint_ip(endpoint: &str) -> Option<String> {
     Some(ep.split(':').next().unwrap_or(ep).to_string())
 }
 
-/// 解析默认网关（`route -n get default` 输出里的 gateway: 字段）。
-fn default_gateway() -> Option<String> {
+/// 系统默认路由的出口（物理网关 + 接口）。
+/// 注意：取的是 `default`（如 `192.168.1.1 en0`），**不是** `0/1` 半默认——
+/// 后者在装了 OpenVPN/Tailscale 的机器上指向 VPN 隧道，用它会把 endpoint 包
+/// 送进错误的出口。
+fn default_route() -> Option<RouteView> {
+    route_view("default")
+}
+
+/// 查询到达某目标（host IP 或 "default"）的当前路由出口。
+/// 解析 `route -n get <target>` 的 `gateway:` 与 `interface:` 字段。
+fn route_view(target: &str) -> Option<RouteView> {
     let out = std::process::Command::new("route")
-        .args(["-n", "get", "default"])
+        .args(["-n", "get", target])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut gateway = None;
+    let mut interface = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("gateway:") {
-            let gw = rest.trim();
-            if !gw.is_empty() {
-                return Some(gw.to_string());
+            let v = rest.trim();
+            if !v.is_empty() {
+                gateway = Some(v.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("interface:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                interface = Some(v.to_string());
             }
         }
     }
-    None
+    if gateway.is_none() && interface.is_none() {
+        return None;
+    }
+    Some(RouteView { gateway, interface })
 }
 
 /// 路由计划 sidecar：helper 把路由结果写入 `{conf}.routes.json`，主进程读取后
@@ -1138,9 +1274,87 @@ mod tests {
         assert!(h2.contains("10.0.0.1"));
     }
 
+    fn cfg_endpoint(endpoint: &str, allowed: &str) -> TunnelConfig {
+        let mut c = cfg_with(Some("172.0.0.2/32"), Some(allowed));
+        c.peer_endpoint = endpoint.to_string();
+        c
+    }
+
+    fn view(gw: &str, iface: &str) -> RouteView {
+        RouteView { gateway: Some(gw.to_string()), interface: Some(iface.to_string()) }
+    }
+
+    /// 本缺陷核心回归：endpoint 主机路由**与 AllowedIPs 无关**，必须无条件规划。
+    /// 旧实现仅在 AllowedIPs 含 0.0.0.0/0 时添加 → AllowedIPs=具体网段时漏加 →
+    /// 出口被其它 VPN 劫持 → 握手失败。这里断言具体网段场景也必须规划 Add。
+    #[test]
+    fn endpoint_route_added_regardless_of_allowed_ips() {
+        let def = view("192.168.1.1", "en0");
+
+        // 非全流量（用户现在的配置）
+        let c_specific = cfg_endpoint("203.56.169.105:51820", "172.0.0.0/24");
+        let act = plan_endpoint_route(&c_specific, Some(&def), None);
+        assert_eq!(
+            act,
+            EndpointRouteAction::Add { ip: "203.56.169.105".into(), gateway: "192.168.1.1".into() },
+            "具体网段 AllowedIPs 也必须规划 endpoint 主机路由"
+        );
+
+        // 全流量——结果应与具体网段一致（证明不依赖 AllowedIPs）
+        let c_full = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
+        let act_full = plan_endpoint_route(&c_full, Some(&def), None);
+        assert_eq!(act, act_full, "endpoint 路由处置不应随 AllowedIPs 变化");
+
+        // plan_route_actions 整体计划里也必须含 AddHost（不管 AllowedIPs）
+        let actions = plan_route_actions(&c_specific, "utun5", Some(&def), None);
+        assert!(
+            actions.iter().any(|a| matches!(a, RouteAction::AddHost { ip, .. } if ip == "203.56.169.105")),
+            "计划必须包含 endpoint 主机路由: {:?}", actions
+        );
+    }
+
+    /// 被其它 VPN 劫持（endpoint 走 utun4/10.8.0.1）→ 覆盖（先删再加）
+    #[test]
+    fn endpoint_route_overwrites_hijacked_route() {
+        let def = view("192.168.1.1", "en0");
+        let hijacked = view("10.8.0.1", "utun4");
+        let c = cfg_endpoint("203.56.169.105:51820", "172.0.0.0/24");
+        let act = plan_endpoint_route(&c, Some(&def), Some(&hijacked));
+        assert_eq!(
+            act,
+            EndpointRouteAction::Overwrite { ip: "203.56.169.105".into(), gateway: "192.168.1.1".into() }
+        );
+        // 覆盖在动作序列里体现为 delete 后 add
+        let actions = plan_route_actions(&c, "utun5", Some(&def), Some(&hijacked));
+        assert!(matches!(actions[0], RouteAction::DeleteHost { .. }), "应先删: {:?}", actions);
+        assert!(matches!(actions[1], RouteAction::AddHost { .. }), "后加: {:?}", actions);
+    }
+
+    /// 已指向物理出口 → 复用，不重复添加、不 delete
+    #[test]
+    fn endpoint_route_reuses_when_already_physical() {
+        let def = view("192.168.1.1", "en0");
+        let already = view("192.168.1.1", "en0");
+        let c = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
+        assert_eq!(plan_endpoint_route(&c, Some(&def), Some(&already)), EndpointRouteAction::Reuse);
+        let actions = plan_route_actions(&c, "utun5", Some(&def), Some(&already));
+        assert!(
+            !actions.iter().any(|a| matches!(a, RouteAction::AddHost { .. } | RouteAction::DeleteHost { .. })),
+            "复用场景不应有 host 增删: {:?}", actions
+        );
+    }
+
+    /// 无法解析默认路由 → 跳过（不 panic），并返回 SkipNoDefault
+    #[test]
+    fn endpoint_route_skips_without_default() {
+        let c = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
+        assert_eq!(plan_endpoint_route(&c, None, None), EndpointRouteAction::SkipNoDefault);
+    }
+
     /// route_plan_path 派生稳定（sidecar 路径在删 conf 前算好，与 conf 同源）
     #[test]
     fn route_plan_path_derivation() {
         assert_eq!(route_plan_path("/tmp/supertool-wg-123.json"), "/tmp/supertool-wg-123.json.routes.json");
     }
 }
+
