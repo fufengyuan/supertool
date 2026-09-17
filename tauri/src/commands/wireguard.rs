@@ -124,6 +124,7 @@ pub async fn wireguard_connect(
     address: Option<String>,
     mtu: Option<i64>,
     peer_allowed_ips: Option<String>,
+    dns: Option<String>,
 ) -> Result<serde_json::Value, String> {
     match wg.connect(
         &config_id,
@@ -135,6 +136,7 @@ pub async fn wireguard_connect(
         address.as_deref(),
         mtu,
         peer_allowed_ips.as_deref(),
+        dns.as_deref(),
     )
     .await
     {

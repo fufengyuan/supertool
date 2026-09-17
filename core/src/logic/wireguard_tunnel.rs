@@ -33,6 +33,9 @@ pub struct TunnelConfig {
     /// 决定 TUN 上要添加哪些路由——缺了它「连上却访问不了对端」。
     #[serde(rename = "peerAllowedIPs", default)]
     pub peer_allowed_ips: Option<String>,
+    /// 客户端配置的 DNS（逗号分隔）。全流量模式下作用于系统 DNS。
+    #[serde(default)]
+    pub dns: Option<String>,
 }
 
 impl TunnelConfig {
@@ -80,13 +83,7 @@ impl TunnelConfig {
             _ => None,
         };
 
-        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| format!("绑定 UDP socket 失败: {}", e))?;
-        socket
-            .connect(&self.peer_endpoint)
-            .await
-            .map_err(|e| format!("连接对端失败: {}", e))?;
+        let socket = connect_udp(&self.peer_endpoint).await?;
 
         let tunn = Tunn::new(static_private, peer_public, psk, Some(25), 1, None);
         Ok((tunn, socket))
@@ -121,6 +118,35 @@ impl TunnelConfig {
             .filter(|s| !s.is_empty() && s.contains('/'))
             .collect()
     }
+}
+
+/// 解析 endpoint（支持域名）为 SocketAddr。多地址取第一个。
+/// 域名每次调用都重新解析 —— 重连/网络变化时不复用旧地址（P0-4）。
+pub async fn resolve_endpoint(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, port));
+    }
+    let mut addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS 解析失败 {}:{} - {}", host, port, e))?;
+    addrs
+        .next()
+        .ok_or_else(|| format!("DNS 无结果: {}:{}", host, port))
+}
+
+/// 绑定并连接 UDP socket 到 endpoint（支持域名，DNS 变化时重解析）。
+pub async fn connect_udp(peer_endpoint: &str) -> Result<tokio::net::UdpSocket, String> {
+    let (host, port) = split_endpoint(peer_endpoint)
+        .ok_or_else(|| format!("无法解析 endpoint: {}", peer_endpoint))?;
+    let addr = resolve_endpoint(&host, port).await?;
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("绑定 UDP socket 失败: {}", e))?;
+    socket
+        .connect(addr)
+        .await
+        .map_err(|e| format!("连接对端失败: {}", e))?;
+    Ok(socket)
 }
 
 /// CIDR 前缀长度 → 点分十进制 netmask（IPv4）。
@@ -173,6 +199,12 @@ pub struct TunnelStatus {
     /// 握手超时失败（无法与对端建立连接）
     #[serde(rename = "handshakeFailed")]
     pub handshake_failed: bool,
+    /// 重连尝试次数（首次握手失败/链路中断后的累计重试）
+    #[serde(rename = "retryCount")]
+    pub retry_count: u32,
+    /// 链路状态："up"（握手新鲜）/ "reconnecting"（断链重连中）/ "down"
+    #[serde(rename = "linkState")]
+    pub link_state: String,
     pub log: Vec<String>,
 }
 
@@ -189,6 +221,8 @@ impl TunnelStatus {
             endpoint_routes: Vec::new(),
             handshaking: false,
             handshake_failed: false,
+            retry_count: 0,
+            link_state: "down".to_string(),
             log: Vec::new(),
         }
     }
@@ -203,9 +237,121 @@ impl Default for TunnelStatus {
 const TUN_MTU: usize = 1500;
 const WG_BUF: usize = 1580;
 const MAX_LOG_LINES: usize = 500;
-/// 首次握手超时：超过此时长仍未完成握手则判失败（诚实状态 + 排查提示）。
-/// WireGuard 正常握手在亚秒级完成，20s 足够覆盖高延迟链路。
+/// 首次握手超时：超过此时长仍未完成握手则先报"握手失败"提示（诚实状态 + 排查提示），
+/// 但**不退出**——转入后台指数退避重试（对齐官方客户端持续重连）。
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+// ── 健壮性参数（对齐官方 WireGuard 客户端行为）──
+/// 链路存活检测：每 3s 检查一次握手新鲜度与网络变化
+const LIVENESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// 会话重键阈值：距上次握手超过此时长即主动触发重握手（官方 REKEY_AFTER_TIME=120s）
+const REKEY_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+/// 会话超时：距上次握手超过此时长视为链路已断（官方 REJECT_AFTER_TIME=180s），
+/// 状态转 connecting 并触发重连，避免"假活"（connected=true 但不通）
+const SESSION_EXPIRED: std::time::Duration = std::time::Duration::from_secs(180);
+/// 重连退避上限
+const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// 瞬时错误容忍上限：连续 N 次瞬时错误才判定致命退出
+const TRANSIENT_ERR_LIMIT: u32 = 10;
+/// 自动恢复上限：隧道循环异常退出（致命错误/瞬时超限）时，在进程内重建 socket+Tunn
+/// 重试的次数上限——避免接口真死时无限重启风暴。
+const MAX_RECOVERIES: u32 = 3;
+
+/// 指数退避：1s→2s→4s→8s→16s→30s（上限 BACKOFF_MAX）。attempt 从 0 开始。
+fn backoff_delay(attempt: u32) -> std::time::Duration {
+    let secs = 1u64 << attempt.min(6); // 1,2,4,8,16,32,64
+    let d = std::time::Duration::from_secs(secs);
+    if d > BACKOFF_MAX {
+        BACKOFF_MAX
+    } else {
+        d
+    }
+}
+
+/// 链路存活判定：距上次握手时长 vs 阈值。
+/// `since` 为 None（从未握手）不算过期（由首次握手超时逻辑单独处理）。
+fn is_session_expired(since: Option<std::time::Duration>, threshold: std::time::Duration) -> bool {
+    matches!(since, Some(d) if d > threshold)
+}
+
+/// 是否应触发重握手（到期重键或会话过期）。None（从未握手）→ false。
+fn needs_rehandshake(since: Option<std::time::Duration>) -> bool {
+    is_session_expired(since, REKEY_AFTER)
+}
+
+/// IO 错误分类：决定容忍还是致命。
+#[derive(Debug, PartialEq)]
+enum ErrClass {
+    /// 瞬时错误（EINTR/EAGAIN/EWOULDBLOCK/WouldBlock）→ 重试并计数
+    Transient,
+    /// 网络已断信号（ICMP 端口不可达/网络不可达/主机不可达）→ 触发重连
+    NetworkDown,
+    /// 致命（fd 失效/接口消失）→ 退出并由守护决定是否重启
+    Fatal,
+}
+
+/// 分类 IO 错误（纯函数，便于单测）。默认按瞬时处理（保守：不轻易判死）。
+fn classify_io_error(err: &std::io::Error) -> ErrClass {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => ErrClass::Transient,
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted | ErrorKind::NotConnected => ErrClass::NetworkDown,
+        ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => ErrClass::Fatal,
+        _ => {
+            // 依据 errno 文本兜底（macOS 上 TUN fd 失效多为 EBADF/ENXIO）
+            let s = err.to_string();
+            if s.contains("Bad file descriptor")
+                || s.contains("os error 9")
+                || s.contains("Device not configured")
+                || s.contains("os error 6")
+            {
+                ErrClass::Fatal
+            } else if s.contains("Network is down") || s.contains("No route to host") {
+                ErrClass::NetworkDown
+            } else {
+                ErrClass::Transient
+            }
+        }
+    }
+}
+
+/// 解析 endpoint 为 (host, port)，支持 `host:port`、`[v6]:port`、`host`（默认 51820）。
+fn split_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    let ep = endpoint.trim();
+    if ep.is_empty() {
+        return None;
+    }
+    // [v6]:port
+    if let Some(rest) = ep.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = rest[..end].to_string();
+            let port = rest[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(51820);
+            return Some((host, port));
+        }
+    }
+    // 纯 v6（多个冒号且无方括号）→ 无端口
+    if ep.matches(':').count() > 1 {
+        return Some((ep.to_string(), 51820));
+    }
+    // host:port（末尾数字才是端口）
+    if let Some((h, p)) = ep.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Some((h.to_string(), port));
+        }
+    }
+    Some((ep.to_string(), 51820))
+}
+
+/// 网络变化指纹：默认路由的 (gateway, interface)。任一变即视为网络变化。
+/// 用于 P0-3（无需 root，读 `route -n get default`）。
+fn default_route_signature() -> Option<(String, String)> {
+    let rv = default_route()?;
+    Some((rv.gateway.unwrap_or_default(), rv.interface.unwrap_or_default()))
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // SCM_RIGHTS：跨进程传递 TUN fd（辅助进程 root 创建 → 主进程）
@@ -355,7 +501,7 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
 
     // ── 按 peerAllowedIPs 添加路由（辅助进程有 root），结果写 sidecar 供主进程使用 ──
     let sidecar_path = route_plan_path(conf_path);
-    let plan = if let Some(ref name) = ifname {
+    let mut plan = if let Some(ref name) = ifname {
         let result = add_allowed_routes(&conf, name);
         RoutePlan {
             route_warnings: result.warnings,
@@ -369,6 +515,25 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
             endpoint_routes: Vec::new(),
         }
     };
+
+    // ── DNS（P1-5）：如实标注，不静默忽略 ──
+    // macOS 上为 utun 作用域设置系统 DNS 需创建/管理 Network Service（scutil/networksetup），
+    // 属系统级改动且难以安全回滚（半途崩溃会残留错误 DNS 配置）。当前版本**不自动应用**，
+    // 但明确告知用户——避免"配了却没生效"的静默困惑。全流量模式下用户如遇域名解析异常，
+    // 应手动将 DNS 指向配置的服务器（此提示进面板日志 + route_warnings 供 UI 展示）。
+    if let Some(dns) = conf.dns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let full_tunnel = conf.allowed_routes().iter().any(|r| r == "0.0.0.0/0" || r == "::/0");
+        let msg = if full_tunnel {
+            format!(
+                "ℹ️ 配置的 DNS（{}）暂未自动应用到系统（本版本限制）；如域名解析异常请手动设置 DNS",
+                dns
+            )
+        } else {
+            format!("ℹ️ 配置的 DNS（{}）暂未自动应用（非全流量模式不影响现有解析）", dns)
+        };
+        eprintln!("[wg-tunnel] {}", msg);
+        plan.route_warnings.push(msg);
+    }
     write_route_plan(&sidecar_path, &plan);
 
     // 用 ManuallyDrop 包裹：send_fd 传走 fd 后不 drop（避免关闭 fd），进程退出由 OS 回收
@@ -981,6 +1146,8 @@ pub async fn run_tunnel_in_process(
         s.connected = false;
         s.handshaking = true;
         s.handshake_failed = false;
+        s.retry_count = 0;
+        s.link_state = "connecting".to_string();
         s.tun_interface = real_ifname;
         s.route_warnings = route_plan.route_warnings.clone();
         s.endpoint_routes = route_plan.endpoint_routes.clone();
@@ -999,18 +1166,64 @@ pub async fn run_tunnel_in_process(
         }
     }
 
-    let endpoint_for_diag = conf.peer_endpoint.clone();
-    forwarding_loop(tunn, tun_device, socket, status, endpoint_for_diag).await;
+    // 移交 conf 给转发循环（重连时需重新解析 endpoint / 重建 socket）
+    forwarding_loop(tunn, tun_device, socket, status, conf).await;
     // 循环退出/任务结束：_tun_fd_owner drop → 关闭 fd → 接口销毁 → 路由由内核回收
     Ok(())
 }
 
+/// 刷新 endpoint 主机路由（网络变化致网关变更后，旧 host 路由失效）。
+/// 需 root：走免密 `sudo -n <本程序> wg-route-set`（先删后加）。best-effort，失败仅记日志。
+fn refresh_endpoint_route(host: &str, gateway: &str, status: &Arc<Mutex<TunnelStatus>>) {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().to_string(),
+        Err(e) => {
+            if let Ok(mut s) = status.lock() {
+                s.log.push(format!("⚠️ 无法定位程序路径以刷新 endpoint 路由: {}", e));
+            }
+            return;
+        }
+    };
+    match std::process::Command::new("sudo")
+        .args(["-n", &exe, "wg-route-set", "--host", host, "--gateway", gateway])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            if let Ok(mut s) = status.lock() {
+                s.log
+                    .push(format!("已按新网关刷新 endpoint 主机路由 {} → {}", host, gateway));
+            }
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if let Ok(mut s) = status.lock() {
+                s.log.push(format!(
+                    "⚠️ 刷新 endpoint 主机路由失败（{}）；网络变化后握手可能受影响",
+                    stderr.trim()
+                ));
+            }
+        }
+        Err(e) => {
+            if let Ok(mut s) = status.lock() {
+                s.log.push(format!("⚠️ 刷新 endpoint 主机路由执行失败: {}", e));
+            }
+        }
+    }
+}
+
+/// 隧道转发主循环（健壮性核心）：
+/// - **断线不退出**：握手超时/失败转入指数退避持续重试（P0-1），仅用户 disconnect 终止
+/// - **链路存活自愈**：握手成功后持续监控 `stats().0`；超 REKEY_AFTER 主动重键，
+///   超 SESSION_EXPIRED 判链路断→转 reconnecting 并重连（P0-2，杜绝"假活"）
+/// - **网络变化响应**：每 LIVENESS_INTERVAL 比对默认路由指纹；变化则重建 socket +
+///   重新解析 endpoint + 刷新 endpoint 主机路由（P0-3/P0-4）
+/// - **瞬时错误容忍**：TUN/UDP 读写错误分类，瞬时重试计数，仅致命才退出（P1-6）
 async fn forwarding_loop(
     mut tunn: Tunn,
     mut tun_device: tun2::AsyncDevice,
-    socket: tokio::net::UdpSocket,
+    mut socket: tokio::net::UdpSocket,
     status: Arc<Mutex<TunnelStatus>>,
-    peer_endpoint: String,
+    conf: TunnelConfig,
 ) {
     let mut tun_read_buf = [0u8; TUN_MTU];
     let mut wg_encap_buf = [0u8; WG_BUF];
@@ -1018,61 +1231,158 @@ async fn forwarding_loop(
 
     let mut keepalive_timer = tokio::time::interval(tokio::time::Duration::from_secs(25));
     keepalive_timer.tick().await; // skip immediate first tick
+    let mut liveness_timer = tokio::time::interval(LIVENESS_INTERVAL);
+    liveness_timer.tick().await; // skip immediate first tick
 
-    // 握手监控：每 1s 检查 boringtun 是否已完成首次握手（stats().0 = time since last handshake）
-    let mut handshake_timer = tokio::time::interval(tokio::time::Duration::from_secs(1));
-    handshake_timer.tick().await; // skip immediate first tick
-    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut handshake_done = false;
-
+    // ── 状态机局部变量 ──
     let mut bytes_sent: u64 = 0;
     let mut bytes_received: u64 = 0;
+    let mut handshake_done = false;
+    let mut first_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut retry_count: u32 = 0;
+    let mut next_retry_at: Option<tokio::time::Instant> = None;
+    let mut transient_tun_errs: u32 = 0;
+    let mut transient_udp_errs: u32 = 0;
+    let mut net_sig = default_route_signature();
+    let mut recoveries: u32 = 0;
 
-    let add_log = |status: &Arc<Mutex<TunnelStatus>>, msg: String| {
-        if let Ok(mut s) = status.lock() {
-            s.log.push(msg);
-            if s.log.len() > MAX_LOG_LINES {
-                let drain_to = s.log.len() - MAX_LOG_LINES;
-                s.log.drain(0..drain_to);
+    macro_rules! add_log {
+        ($msg:expr) => {{
+            if let Ok(mut s) = status.lock() {
+                s.log.push($msg);
+                if s.log.len() > MAX_LOG_LINES {
+                    let drain_to = s.log.len() - MAX_LOG_LINES;
+                    s.log.drain(0..drain_to);
+                }
             }
-        }
-    };
+        }};
+    }
+
+    // 发送一次握手初始化
+    macro_rules! do_handshake {
+        () => {{
+            let mut buf = [0u8; 148];
+            if let TunnResult::WriteToNetwork(packet) =
+                tunn.format_handshake_initiation(&mut buf, false)
+            {
+                if let Err(e) = socket.send(packet).await {
+                    add_log!(format!("握手包发送失败: {}", e));
+                }
+            }
+        }};
+    }
+
+    // 进入"重连中"：置状态 + 立即安排一次握手重试（保留接口与 fd）。
+    // 注意：不在此重置 retry_count——重连风暴时退避应单调增长，仅握手成功才归零。
+    macro_rules! enter_reconnecting {
+        ($reason:expr) => {{
+            if let Ok(mut s) = status.lock() {
+                s.connected = false;
+                s.handshaking = true;
+                s.link_state = "reconnecting".to_string();
+            }
+            add_log!(format!("🔄 {}，正在重连…", $reason));
+            handshake_done = false;
+            first_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+            next_retry_at = Some(tokio::time::Instant::now());
+        }};
+    }
+
+    // 重建 UDP socket（重新解析 endpoint）
+    macro_rules! rebuild_socket {
+        () => {{
+            match connect_udp(&conf.peer_endpoint).await {
+                Ok(ns) => {
+                    socket = ns;
+                    true
+                }
+                Err(e) => {
+                    add_log!(format!("重建 UDP socket 失败: {}", e));
+                    false
+                }
+            }
+        }};
+    }
+
+    // 自动恢复（P1-6 守护）：致命错误/瞬时超限时，在进程内重建 socket + Tunn 重试，
+    // 上限 MAX_RECOVERIES，避免无限重启风暴。接口真死（TUN fd 失效）时重建无效，
+    // 会迅速达到上限并退出。
+    macro_rules! fatal_exit {
+        ($why:expr) => {{
+            recoveries += 1;
+            if recoveries > MAX_RECOVERIES {
+                add_log!(format!(
+                    "{}；已达自动恢复上限（{} 次），停止隧道任务",
+                    $why, MAX_RECOVERIES
+                ));
+                break;
+            }
+            add_log!(format!(
+                "{}；自动恢复（{}/{}）…",
+                $why, recoveries, MAX_RECOVERIES
+            ));
+            match conf.build_tunnel().await {
+                Ok((t, s)) => {
+                    tunn = t;
+                    socket = s;
+                }
+                Err(e) => add_log!(format!("自动恢复重建失败: {}", e)),
+            }
+            enter_reconnecting!("自动恢复");
+        }};
+    }
 
     loop {
         tokio::select! {
             read_result = tun_device.read(&mut tun_read_buf) => {
                 match read_result {
                     Ok(n) if n >= 20 => {
+                        transient_tun_errs = 0;
                         let ip_packet = &tun_read_buf[..n];
                         match tunn.encapsulate(ip_packet, &mut wg_encap_buf) {
                             TunnResult::WriteToNetwork(encrypted) => {
                                 if let Err(e) = socket.send(encrypted).await {
-                                    add_log(&status, format!("发送加密包失败: {}", e));
+                                    add_log!(format!("发送加密包失败: {}", e));
+                                    if classify_io_error(&e) == ErrClass::NetworkDown {
+                                        enter_reconnecting!("网络不可达");
+                                    }
                                 } else {
                                     bytes_sent += encrypted.len() as u64;
                                 }
                             }
-                            TunnResult::Err(e) => add_log(&status, format!("encapsulate 错误: {:?}", e)),
+                            TunnResult::Err(e) => add_log!(format!("encapsulate 错误: {:?}", e)),
                             _ => {}
                         }
                     }
+                    Ok(_) => { transient_tun_errs = 0; }
                     Err(e) => {
-                        add_log(&status, format!("TUN 读取错误, 退出: {}", e));
-                        break;
+                        match classify_io_error(&e) {
+                            ErrClass::Transient => {
+                                transient_tun_errs += 1;
+                                add_log!(format!("TUN 读取瞬时错误（{}/{}）: {}", transient_tun_errs, TRANSIENT_ERR_LIMIT, e));
+                                if transient_tun_errs >= TRANSIENT_ERR_LIMIT {
+                                    fatal_exit!("TUN 读取连续瞬时错误超限");
+                                }
+                            }
+                            ErrClass::NetworkDown => enter_reconnecting!("TUN 网络不可达"),
+                            ErrClass::Fatal => {
+                                fatal_exit!(format!("TUN 读取致命错误: {}", e));
+                            }
+                        }
                     }
-                    _ => {}
                 }
             }
 
             recv_result = socket.recv_from(&mut udp_recv_buf) => {
                 match recv_result {
                     Ok((n, _)) if n > 0 => {
+                        transient_udp_errs = 0;
                         let datagram = &udp_recv_buf[..n];
                         bytes_received += n as u64;
                         match tunn.decapsulate(None, datagram, &mut tun_read_buf) {
                             TunnResult::WriteToNetwork(response_pkt) => {
                                 if let Err(e) = socket.send(response_pkt).await {
-                                    add_log(&status, format!("发送解密响应失败: {}", e));
+                                    add_log!(format!("发送解密响应失败: {}", e));
                                 } else {
                                     bytes_sent += response_pkt.len() as u64;
                                 }
@@ -1084,55 +1394,136 @@ async fn forwarding_loop(
                             TunnResult::WriteToTunnelV6(pkt, _) => {
                                 let _ = tun_device.write(pkt).await;
                             }
-                            TunnResult::Err(e) => add_log(&status, format!("decapsulate 错误: {:?}", e)),
+                            TunnResult::Err(e) => add_log!(format!("decapsulate 错误: {:?}", e)),
                             TunnResult::Done => {}
                         }
                     }
-                    Err(e) => add_log(&status, format!("UDP 接收错误: {}", e)),
-                    _ => {}
+                    Ok(_) => { transient_udp_errs = 0; }
+                    Err(e) => {
+                        match classify_io_error(&e) {
+                            ErrClass::NetworkDown => {
+                                // ICMP 端口不可达等 → 触发重连（而非仅记日志）
+                                enter_reconnecting!("对端不可达");
+                            }
+                            ErrClass::Transient => {
+                                transient_udp_errs += 1;
+                                add_log!(format!("UDP 接收瞬时错误（{}/{}）: {}", transient_udp_errs, TRANSIENT_ERR_LIMIT, e));
+                                if transient_udp_errs >= TRANSIENT_ERR_LIMIT {
+                                    fatal_exit!("UDP 接收连续瞬时错误超限");
+                                }
+                            }
+                            ErrClass::Fatal => {
+                                fatal_exit!(format!("UDP 接收致命错误: {}", e));
+                            }
+                        }
+                    }
                 }
             }
 
             _ = keepalive_timer.tick() => {
-                let mut buf = [0u8; 148];
-                if let TunnResult::WriteToNetwork(packet) = tunn.format_handshake_initiation(&mut buf, false) {
-                    let _ = socket.send(packet).await;
+                // 已在握手中/重连中才主动发握手；已连接时交由 update_timers 自动
+                // 保活/重键（避免每 25s 无谓重握手造成抖动）
+                if !handshake_done {
+                    do_handshake!();
                 }
                 let mut timer_buf = [0u8; 148];
                 if let TunnResult::WriteToNetwork(packet) = tunn.update_timers(&mut timer_buf) {
-                    let _ = socket.send(packet).await;
+                    if let Err(e) = socket.send(packet).await {
+                        add_log!(format!("keepalive/定时包发送失败: {}", e));
+                        if classify_io_error(&e) == ErrClass::NetworkDown {
+                            enter_reconnecting!("网络不可达（keepalive 失败）");
+                        }
+                    }
                 }
-                // 注：不再在此无条件写 latest_handshake（旧实现如此，与"未握手"矛盾）；
-                // latest_handshake 只由下方握手监控在真握手成功时置位。
             }
 
-            _ = handshake_timer.tick() => {
-                if handshake_done {
-                    continue;
-                }
-                // stats().0 = Option<Duration>：Some 表示已完成过握手
-                let established = tunn.stats().0.is_some();
-                if established {
-                    handshake_done = true;
-                    let mut s = status.lock().unwrap();
-                    s.connected = true;
-                    s.handshaking = false;
-                    s.handshake_failed = false;
-                    s.connected_since = Some(chrono::Utc::now().to_rfc3339());
-                    s.latest_handshake = Some(chrono::Utc::now().to_rfc3339());
-                    s.log.push(format!("✅ 已与对端 {} 握手成功，隧道可用", peer_endpoint));
-                    log::info!("[WG] 握手成功: {}", peer_endpoint);
-                } else if tokio::time::Instant::now() >= handshake_deadline {
-                    // 握手超时：诚实报错 + 可执行排查提示，不再假装 connected
-                    {
-                        let mut s = status.lock().unwrap();
-                        s.connected = false;
-                        s.handshaking = false;
-                        s.handshake_failed = true;
-                        s.log.push(handshake_failure_hint(&peer_endpoint));
+            _ = liveness_timer.tick() => {
+                // ── (a) 网络变化检测（默认路由指纹）──
+                let sig = default_route_signature();
+                if sig != net_sig {
+                    let old = net_sig.clone();
+                    net_sig = sig.clone();
+                    add_log!(format!(
+                        "检测到网络变化（默认路由 {:?} → {:?}），重建连接",
+                        old, sig
+                    ));
+                    if rebuild_socket!() {
+                        if let Some((gw, _iface)) = sig.as_ref() {
+                            if let Some(host) = peer_endpoint_ip(&conf.peer_endpoint) {
+                                refresh_endpoint_route(&host, gw, &status);
+                            }
+                        }
                     }
-                    log::warn!("[WG] 握手超时: {}", peer_endpoint);
-                    break;
+                    enter_reconnecting!("网络变化");
+                }
+
+                // ── (b) 链路存活 / 重键 / 首次握手超时 ──
+                let since = tunn.stats().0;
+                if handshake_done {
+                    if is_session_expired(since, SESSION_EXPIRED) {
+                        enter_reconnecting!("链路中断（会话超时）");
+                    } else if needs_rehandshake(since) {
+                        do_handshake!(); // 主动重键（官方 REKEY_AFTER_TIME）
+                    }
+                } else if next_retry_at.is_none()
+                    && tokio::time::Instant::now() >= first_deadline
+                {
+                    // 首次握手超时：报提示（保留可执行排查），但**不退出**，转入重试
+                    if let Ok(mut s) = status.lock() {
+                        s.connected = false;
+                        s.handshaking = true;
+                        s.handshake_failed = true;
+                        s.log.push(handshake_failure_hint(&conf.peer_endpoint));
+                    }
+                    log::warn!("[WG] 首次握手超时，转入后台重试: {}", conf.peer_endpoint);
+                    next_retry_at = Some(tokio::time::Instant::now());
+                    retry_count = 0;
+                }
+
+                // ── (c) 退避重试调度 ──
+                if let Some(at) = next_retry_at {
+                    if tokio::time::Instant::now() >= at {
+                        do_handshake!();
+                        retry_count += 1;
+                        let delay = backoff_delay(retry_count);
+                        next_retry_at = Some(tokio::time::Instant::now() + delay);
+                        if let Ok(mut s) = status.lock() {
+                            s.connected = false;
+                            s.handshaking = true;
+                            s.retry_count = retry_count;
+                            s.link_state = "reconnecting".to_string();
+                        }
+                        add_log!(format!(
+                            "第 {} 次握手重试，{}s 后重试…",
+                            retry_count,
+                            delay.as_secs()
+                        ));
+                    }
+                }
+
+                // ── (d) 握手成功检测 ──
+                if !handshake_done && since.is_some() {
+                    handshake_done = true;
+                    retry_count = 0;
+                    recoveries = 0;
+                    next_retry_at = None;
+                    if let Ok(mut s) = status.lock() {
+                        s.connected = true;
+                        s.handshaking = false;
+                        s.handshake_failed = false;
+                        s.retry_count = 0;
+                        s.link_state = "up".to_string();
+                        s.connected_since = Some(chrono::Utc::now().to_rfc3339());
+                        s.latest_handshake = Some(chrono::Utc::now().to_rfc3339());
+                        s.log.push(format!("✅ 已与对端 {} 握手成功，隧道可用", conf.peer_endpoint));
+                    }
+                    log::info!("[WG] 握手成功: {}", conf.peer_endpoint);
+                }
+                // 已握手：刷新"最近握手"时间戳（UI 用）
+                if handshake_done && since.map(|d| d.as_secs() < 5).unwrap_or(false) {
+                    if let Ok(mut s) = status.lock() {
+                        s.latest_handshake = Some(chrono::Utc::now().to_rfc3339());
+                    }
                 }
             }
         }
@@ -1147,6 +1538,7 @@ async fn forwarding_loop(
         s.bytes_sent = bytes_sent;
         s.bytes_received = bytes_received;
         s.connected = false;
+        s.link_state = "down".to_string();
     }
 }
 
@@ -1209,6 +1601,7 @@ mod tests {
             address: address.map(|s| s.to_string()),
             mtu: Some(1420),
             peer_allowed_ips: allowed.map(|s| s.to_string()),
+            dns: None,
         }
     }
 
@@ -1514,6 +1907,65 @@ mod tests {
     fn endpoint_route_skips_without_default() {
         let c = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
         assert_eq!(plan_endpoint_route(&c, None, None), EndpointRouteAction::SkipNoDefault);
+    }
+
+    /// P0-1：指数退避序列 1→2→4→8→16→30（上限 30s）
+    #[test]
+    fn backoff_sequence_with_cap() {
+        use std::time::Duration;
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(4), Duration::from_secs(16));
+        // 上限 30s（2^5=32 被 clamp 到 30）
+        assert_eq!(backoff_delay(5), Duration::from_secs(30));
+        assert_eq!(backoff_delay(6), Duration::from_secs(30));
+        assert_eq!(backoff_delay(20), Duration::from_secs(30), "任意大 attempt 均应 clamp");
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+    }
+
+    /// P0-2：链路存活判定——超阈值触发重键，未超不动；None（从未握手）不判过期
+    #[test]
+    fn liveness_thresholds() {
+        use std::time::Duration;
+        // 未超 REKEY_AFTER → 不需重键
+        assert!(!needs_rehandshake(Some(Duration::from_secs(30))));
+        // 超 REKEY_AFTER(120s) → 需重键
+        assert!(needs_rehandshake(Some(Duration::from_secs(121))));
+        // 从未握手 → 不触发（由首次握手超时逻辑单独处理）
+        assert!(!needs_rehandshake(None));
+
+        // 会话过期（SESSION_EXPIRED=180s）
+        assert!(!is_session_expired(Some(Duration::from_secs(179)), SESSION_EXPIRED));
+        assert!(is_session_expired(Some(Duration::from_secs(181)), SESSION_EXPIRED));
+        assert!(!is_session_expired(None, SESSION_EXPIRED), "从未握手不算过期");
+    }
+
+    /// P0-4：endpoint 解析支持 host:port 与各种形态
+    #[test]
+    fn split_endpoint_formats() {
+        assert_eq!(split_endpoint("203.56.169.105:51820"), Some(("203.56.169.105".into(), 51820)));
+        assert_eq!(split_endpoint("vpn.example.com:51820"), Some(("vpn.example.com".into(), 51820)));
+        assert_eq!(split_endpoint("vpn.example.com"), Some(("vpn.example.com".into(), 51820)));
+        assert_eq!(split_endpoint("[2001:db8::1]:51820"), Some(("2001:db8::1".into(), 51820)));
+        assert_eq!(split_endpoint("2001:db8::1"), Some(("2001:db8::1".into(), 51820)));
+        assert_eq!(split_endpoint(""), None);
+    }
+
+    /// P1-6：IO 错误分类（瞬时容忍 / 网络断重连 / 致命退出）
+    #[test]
+    fn io_error_classification() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(classify_io_error(&Error::new(ErrorKind::WouldBlock, "")), ErrClass::Transient);
+        assert_eq!(classify_io_error(&Error::new(ErrorKind::Interrupted, "")), ErrClass::Transient);
+        assert_eq!(classify_io_error(&Error::new(ErrorKind::ConnectionRefused, "")), ErrClass::NetworkDown);
+        assert_eq!(classify_io_error(&Error::new(ErrorKind::BrokenPipe, "")), ErrClass::Fatal);
+        // 依据文本兜底：EBADF（TUN fd 失效）→ 致命
+        assert_eq!(
+            classify_io_error(&Error::new(ErrorKind::Other, "Bad file descriptor (os error 9)")),
+            ErrClass::Fatal
+        );
     }
 
     /// route_plan_path 派生稳定（sidecar 路径在删 conf 前算好，与 conf 同源）

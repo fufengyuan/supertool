@@ -1895,8 +1895,8 @@ export function useWireGuardAPI() {
       const res = await tauriInvoke<string>('wireguard_delete', { id })
       if (!res.success) {throw new Error(res.error)}
     },
-    wireguardConnect: async (configId: string, configName: string, privateKey: string, peerPublicKey: string, peerEndpoint: string, presharedKey?: string, address?: string, mtu?: number, peerAllowedIPs?: string): Promise<any> => {
-      const res = await tauriInvoke<any>('wireguard_connect', { configId, configName, privateKey, peerPublicKey, peerEndpoint, presharedKey, address, mtu, peerAllowedIPs })
+    wireguardConnect: async (configId: string, configName: string, privateKey: string, peerPublicKey: string, peerEndpoint: string, presharedKey?: string, address?: string, mtu?: number, peerAllowedIPs?: string, dns?: string): Promise<any> => {
+      const res = await tauriInvoke<any>('wireguard_connect', { configId, configName, privateKey, peerPublicKey, peerEndpoint, presharedKey, address, mtu, peerAllowedIPs, dns })
       if (!res.success) {throw new Error(res.error || '连接失败')}
       return res.data
     },
@@ -2123,7 +2123,7 @@ export interface TauriAPI {
   wireguardAdd: (data: object) => Promise<any>
   wireguardUpdate: (data: object) => Promise<any>
   wireguardDelete: (id: string) => Promise<void>
-  wireguardConnect: (configId: string, configName: string, privateKey: string, peerPublicKey: string, peerEndpoint: string, presharedKey?: string, address?: string, mtu?: number, peerAllowedIPs?: string) => Promise<any>
+  wireguardConnect: (configId: string, configName: string, privateKey: string, peerPublicKey: string, peerEndpoint: string, presharedKey?: string, address?: string, mtu?: number, peerAllowedIPs?: string, dns?: string) => Promise<any>
   wireguardDisconnect: () => Promise<void>
   wireguardGetStatus: () => Promise<any>
   wireguardGenerateKeypair: () => Promise<{ privateKey: string; publicKey: string }>

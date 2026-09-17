@@ -221,6 +221,52 @@ fn main() {
         }
     }
 
+    // ── wg-route-set 模式：以 root 刷新一条 endpoint 主机路由（先删后加）──
+    // 网络变化致网关变更后由隧道循环调用（免密 sudo）。用法:
+    //   supertool wg-route-set --host <ip> --gateway <gw>
+    if args.iter().any(|a| a == "wg-route-set") {
+        let host = args
+            .iter()
+            .position(|a| a == "--host")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        let gateway = args
+            .iter()
+            .position(|a| a == "--gateway")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        if host.is_empty() || gateway.is_empty() {
+            eprintln!("[wg-route-set] 需要 --host <ip> --gateway <gw>");
+            std::process::exit(2);
+        }
+        // 先删（忽略不存在），再加
+        let _ = std::process::Command::new("route")
+            .args(["-n", "delete", "-host", &host])
+            .output();
+        match std::process::Command::new("route")
+            .args(["-n", "add", "-host", &host, "-gateway", &gateway])
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                eprintln!("[wg-route-set] 已刷新 host 路由 {} → {}", host, gateway);
+                std::process::exit(0);
+            }
+            Ok(o) => {
+                eprintln!(
+                    "[wg-route-set] 添加失败: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("[wg-route-set] 执行 route 失败: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())

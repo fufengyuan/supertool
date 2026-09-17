@@ -45,6 +45,12 @@ pub struct WireGuardStatus {
     /// 握手失败（无法与对端建立连接）
     #[serde(rename = "handshakeFailed")]
     pub handshake_failed: bool,
+    /// 重连尝试次数
+    #[serde(rename = "retryCount")]
+    pub retry_count: u32,
+    /// 链路状态："up"/"connecting"/"reconnecting"/"down"
+    #[serde(rename = "linkState")]
+    pub link_state: String,
 }
 
 pub struct WireGuardManager {
@@ -78,6 +84,8 @@ impl WireGuardManager {
                 endpoint_routes: vec![],
                 handshaking: false,
                 handshake_failed: false,
+                retry_count: 0,
+                link_state: "down".to_string(),
             })),
             tunnel_handle: Mutex::new(None),
             tunnel_status: Arc::new(Mutex::new(wg_tunnel::TunnelStatus::default())),
@@ -140,6 +148,7 @@ impl WireGuardManager {
         address: Option<&str>,
         mtu: Option<i64>,
         peer_allowed_ips: Option<&str>,
+        dns: Option<&str>,
     ) -> Result<bool, String> {
         // Disconnect if already connected
         let needs_disconnect = {
@@ -176,6 +185,8 @@ impl WireGuardManager {
             status.endpoint_routes.clear();
             status.handshaking = false;
             status.handshake_failed = false;
+            status.retry_count = 0;
+            status.link_state = "down".to_string();
         }
 
         self.add_log(&format!(
@@ -198,6 +209,7 @@ impl WireGuardManager {
             "address": address,
             "mtu": mtu,
             "peerAllowedIPs": peer_allowed_ips,
+            "dns": dns,
         });
         std::fs::write(&conf_path, conf_json.to_string())
             .map_err(|e| format!("写入配置文件失败: {}", e))?;
@@ -400,6 +412,8 @@ impl WireGuardManager {
             status.endpoint_routes.clear();
             status.handshaking = false;
             status.handshake_failed = false;
+            status.retry_count = 0;
+            status.link_state = "down".to_string();
         }
     }
 
@@ -460,6 +474,8 @@ impl WireGuardManager {
             status.endpoint_routes.clear();
             status.handshaking = false;
             status.handshake_failed = false;
+            status.retry_count = 0;
+            status.link_state = "down".to_string();
         }
         if let Ok(mut ts) = self.tunnel_status.lock() {
             ts.connected = false;
@@ -915,8 +931,9 @@ pub async fn install_passwordless() -> Result<(), String> {
     let rule = format!(
         "# SuperTool WireGuard tunnel — auto-generated, safe to remove\n\
          {} ALL=(root) NOPASSWD: {} wg-tunnel --conf /tmp/supertool-wg-* --socket /tmp/supertool-wg-*\n\
-         {} ALL=(root) NOPASSWD: {} wg-route-cleanup --host *\n",
-        user, stool_canonical, user, stool_canonical
+         {} ALL=(root) NOPASSWD: {} wg-route-cleanup --host *\n\
+         {} ALL=(root) NOPASSWD: {} wg-route-set --host * --gateway *\n",
+        user, stool_canonical, user, stool_canonical, user, stool_canonical
     );
 
     // Write to a temp file first so we don't end up with a half-written sudoers.
@@ -1207,11 +1224,17 @@ async fn sync_tunnel_status(
             if !snapshot.endpoint_routes.is_empty() {
                 s.endpoint_routes = snapshot.endpoint_routes.clone();
             }
-            // ── 诚实状态镜像（缺陷2）：隧道任务才是 connected 的唯一事实源 ──
+            // ── 诚实状态镜像：隧道任务才是 connected 的唯一事实源 ──
+            // 注意：健壮性优化后，握手失败/链路中断**不再退出**，而是持续后台重连
+            // （状态 handshaking=true / link_state=reconnecting），故这里保持 "connecting"
+            // 并**继续轮询**；仅当任务真正结束（connected=false 且 handshaking=false）才停。
+            s.retry_count = snapshot.retry_count;
+            s.link_state = snapshot.link_state.clone();
+            s.handshake_failed = snapshot.handshake_failed;
             let outcome = derive_conn_state(
                 snapshot.connected,
                 snapshot.handshaking,
-                snapshot.handshake_failed,
+                &snapshot.link_state,
             );
             s.connected = outcome.connected;
             s.state = outcome.state.to_string();
@@ -1225,20 +1248,18 @@ async fn sync_tunnel_status(
     }
 }
 
-/// 由隧道任务的状态推导 (connected, state, 是否停止轮询)。
-/// 缺陷2核心的纯函数化（可单测）：
-/// - 握手失败 → ("error", false, 停止轮询)
+/// 由隧道任务的实时状态推导 (connected, state, 是否停止轮询)。
+/// 健壮性优化后的语义（可持续重连，不再轻易 error 退出）：
 /// - 已握手 → ("connected", true, 继续)
-/// - 握手中 → ("connecting", false, 继续)——**不假装已连接**
-/// - 其它（隧道已退出）→ ("disconnected", false, 停止轮询)
+/// - 握手中/重连中（handshaking）→ ("connecting", false, 继续)——不假装已连接
+/// - 任务已结束（非 connected 且非 handshaking）→ ("disconnected", false, 停止轮询)
+/// `link_state` 供 UI 区分 "connecting" 与 "reconnecting"，本函数默认都归为 connecting。
 fn derive_conn_state(
     connected: bool,
     handshaking: bool,
-    handshake_failed: bool,
+    _link_state: &str,
 ) -> ConnStateOutcome {
-    if handshake_failed {
-        ConnStateOutcome { connected: false, state: "error", stop_polling: true }
-    } else if connected {
+    if connected {
         ConnStateOutcome { connected: true, state: "connected", stop_polling: false }
     } else if handshaking {
         ConnStateOutcome { connected: false, state: "connecting", stop_polling: false }
@@ -1427,35 +1448,31 @@ mod temp_cleanup_tests {
 mod conn_state_tests {
     use super::*;
 
-    /// 缺陷2核心：握手成功前绝不 connected=true（诚实状态机）
+    /// 诚实状态机（健壮性优化后语义）：可持续重连，握手失败不再 error 退出。
     #[test]
     fn honest_connection_state_machine() {
         // 刚建接口、握手中 → connecting，绝不是 connected
-        let o = derive_conn_state(false, true, false);
+        let o = derive_conn_state(false, true, "connecting");
         assert!(!o.connected, "握手中不应 connected");
         assert_eq!(o.state, "connecting");
-        assert!(!o.stop_polling);
+        assert!(!o.stop_polling, "重连中必须继续轮询");
 
         // 握手成功 → connected
-        let o = derive_conn_state(true, false, false);
+        let o = derive_conn_state(true, false, "up");
         assert!(o.connected);
         assert_eq!(o.state, "connected");
         assert!(!o.stop_polling);
 
-        // 握手失败 → error（不假装 connected）
-        let o = derive_conn_state(false, false, true);
+        // 重连中（网络变化/会话超时）→ connecting，继续轮询，绝不假装 connected
+        let o = derive_conn_state(false, true, "reconnecting");
         assert!(!o.connected);
-        assert_eq!(o.state, "error");
-        assert!(o.stop_polling, "失败后应停止轮询");
+        assert_eq!(o.state, "connecting");
+        assert!(!o.stop_polling, "reconnecting 必须继续轮询");
 
-        // 隧道退出 → disconnected
-        let o = derive_conn_state(false, false, false);
+        // 任务真正结束 → disconnected，停止轮询
+        let o = derive_conn_state(false, false, "down");
         assert!(!o.connected);
         assert_eq!(o.state, "disconnected");
         assert!(o.stop_polling);
-
-        // 失败优先于其它标志（即使同时 handshaking=true 也判 error）
-        let o = derive_conn_state(false, true, true);
-        assert_eq!(o.state, "error");
     }
 }

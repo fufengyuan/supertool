@@ -60,6 +60,12 @@
           <span class="font-mono text-base-content">{{ fmtAgo(wgStatus.latestHandshake) }}</span>
         </div>
         <div class="flex flex-col gap-0.5">
+          <span class="text-base-content/50">链路状态</span>
+          <span class="font-mono text-base-content" :class="linkStateClass()">
+            {{ linkStateText() }}<span v-if="(wgStatus.retryCount || 0) > 0"> · 重试 {{ wgStatus.retryCount }} 次</span>
+          </span>
+        </div>
+        <div class="flex flex-col gap-0.5">
           <span class="text-base-content/50">收发流量</span>
           <span class="font-mono text-base-content">↑ {{ formatBytes(wgStatus.bytesSent) }} ↓ {{ formatBytes(wgStatus.bytesReceived) }}</span>
         </div>
@@ -253,7 +259,7 @@ const toast = useToast()
 
 // ============ WireGuard State ============
 interface WgConfig { id: string; name: string; privateKey: string; publicKey: string; address: string; dns?: string; mtu?: number; peerPublicKey: string; peerEndpoint: string; peerAllowedIPs: string; peerPersistentKeepalive?: number; presharedKey?: string; createdAt: string; updatedAt: string }
-interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null; routeWarnings?: string[]; endpointRoutes?: string[]; handshaking?: boolean; handshakeFailed?: boolean }
+interface WgStatus { connected: boolean; configId: string | null; configName: string | null; state: string; log: string[]; connectedSince?: string; bytesSent: number; bytesReceived: number; latestHandshake?: string; tunIp?: string | null; peerEndpoint?: string | null; tunInterface?: string | null; routeWarnings?: string[]; endpointRoutes?: string[]; handshaking?: boolean; handshakeFailed?: boolean; retryCount?: number; linkState?: string }
 
 const wgConfigs = ref<WgConfig[]>([])
 const wgStatus = ref<WgStatus>({ connected: false, configId: null, configName: null, state: 'disconnected', log: [], bytesSent: 0, bytesReceived: 0 })
@@ -410,7 +416,7 @@ async function wgConnect(cfg: WgConfig) {
   // 立即显示「正在连接」状态（connect 最长等 30s UDS，避免期间无反馈）
   wgStatus.value = { ...wgStatus.value, state: 'connecting', connected: false, configId: cfg.id, configName: cfg.name }
   try {
-    await getTauriAPI().wireguardConnect(cfg.id, cfg.name, cfg.privateKey, cfg.peerPublicKey, cfg.peerEndpoint, cfg.presharedKey || undefined, cfg.address, cfg.mtu, cfg.peerAllowedIPs)
+    await getTauriAPI().wireguardConnect(cfg.id, cfg.name, cfg.privateKey, cfg.peerPublicKey, cfg.peerEndpoint, cfg.presharedKey || undefined, cfg.address, cfg.mtu, cfg.peerAllowedIPs, cfg.dns)
     await loadWgStatus()
   } catch(e:any) {
     // 10s toast（默认 3s 一闪而过看不到报错内容）+ 日志面板自动滚到最新错误行
@@ -508,6 +514,21 @@ function fmtAgo(iso?: string | null): string {
   if (s < 3600) {return `${Math.floor(s / 60)}分钟前`}
   if (s < 86400) {return `${Math.floor(s / 3600)}小时前`}
   return `${Math.floor(s / 86400)}天前`
+}
+
+// 链路状态文案（P2）：由后端 linkState 映射（up / reconnecting / connecting / down）
+function linkStateText(): string {
+  const ls = wgStatus.value.linkState
+  if (wgStatus.value.connected) {return '正常'}
+  if (ls === 'reconnecting') {return '重连中…'}
+  if (ls === 'connecting') {return '握手中…'}
+  if (ls === 'up') {return '正常'}
+  return '未连接'
+}
+function linkStateClass(): string {
+  if (wgStatus.value.connected) {return 'text-success'}
+  if (wgStatus.value.linkState === 'reconnecting' || wgStatus.value.linkState === 'connecting') {return 'text-warning'}
+  return 'text-base-content/60'
 }
 
 function getLogClass(line: string): string {
