@@ -45,7 +45,7 @@
           <template v-if="wgStatus.routeWarnings && wgStatus.routeWarnings.length">
             <span v-for="(w, i) in wgStatus.routeWarnings" :key="i" class="text-warning text-[11px] break-all">⚠️ {{ w }}</span>
           </template>
-          <span v-else class="text-base-content/60 text-[11px]">已按 AllowedIPs 添加路由</span>
+          <span v-else class="text-base-content/60 text-[11px]">已按 AllowedIPs 下发路由（未检测到冲突告警）</span>
         </div>
         <div class="flex flex-col gap-0.5">
           <span class="text-base-content/50">DNS</span>

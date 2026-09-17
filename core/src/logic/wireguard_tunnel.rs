@@ -297,6 +297,15 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
     // 兜底：创建前快照现有 utun 名单，创建后取差集得新接口名
     let utun_before = snapshot_utun_interfaces();
 
+    // ── 残留检测（本次真机暴露）：其它 utun 若已占用本配置的地址，create TUN 会失败 ──
+    // 只检测并告警（不擅自删除他人接口——可能是用户的其它 VPN）。
+    for name in residual_utuns_with_ip(&tun_ip) {
+        eprintln!(
+            "[wg-tunnel] ⚠️ 检测到残留/占用的接口 {name} 已持有地址 {tun_ip}；\
+             若本次创建 TUN 失败，多半是它导致——请断开可疑 VPN 或重启网络后重试"
+        );
+    }
+
     let mut tun_config = Configuration::default();
     // destination 必须显式设为 tun_ip：tun2 未设时默认 broadaddr=10.0.0.255，
     // 会让系统出现 `inet <ip> --> 10.0.0.255` 的错误目的地址（实测 bug）。
@@ -308,13 +317,22 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
         .mtu(tun_mtu)
         .up();
     let tun_device = tun2::create_as_async(&tun_config)
-        .map_err(|e| format!("创建 TUN 设备失败: {}", e))?;
+        .map_err(|e| {
+            eprintln!(
+                "[wg-tunnel] 创建 TUN 设备失败: {e}（address={tun_ip} netmask={netmask} mtu={tun_mtu}）"
+            );
+            format!("创建 TUN 设备失败: {}", e)
+        })?;
 
     let raw_fd = tun_device.as_raw_fd();
 
     // ── 解析接口名：优先 getsockopt(UTUN_OPT_IFNAME)，失败用创建前后差集兜底 ──
+    // 全分支落日志（本 bug 曾因静默排查数小时）
     let ifname = match tun_ifname_from_fd(raw_fd) {
-        Ok(name) => Some(name),
+        Ok(name) => {
+            eprintln!("[wg-tunnel] TUN 接口名解析成功（getsockopt）: {name}");
+            Some(name)
+        }
         Err(e) => {
             eprintln!("[wg-tunnel] getsockopt(UTUN_OPT_IFNAME) 失败（{e}），改用 utun 差集兜底");
             match diff_new_utun(&utun_before) {
@@ -323,7 +341,12 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
                     Some(name)
                 }
                 None => {
-                    eprintln!("[wg-tunnel] 警告: 两条路径均无法解析 TUN 接口名，跳过 AllowedIPs 路由添加");
+                    eprintln!(
+                        "[wg-tunnel] ⚠️ 警告: 两条路径均无法解析 TUN 接口名，跳过 AllowedIPs/endpoint 路由添加\
+                         （before 快照={:?}，事后 ifconfig -l utun={:?}）",
+                        utun_before,
+                        snapshot_utun_interfaces()
+                    );
                     None
                 }
             }
@@ -422,6 +445,32 @@ fn diff_new_utun(before: &[String]) -> Option<String> {
     None
 }
 
+/// 找出已持有指定 IPv4 地址的 utun 接口（残留/被其它 VPN 占用）。
+/// 只检测不删除（不擅自动他人接口）。用于创建 TUN 前的可观测告警。
+fn residual_utuns_with_ip(ip: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let out = match std::process::Command::new("ifconfig").arg("-a").output() {
+        Ok(o) => o,
+        Err(_) => return hits,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let needle = format!("inet {} ", ip);
+    let mut current_if: Option<String> = None;
+    for line in text.lines() {
+        // 形如 "utun4: flags=..." 的接口头行
+        if !line.starts_with(' ') && !line.starts_with('\t') && line.contains(':') {
+            let name = line.split(':').next().unwrap_or("").trim().to_string();
+            current_if = if name.starts_with("utun") { Some(name) } else { None };
+        } else if let Some(ref ifname) = current_if {
+            let t = line.trim();
+            if t.starts_with(&needle) || t == format!("inet {}", ip) {
+                hits.push(ifname.clone());
+            }
+        }
+    }
+    hits
+}
+
 /// 应用 AllowedIPs / endpoint 路由的结果。
 struct RouteApplyResult {
     /// 人类可读告警（供面板显示）
@@ -432,10 +481,31 @@ struct RouteApplyResult {
 }
 
 /// 路由视图：从 `route -n get <target>` 解析出的出口信息（纯数据，便于单测）。
+///
+/// `destination` 是判断「是否已存在显式主机路由」的关键：
+/// - `route -n get <ip>` 若命中显式主机路由（/32）→ `destination: <ip>`
+/// - 若只是经默认路由解析 → `destination: default`
+/// 旧实现只看到 gateway/interface 就以为"已指向物理出口"，于是把「经默认路由解析」
+/// 误判为已就绪 → Reuse → 随后添加的 0/1 半默认把 endpoint 吸进隧道 → 握手自毁。
 #[derive(Debug, Clone, PartialEq)]
 struct RouteView {
     gateway: Option<String>,
     interface: Option<String>,
+    /// `route -n get` 输出里的 `destination:` 字段（"default" 表示经默认路由解析）
+    destination: Option<String>,
+}
+
+impl RouteView {
+    /// 是否为「该 IP 的显式主机路由」（destination == 目标 IP）
+    fn is_explicit_host_for(&self, ip: &str) -> bool {
+        self.destination.as_deref() == Some(ip)
+    }
+    /// 出口是否与另一视图（通常为默认路由 = 物理出口）一致
+    fn egress_matches(&self, other: &RouteView) -> bool {
+        let same_iface = matches!((&self.interface, &other.interface), (Some(a), Some(b)) if a == b);
+        let same_gw = matches!((&self.gateway, &other.gateway), (Some(a), Some(b)) if a == b);
+        same_iface || same_gw
+    }
 }
 
 /// endpoint 主机路由的处置决策（纯数据，便于单测）。
@@ -457,8 +527,13 @@ enum EndpointRouteAction {
 ///
 /// 关键语义（本缺陷修复点）：endpoint 主机路由**无条件**处置——本函数**完全不看
 /// AllowedIPs**。无论 AllowedIPs 是全流量还是具体网段，隧道自身的 UDP 包都必须能
-/// 到达对端；若系统默认路径被其它 VPN（OpenVPN/Tailscale）劫持，就必须显式把
-/// endpoint 指向物理网关，否则握手响应回不来、20s 超时（真机实测确认）。
+/// 到达对端；若不加显式 host 路由，随后添加的 0/1、128/1 半默认会把去对端的包
+/// 一并吸进隧道 → 握手响应回不来、20s 超时（真机实测确认）。
+///
+/// **必须区分「显式主机路由」与「经默认路由解析」**：
+/// `route -n get <ip>` 在没有任何 host 路由时会经默认路由解析并**照样**打印
+/// gateway/interface——若据此判为"已就绪"则漏加路由（本 bug）。因此只有
+/// `destination == <ip>`（真正的 /32 host 路由）且出口为物理口时才算就绪（Reuse）。
 fn plan_endpoint_route(
     conf: &TunnelConfig,
     default: Option<&RouteView>,
@@ -470,33 +545,23 @@ fn plan_endpoint_route(
     let Some(def) = default else {
         return EndpointRouteAction::SkipNoDefault;
     };
-    // 已指向物理出口（接口或网关匹配默认路由）→ 复用
-    let already_physical = current
-        .map(|r| {
-            let same_iface = match (&r.interface, &def.interface) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            };
-            let same_gw = match (&r.gateway, &def.gateway) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            };
-            same_iface || same_gw
-        })
-        .unwrap_or(false);
-    if already_physical {
-        return EndpointRouteAction::Reuse;
-    }
     let Some(gateway) = def.gateway.clone() else {
         // 默认路由无网关（异常）→ 无法指定物理出口
         return EndpointRouteAction::SkipNoDefault;
     };
-    if current.is_some() {
-        // 已存在但指向非物理出口 → 覆盖
-        EndpointRouteAction::Overwrite { ip: ep_ip, gateway }
-    } else {
-        EndpointRouteAction::Add { ip: ep_ip, gateway }
+
+    let explicit_host = current.map(|r| r.is_explicit_host_for(&ep_ip)).unwrap_or(false);
+    if explicit_host {
+        // 已有 /32 host 路由：出口匹配物理口 → 复用；否则被劫持 → 覆盖
+        if current.map(|r| r.egress_matches(def)).unwrap_or(false) {
+            return EndpointRouteAction::Reuse;
+        }
+        return EndpointRouteAction::Overwrite { ip: ep_ip, gateway };
     }
+
+    // 无显式 host 路由（含"经默认路由解析"这种假就绪）→ **必须添加** host 路由钉住
+    // 物理出口，否则随后的 0/1 等 CIDR 路由会把它吸进隧道。
+    EndpointRouteAction::Add { ip: ep_ip, gateway }
 }
 
 /// 规划要执行的 route 动作（纯函数，便于单测）。endpoint 主机路由无条件纳入。
@@ -576,7 +641,31 @@ fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> RouteApplyResult {
     let endpoint_current = peer_endpoint_ip(&conf.peer_endpoint)
         .as_deref()
         .and_then(route_view);
+
+    // ── 全分支可观测（本 bug 静默排查数小时，此处务必逐条落 helper 日志）──
+    let decision = plan_endpoint_route(conf, default.as_ref(), endpoint_current.as_ref());
+    eprintln!(
+        "[wg-tunnel] endpoint 路由决策: {:?} | endpoint={} default={:?} current={:?}",
+        decision, conf.peer_endpoint, default, endpoint_current
+    );
+    match &decision {
+        EndpointRouteAction::Reuse => eprintln!(
+            "[wg-tunnel] endpoint {} 已有指向物理出口的 /32 主机路由，复用",
+            conf.peer_endpoint
+        ),
+        EndpointRouteAction::SkipNoEndpoint => eprintln!(
+            "[wg-tunnel] 跳过 endpoint 路由：无法解析对端 IP（endpoint={}）",
+            conf.peer_endpoint
+        ),
+        EndpointRouteAction::SkipNoDefault => eprintln!(
+            "[wg-tunnel] 跳过 endpoint 路由：无法解析默认路由/物理网关（default={:?}）",
+            default
+        ),
+        EndpointRouteAction::Add { .. } | EndpointRouteAction::Overwrite { .. } => {}
+    }
+
     let actions = plan_route_actions(conf, ifname, default.as_ref(), endpoint_current.as_ref());
+    eprintln!("[wg-tunnel] 路由动作计划({} 条): {:?}", actions.len(), actions);
     let mut result = apply_route_actions(&actions);
 
     // 规划阶段无法表达的"环境缺失"告警
@@ -591,6 +680,10 @@ fn add_allowed_routes(conf: &TunnelConfig, ifname: &str) -> RouteApplyResult {
             .warnings
             .push("⚠️ 无法解析对端 IP，未添加 endpoint 主机路由".to_string());
     }
+    eprintln!(
+        "[wg-tunnel] 路由结果: endpoint_routes={:?} warnings={:?}",
+        result.endpoint_routes, result.warnings
+    );
     result
 }
 
@@ -753,6 +846,7 @@ fn route_view(target: &str) -> Option<RouteView> {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut gateway = None;
     let mut interface = None;
+    let mut destination = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("gateway:") {
@@ -765,12 +859,17 @@ fn route_view(target: &str) -> Option<RouteView> {
             if !v.is_empty() {
                 interface = Some(v.to_string());
             }
+        } else if let Some(rest) = line.strip_prefix("destination:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                destination = Some(v.to_string());
+            }
         }
     }
-    if gateway.is_none() && interface.is_none() {
+    if gateway.is_none() && interface.is_none() && destination.is_none() {
         return None;
     }
-    Some(RouteView { gateway, interface })
+    Some(RouteView { gateway, interface, destination })
 }
 
 /// 路由计划 sidecar：helper 把路由结果写入 `{conf}.routes.json`，主进程读取后
@@ -1280,8 +1379,33 @@ mod tests {
         c
     }
 
+    /// 通用视图（destination 未知）
     fn view(gw: &str, iface: &str) -> RouteView {
-        RouteView { gateway: Some(gw.to_string()), interface: Some(iface.to_string()) }
+        RouteView { gateway: Some(gw.to_string()), interface: Some(iface.to_string()), destination: None }
+    }
+    /// 显式 /32 主机路由视图（destination == 目标 IP）
+    fn host_view(gw: &str, iface: &str, ip: &str) -> RouteView {
+        RouteView {
+            gateway: Some(gw.to_string()),
+            interface: Some(iface.to_string()),
+            destination: Some(ip.to_string()),
+        }
+    }
+    /// 「经默认路由解析」视图（route get <ip> 无 host 路由时的形态：destination=default）
+    fn resolved_via_default(gw: &str, iface: &str) -> RouteView {
+        RouteView {
+            gateway: Some(gw.to_string()),
+            interface: Some(iface.to_string()),
+            destination: Some("default".to_string()),
+        }
+    }
+    /// 「经某 CIDR 路由解析」视图（如被其它 VPN 的 0/1 覆盖：destination=0.0.0.0/1）
+    fn resolved_via_cidr(gw: &str, iface: &str, cidr: &str) -> RouteView {
+        RouteView {
+            gateway: Some(gw.to_string()),
+            interface: Some(iface.to_string()),
+            destination: Some(cidr.to_string()),
+        }
     }
 
     /// 本缺陷核心回归：endpoint 主机路由**与 AllowedIPs 无关**，必须无条件规划。
@@ -1313,11 +1437,52 @@ mod tests {
         );
     }
 
-    /// 被其它 VPN 劫持（endpoint 走 utun4/10.8.0.1）→ 覆盖（先删再加）
+    /// ★本 bug 真身★：全流量 + 无显式 host 路由（仅经默认路由解析）→ 必须 AddHost。
+    /// 旧实现看到 gateway/interface 就判"已就绪"→Reuse→漏加→随后的 0/1 把 endpoint
+    /// 吸进隧道→握手失败。此测试构造 current.destination == "default"（真机形态）。
+    #[test]
+    fn endpoint_route_added_for_full_tunnel_with_no_current_route() {
+        let def = view("192.168.1.1", "en0");
+        let c = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
+
+        // current=None（无任何路由信息）→ Add
+        assert_eq!(
+            plan_endpoint_route(&c, Some(&def), None),
+            EndpointRouteAction::Add { ip: "203.56.169.105".into(), gateway: "192.168.1.1".into() }
+        );
+
+        // current=经默认路由解析（route get 输出 destination=default）→ 仍必须 Add
+        let via_default = resolved_via_default("192.168.1.1", "en0");
+        assert_eq!(
+            plan_endpoint_route(&c, Some(&def), Some(&via_default)),
+            EndpointRouteAction::Add { ip: "203.56.169.105".into(), gateway: "192.168.1.1".into() },
+            "经默认路由解析≠已就绪，必须显式钉住 host 路由"
+        );
+
+        // 计划里 AddHost 必须排在 allowed（0.0.0.0/1、128.0.0.0/1）之前
+        let actions = plan_route_actions(&c, "utun5", Some(&def), Some(&via_default));
+        let host_idx = actions.iter().position(|a| matches!(a, RouteAction::AddHost { .. })).expect("应有 AddHost");
+        let net_idx = actions.iter().position(|a| matches!(a, RouteAction::AddNet { .. })).expect("应有 AddNet");
+        assert!(host_idx < net_idx, "endpoint host 路由必须先于 allowed 网段路由: {:?}", actions);
+    }
+
+    /// 被其它 VPN 的 CIDR 覆盖（如 0/1 → utun4）→ 无显式 host 路由 → Add（钉住物理出口）
+    #[test]
+    fn endpoint_route_added_when_covered_by_foreign_cidr() {
+        let def = view("192.168.1.1", "en0");
+        let covered = resolved_via_cidr("10.8.0.1", "utun4", "0.0.0.0/1");
+        let c = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
+        assert_eq!(
+            plan_endpoint_route(&c, Some(&def), Some(&covered)),
+            EndpointRouteAction::Add { ip: "203.56.169.105".into(), gateway: "192.168.1.1".into() }
+        );
+    }
+
+    /// 已存在显式 /32 host 路由但指向非物理出口（被劫持）→ 覆盖（先删再加）
     #[test]
     fn endpoint_route_overwrites_hijacked_route() {
         let def = view("192.168.1.1", "en0");
-        let hijacked = view("10.8.0.1", "utun4");
+        let hijacked = host_view("10.8.0.1", "utun4", "203.56.169.105");
         let c = cfg_endpoint("203.56.169.105:51820", "172.0.0.0/24");
         let act = plan_endpoint_route(&c, Some(&def), Some(&hijacked));
         assert_eq!(
@@ -1330,11 +1495,11 @@ mod tests {
         assert!(matches!(actions[1], RouteAction::AddHost { .. }), "后加: {:?}", actions);
     }
 
-    /// 已指向物理出口 → 复用，不重复添加、不 delete
+    /// 已存在显式 /32 host 路由且指向物理出口 → 复用，不重复添加、不 delete
     #[test]
     fn endpoint_route_reuses_when_already_physical() {
         let def = view("192.168.1.1", "en0");
-        let already = view("192.168.1.1", "en0");
+        let already = host_view("192.168.1.1", "en0", "203.56.169.105");
         let c = cfg_endpoint("203.56.169.105:51820", "0.0.0.0/0");
         assert_eq!(plan_endpoint_route(&c, Some(&def), Some(&already)), EndpointRouteAction::Reuse);
         let actions = plan_route_actions(&c, "utun5", Some(&def), Some(&already));
