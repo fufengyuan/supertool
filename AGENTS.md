@@ -79,6 +79,9 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 
 ### CICD 部署
 
+- **部署执行的唯一实现是 `core::commands_cicd::deploy_core`**（GUI / Web / CLI / MCP 共用）。`core/logic/mod.rs` 里曾有一份并行的 `cicd_deploy_inner`（CLI 专用），缺多环境覆盖、无并发队列、`--stream` 是假的，2026-09-18 已删除。**新增部署能力只改 `deploy_core`**。
+- **本次部署的参数覆盖统一走 `apply_deploy_overrides`**（分支 + 多环境）。语义：分支非空才覆盖 `deployBranch`；环境按名精确匹配、**匹配不到必须报错**（静默忽略会让用户以为部署到了目标环境）；环境覆盖服务器/部署路径/lib 目录/环境变量/健康检查三项。详见 [docs/cicd-deploy-unify.md](docs/cicd-deploy-unify.md)。
+- CLI/MCP 是**阻塞等待**语义（deploy_core 异步立即返回，靠 `DeploySink.notification` 作完成信号）；进度事件走 `DeploySink.progress` 打到 stderr（JSON 模式 stdout 只出最终一个对象，字段形状须与旧版一致）。
 - 配置存储在 `cicd_configs` 表；多环境以 JSON 数组存于 `environments` 列（结构见 `core/src/db/cicd_tables.rs`）
 - 新增配置字段必须同时改三处：`CREATE TABLE` / migration 列表（`cicd_tables.rs`）、`CicdConfig` struct + `row_to_cicd_config`（`core/src/db/cicd.rs`）、`add_cicd_config` / `update_cicd_config` 的 INSERT/UPDATE 语句 —— 漏任何一处会导致保存静默丢字段
 - 部署核心流程：`core/src/logic/cicd_deploy.rs::execute_deploy`（git 同步 → 构建 → 收集产物 → SFTP 上传 → 重启 → 健康检查）
