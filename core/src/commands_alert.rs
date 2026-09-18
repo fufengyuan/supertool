@@ -24,7 +24,7 @@ use uuid::Uuid;
 pub type AlertNotifySink = Option<Arc<dyn Fn(serde_json::Value) + Send + Sync>>;
 
 /// Build SMTP transport based on encryption mode
-pub(crate) fn build_smtp_transport(
+pub fn build_smtp_transport(
     host: &str,
     port: u16,
     encryption: &str,
@@ -79,7 +79,7 @@ pub(crate) fn build_smtp_transport(
 }
 
 /// Build email message with multiple recipients (comma-separated)
-pub(crate) fn build_email(
+pub fn build_email(
     from: &str,
     to: &str,
     subject: &str,

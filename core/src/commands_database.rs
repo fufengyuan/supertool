@@ -854,7 +854,8 @@ pub(crate) async fn execute_sqlite_transaction(
     .map_err(|e| e.to_string())?
 }
 
-pub(crate) fn connect_sqlite(config: &DbConnectionConfig) -> Result<(), String> {
+/// 校验 SQLite 路径可访问（纯函数，供各壳层与测试复用）
+pub fn connect_sqlite(config: &DbConnectionConfig) -> Result<(), String> {
     let path = config
         .path
         .as_deref()

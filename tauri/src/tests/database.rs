@@ -1,7 +1,8 @@
 //! IPC-style tests for database commands.
 
 use crate::commands::database::*;
-// ES 下沉后类型与纯函数收敛到 core::db_pool，commands 层不再 re-export
+// 数据库命令下沉后，类型与纯函数收敛到 core，commands 层不再 re-export
+use supertool_core::commands_database::connect_sqlite;
 use supertool_core::db_pool::{execute_sqlite_query, DbConnectionConfig};
 use tauri::{
     ipc::{CallbackFn, InvokeBody},

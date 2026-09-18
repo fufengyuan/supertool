@@ -1,6 +1,8 @@
 //! IPC-style tests for alert commands.
 
 use crate::commands::alert::*;
+// alert 命令下沉后，纯函数（邮件/SMTP 构造）迁到 core::commands_alert，commands 层不再 re-export
+use supertool_core::commands_alert::{build_email, build_smtp_transport};
 use supertool_core::Database;
 use supertool_core::logic::CoreService;
 use tauri::{
