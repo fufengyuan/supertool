@@ -138,10 +138,11 @@ fn list_tools() -> Value {
         tool("cicd_list", "列出全部 CI/CD 部署配置", json!({}), &[]),
         tool(
             "cicd_deploy",
-            "触发一次部署（需审批的配置会被拦截，请提示用户在 GUI 确认）",
+            "触发一次部署并等待结束（需审批的配置会被拦截，请提示用户在 GUI 确认）",
             json!({
                 "config_id": { "type": "string", "description": "部署配置 ID" },
                 "branch": { "type": "string", "description": "可选，覆盖配置中的部署分支" },
+                "environment": { "type": "string", "description": "可选，多环境配置的部署环境名（对应 GUI 的「部署环境」下拉）；留空用配置默认值" },
             }),
             &["config_id"],
         ),
@@ -395,23 +396,65 @@ async fn server_exec(rt: &mut CliRuntime, args: &Value) -> Result<Value, String>
 
 // ---- cicd ----
 
+/// 与 CLI `cicd deploy` 走同一份 core 实现（deploy_core）：环境覆盖、并发队列、
+/// 审批确认全部一致。MCP 面向 AI 客户端，需要拿到部署最终结果，故同样阻塞等待。
 async fn cicd_deploy(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> {
     let config_id = req_str(args, "config_id")?;
     let branch = args.get("branch").and_then(|v| v.as_str());
-    let resp = rt
-        .core
-        .cicd_deploy_with_branch(config_id, branch.map(|s| s.to_string()))
-        .await?;
-    if resp.get("success").and_then(|v| v.as_bool()) == Some(false) {
-        if resp.get("requiresApproval").and_then(|v| v.as_bool()) == Some(true) {
-            return Err("该配置已开启部署审核，请提示用户到 GUI 手动确认部署".into());
-        }
+    let environment = args
+        .get("environment")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Value>();
+    let done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(done_tx)));
+    // MCP 不输出人类可读进度（调用方是 AI），只留完成信号
+    let sink = supertool_core::commands_cicd::DeploySink {
+        progress: None,
+        log_id_created: None,
+        notification: Some(std::sync::Arc::new(move |payload: Value| {
+            if let Ok(mut guard) = done_tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(payload);
+                }
+            }
+        })),
+        tray_notify: None,
+    };
+
+    let resp = supertool_core::commands_cicd::deploy_core(
+        &rt.core,
+        config_id.to_string(),
+        None,
+        branch.map(|s| s.to_string()),
+        environment.map(|s| s.to_string()),
+        sink,
+    )
+    .await?;
+
+    if resp.get("requiresApproval").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("该配置已开启部署审核，请提示用户到 GUI 手动确认部署".into());
+    }
+
+    let final_payload = done_rx
+        .await
+        .map_err(|_| "部署任务异常结束，未收到完成通知".to_string())?;
+    let success = final_payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cancelled = final_payload.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false);
+    if cancelled {
+        return Ok(json!({ "success": false, "cancelled": true, "deployId": final_payload.get("deployLogId") }));
+    }
+    if !success {
         return Err(format!(
             "部署失败: {}",
-            resp.get("error").and_then(|v| v.as_str()).unwrap_or("未知错误")
+            final_payload.get("error").and_then(|v| v.as_str()).unwrap_or("未知错误")
         ));
     }
-    Ok(resp)
+    Ok(json!({
+        "success": true,
+        "deployId": final_payload.get("deployLogId"),
+        "configId": config_id,
+    }))
 }
 
 async fn cicd_history(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> {
