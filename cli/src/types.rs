@@ -491,19 +491,22 @@ pub enum CicdCommands {
         #[arg(short, long)]
         json: bool,
     },
-    /// 执行部署 — --watch 可轮询至结束
+    /// 执行部署（与 GUI 同一实现：支持分支/环境覆盖，默认等待完成）
     Deploy {
         /// 部署配置 ID
         config_id: String,
-        /// 流式输出部署进度事件
+        /// 流式输出部署进度事件（进度行打到 stderr）
         #[arg(long)]
         stream: bool,
-        /// 轮询直到部署结束（每 5 秒，最长 10 分钟）
+        /// 兼容保留：CLI 默认等待部署完成，无需指定
         #[arg(long)]
         watch: bool,
         /// 部署分支，覆盖配置中的 deployBranch
         #[arg(short, long)]
         branch: Option<String>,
+        /// 部署环境名（多环境配置用），对应 GUI 的「部署环境」下拉；留空用配置默认值
+        #[arg(short = 'e', long)]
+        environment: Option<String>,
         /// 以 JSON 格式输出
         #[arg(short, long)]
         json: bool,

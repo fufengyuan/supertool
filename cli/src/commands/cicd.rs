@@ -96,6 +96,7 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             stream,
             watch,
             branch,
+            environment,
             json,
         } => {
             rt.set_json(*json);
@@ -105,123 +106,130 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             if let Some(b) = branch {
                 eprintln!("  🌿 使用分支: {}", b);
             }
-            if *stream {
-                // Stream mode: deploy blocks until complete, output progress inline
-                let resp = rt
-                    .core
-                    .cicd_deploy_with_branch(config_id, branch.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
-                if resp.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                    if resp.get("requiresApproval").and_then(|v| v.as_bool()) == Some(true) {
-                        // 需审批：结构化错误（exit 3），AI/CLI 可据此转 GUI 审批
-                        return Err(output::fail(
-                            output::EXIT_UNAUTHORIZED,
-                            format!(
-                                "配置「{}」已开启部署审核，请在 GUI 中手动确认部署",
-                                resolve_cicd_name(rt, config_id)
-                            ),
-                        ));
-                    }
-                    anyhow::bail!(
-                        "部署失败: {}",
-                        resp.get("error")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("未知错误")
-                    );
+            if let Some(e) = environment {
+                if !e.is_empty() {
+                    eprintln!("  🌐 使用环境: {}", e);
                 }
-                let name = resolve_cicd_name(rt, config_id);
-                let deploy_id = resp.get("deployId").and_then(|v| v.as_str()).unwrap_or("");
-                let log_path = resp
-                    .get("logFilePath")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if rt.json_mode {
-                    print_json(&resp);
-                } else {
-                    print_success(&format!(
-                        "部署完成: {} (ID: {})\n日志: {}",
-                        name, deploy_id, log_path
-                    ));
-                }
-            } else {
-                let resp = rt
-                    .core
-                    .cicd_deploy_with_branch(config_id, branch.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
-                if resp.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                    if resp.get("requiresApproval").and_then(|v| v.as_bool()) == Some(true) {
-                        return Err(output::fail(
-                            output::EXIT_UNAUTHORIZED,
-                            format!(
-                                "配置「{}」已开启部署审核，请在 GUI 中手动确认部署",
-                                resolve_cicd_name(rt, config_id)
-                            ),
-                        ));
-                    }
-                    anyhow::bail!(
-                        "部署失败: {}",
-                        resp.get("error")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("未知错误")
-                    );
-                }
-                let name = resolve_cicd_name(rt, config_id);
-                let deploy_id = resp.get("deployId").and_then(|v| v.as_str()).unwrap_or("");
-                let log_path = resp
-                    .get("logFilePath")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if *watch {
-                    // Poll deploy status until complete（JSON 模式下进度行走 stderr，避免 stdout 混流）
-                    let human = !rt.json_mode;
-                    if human {
-                        println!("  🚀 部署已启动: {} ({}), 等待完成...", name, config_id);
-                    }
-                    let mut attempts = 0;
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        let history = rt
-                            .core
-                            .get_deploy_history_by_config(config_id, 1)
-                            .map_err(|e| anyhow::anyhow!("{}", e))?;
-                        if let Some(latest) = history.first() {
-                            let status = &latest.status;
-                            let deployed = &latest.start_time;
-                            if human {
-                                println!(
-                                    "    [{}] 部署时间: {} | 状态: {}",
-                                    attempts * 5,
-                                    deployed.get(..16).unwrap_or(""),
-                                    status
-                                );
-                            }
-                            if status == "success" || status.contains("success") {
-                                print_success(&format!("部署完成: {}", name));
-                                break;
-                            }
-                            if status == "failed" {
-                                print_error(&format!("部署失败: {}", name));
-                                break;
-                            }
-                            if status == "cancelled" {
-                                print_error("部署已取消");
-                                break;
-                            }
-                        }
-                        attempts += 1;
-                        if attempts >= 120 {
-                            print_error("部署超时 (10 分钟)");
-                            break;
+            }
+
+            let name = resolve_cicd_name(rt, config_id);
+            // 进度输出到 stderr：JSON 模式下 stdout 必须保持纯净（只有最终结果一个对象），
+            // 人类可读模式下同样走 stderr，避免与结果混流。
+            // `--stream` 此前名不副实（旧实现内部 event_tx 恒为 None），现在真正生效。
+            let show_progress = *stream || !rt.json_mode;
+
+            // 与 GUI 共用 core_cicd::deploy_core：环境覆盖、并发队列、审批确认、
+            // 部署日志落库全部走同一份实现（CLI 曾走另一条未下沉的旧路径，行为漂移）。
+            // deploy_core 是异步非阻塞（立即返回 deployId），CLI 用 notification 回调
+            // 作为完成信号阻塞等待，保持「一条命令跑完即知成败」的既有语义。
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+            let done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(done_tx)));
+
+            let sink = supertool_core::commands_cicd::DeploySink {
+                progress: show_progress.then(|| {
+                    std::sync::Arc::new(
+                        move |_deploy_id: &str, _config_id: &str, fields: serde_json::Value| {
+                            print_deploy_progress(&fields);
+                        },
+                    ) as std::sync::Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>
+                }),
+                log_id_created: None,
+                notification: Some(std::sync::Arc::new(move |payload: serde_json::Value| {
+                    if let Ok(mut guard) = done_tx.lock() {
+                        if let Some(tx) = guard.take() {
+                            let _ = tx.send(payload);
                         }
                     }
-                } else {
-                    print_success(&format!(
-                        "部署完成: {} (ID: {})\n日志: {}",
-                        name, deploy_id, log_path
-                    ));
+                })),
+                tray_notify: None,
+            };
+
+            let resp = supertool_core::commands_cicd::deploy_core(
+                &rt.core,
+                config_id.clone(),
+                // CLI 无交互确认入口：approval 配置下由 deploy_core 返回 requiresApproval，
+                // 这里转成 exit 3 引导用户去 GUI（与一致前的行为保持）
+                None,
+                branch.clone(),
+                environment.clone().filter(|s| !s.is_empty()),
+                sink,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+            // 审批拦截：deploy_core 在 requiresApproval 时不会真正启动部署，直接返回
+            if resp.get("requiresApproval").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(output::fail(
+                    output::EXIT_UNAUTHORIZED,
+                    format!("配置「{}」已开启部署审核，请在 GUI 中手动确认部署", name),
+                ));
+            }
+
+            // 等待部署结束（deploy_core 已 spawn 后台任务，立即返回的是「已启动」）
+            let final_payload = match done_rx.await {
+                Ok(p) => p,
+                Err(_) => {
+                    // 发送端被丢弃：说明后台任务异常结束（panic 或 runtime 关闭）
+                    anyhow::bail!("部署任务异常结束，未收到完成通知（可用 stool cicd logs {} 查看日志）", config_id);
                 }
+            };
+
+            let success = final_payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cancelled = final_payload.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let error = final_payload.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            let deploy_id = final_payload
+                .get("deployLogId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            // 日志文件路径从部署历史取：完成通知 payload 不含该字段，
+            // 而旧的 CLI JSON 输出带 logFilePath，脚本/AI 会读它，这里保持字段兼容。
+            let log_path = rt
+                .core
+                .get_deploy_logs_by_config(config_id, 1)
+                .ok()
+                .and_then(|logs| logs.into_iter().next())
+                .filter(|l| l.id == deploy_id)
+                .and_then(|l| l.log_file_path)
+                .unwrap_or_default();
+
+            if *watch && !rt.json_mode {
+                // --watch 保留：语义已由上面的阻塞等待覆盖，这里仅提示兼容
+                eprintln!("  ℹ️ --watch 已无需指定（CLI 默认等待部署完成）");
+            }
+
+            if rt.json_mode {
+                // stdout 只出最终结果一个 JSON 对象；字段保持与旧版一致（deployId/logFilePath 不可少）
+                print_json(&serde_json::json!({
+                    "success": success && !cancelled,
+                    "cancelled": cancelled,
+                    "configId": config_id,
+                    "configName": name,
+                    "deployId": deploy_id,
+                    "logFilePath": log_path,
+                    "error": if error.is_empty() { serde_json::Value::Null } else { serde_json::json!(error) },
+                }));
+            }
+            if cancelled {
+                return Err(output::fail(
+                    output::EXIT_BUSINESS,
+                    format!("部署已取消: {}", name),
+                ));
+            }
+            if !success {
+                anyhow::bail!("部署失败: {}", if error.is_empty() { "未知错误" } else { error });
+            }
+            if !rt.json_mode {
+                print_success(&format!(
+                    "部署完成: {} (ID: {}){}",
+                    name,
+                    deploy_id,
+                    if log_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n日志: {}", log_path)
+                    }
+                ));
             }
         }
         CicdCommands::Logs {
@@ -585,4 +593,54 @@ fn resolve_cicd_name(rt: &CliRuntime, config_id: &str) -> String {
         .map(|c| c.name.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| config_id.to_string())
+}
+
+/// 把部署进度事件打到 stderr（stdout 留给最终结果，JSON 模式下 stdout 必须是单个纯 JSON）。
+///
+/// payload 形态与桌面端 `deploy-progress` 事件完全一致（同一个 sink 出口）：
+/// - 普通事件：`{stage, status, message, progress?}`
+/// - 攒批事件：`{stage:"batch", status:"lines", lines:[{stage,status,message}]}`
+///   （后端已按 200ms 攒批，CLI 直接顺序展开即可，无需再节流）
+fn print_deploy_progress(fields: &serde_json::Value) {
+    // 攒批事件：拼成一个字符串一次性写出——回调在 tokio worker 线程执行，
+    // 逐行多次 eprintln 会与其他事件交错，导致日志行错位
+    if fields.get("stage").and_then(|v| v.as_str()) == Some("batch") {
+        if let Some(lines) = fields.get("lines").and_then(|v| v.as_array()) {
+            let mut buf = String::new();
+            for line in lines {
+                let msg = line.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                if !msg.trim().is_empty() {
+                    buf.push_str("    ");
+                    buf.push_str(msg);
+                    buf.push('\n');
+                }
+            }
+            if !buf.is_empty() {
+                eprint!("{}", buf);
+            }
+        }
+        return;
+    }
+
+    let stage = fields.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+    let status = fields.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let message = fields.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    if message.trim().is_empty() {
+        return;
+    }
+    let progress = fields.get("progress").and_then(|v| v.as_i64());
+    let prefix = match status {
+        "error" | "failed" => "  ❌",
+        "success" => "  ✅",
+        "warning" => "  ⚠️ ",
+        _ => "  ▸",
+    };
+    match (stage, progress) {
+        // 阶段状态行带百分比，便于长构建判断进度
+        (s, Some(p)) if !s.is_empty() && s != "info" => {
+            eprintln!("{} [{:>3}%] {}", prefix, p, message)
+        }
+        (s, _) if !s.is_empty() && s != "info" => eprintln!("{} [{}] {}", prefix, s, message),
+        _ => eprintln!("{} {}", prefix, message),
+    }
 }

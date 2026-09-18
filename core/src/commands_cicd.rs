@@ -608,68 +608,15 @@ pub async fn deploy_core(
     // Build DeployConfig
     let mut deploy_config = build_deploy_config(core, &cicd_config, &modules)?;
 
-    // Override branch if provided (per-deploy branch selection)
-    if let Some(ref b) = branch {
-        if !b.is_empty() {
-            log::info!("[deploy] overriding branch: {} -> {}", deploy_config.branch, b);
-            deploy_config.branch = b.clone();
-        }
-    }
-
-    // 多环境覆盖：按环境名应用专属的部署路径 / 服务器 / 环境变量 / 健康检查配置
-    if let Some(ref env_name) = environment.clone().filter(|s| !s.is_empty()) {
-        let envs = parse_environments(cicd_config.environments.as_deref());
-        let env = envs
-            .into_iter()
-            .find(|e| &e.name == env_name)
-            .ok_or_else(|| format!("环境「{}」不存在，请检查配置", env_name))?;
-        let lib_separate =
-            cicd_config.lib_separate && cicd_config.build_tool.as_deref() == Some("maven");
-
-        if !env.servers.is_empty() {
-            let fallback_dir = if env.deploy_path.is_empty() {
-                cicd_config.deploy_path.clone()
-            } else {
-                env.deploy_path.clone()
-            };
-            let refs: Vec<(String, String)> = env
-                .servers
-                .iter()
-                .map(|r| (r.server_id.clone(), r.deploy_dir.clone()))
-                .collect();
-            deploy_config.servers = resolve_deploy_servers(core, &refs, &fallback_dir, lib_separate)?;
-        } else if !env.deploy_path.is_empty() {
-            // 沿用配置级服务器：未单独指定部署目录的节点切换到环境路径
-            let old_dir = cicd_config.deploy_path.clone();
-            let new_dir = env.deploy_path.clone();
-            for srv in deploy_config.servers.iter_mut() {
-                if srv.deploy_dir == old_dir {
-                    srv.deploy_dir = new_dir.clone();
-                    if let Some(ref mut ld) = srv.lib_dir {
-                        *ld = format!("{}/lib", new_dir);
-                    }
-                }
-            }
-        }
-        if !env.deploy_path.is_empty() {
-            deploy_config.deploy_dir = env.deploy_path.clone();
-            if lib_separate {
-                deploy_config.lib_dir = Some(format!("{}/lib", env.deploy_path));
-            }
-        }
-        deploy_config.env_vars = env.env_vars;
-        if let Some(ref u) = env.health_check_url.filter(|u| !u.is_empty()) {
-            deploy_config.health_check_url = Some(u.clone());
-        }
-        if let Some(t) = env.health_check_timeout {
-            deploy_config.health_check_timeout = t;
-        }
-        if let Some(r) = env.health_check_retries {
-            deploy_config.health_check_retries = r;
-        }
-        deploy_config.environment_name = Some(env.name.clone());
-        log::info!("[deploy] environment override applied: {}", env.name);
-    }
+    // 按本次部署参数覆盖：分支 + 多环境。CLI 的 --branch/--environment 与 GUI 的
+    // 分支/环境下拉走同一段逻辑，保证两侧语义完全一致。
+    apply_deploy_overrides(
+        core,
+        &mut deploy_config,
+        &cicd_config,
+        branch.as_deref(),
+        environment.as_deref(),
+    )?;
 
     // Create deploy log
     let deploy_id = uuid::Uuid::new_v4().to_string();
@@ -1630,6 +1577,85 @@ pub(crate) fn resolve_deploy_servers(
         .collect()
 }
 
+/// 应用本次部署的临时覆盖：分支（`--branch` / GUI 分支下拉）
+/// 与多环境（`--environment` / GUI 环境下拉）。
+///
+/// 语义（CLI 与 GUI 共用，改这里即两侧同时生效）：
+/// - 分支：非空才覆盖配置里的 `deployBranch`；空/未传保持配置值。
+/// - 环境：从配置的 `environments` 按名精确匹配，匹配不到**报错**而不是静默忽略
+///   （静默忽略会让用户以为部署到目标环境、实际用了默认值）。
+/// - 环境覆盖范围：服务器列表、部署路径、lib 目录、环境变量、健康检查三项。
+pub(crate) fn apply_deploy_overrides(
+    core: &CoreService,
+    deploy_config: &mut DeployConfig,
+    cicd_config: &CicdConfig,
+    branch: Option<&str>,
+    environment: Option<&str>,
+) -> Result<(), String> {
+    // 分支覆盖
+    if let Some(b) = branch.filter(|s| !s.is_empty()) {
+        log::info!("[deploy] overriding branch: {} -> {}", deploy_config.branch, b);
+        deploy_config.branch = b.to_string();
+    }
+
+    // 多环境覆盖
+    let Some(env_name) = environment.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let envs = parse_environments(cicd_config.environments.as_deref());
+    let env = envs
+        .into_iter()
+        .find(|e| e.name == env_name)
+        .ok_or_else(|| format!("环境「{}」不存在，请检查配置", env_name))?;
+    let lib_separate =
+        cicd_config.lib_separate && cicd_config.build_tool.as_deref() == Some("maven");
+
+    if !env.servers.is_empty() {
+        let fallback_dir = if env.deploy_path.is_empty() {
+            cicd_config.deploy_path.clone()
+        } else {
+            env.deploy_path.clone()
+        };
+        let refs: Vec<(String, String)> = env
+            .servers
+            .iter()
+            .map(|r| (r.server_id.clone(), r.deploy_dir.clone()))
+            .collect();
+        deploy_config.servers = resolve_deploy_servers(core, &refs, &fallback_dir, lib_separate)?;
+    } else if !env.deploy_path.is_empty() {
+        // 沿用配置级服务器：未单独指定部署目录的节点切换到环境路径
+        let old_dir = cicd_config.deploy_path.clone();
+        let new_dir = env.deploy_path.clone();
+        for srv in deploy_config.servers.iter_mut() {
+            if srv.deploy_dir == old_dir {
+                srv.deploy_dir = new_dir.clone();
+                if let Some(ref mut ld) = srv.lib_dir {
+                    *ld = format!("{}/lib", new_dir);
+                }
+            }
+        }
+    }
+    if !env.deploy_path.is_empty() {
+        deploy_config.deploy_dir = env.deploy_path.clone();
+        if lib_separate {
+            deploy_config.lib_dir = Some(format!("{}/lib", env.deploy_path));
+        }
+    }
+    deploy_config.env_vars = env.env_vars;
+    if let Some(u) = env.health_check_url.filter(|u| !u.is_empty()) {
+        deploy_config.health_check_url = Some(u.clone());
+    }
+    if let Some(t) = env.health_check_timeout {
+        deploy_config.health_check_timeout = t;
+    }
+    if let Some(r) = env.health_check_retries {
+        deploy_config.health_check_retries = r;
+    }
+    deploy_config.environment_name = Some(env.name.clone());
+    log::info!("[deploy] environment override applied: {}", env.name);
+    Ok(())
+}
+
 pub(crate) fn build_deploy_config(
     core: &CoreService,
     cicd_config: &CicdConfig,
@@ -1911,5 +1937,174 @@ mod progress_batcher_tests {
         let long = clip_progress_line(&"字".repeat(PROGRESS_LINE_MAX_CHARS + 50));
         assert_eq!(long.chars().count(), PROGRESS_LINE_MAX_CHARS + 1);
         assert!(long.ends_with('…'));
+    }
+}
+
+/// 本次部署覆盖（分支 + 多环境）的语义测试。
+///
+/// 背景：CLI 曾走一条未下沉的并行实现，缺少多环境覆盖；统一到 `deploy_core`
+/// 后 CLI / GUI / Web / MCP 共用 `apply_deploy_overrides`，这里锁住覆盖语义。
+#[cfg(test)]
+mod deploy_override_tests {
+    use super::*;
+    use crate::logic::CoreService;
+
+    fn temp_core(tag: &str) -> CoreService {
+        let dir = std::env::temp_dir().join(format!("st_override_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        CoreService::new(crate::db::Database::new(&dir.join("t.db")).unwrap(), dir)
+    }
+
+    /// 基准配置（CicdConfig 多数字段必填，这里给全最小可用集）
+    fn base_config(environments: Option<&str>) -> CicdConfig {
+        let base = serde_json::json!({
+            "id": "cfg-1", "name": "商城后端", "deployBranch": "master",
+            "mavenProfile": "", "deployPath": "/opt/app", "libSeparate": false,
+            "restartScript": "sh run.sh", "healthCheckTimeout": 30, "createdAt": "", "updatedAt": "",
+            "parentBuildPath": "", "buildMode": "single", "groupName": "默认",
+            "requiresApproval": false, "parentBuildMode": false,
+            "servers": "[]",
+            "environments": environments,
+        });
+        serde_json::from_value(base).expect("基准配置应可反序列化")
+    }
+
+    /// 显式构造（DeployConfig 无 serde 默认值，不能从空 JSON 反序列化）
+    fn base_deploy_config() -> DeployConfig {
+        DeployConfig {
+            repo_url: String::new(),
+            branch: "master".into(),
+            local_path: None,
+            build_tool: Some("maven".into()),
+            build_command: None,
+            build_path: None,
+            npm_script: None,
+            npm_custom_script: None,
+            maven_home: None,
+            java_home: None,
+            npm_home: None,
+            node_home: None,
+            maven_profile: None,
+            maven_settings: None,
+            modules: vec![],
+            skip_tests: true,
+            parent_build_mode: false,
+            parent_build_path: None,
+            servers: vec![],
+            deploy_dir: "/opt/app".into(),
+            lib_dir: None,
+            restart_script: None,
+            lib_separate: false,
+            build_mode: "single".into(),
+            env_vars: std::collections::HashMap::new(),
+            health_check_url: None,
+            health_check_timeout: 30,
+            health_check_retries: 3,
+            output_path: None,
+            lib_filter_rules: None,
+            incremental_upload: true,
+            environment_name: None,
+        }
+    }
+
+    /// 分支覆盖：非空覆盖配置值
+    #[test]
+    fn branch_override_replaces_config_branch() {
+        let core = temp_core("branch");
+        let cfg = base_config(None);
+        let mut dc = base_deploy_config();
+        apply_deploy_overrides(&core, &mut dc, &cfg, Some("release-1.2"), None).unwrap();
+        assert_eq!(dc.branch, "release-1.2");
+    }
+
+    /// 分支为空/未传：保持配置里的 deployBranch（不能把配置值清掉）
+    #[test]
+    fn empty_or_missing_branch_keeps_config_value() {
+        let core = temp_core("branch_empty");
+        let cfg = base_config(None);
+
+        let mut dc = base_deploy_config();
+        apply_deploy_overrides(&core, &mut dc, &cfg, None, None).unwrap();
+        assert_eq!(dc.branch, "master", "未传分支应保持配置值");
+
+        let mut dc2 = base_deploy_config();
+        apply_deploy_overrides(&core, &mut dc2, &cfg, Some(""), None).unwrap();
+        assert_eq!(dc2.branch, "master", "空串分支应保持配置值");
+    }
+
+    /// 环境路径覆盖：deploy_dir 切到环境路径，且沿用配置级服务器时同步切换
+    #[test]
+    fn environment_overrides_deploy_path_and_server_dir() {
+        let core = temp_core("env_path");
+        let envs = serde_json::json!([{
+            "name": "生产",
+            "deployPath": "/data/prod",
+            "envVars": {"NODE_ENV": "production"},
+            "healthCheckUrl": "http://127.0.0.1:8080/health",
+            "healthCheckTimeout": 60,
+            "healthCheckRetries": 5
+        }])
+        .to_string();
+        let cfg = base_config(Some(&envs));
+
+        let mut dc = base_deploy_config();
+        // 配置级服务器部署目录 = 配置级 deployPath，应随环境切换
+        dc.servers = vec![DeployServerConfig {
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            password: None,
+            private_key: None,
+            deploy_dir: "/opt/app".into(),
+            lib_dir: None,
+            label: None,
+        }];
+
+        apply_deploy_overrides(&core, &mut dc, &cfg, None, Some("生产")).unwrap();
+        assert_eq!(dc.deploy_dir, "/data/prod");
+        assert_eq!(dc.servers[0].deploy_dir, "/data/prod", "沿用配置级服务器时应切到环境路径");
+        assert_eq!(dc.env_vars.get("NODE_ENV").map(|s| s.as_str()), Some("production"));
+        assert_eq!(dc.health_check_url.as_deref(), Some("http://127.0.0.1:8080/health"));
+        assert_eq!(dc.health_check_timeout, 60);
+        assert_eq!(dc.health_check_retries, 5);
+        assert_eq!(dc.environment_name.as_deref(), Some("生产"));
+    }
+
+    /// 环境不存在必须报错：静默忽略会让用户以为部署到了目标环境
+    #[test]
+    fn unknown_environment_is_an_error() {
+        let core = temp_core("env_missing");
+        let envs = serde_json::json!([{ "name": "生产", "deployPath": "/data/prod" }]).to_string();
+        let cfg = base_config(Some(&envs));
+        let mut dc = base_deploy_config();
+        let err = apply_deploy_overrides(&core, &mut dc, &cfg, None, Some("预发")).unwrap_err();
+        assert!(err.contains("预发"), "报错应回显环境名便于定位: {err}");
+        assert!(err.contains("不存在"), "报错要说清原因: {err}");
+        // 失败时不应留下半覆盖状态
+        assert_eq!(dc.deploy_dir, "/opt/app");
+        assert!(dc.environment_name.is_none());
+    }
+
+    /// 配置没定义任何环境时指定环境名同样要报错，而不是当作默认值继续
+    #[test]
+    fn environment_name_on_config_without_environments_errors() {
+        let core = temp_core("env_none");
+        let cfg = base_config(None);
+        let mut dc = base_deploy_config();
+        assert!(apply_deploy_overrides(&core, &mut dc, &cfg, None, Some("生产")).is_err());
+    }
+
+    /// 分支与环境可同时生效（CLI 两个参数并用）
+    #[test]
+    fn branch_and_environment_apply_together() {
+        let core = temp_core("both");
+        let envs = serde_json::json!([{ "name": "预发", "deployPath": "/data/staging" }]).to_string();
+        let cfg = base_config(Some(&envs));
+        let mut dc = base_deploy_config();
+        apply_deploy_overrides(&core, &mut dc, &cfg, Some("release-1.2"), Some("预发")).unwrap();
+        assert_eq!(dc.branch, "release-1.2");
+        assert_eq!(dc.deploy_dir, "/data/staging");
+        assert_eq!(dc.environment_name.as_deref(), Some("预发"));
     }
 }
