@@ -412,6 +412,11 @@ function editWgConfig(cfg: WgConfig) { editingWg.value = cfg; wgForm.value = { n
 async function saveWgConfig() { try { const data = { ...wgForm.value, mtu: wgForm.value.mtu !== '' && wgForm.value.mtu != null ? Number(wgForm.value.mtu) : null, peerPersistentKeepalive: wgForm.value.peerPersistentKeepalive !== '' && wgForm.value.peerPersistentKeepalive != null ? Number(wgForm.value.peerPersistentKeepalive) : null }; if (editingWg.value) { await getTauriAPI().wireguardUpdate({ ...data, id: editingWg.value.id }) } else { await getTauriAPI().wireguardAdd(data)    }; const wasEditing = !!editingWg.value; showWgForm.value = false; editingWg.value = null; await loadWgAll(); toast.success(wasEditing ? '已更新' : '已添加')} catch(e:any) { toast.error('保存失败: ' + e.message) } }
 
 async function wgConnect(cfg: WgConfig) {
+  // 已在连接/重连中：幂等忽略（重复点击不应打断握手）
+  if (wgStatus.value.configId === cfg.id && wgStatus.value.state === 'connecting' && !wgStatus.value.connected) {
+    toast.info(`正在连接 ${cfg.name}…请稍候`)
+    return
+  }
   if (wgStatus.value.connected) { await wgDisconnect(); await new Promise(r => setTimeout(r, 500)) }
   // 立即显示「正在连接」状态（connect 最长等 30s UDS，避免期间无反馈）
   wgStatus.value = { ...wgStatus.value, state: 'connecting', connected: false, configId: cfg.id, configName: cfg.name }
@@ -456,7 +461,13 @@ function wgStateDot(cfg: WgConfig): string {
 }
 // 点击列表项：当前项已连接/连接中则断开，否则连接（IDEA/VPN 客户端直觉交互）
 function toggleWg(cfg: WgConfig) {
-  if (wgStatus.value.configId === cfg.id && (wgStatus.value.connected || wgStatus.value.state === 'connecting')) {
+  // connecting 期间点击当前项：**不断开**（会打断正在进行/重试中的握手）。
+  // 仅给出明确反馈；断开请用「断开」按钮（仅在已连接时出现）。
+  if (wgStatus.value.configId === cfg.id && wgStatus.value.state === 'connecting' && !wgStatus.value.connected) {
+    toast.info(`正在连接 ${cfg.name}…请稍候`)
+    return
+  }
+  if (wgStatus.value.configId === cfg.id && wgStatus.value.connected) {
     wgDisconnect()
   } else {
     wgConnect(cfg)

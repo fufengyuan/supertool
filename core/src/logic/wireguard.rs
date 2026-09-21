@@ -150,14 +150,47 @@ impl WireGuardManager {
         peer_allowed_ips: Option<&str>,
         dns: Option<&str>,
     ) -> Result<bool, String> {
-        // Disconnect if already connected
-        let needs_disconnect = {
-            let status = self.status.lock().unwrap();
-            status.connected || status.state == "connecting"
+        // ── 幂等保护（回归修复）──
+        // 旧实现 `status.connected || status.state == "connecting"` 会在**正在握手**时
+        // 触发 disconnect → 置 shutdown → 杀掉正在握手的隧道 → 重连 → 死循环。
+        // 诚实状态机改造后 connecting 会持续（最长 HANDSHAKE_TIMEOUT，超时后仍 connecting
+        // 重试），故**绝不能**拿 "connecting" 当"需要断开"的依据。
+        //
+        // 正确语义：只有「已有**活跃隧道任务**」且「不是同一配置的进行中连接」时才断开重建。
+        let active_tunnel = self
+            .tunnel_handle
+            .lock()
+            .map(|h| h.is_some())
+            .unwrap_or(false);
+        let cur = {
+            let s = self.status.lock().unwrap();
+            (s.config_id.clone(), s.connected, s.state.clone())
         };
-        if needs_disconnect {
-            let _ = self.disconnect().await;
-            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        match decide_connect_action(
+            active_tunnel,
+            cur.0.as_deref(),
+            cur.1,
+            &cur.2,
+            config_id,
+        ) {
+            ConnectAction::Reuse => {
+                // 同一配置正在连接/握手：**幂等——直接复用，绝不打断**（对齐官方客户端）
+                log::info!(
+                    "[WG] connect 幂等：配置 {} 正在连接/握手，忽略重复请求（不重连）",
+                    config_id
+                );
+                self.add_log("该配置正在连接中，忽略重复的连接请求");
+                return Ok(true);
+            }
+            ConnectAction::Replace => {
+                self.add_log(&format!(
+                    "已有活跃隧道（handle={} connected={} state={}），先断开再重连",
+                    active_tunnel, cur.1, cur.2
+                ));
+                let _ = self.disconnect_inner("重连（已存在活跃隧道）").await;
+                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            }
+            ConnectAction::Fresh => {}
         }
 
         // Update status to connecting
@@ -428,7 +461,15 @@ impl WireGuardManager {
         }
     }
 
+    /// 用户主动 / 外部发起的断开（默认来源标注）。
     pub async fn disconnect(&self) -> Result<(), String> {
+        self.disconnect_inner("用户主动断开").await
+    }
+
+    /// 断开隧道。`reason` 用于护栏日志（定位「connecting 状态误触发 disconnect」类重入问题）。
+    pub async fn disconnect_inner(&self, reason: &str) -> Result<(), String> {
+        log::info!("[WG] disconnect 触发：{}", reason);
+        self.add_log(&format!("正在断开 WireGuard...（原因: {}）", reason));
         // ── 停止隧道任务（协作式关闭优先，abort 兜底）──
         // 先置 shutdown 信号并 await 任务结束 → 触发 tun_device/_tun_fd_owner drop →
         // fd 关闭 → 接口销毁。若 2s 内未退出（如卡在系统调用），再 abort 兜底。
@@ -481,7 +522,6 @@ impl WireGuardManager {
             }
         }
 
-        self.add_log("正在断开 WireGuard...");
         {
             let mut status = self.status.lock().unwrap();
             status.state = "disconnected".to_string();
@@ -1354,6 +1394,41 @@ struct ConnStateOutcome {
     stop_polling: bool,
 }
 
+/// connect() 是否需要「先断开再重连」的决策（纯函数，可单测）。
+///
+/// 回归修复核心：**`state == "connecting"` 绝不触发 disconnect**。诚实状态机下
+/// connecting 会持续（握手期 + 退避重试期），若据此断开就会把正在握手的隧道杀掉，
+/// 与重复的 connect 调用形成「连接→被杀→重连→被杀」死循环。
+///
+/// 语义：
+/// - 已有**活跃隧道任务**且**是同一配置的进行中连接** → `Reuse`（幂等，忽略请求，不打断）
+/// - 已有活跃隧道任务（已连接 / 其它配置）→ `Replace`（断开后重建）
+/// - 无活跃任务 → `Fresh`（直接建）
+#[derive(Debug, PartialEq)]
+enum ConnectAction {
+    Reuse,
+    Replace,
+    Fresh,
+}
+
+fn decide_connect_action(
+    active_tunnel: bool,
+    current_config_id: Option<&str>,
+    connected: bool,
+    state: &str,
+    new_config_id: &str,
+) -> ConnectAction {
+    let same_config_inflight =
+        active_tunnel && !connected && state == "connecting" && current_config_id == Some(new_config_id);
+    if same_config_inflight {
+        ConnectAction::Reuse
+    } else if active_tunnel || connected || state == "connected" {
+        ConnectAction::Replace
+    } else {
+        ConnectAction::Fresh
+    }
+}
+
 /// 清理本次连接的临时产物（conf + sidecar + helper 日志），用于 connect 的失败分支。
 /// socket 由调用处单独清理。成功后 conf 由 connect 主流程删除、sidecar 由隧道任务
 /// 读完即删、helper 日志保留供排错（属独立文件，不再有共享属主问题）。
@@ -1571,5 +1646,43 @@ mod conn_state_tests {
         assert!(!o.connected);
         assert_eq!(o.state, "disconnected");
         assert!(o.stop_polling);
+    }
+
+    /// 回归核心：state="connecting" 时再次 connect **不得**触发 disconnect（不得 Replace）。
+    #[test]
+    fn connect_does_not_disconnect_when_connecting() {
+        // 同一配置正在连接（有活跃任务、未 connected、state=connecting）→ Reuse（幂等，不打断）
+        assert_eq!(
+            decide_connect_action(true, Some("cfgA"), false, "connecting", "cfgA"),
+            ConnectAction::Reuse,
+            "connecting 期间重复 connect 必须幂等复用，绝不能 disconnect"
+        );
+        // 即使没有活跃 handle（异常态），connecting 也不应被视为「需断开」
+        assert_ne!(
+            decide_connect_action(false, Some("cfgA"), false, "connecting", "cfgA"),
+            ConnectAction::Replace,
+            "connecting 状态绝不能触发 Replace/disconnect"
+        );
+    }
+
+    /// 已有活跃隧道（已连接 / 其它配置）时才断开重建。
+    #[test]
+    fn connect_reconnects_when_active_tunnel_exists() {
+        // 已连接 → Replace
+        assert_eq!(
+            decide_connect_action(true, Some("cfgA"), true, "connected", "cfgA"),
+            ConnectAction::Replace
+        );
+        // 切换到另一个配置（存在活跃任务）→ Replace
+        assert_eq!(
+            decide_connect_action(true, Some("cfgA"), false, "connecting", "cfgB"),
+            ConnectAction::Replace,
+            "切换配置应断开旧隧道重建"
+        );
+        // 无任何活跃隧道 → Fresh
+        assert_eq!(
+            decide_connect_action(false, None, false, "disconnected", "cfgA"),
+            ConnectAction::Fresh
+        );
     }
 }
