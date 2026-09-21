@@ -66,6 +66,7 @@ pub struct WireGuardManager {
 
 impl WireGuardManager {
     pub fn new() -> Self {
+        install_panic_hook_once();
         Self {
             status: Arc::new(Mutex::new(WireGuardStatus {
                 connected: false,
@@ -1573,6 +1574,26 @@ fn iface_exists(iface: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 安装全局 panic hook（进程内首次调用 Manager 时）：把 panic 的**位置与消息**写入
+/// stderr（进桌面/helper 日志）。`catch_unwind` 难用于 async；此 hook 是定位 async 任务
+/// panic 位置的关键——即便 JoinError 只给出消息，hook 也会打印 `file:line:col`。
+fn install_panic_hook_once() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown location>".to_string());
+            eprintln!("[wg-panic] 位置={} 消息={}", loc, info);
+            log::error!("[WG] panic 位置={} 消息={}", loc, info);
+            default_hook(info);
+        }));
+    });
+}
+
 /// 向 helper 日志追加一行（用于记录 connect 入参等可观测性信息）。失败静默。
 fn append_helper_log(path: &str, line: &str) {
     use std::io::Write;
@@ -1581,6 +1602,7 @@ fn append_helper_log(path: &str, line: &str) {
     }
 }
 
+/// 清理本次连接的临时产物（conf + sidecar + helper 日志），用于 connect 的失败分支。
 fn cleanup_wg_temp_files(conf_path: &str, helper_log_path: &str) {
     let _ = std::fs::remove_file(conf_path);
     let _ = std::fs::remove_file(wg_tunnel::route_plan_path(conf_path));

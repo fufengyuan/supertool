@@ -48,9 +48,15 @@ impl TunnelConfig {
     /// 解析密钥并构造 boringtun Tunn + UDP socket
     pub async fn build_tunnel(&self) -> Result<(Tunn, tokio::net::UdpSocket), String> {
         use base64::Engine;
+        // 逐行打点（stderr）：定位 panic 精确位置（本函数内任何一步 panic 都能指认）
+        macro_rules! bt {
+            ($($a:tt)*) => {{ eprintln!("[wg-build] {}", format!($($a)*)); }};
+        }
+        bt!("build_tunnel: 开始");
         let private_bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.private_key)
             .map_err(|e| format!("私钥解码失败: {}", e))?;
+        bt!("私钥解码 {} 字节", private_bytes.len());
         if private_bytes.len() != 32 {
             return Err("私钥必须是 32 字节".to_string());
         }
@@ -61,6 +67,7 @@ impl TunnelConfig {
         let peer_bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.peer_public_key)
             .map_err(|e| format!("对端公钥解码失败: {}", e))?;
+        bt!("公钥解码 {} 字节", peer_bytes.len());
         if peer_bytes.len() != 32 {
             return Err("对端公钥必须是 32 字节".to_string());
         }
@@ -82,10 +89,15 @@ impl TunnelConfig {
             }
             _ => None,
         };
+        bt!("psk 处理完成: {:?}", psk.map(|_| "Some"));
 
+        bt!("connect_udp 前（endpoint={}）", self.peer_endpoint);
         let socket = connect_udp(&self.peer_endpoint).await?;
+        bt!("connect_udp 成功");
 
+        bt!("Tunn::new 前");
         let tunn = Tunn::new(static_private, peer_public, psk, Some(25), 1, None);
+        bt!("Tunn::new 成功");
         Ok((tunn, socket))
     }
 
@@ -2074,6 +2086,38 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST>\n\
     #[test]
     fn route_plan_path_derivation() {
         assert_eq!(route_plan_path("/tmp/supertool-wg-123.json"), "/tmp/supertool-wg-123.json.routes.json");
+    }
+}
+
+
+
+#[cfg(test)]
+mod repro2 {
+    use super::*;
+    #[test]
+    fn repro_from_json_in_spawn() {
+        // 完全复刻 connect() 写出的 conf JSON（presharedKey = ""）
+        let json = r#"{"configId":"c","configName":"fufy",
+            "privateKey":"eBSu/JLlrDJr2Iw/hmmqQBOBDdPWhbxdZDb/hu/a+k4=",
+            "peerPublicKey":"dbhuALtqL1e9j7jJy3pOBOXDcQdSwc6S1P9nbkZ7qEA=",
+            "peerEndpoint":"203.56.169.105:51820",
+            "presharedKey":"",
+            "address":"172.0.0.2/32","mtu":1420,
+            "peerAllowedIps":"0.0.0.0/0"}"#;
+        let conf: TunnelConfig = serde_json::from_str(json).unwrap();
+        eprintln!("CONF: psk={:?} allowed={:?} ep={}", conf.preshared_key, conf.peer_allowed_ips, conf.peer_endpoint);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let h = tokio::spawn(async move { conf.build_tunnel().await });
+                h.await
+            })
+        }));
+        match res {
+            Ok(Ok(r)) => eprintln!("REPRO2: spawn result = {:?}", r.map(|_| "Ok").map_err(|e| e)),
+            Ok(Err(e)) => eprintln!("REPRO2: join err {:?}", e),
+            Err(_) => eprintln!("REPRO2: PANICKED"),
+        }
     }
 }
 
