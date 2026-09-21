@@ -136,27 +136,22 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                 println!("  {}", "─".repeat(60));
             }
             if let Some(matches) = resp.get("matches").and_then(|v| v.as_array()) {
-                let mut empty_count = 0usize;
-                let mut err_count = 0usize;
                 for r in matches {
-                    let sid = r.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
                     let sname = r.get("serverName").and_then(|v| v.as_str()).unwrap_or("");
                     if let Some(error) = r.get("error").and_then(|v| v.as_str()) {
                         if !error.is_empty() {
-                            println!("  {} ({}) ❌ {}", sid, sname, error);
-                            err_count += 1;
+                            println!("  ❌ {} 连接/执行失败: {}", sname, error);
                             continue;
                         }
                     }
                     if let Some(lines_arr) = r.get("lines").and_then(|v| v.as_array()) {
                         let match_count = r.get("matchCount").and_then(|v| v.as_u64()).unwrap_or(0);
                         if match_count == 0 {
-                            empty_count += 1;
                             // 该服务器被截断且无命中：不能断言「没有」，只能说明「范围内没搜到」
                             if r.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                println!("  {} ({}) (无匹配 — ⚠️ 该服务器输出被截断，结论不可信)", sid, sname);
+                                println!("  {} (无匹配 — ⚠️ 该服务器输出被截断，结论不可信)", sname);
                             } else {
-                                println!("  {} ({}) (无匹配)", sid, sname);
+                                println!("  {} (无匹配)", sname);
                             }
                         } else {
                             for line in lines_arr {
@@ -174,22 +169,33 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                         }
                     }
                 }
-                // 全空且有出错/截断时给出明确结论，避免用户把「工具没搜到」当成「线上没发生」
+                // 结论行：区分「真无匹配」/「部分失败」/「全部失败」三种语义，
+                // 让读输出的 AI 无法把失败误读成「线上未发生」。
                 let total = resp.get("totalMatches").and_then(|v| v.as_u64()).unwrap_or(0);
-                if total == 0 && (err_count > 0 || empty_count > 0) {
-                    println!("  {}", "─".repeat(60));
-                    if err_count > 0 {
-                        println!("  ❗ 有 {} 台服务器检索失败，本次结论不完整，请先处理上面的错误", err_count);
-                    } else {
-                        println!("  ℹ️  以上范围内的日志中未出现该关键词（检索范围见上方「检索范围」行）");
-                    }
+                let failed = resp
+                    .get("failedServers")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                println!("  {}", "─".repeat(60));
+                if !failed.is_empty() {
+                    println!(
+                        "  ❗ {} 台服务器检索失败：{}",
+                        failed.len(),
+                        failed
+                            .iter()
+                            .map(|f| f["serverName"].as_str().unwrap_or(""))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    );
+                    println!("  ⚠️  上述节点的日志未被检索，本次结果不代表全貌，不可据此断定「未发生」");
+                } else if total == 0 {
+                    println!("  ℹ️  检索范围内未出现该关键词（范围见上方「检索范围」行）");
                 }
-                // 0 命中自查提示（core 在 totalMatches=0 时注入 hint 字段；文本模式随结论输出）
-                if total == 0 {
-                    if let Some(hint) = resp.get("hint").and_then(|v| v.as_str()) {
-                        if !hint.is_empty() {
-                            println!("  💡 {}", hint);
-                        }
+                // 0 命中自查提示 / 部分失败警示（core 注入 hint 字段；文本模式随结论输出）
+                if let Some(hint) = resp.get("hint").and_then(|v| v.as_str()) {
+                    if !hint.is_empty() {
+                        println!("  💡 {}", hint);
                     }
                 }
             }

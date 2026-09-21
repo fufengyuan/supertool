@@ -406,6 +406,9 @@ impl super::CoreService {
         // 是否有服务器命中输出截断（1MB 上限）——截断会让结果不完整，必须回传给用户，
         // 否则「只搜到 1 条」会被误读为「线上只发生过 1 次」。
         let mut truncated_any = false;
+        // 检索失败的服务器（连不上/命令执行失败）。CLI 与 MCP 调用方**必须**据此判定
+        // 「本次搜索无效」而不是「无匹配」——含混的失败态会让 AI 编造结论。
+        let mut failed_servers: Vec<Value> = Vec::new();
 
         for server_id in &server_ids {
             let server = self.with_db(|db| {
@@ -448,6 +451,9 @@ impl super::CoreService {
             // 解密密码（与 logs_start_stream 一致）
             let password = raw_password.map(|pw| crate::encryption::try_decrypt_password(&pw));
 
+            // 连接失败时要报出「哪台机器连不上」，方便用户定位是 VPN/网络还是配置问题
+            let host_for_err = format!("{}:{}", host, port);
+
             let config = ssh::SshServerConfig {
                 id: server_id.clone(),
                 name: s["name"].as_str().unwrap_or("").to_string(),
@@ -460,9 +466,15 @@ impl super::CoreService {
 
             if !self.ssh.is_connected(server_id) {
                 if let Err(e) = self.ssh.connect(&config) {
+                    failed_servers.push(json!({
+                        "serverId": server_id,
+                        "serverName": s["name"],
+                        "host": host_for_err,
+                        "error": e,
+                    }));
                     matches.push(json!({
                         "serverId": server_id,
-                        "serverName": server_id,
+                        "serverName": s["name"],
                         "matchCount": 0,
                         "lines": [],
                         "error": e
@@ -508,9 +520,15 @@ impl super::CoreService {
                     }));
                 }
                 Err(e) => {
+                    failed_servers.push(json!({
+                        "serverId": server_id,
+                        "serverName": s["name"],
+                        "host": host_for_err,
+                        "error": e,
+                    }));
                     matches.push(json!({
                         "serverId": server_id,
-                        "serverName": server_id,
+                        "serverName": s["name"],
                         "matchCount": 0,
                         "lines": [],
                         "error": e
@@ -533,15 +551,25 @@ impl super::CoreService {
             "contextLines": lines,
             "historical": date.is_some() || days.is_some(),
         });
+
+        // 全部服务器都失败 → 这不是「无匹配」，是「本次搜索根本没执行成功」。
+        // 必须返回 Err，让调用方（CLI 退出码 / MCP 错误 / AI）明确区分两者。
+        // 历史缺陷：失败被塞进 matches 当 0 匹配返回，AI 据此断言「线上未发生」。
+        if let Some(msg) = all_servers_failed_message(&failed_servers, server_ids.len()) {
+            return Err(msg);
+        }
+
         let mut resp = json!({
             "presetId": preset_id,
             "keyword": keyword,
             "matches": matches,
             "totalMatches": total_matches,
             "truncated": truncated_any,
+            "failedServers": failed_servers,
+            "failedCount": failed_servers.len(),
             "scope": scope,
         });
-        if total_matches == 0 {
+        if total_matches == 0 && failed_servers.is_empty() {
             // 0 命中防呆：AI/用户拿到空结果常盲目连试或自造参数（--grep 不存在）。
             // 以独立 hint 字段附加自查顺序，消费方读不到该字段不受影响（新增字段向后兼容）。
             resp["hint"] = json!(format!(
@@ -549,6 +577,8 @@ impl super::CoreService {
                  ②关键词试小写/更短片段 ③历史日志加 --date YYYY-MM-DD 或 --days N",
                 preset_id
             ));
+        } else if let Some(hint) = partial_failure_hint(&failed_servers) {
+            resp["hint"] = json!(hint);
         }
         Ok(resp)
     }
@@ -928,6 +958,51 @@ fn escape_ere_literal(s: &str) -> String {
     out
 }
 
+/// 判定「全部服务器检索失败」的失败摘要。
+///
+/// 抽成纯函数以便测试：这是「失败 vs 无匹配」的判定核心，语义错一次就会让
+/// AI 把「连不上」说成「线上没发生」。返回 `Some(错误消息)` 表示本次搜索无效。
+fn all_servers_failed_message(failed: &[Value], total_servers: usize) -> Option<String> {
+    if total_servers == 0 || failed.len() != total_servers {
+        return None;
+    }
+    let detail = failed
+        .iter()
+        .map(|f| {
+            format!(
+                "{}（{}）: {}",
+                f["serverName"].as_str().unwrap_or(""),
+                f["host"].as_str().unwrap_or(""),
+                f["error"].as_str().unwrap_or("未知错误")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    Some(format!(
+        "日志搜索失败：{} 台服务器全部连接或执行失败，本次未取得任何日志。\
+         请检查网络/VPN 与服务器可达性后重试。明细：{}",
+        failed.len(),
+        detail
+    ))
+}
+
+/// 部分失败时的提示文案（提醒结果不代表全貌）。无失败返回 None。
+fn partial_failure_hint(failed: &[Value]) -> Option<String> {
+    if failed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "注意：{} 台服务器检索失败，其余服务器的结果不代表全貌，\
+         禁止据此推断「该事件未发生」。失败节点：{}",
+        failed.len(),
+        failed
+            .iter()
+            .map(|f| f["serverName"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("、")
+    ))
+}
+
 fn build_grep_command(
     preset: &Value,
     keyword: &str,
@@ -1266,6 +1341,54 @@ mod tests {
             super::super::ssh::MAX_COMMAND_OUTPUT,
             worst_case
         );
+    }
+
+    // ==================== 失败 vs 无匹配（幻觉防护） ====================
+    // 背景：连接失败曾被当作「0 匹配」成功返回，AI 读后断言「线上未发生」。
+    // 「搜索没执行成功」与「执行成功但没搜到」必须严格区分。
+
+    fn failed(name: &str, host: &str, err: &str) -> Value {
+        json!({ "serverName": name, "host": host, "error": err })
+    }
+
+    /// 全部服务器失败 → 必须产出错误（调用方据此退出/报错），不能当无匹配
+    #[test]
+    fn all_servers_failed_is_an_error_not_empty_result() {
+        let f = vec![
+            failed("主服务器prepay", "10.0.0.1:22", "TCP 连接失败: Operation timed out"),
+            failed("从服务器prepay", "10.0.0.2:22", "TCP 连接失败: Operation timed out"),
+        ];
+        let msg = all_servers_failed_message(&f, 2).expect("全失败必须报错");
+        assert!(msg.contains("全部连接或执行失败"), "要说清是全失败: {msg}");
+        assert!(msg.contains("未取得任何日志"), "要明确本次无有效数据: {msg}");
+        // 明细必须含服务器名与 host，便于用户定位是网络还是配置问题
+        assert!(msg.contains("主服务器prepay"), "要含服务器名: {msg}");
+        assert!(msg.contains("10.0.0.1:22"), "要含 host 便于排查: {msg}");
+        assert!(msg.contains("VPN"), "要提示检查 VPN：{msg}");
+    }
+
+    /// 部分失败 → 不算错误，但必须给出「结果不完整」提示
+    #[test]
+    fn partial_failure_is_flagged_but_not_an_error() {
+        let f = vec![failed("从服务器prepay", "10.0.0.2:22", "timeout")];
+        assert!(
+            all_servers_failed_message(&f, 2).is_none(),
+            "只有部分失败时不应整体报错"
+        );
+        let hint = partial_failure_hint(&f).expect("部分失败必须有提示");
+        assert!(hint.contains("1 台服务器检索失败"), "要说明失败台数: {hint}");
+        assert!(hint.contains("不代表全貌"), "要说明结论不完整: {hint}");
+        assert!(hint.contains("禁止据此推断"), "要明确禁止过度解读: {hint}");
+        assert!(hint.contains("从服务器prepay"), "要点出失败节点: {hint}");
+    }
+
+    /// 无失败 → 无提示；服务器数为 0 不应误判为「全失败」
+    #[test]
+    fn no_failure_yields_no_hint_and_empty_server_set_is_not_failure() {
+        assert!(partial_failure_hint(&[]).is_none());
+        assert!(all_servers_failed_message(&[], 0).is_none(), "0 台服务器不是全失败");
+        // 有失败记录但没有服务器总数可比对时不应报全失败
+        assert!(all_servers_failed_message(&[failed("a", "h", "e")], 0).is_none());
     }
 
     #[test]
