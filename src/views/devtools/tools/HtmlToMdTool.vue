@@ -166,6 +166,7 @@ import ToolPage from '../components/ToolPage.vue'
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import TurndownService from 'turndown'
 import { gfm } from 'turndown-plugin-gfm'
+import { Readability } from '@mozilla/readability'
 import { renderMarkdown, setupCopyCode } from '../../../composables/useMarkdownRenderer'
 import { copyText } from '../toolUtils'
 import { getTauriAPI } from '../../../utils/tauri-api'
@@ -481,6 +482,71 @@ function isSpaShell(html: string): boolean {
   return html.length > 1500 && extractTextLength(html) < 200
 }
 
+// ---------- Mozilla Readability 正文提取 ----------
+// 相比「整页转 MD」，Readability 能剥掉导航/侧边栏/页脚/广告等噪音，提取正文更全面。
+// 仅在「URL 抓取」路径使用；手动粘贴 HTML 保持原语义（用户粘多大概率就是想要全部）。
+//
+// 依赖浏览器环境：Tauri webview 有原生 DOMParser，无需 jsdom。若跑在无 DOM 的
+// 环境（node/happy-dom 单测），DOMParser 不存在会抛错，这里 catch 回退原文。
+
+/** 返回用 DOMParser 解析后的 Document；环境不支持时返回 null（不抛异常） */
+function parseDocument(html: string): Document | null {
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    // 解析失败时 DOMParser 会返回含 <parsererror> 的错误文档
+    if (doc.querySelector('parsererror')) {return null}
+    return doc
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 用 Readability 提取网页正文的干净 HTML；提取不到时回退返回原始 HTML。
+ * 返回 { content, title, usedReadability }：
+ *  - content：转 MD 用的 HTML（提取成功=正文片段，失败=原文）
+ *  - title：提取到的文章标题（可能为空）
+ *  - usedReadability：本次是否真的用过 Readability（供 UI 提示「已提取正文」）
+ *
+ * 注意：不要用 isProbablyReaderable 做前置门禁——它对偏短/评分边缘的文章会误判
+ * false，实测可读页面也返回 false。直接 parse() 即可，parse 返回 null 才回退。
+ */
+function extractArticle(html: string): { content: string; title: string | null | undefined; usedReadability: boolean } {
+  // 仅有碎片（无 <body>）时 Readability 无法工作，直接回退原文
+  const doc = parseDocument(html)
+  if (doc) {
+    try {
+      const article = new Readability(doc).parse()
+      if (article && article.content) {
+        // Readability 的 content 是正文 HTML 片段。注意：它会移除正文内的 h1
+        // （当作页面标题处理），导致转出的 MD 没有篇首标题。用提取到的 title
+        // 补一个 h1（turndown 转成 `# ${title}`），无标题则不加。
+        const titleHtml = article.title
+          ? `<h1>${escapeHtml(article.title)}</h1>\n`
+          : ''
+        return {
+          content: `${titleHtml}${article.content}`,
+          title: article.title,
+          usedReadability: true,
+        }
+      }
+    } catch {
+      // parse 抛错：走回退
+    }
+  }
+  return { content: html, title: undefined, usedReadability: false }
+}
+
+// HTML 转义（把文章标题安全地放回 HTML；lang 等处也必须这样转义，见 useMarkdownRenderer 约定）
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 async function fetchUrl() {
   const url = urlInput.value.trim()
   if (!url) {
@@ -511,7 +577,12 @@ async function fetchUrl() {
       }
     }
     fetchedUrl.value = url
-    htmlInput.value = text
+    // 用 Readability 提取正文（剥掉导航/侧边栏/页脚噪音），失败则回退整页原文
+    const extracted = extractArticle(text)
+    htmlInput.value = extracted.content
+    if (!extracted.usedReadability) {
+      toast.info('未能识别文章正文，已按整页转换')
+    }
     // 抓取是显式操作：无论实时开关状态都转换一次（flushInput 会取消待跑的自动任务，不会重复）
     syncFromInput(false)
     // SPA 空壳检测：转换结果几乎为空且原始 HTML 是动态渲染壳 → 明确提示
