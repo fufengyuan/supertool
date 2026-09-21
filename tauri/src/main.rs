@@ -267,6 +267,45 @@ fn main() {
         }
     }
 
+    // ── wg-iface-down 模式：以 root 兜底销毁一个（本次创建的）utun 接口 ──
+    // disconnect 后若 fd 未及时释放导致僵尸接口，用它 down + destroy。
+    // 用法: supertool wg-iface-down --iface utunN
+    if args.iter().any(|a| a == "wg-iface-down") {
+        let iface = args
+            .iter()
+            .position(|a| a == "--iface")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        // 安全护栏：只允许 utun*
+        if iface.is_empty() || !iface.starts_with("utun") {
+            eprintln!("[wg-iface-down] 需要 --iface utunN（仅允许 utun 接口）");
+            std::process::exit(2);
+        }
+        let _ = std::process::Command::new("ifconfig").args([&iface, "down"]).output();
+        let out = std::process::Command::new("ifconfig")
+            .args([&iface, "destroy"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                eprintln!("[wg-iface-down] 已销毁接口 {}", iface);
+                std::process::exit(0);
+            }
+            Ok(o) => {
+                eprintln!(
+                    "[wg-iface-down] 销毁 {} 失败: {}",
+                    iface,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("[wg-iface-down] 执行 ifconfig 失败: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())

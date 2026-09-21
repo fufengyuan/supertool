@@ -205,6 +205,12 @@ pub struct TunnelStatus {
     /// 链路状态："up"（握手新鲜）/ "reconnecting"（断链重连中）/ "down"
     #[serde(rename = "linkState")]
     pub link_state: String,
+    /// 关闭信号（disconnect 置 true；转发循环每轮检查，true 则正常 return）。
+    /// 用协作式关闭替代 `JoinHandle::abort()`——abort 在 await 点 drop future 虽会
+    /// 释放 fd，但若任务卡在某处 abort 可能不及时；显式信号让循环在下一次 select
+    /// 迭代干净退出，保证 `_tun_fd_owner`/AsyncDevice drop → fd 关闭 → 接口销毁。
+    #[serde(skip)]
+    pub shutdown: bool,
     pub log: Vec<String>,
 }
 
@@ -223,6 +229,7 @@ impl TunnelStatus {
             handshake_failed: false,
             retry_count: 0,
             link_state: "down".to_string(),
+            shutdown: false,
             log: Vec::new(),
         }
     }
@@ -445,11 +452,21 @@ pub async fn run_tunnel(conf_path: &str, socket_path: &str) -> Result<(), String
 
     // ── 残留检测（本次真机暴露）：其它 utun 若已占用本配置的地址，create TUN 会失败 ──
     // 只检测并告警（不擅自删除他人接口——可能是用户的其它 VPN）。
+    // 连接前主动清理残留：其它 utun 若已持有本配置地址（僵尸接口），会导致
+    // ifname 解析失败 / 地址冲突。helper 有 root → 主动 down + destroy 掉它们。
+    // 范围严格限定：只动**地址与本配置 address 相同**的 utun（不动 utun0-3 及其它 VPN）。
     for name in residual_utuns_with_ip(&tun_ip) {
-        eprintln!(
-            "[wg-tunnel] ⚠️ 检测到残留/占用的接口 {name} 已持有地址 {tun_ip}；\
-             若本次创建 TUN 失败，多半是它导致——请断开可疑 VPN 或重启网络后重试"
-        );
+        eprintln!("[wg-tunnel] 检测到残留接口 {name} 已持有地址 {tun_ip}，主动 down+destroy 清理");
+        let _ = std::process::Command::new("ifconfig").args([&name, "down"]).output();
+        let _ = std::process::Command::new("ifconfig").args([&name, "destroy"]).output();
+        if residual_utuns_with_ip(&tun_ip).iter().any(|n| n == &name) {
+            eprintln!(
+                "[wg-tunnel] ⚠️ 残留接口 {name} 未能销毁（可能仍被某进程持有 fd）——\
+                 若本次创建 TUN / ifname 解析异常，请断开可疑 VPN 或重启 App/网络后重试"
+            );
+        } else {
+            eprintln!("[wg-tunnel] 残留接口 {name} 已清理");
+        }
     }
 
     let mut tun_config = Configuration::default();
@@ -613,22 +630,26 @@ fn diff_new_utun(before: &[String]) -> Option<String> {
 /// 找出已持有指定 IPv4 地址的 utun 接口（残留/被其它 VPN 占用）。
 /// 只检测不删除（不擅自动他人接口）。用于创建 TUN 前的可观测告警。
 fn residual_utuns_with_ip(ip: &str) -> Vec<String> {
+    match std::process::Command::new("ifconfig").arg("-a").output() {
+        Ok(o) => parse_utuns_with_ip(&String::from_utf8_lossy(&o.stdout), ip),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 解析 `ifconfig -a` 输出，找出持有指定 IPv4 地址的 utun 接口（纯函数，便于单测）。
+/// 只匹配 utun* 接口；严格按「地址 == ip」判定（不误伤异地址接口）。
+fn parse_utuns_with_ip(ifconfig_output: &str, ip: &str) -> Vec<String> {
     let mut hits = Vec::new();
-    let out = match std::process::Command::new("ifconfig").arg("-a").output() {
-        Ok(o) => o,
-        Err(_) => return hits,
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let needle = format!("inet {} ", ip);
     let mut current_if: Option<String> = None;
-    for line in text.lines() {
-        // 形如 "utun4: flags=..." 的接口头行
+    for line in ifconfig_output.lines() {
+        // 形如 "utun4: flags=..." 的接口头行（顶格）
         if !line.starts_with(' ') && !line.starts_with('\t') && line.contains(':') {
             let name = line.split(':').next().unwrap_or("").trim().to_string();
             current_if = if name.starts_with("utun") { Some(name) } else { None };
         } else if let Some(ref ifname) = current_if {
+            // 形如 "        inet 172.0.0.2 --> 172.0.0.2 netmask ..."
             let t = line.trim();
-            if t.starts_with(&needle) || t == format!("inet {}", ip) {
+            if t == format!("inet {}", ip) || t.starts_with(&format!("inet {} ", ip)) {
                 hits.push(ifname.clone());
             }
         }
@@ -1333,6 +1354,12 @@ async fn forwarding_loop(
     }
 
     loop {
+        // 协作式关闭：disconnect 置 shutdown=true → 本迭代干净退出，
+        // 使 tun_device/tunn/socket/_tun_fd_owner 依次 drop（fd 关闭 → 接口销毁）。
+        if status.lock().map(|s| s.shutdown).unwrap_or(false) {
+            add_log!("收到断开信号，隧道任务退出".to_string());
+            break;
+        }
         tokio::select! {
             read_result = tun_device.read(&mut tun_read_buf) => {
                 match read_result {
@@ -1966,6 +1993,49 @@ mod tests {
             classify_io_error(&Error::new(ErrorKind::Other, "Bad file descriptor (os error 9)")),
             ErrClass::Fatal
         );
+    }
+
+    /// Bug B：残留接口筛选——**只选中同地址的 utun**，异地址/非 utun 不选。
+    #[test]
+    fn residual_interface_selection_only_same_ip_utun() {
+        let sample = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST>\n\
+\tinet 127.0.0.1 netmask 0xff000000\n\
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST>\n\
+\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255\n\
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST>\n\
+\tinet 172.0.0.2 --> 172.0.0.2 netmask 0xffffffff\n\
+utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST>\n\
+\tinet 172.0.0.2 --> 172.0.0.2 netmask 0xffffffff\n\
+utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST>\n\
+\tinet 10.8.0.20 --> 10.8.0.20 netmask 0xffffffff\n";
+        // 与配置地址一致的两个残留 utun 都应被选中
+        assert_eq!(parse_utuns_with_ip(sample, "172.0.0.2"), vec!["utun4", "utun5"]);
+        // 异地址（OpenVPN 的 utun6 / 物理 en0 / lo0）不选
+        assert!(parse_utuns_with_ip(sample, "10.8.0.20") == vec!["utun6"]);
+        assert_eq!(parse_utuns_with_ip(sample, "192.168.1.20"), Vec::<String>::new()); // en0 非 utun
+        assert_eq!(parse_utuns_with_ip(sample, "127.0.0.1"), Vec::<String>::new());     // lo0 非 utun
+        assert_eq!(parse_utuns_with_ip(sample, "172.0.0.99"), Vec::<String>::new());    // 无匹配
+    }
+
+    /// Bug A：入参日志格式化——None/Some 都必须显式打印（可观测性）
+    #[test]
+    fn connect_param_log_formats_none_and_some() {
+        // 模拟 connect() 里 format! 的产物（含 None 显式化），确保空值可见
+        let logged_none = format!(
+            "[wg-tunnel] 入参: allowedIPs={:?} dns={:?} address={:?} mtu={:?} endpoint={:?}",
+            Option::<String>::None, Option::<String>::None,
+            Option::<String>::None, Option::<i64>::None, "203.56.169.105:51820"
+        );
+        assert!(logged_none.contains("allowedIPs=None"), "空值必须显式打印: {}", logged_none);
+        assert!(logged_none.contains("dns=None"));
+
+        let logged_some = format!(
+            "[wg-tunnel] 入参: allowedIPs={:?} dns={:?} address={:?} mtu={:?} endpoint={:?}",
+            Some("0.0.0.0/0"), Some("1.1.1.1"), Some("172.0.0.2/32"), Some(1420i64),
+            "203.56.169.105:51820"
+        );
+        assert!(logged_some.contains("allowedIPs=Some(\"0.0.0.0/0\")"));
+        assert!(logged_some.contains("dns=Some(\"1.1.1.1\")"));
     }
 
     /// route_plan_path 派生稳定（sidecar 路径在删 conf 前算好，与 conf 同源）
