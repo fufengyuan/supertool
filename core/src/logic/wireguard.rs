@@ -157,11 +157,22 @@ impl WireGuardManager {
         // 重试），故**绝不能**拿 "connecting" 当"需要断开"的依据。
         //
         // 正确语义：只有「已有**活跃隧道任务**」且「不是同一配置的进行中连接」时才断开重建。
+        // 关键：用 JoinHandle::is_finished() 判断任务**是否仍在运行**——handle 在任务结束后
+        // 仍留在 Option 里（我们未 take），若只看 is_some() 会把「已死亡的旧任务」误判为活跃，
+        // 导致 Reuse 永久拦截重连（真机实测：任务已死、state 残留 connecting，用户无法重连）。
         let active_tunnel = self
             .tunnel_handle
             .lock()
-            .map(|h| h.is_some())
+            .map(|h| is_tunnel_active(h.is_some(), h.as_ref().map(|j| j.is_finished()).unwrap_or(true)))
             .unwrap_or(false);
+        // 清理已死亡的 handle（避免后续误判），保持 handle 与任务实际存活一致
+        {
+            let mut guard = self.tunnel_handle.lock().unwrap();
+            let dead = guard.as_ref().map(|j| j.is_finished()).unwrap_or(false);
+            if dead {
+                *guard = None;
+            }
+        }
         let cur = {
             let s = self.status.lock().unwrap();
             (s.config_id.clone(), s.connected, s.state.clone())
@@ -407,17 +418,45 @@ impl WireGuardManager {
         // sidecar 路径已在上面预创建时算好（route_sidecar_path），随任务传入读 helper 写的告警
         let route_sidecar_for_task = route_sidecar_path.clone();
         let max_log = self.max_log_lines;
+        // 诊断：spawn 入口即直写面板日志（确认任务真的开始执行）
+        let endpoint_for_log = peer_endpoint.to_string();
+        let config_for_log = config_name.to_string();
         let tunnel_task = tokio::spawn(async move {
+            // ══ spawn 首行日志：证明任务真的开始执行（不依赖轮询）════
+            if let Ok(mut s) = panel_for_task.lock() {
+                s.log.push(format!(
+                    "[WG] 隧道任务已启动（config={} endpoint={}）",
+                    config_for_log, endpoint_for_log
+                ));
+                if s.log.len() > max_log {
+                    let drain_to = s.log.len() - max_log;
+                    s.log.drain(0..drain_to);
+                }
+            }
+            log::info!("[WG] 隧道任务已启动: {} -> {}", config_for_log, endpoint_for_log);
+
             // 记录进入任务的时间，用于判定「秒退」并给出可诊断的退出原因
             let started = std::time::Instant::now();
-            let result = wg_tunnel::run_tunnel_in_process(
-                conf_for_task,
-                &route_sidecar_for_task,
-                owned_fd,
-                ts_for_task,
-            )
+            // 关键：把实际工作放进**嵌套任务**并 await 其 JoinHandle——
+            // 若 run_tunnel_in_process 内部 panic，JoinHandle 返回 Err(JoinError)，
+            // 本 wrapper 仍能继续执行下面的退出汇聚清理与日志（否则 panic 会直接
+            // 展开本任务，退出日志永远打不出来 → 「无日志静默死亡」）。
+            let inner = ts_for_task.clone();
+            let join = tokio::spawn(async move {
+                wg_tunnel::run_tunnel_in_process(
+                    conf_for_task,
+                    &route_sidecar_for_task,
+                    owned_fd,
+                    inner,
+                )
+                .await
+            })
             .await;
             let elapsed = started.elapsed();
+            let result: Result<(), String> = match join {
+                Ok(r) => r,
+                Err(e) => Err(format!("隧道任务 panic/被取消: {}", e)),
+            };
             let user_shutdown = ts_diag.lock().map(|s| s.shutdown).unwrap_or(false);
             let outcome = tunnel_exit_outcome(
                 result.is_ok(),
@@ -1459,6 +1498,13 @@ struct ConnStateOutcome {
     stop_polling: bool,
 }
 
+/// 由「handle 是否存在」与「该任务是否已结束」推导隧道是否**真正活跃**（纯函数，可单测）。
+/// 关键：handle 在任务结束后仍留在 Option 里，故必须叠加 is_finished——否则会把死任务
+/// 误判为活跃，导致 Reuse 永久拦截重连（真机实测死锁）。
+fn is_tunnel_active(handle_present: bool, handle_finished: bool) -> bool {
+    handle_present && !handle_finished
+}
+
 /// connect() 是否需要「先断开再重连」的决策（纯函数，可单测）。
 ///
 /// 回归修复核心：**`state == "connecting"` 绝不触发 disconnect**。诚实状态机下
@@ -1769,6 +1815,25 @@ mod conn_state_tests {
         assert_eq!(
             decide_connect_action(false, None, false, "disconnected", "cfgA"),
             ConnectAction::Fresh
+        );
+    }
+
+    /// 死任务不得被误判为活跃（否则 Reuse 永久拦截重连 → 死锁）。
+    #[test]
+    fn dead_tunnel_is_not_active_so_reconnect_allowed() {
+        // handle 仍在，但任务已结束 → 非活跃
+        assert!(!is_tunnel_active(true, true), "已结束的 handle 不得算活跃");
+        // 任务在跑 → 活跃
+        assert!(is_tunnel_active(true, false));
+        // 无 handle → 非活跃
+        assert!(!is_tunnel_active(false, false));
+
+        // 组合：旧任务已死 + state 残留 connecting → 应 Fresh（可重连），绝不 Reuse
+        let activo = is_tunnel_active(true, true);
+        assert_eq!(
+            decide_connect_action(activo, Some("cfgA"), false, "connecting", "cfgA"),
+            ConnectAction::Fresh,
+            "旧任务已死时，残留 connecting 不得拦截重连"
         );
     }
 

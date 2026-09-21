@@ -1121,6 +1121,22 @@ pub async fn run_tunnel_in_process(
     tun_fd: std::os::fd::OwnedFd,
     status: Arc<Mutex<TunnelStatus>>,
 ) -> Result<(), String> {
+    // 节点诊断：写 stderr（进 helper/桌面日志）+ TunnelStatus.log（镜像面板）。
+    // 逐个关键节点打点，用于定位「卡在哪一步」。任何 `?` 提前返回也会因此带上上下文。
+    macro_rules! node {
+        ($($arg:tt)*) => {{
+            let m = format!("[wg-task] {}", format!($($arg)*));
+            eprintln!("{}", m);
+            if let Ok(mut s) = status.lock() {
+                s.log.push(m);
+                if s.log.len() > MAX_LOG_LINES {
+                    let n = s.log.len() - MAX_LOG_LINES;
+                    s.log.drain(0..n);
+                }
+            }
+        }};
+    }    node!("进入 run_tunnel_in_process（fd={}, endpoint={}）", tun_fd.as_raw_fd(), conf.peer_endpoint);
+
     // 持有 fd 所有权到本函数结束（含 abort 触发的提前 drop）
     let _tun_fd_owner = &tun_fd;
     let raw_fd = tun_fd.as_raw_fd();
@@ -1138,23 +1154,31 @@ pub async fn run_tunnel_in_process(
     // close_fd_on_drop(false)：fd 关闭由上面的 _tun_fd_owner 统一负责，避免双重关闭。
     tun_config.raw_fd(raw_fd).close_fd_on_drop(false);
 
+    node!("create_as_async 前（addr={} mtu={}）", tun_ip, tun_mtu);
     let tun_device = tun2::create_as_async(&tun_config)
         .map_err(|e| format!("从 fd 构造 TUN 设备失败: {}", e))?;
+    node!("create_as_async 成功");
 
     // 反查真实接口名（utunN）写入状态，供 UI 展示"实际生效地址以系统接口为准"
     let real_ifname = tun_ifname_from_fd(raw_fd).ok();
+    node!("接口名解析: {:?}", real_ifname);
 
     // 读取 helper 写入的路由告警 sidecar；读完即删（临时产物，避免 /tmp 累积）
     let route_plan = read_route_plan(route_sidecar_path);
     let _ = std::fs::remove_file(route_sidecar_path);
 
+    node!("build_tunnel 前（解析密钥 + 连 UDP）");
     let (mut tunn, socket) = conf.build_tunnel().await?;
+    node!("build_tunnel 成功");
 
     // 初始握手
     let mut hs_buf = [0u8; 148];
     if let TunnResult::WriteToNetwork(packet) = tunn.format_handshake_initiation(&mut hs_buf, false)
     {
         let _ = socket.send(packet).await;
+        node!("已发送握手初始化包（{} 字节）", packet.len());
+    } else {
+        node!("format_handshake_initiation 未产出数据包（异常）");
     }
 
     {
@@ -1188,7 +1212,10 @@ pub async fn run_tunnel_in_process(
     }
 
     // 移交 conf 给转发循环（重连时需重新解析 endpoint / 重建 socket）
-    forwarding_loop(tunn, tun_device, socket, status, conf).await;
+    node!("进入 forwarding_loop（转发主循环起点）");
+    let status_for_loop = status.clone();
+    forwarding_loop(tunn, tun_device, socket, status_for_loop, conf).await;
+    node!("forwarding_loop 已返回");
     // 循环退出/任务结束：_tun_fd_owner drop → 关闭 fd → 接口销毁 → 路由由内核回收
     Ok(())
 }
