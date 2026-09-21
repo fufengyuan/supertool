@@ -242,6 +242,17 @@ impl WireGuardManager {
         std::fs::File::create(&helper_log_path)
             .map_err(|e| format!("创建辅助进程日志文件失败（{}）: {}", helper_log_path, e))?;
 
+        // 入参可观测性（定位「AllowedIPs 丢失」）：把 connect() **实际收到**的关键参数
+        // 写入 helper 日志第一行（含 None 显式打印）。若前端调用路径丢了字段，日志会
+        // 直接显示 `allowedIPs=None`，一眼区分「调用方传空」还是「中途丢失」。
+        append_helper_log(
+            &helper_log_path,
+            &format!(
+                "[wg-tunnel] 入参: allowedIPs={:?} dns={:?} address={:?} mtu={:?} endpoint={:?}",
+                peer_allowed_ips, dns, address, mtu, peer_endpoint
+            ),
+        );
+
         // sidecar 预创建（属主=当前用户）：sidecar 由 root helper 覆写内容，但若由 root
         // 首次创建则属主是 root，而 /tmp 有 sticky bit → 普通用户主进程**删不掉**它
         // （实测残留 13 个）。主进程先以自身属主创建，helper 以 root 覆写（root 可写
@@ -418,9 +429,24 @@ impl WireGuardManager {
     }
 
     pub async fn disconnect(&self) -> Result<(), String> {
-        // 停止进程内隧道转发 task 与状态同步 task
-        if let Some(handle) = self.tunnel_handle.lock().unwrap().take() {
-            handle.abort();
+        // ── 停止隧道任务（协作式关闭优先，abort 兜底）──
+        // 先置 shutdown 信号并 await 任务结束 → 触发 tun_device/_tun_fd_owner drop →
+        // fd 关闭 → 接口销毁。若 2s 内未退出（如卡在系统调用），再 abort 兜底。
+        if let Ok(mut ts) = self.tunnel_status.lock() {
+            ts.shutdown = true;
+        }
+        // 注意：必须在 if let **之外**先 take 出 handle 再 await——否则 MutexGuard 会
+        // 存活到 if let 语句结束，跨越 .await 使整个 future 变成 !Send（webserver 的
+        // axum Handler 要求 Send）。
+        let tunnel_handle = self.tunnel_handle.lock().unwrap().take();
+        if let Some(handle) = tunnel_handle {
+            match tokio::time::timeout(tokio::time::Duration::from_secs(2), handle).await {
+                Ok(_) => {}
+                Err(_) => {
+                    // 超时：handle 已被 timeout 消费，无法再 abort——接口由下方兜底清理
+                    log::warn!("[WG] 隧道任务 2s 内未响应关闭信号，接口将由兜底清理");
+                }
+            }
         }
         if let Some(handle) = self.poller_handle.lock().unwrap().take() {
             handle.abort();
@@ -477,11 +503,64 @@ impl WireGuardManager {
             status.retry_count = 0;
             status.link_state = "down".to_string();
         }
+        // ── 兜底：深度清理接口（防僵尸 utun 累积）──
+        // 正常路径：shutdown 信号 → 任务退出 → fd 关闭 → 接口自动销毁。
+        // 兜底路径：若因任何原因 fd 未释放（如任务未及时退出），对**本次**接口执行
+        // down + destroy（经免密 wg-iface-down），确保 disconnect 后 ifconfig 无残留。
+        let iface_to_clean = self
+            .status
+            .lock()
+            .ok()
+            .and_then(|s| s.tun_interface.clone());
+        if let Some(iface) = iface_to_clean {
+            if iface.starts_with("utun") {
+                if iface_exists(&iface) {
+                    self.down_interface(&iface);
+                }
+            }
+        }
+
         if let Ok(mut ts) = self.tunnel_status.lock() {
             ts.connected = false;
         }
         self.add_log("✅ 已断开");
         Ok(())
+    }
+
+    /// 兜底销毁一个（本次创建的）utun 接口：down + destroy。
+    /// 需 root：免密 `sudo -n <App> wg-iface-down --iface utunN`；失败记日志。
+    fn down_interface(&self, iface: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            if is_passwordless_installed() {
+                if let Ok(exe) = tunnel_binary_path() {
+                    match std::process::Command::new("sudo")
+                        .args(["-n", &exe, "wg-iface-down", "--iface", iface])
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {
+                            self.add_log(&format!("已兜底清理接口 {}", iface));
+                        }
+                        Ok(o) => {
+                            let e = String::from_utf8_lossy(&o.stderr);
+                            self.add_log(&format!("⚠️ 兜底清理接口 {} 失败: {}", iface, e.trim()));
+                        }
+                        Err(e) => {
+                            self.add_log(&format!("⚠️ 兜底清理接口 {} 执行失败: {}", iface, e));
+                        }
+                    }
+                    return;
+                }
+            }
+            self.add_log(&format!(
+                "⚠️ 接口 {} 可能残留（免密未配置，无法兜底 down）",
+                iface
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = iface;
+        }
     }
 
     /// 删除一条由我们添加的 endpoint 主机路由（disconnect 清理）。
@@ -932,8 +1011,9 @@ pub async fn install_passwordless() -> Result<(), String> {
         "# SuperTool WireGuard tunnel — auto-generated, safe to remove\n\
          {} ALL=(root) NOPASSWD: {} wg-tunnel --conf /tmp/supertool-wg-* --socket /tmp/supertool-wg-*\n\
          {} ALL=(root) NOPASSWD: {} wg-route-cleanup --host *\n\
-         {} ALL=(root) NOPASSWD: {} wg-route-set --host * --gateway *\n",
-        user, stool_canonical, user, stool_canonical, user, stool_canonical
+         {} ALL=(root) NOPASSWD: {} wg-route-set --host * --gateway *\n\
+         {} ALL=(root) NOPASSWD: {} wg-iface-down --iface *\n",
+        user, stool_canonical, user, stool_canonical, user, stool_canonical, user, stool_canonical
     );
 
     // Write to a temp file first so we don't end up with a half-written sudoers.
@@ -1277,6 +1357,23 @@ struct ConnStateOutcome {
 /// 清理本次连接的临时产物（conf + sidecar + helper 日志），用于 connect 的失败分支。
 /// socket 由调用处单独清理。成功后 conf 由 connect 主流程删除、sidecar 由隧道任务
 /// 读完即删、helper 日志保留供排错（属独立文件，不再有共享属主问题）。
+/// 判断某网络接口当前是否存在（`ifconfig <iface>` 退出码为 0）。
+fn iface_exists(iface: &str) -> bool {
+    std::process::Command::new("ifconfig")
+        .arg(iface)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// 向 helper 日志追加一行（用于记录 connect 入参等可观测性信息）。失败静默。
+fn append_helper_log(path: &str, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
 fn cleanup_wg_temp_files(conf_path: &str, helper_log_path: &str) {
     let _ = std::fs::remove_file(conf_path);
     let _ = std::fs::remove_file(wg_tunnel::route_plan_path(conf_path));
