@@ -197,9 +197,17 @@ fn list_tools() -> Value {
         tool("log_list", "列出日志查询预设（含分组）", json!({}), &[]),
         tool(
             "log_search",
-            "在日志预设中搜索关键字（grep，支持 | 多选）。返回含 scope（生效检索范围）与 truncated（输出是否被截断）；\
-             truncated=true 时结果不完整，必须缩小范围后重查，不可据此断言「未发生」。\
-             最简用法: log search <preset_id> 'keyword'；多关键词直接写 a|b（自动OR，无需转义）；历史日志加 --date/--days。无 --grep 等其它参数，勿自创。",
+            "在日志预设中搜索关键字（grep，支持 | 多选）。\
+             【结果可信度判定，必须遵守】\
+             ① 工具返回错误（如「全部连接或执行失败」）= 本次搜索未执行成功，你必须原样告知用户失败原因，\
+             禁止表述为「未找到」「无记录」「未发生」；\
+             ② 返回 failedCount>0 = 有服务器未被检索，结果不代表全貌，回答时必须声明「部分节点检索失败」，\
+             禁止据此断定事件未发生；\
+             ③ truncated=true = 输出被截断结果不完整，需缩小范围重查。\
+             只有 failedCount=0 且 truncated=false 且 totalMatches=0 时，才允许说「该范围内没有记录」。\
+             【参数】仅支持本工具列出的参数；最简用法 log search <preset_id> 'keyword'，\
+             多关键词写 a|b（自动 OR 无需转义），历史日志用 date/days。\
+             切勿自创 --grep/-i/--tail 等参数，也勿用 server_exec 手拼 grep 绕过本工具。",
             json!({
                 "preset": { "type": "string", "description": "预设 ID 或序号" },
                 "keyword": { "type": "string", "description": "搜索关键字，支持 | 多选（如 购卡|PrepaidCard）；多关键词共享 lines 配额" },
