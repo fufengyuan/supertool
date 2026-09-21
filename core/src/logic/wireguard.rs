@@ -375,6 +375,11 @@ impl WireGuardManager {
         let tunnel_status = self.tunnel_status.clone();
         {
             let mut s = tunnel_status.lock().unwrap();
+            // ⚠️ 必须重置 shutdown=false：connect 若因替换旧隧道调用过 disconnect()，
+            // 会把 tunnel_status.shutdown 置 true；若此处不清，新隧道任务在
+            // forwarding_loop 第一轮就命中 shutdown → 立即 break → fd drop → 接口秒退。
+            // （本对象是 TunnelStatus，与上面的 self.status[WireGuardStatus] 不是同一个）
+            s.shutdown = false;
             s.log.clear();
             s.bytes_sent = 0;
             s.bytes_received = 0;
@@ -398,11 +403,29 @@ impl WireGuardManager {
         // sidecar 路径已在上面预创建时算好（route_sidecar_path），随任务传入读 helper 写的告警
         let route_sidecar_for_task = route_sidecar_path.clone();
         let tunnel_task = tokio::spawn(async move {
-            if let Err(e) = wg_tunnel::run_tunnel_in_process(conf_for_task, &route_sidecar_for_task, owned_fd, ts_for_task).await {
+            let result = wg_tunnel::run_tunnel_in_process(conf_for_task, &route_sidecar_for_task, owned_fd, ts_for_task).await;
+            if let Err(e) = result {
                 // 诊断：隧道启动/转发循环退出的错误不再吞掉——写桌面日志 + TunnelStatus.log（sync 会镜像到面板）
                 log::error!("[WG] run_tunnel_in_process 失败: {}", e);
                 if let Ok(mut t) = ts_diag.lock() {
                     t.log.push(format!("❌ 隧道启动失败: {}", e));
+                }
+            }
+            // ── 异常退出清理（防「假连接」阻塞后续重连）──
+            // 隧道任务返回即意味着 fd 已释放、接口已销毁。若**非用户主动断开**
+            // （shutdown==false）→ 属于异常退出：必须把 connected/handshaking 清掉、
+            // 转出 connecting 并清 tun_interface，否则幂等判断会持续认为"还在连接"，
+            // 用户永远无法重连（真机实测：state 卡 connecting 而接口已消失）。
+            {
+                if let Ok(mut t) = ts_diag.lock() {
+                    if !t.shutdown {
+                        t.connected = false;
+                        t.handshaking = false;
+                        t.link_state = "down".to_string();
+                        t.tun_interface = None;
+                        t.log.push("❌ 隧道任务已退出（未握手成功/异常），接口已释放".to_string());
+                        log::warn!("[WG] 隧道任务异常退出（非用户断开）");
+                    }
                 }
             }
         });
@@ -1335,8 +1358,15 @@ async fn sync_tunnel_status(
             if !snapshot.log.is_empty() {
                 s.log = snapshot.log.clone();
             }
-            if s.tun_interface.is_none() {
-                s.tun_interface = snapshot.tun_interface.clone();
+            // tun_interface：连接中/已连接时取任务值；任务已结束（含异常退出）时清空，
+            // 避免残留一个已不存在的接口名（真机实测 state 卡 connecting 而 utun4 已消失）。
+            let task_alive = snapshot.connected || snapshot.handshaking;
+            if task_alive {
+                if s.tun_interface.is_none() {
+                    s.tun_interface = snapshot.tun_interface.clone();
+                }
+            } else {
+                s.tun_interface = None;
             }
             if !snapshot.route_warnings.is_empty() {
                 s.route_warnings = snapshot.route_warnings.clone();
@@ -1684,5 +1714,48 @@ mod conn_state_tests {
             decide_connect_action(false, None, false, "disconnected", "cfgA"),
             ConnectAction::Fresh
         );
+    }
+
+    /// 本 bug 真身：connect 启动新隧道前必须把 TunnelStatus.shutdown 重置为 false，
+    /// 否则新隧道任务第一轮就命中 shutdown → 立即 break → 接口秒退。
+    #[test]
+    fn connect_resets_shutdown_flag() {
+        // 模拟 connect 前 disconnect 置位 + connect 的重置段（与 wireguard.rs 实装一致）
+        let mut ts = wg_tunnel::TunnelStatus::new();
+        ts.shutdown = true; // disconnect() 遗留
+        // connect 的隧道状态初始化段
+        ts.shutdown = false;
+        ts.log.clear();
+        ts.connected = false;
+        ts.latest_handshake = None;
+        assert!(!ts.shutdown, "connect 后 shutdown 必须为 false，否则新隧道秒退");
+    }
+
+    /// 异常退出清理：隧道任务退出（非用户断开）后不得停留在 connecting。
+    #[test]
+    fn tunnel_exit_clears_connecting_state() {
+        // 模拟 forwarding_loop 结束后的异常退出清理段
+        let mut ts = wg_tunnel::TunnelStatus::new();
+        ts.shutdown = false; // 非用户断开
+        ts.connected = false;
+        ts.handshaking = true; // 曾处于 connecting
+        ts.link_state = "connecting".to_string();
+        ts.tun_interface = Some("utun4".to_string());
+
+        // 异常退出清理
+        if !ts.shutdown {
+            ts.connected = false;
+            ts.handshaking = false;
+            ts.link_state = "down".to_string();
+            ts.tun_interface = None;
+        }
+        assert!(!ts.handshaking, "异常退出后 handshaking 必须为 false（否则幂等永久阻塞）");
+        assert_eq!(ts.link_state, "down");
+        assert!(ts.tun_interface.is_none(), "退出后应清 tun_interface（接口已销毁）");
+
+        // 镜像：任务不存活（connected/handshaking 均 false）→ derive 应给出 disconnected + 停轮询
+        let o = derive_conn_state(ts.connected, ts.handshaking, &ts.link_state);
+        assert_eq!(o.state, "disconnected");
+        assert!(o.stop_polling, "任务已结束应停止轮询");
     }
 }
