@@ -197,7 +197,9 @@ async function save() {
 
 async function toggle(s: SkillRow) {
   try {
-    await api().assistantSaveSkill({ ...JSON.parse(JSON.stringify(s)), enabled: !s.enabled })
+    // 走独立命令而非 saveSkill：启停属状态变更，不能把内置技能标记成「用户已改动」，
+    // 否则后续版本升级不会刷新这条内置技能文案
+    await api().assistantSetSkillEnabled(s.id, !s.enabled)
     s.enabled = !s.enabled
   } catch (e) {
     toast.error(`操作失败：${String((e as Error)?.message || e)}`)

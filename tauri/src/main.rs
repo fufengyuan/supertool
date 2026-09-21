@@ -830,6 +830,7 @@ fn main() {
             // AI 配置助手：技能管理
             assistant::commands::assistant_list_skills,
             assistant::commands::assistant_save_skill,
+            assistant::commands::assistant_set_skill_enabled,
             assistant::commands::assistant_delete_skill,
             assistant::commands::assistant_reset_builtin_skills,
             assistant::floating::open_floating_assistant,

@@ -397,6 +397,22 @@ pub async fn assistant_save_skill(
     Ok(json!({ "ok": true, "id": s.id }))
 }
 
+/// 切换技能启用状态（独立于 save_skill：不得影响内置技能版本，否则会阻断后续文案升级）
+#[tauri::command(rename_all = "camelCase")]
+pub async fn assistant_set_skill_enabled(
+    core: State<'_, CoreService>,
+    id: String,
+    enabled: bool,
+) -> Result<Value, String> {
+    let n = core
+        .db_write(|conn| {
+            supertool_core::db::assistant_skills::set_skill_enabled(conn, &id, enabled)
+                .map_err(|e| e.to_string())
+        })?
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": n > 0 }))
+}
+
 /// 删除技能（内置技能删除后可用「恢复默认」找回）
 #[tauri::command(rename_all = "camelCase")]
 pub async fn assistant_delete_skill(core: State<'_, CoreService>, id: String) -> Result<Value, String> {

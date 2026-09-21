@@ -2203,6 +2203,7 @@ export interface TauriAPI {
   // AI 配置助手技能
   assistantListSkills: () => Promise<any[]>
   assistantSaveSkill: (skill: Record<string, unknown>) => Promise<any>
+  assistantSetSkillEnabled: (id: string, enabled: boolean) => Promise<any>
   assistantDeleteSkill: (id: string) => Promise<any>
   assistantResetBuiltinSkills: () => Promise<any[]>
   onDeployProgress: (callback: (data: any) => void) => Promise<UnlistenFn>
@@ -3076,6 +3077,7 @@ export function getTauriAPI(): TauriAPI {
     // AI 配置助手技能
     assistantListSkills: async () => { return (await tauriCall('assistant_list_skills')) as any[]; },
     assistantSaveSkill: async (skill: Record<string, unknown>) => tauriCall('assistant_save_skill', { skill }),
+    assistantSetSkillEnabled: async (id: string, enabled: boolean) => tauriCall('assistant_set_skill_enabled', { id, enabled }),
     assistantDeleteSkill: async (id: string) => tauriCall('assistant_delete_skill', { id }),
     assistantResetBuiltinSkills: async () => { return (await tauriCall('assistant_reset_builtin_skills')) as any[]; },
     onDeployProgress: (callback: (data: any) => void) => { return listen('deploy-progress', (e) => callback(e.payload)) as Promise<UnlistenFn> },
