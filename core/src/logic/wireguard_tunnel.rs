@@ -1565,7 +1565,12 @@ async fn forwarding_loop(
         s.bytes_sent = bytes_sent;
         s.bytes_received = bytes_received;
         s.connected = false;
+        s.handshaking = false;
         s.link_state = "down".to_string();
+        // 转发循环退出原因（本层兜底；上层 spawn wrapper 还会再写一条汇聚日志）：
+        // shutdown 信号 = 用户主动断开；否则 = 循环自行退出（致命错误/恢复超限等）。
+        let why = if s.shutdown { "收到断开信号" } else { "转发循环结束（非断开信号）" };
+        s.log.push(format!("隧道转发循环退出：{}", why));
     }
 }
 

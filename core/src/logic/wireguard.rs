@@ -393,6 +393,10 @@ impl WireGuardManager {
 
         let ts_for_task = tunnel_status.clone();
         let ts_diag = tunnel_status.clone();
+        // 面板日志直写通道：任务退出时**直接**写 self.status（面板直接读它），
+        // 不依赖 sync_tunnel_status 的 2s 轮询——否则任务在轮询前退出会导致
+        // 退出原因永久丢失（真机实测「无日志静默死亡」）。
+        let panel_for_task = self.status.clone();
         // 显式接管 fd 所有权：避免裸 RawFd 不自动关闭致 disconnect 后接口/fd 残留
         let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(tun_fd) };
         // 配置在写盘后立刻解析进内存，随任务传入——消除「任务读 conf 文件」与
@@ -402,30 +406,51 @@ impl WireGuardManager {
                 .map_err(|e| format!("解析隧道配置失败: {}", e))?;
         // sidecar 路径已在上面预创建时算好（route_sidecar_path），随任务传入读 helper 写的告警
         let route_sidecar_for_task = route_sidecar_path.clone();
+        let max_log = self.max_log_lines;
         let tunnel_task = tokio::spawn(async move {
-            let result = wg_tunnel::run_tunnel_in_process(conf_for_task, &route_sidecar_for_task, owned_fd, ts_for_task).await;
-            if let Err(e) = result {
-                // 诊断：隧道启动/转发循环退出的错误不再吞掉——写桌面日志 + TunnelStatus.log（sync 会镜像到面板）
-                log::error!("[WG] run_tunnel_in_process 失败: {}", e);
-                if let Ok(mut t) = ts_diag.lock() {
-                    t.log.push(format!("❌ 隧道启动失败: {}", e));
-                }
+            // 记录进入任务的时间，用于判定「秒退」并给出可诊断的退出原因
+            let started = std::time::Instant::now();
+            let result = wg_tunnel::run_tunnel_in_process(
+                conf_for_task,
+                &route_sidecar_for_task,
+                owned_fd,
+                ts_for_task,
+            )
+            .await;
+            let elapsed = started.elapsed();
+            let user_shutdown = ts_diag.lock().map(|s| s.shutdown).unwrap_or(false);
+            let outcome = tunnel_exit_outcome(
+                result.is_ok(),
+                result.as_ref().err().map(|e| e.as_str()),
+                user_shutdown,
+                elapsed.as_secs_f32(),
+            );
+            let reason = outcome.reason.clone();
+
+            log::error!("[WG] run_tunnel_in_process 结束: {}（耗时 {:.1}s）", reason, elapsed.as_secs_f32());
+
+            // 1) 写 TunnelStatus（供内部状态/重试判定）
+            if let Ok(mut t) = ts_diag.lock() {
+                t.connected = false;
+                t.handshaking = false;
+                t.link_state = "down".to_string();
+                t.tun_interface = None;
+                t.log.push(format!("❌ {}", reason));
             }
-            // ── 异常退出清理（防「假连接」阻塞后续重连）──
-            // 隧道任务返回即意味着 fd 已释放、接口已销毁。若**非用户主动断开**
-            // （shutdown==false）→ 属于异常退出：必须把 connected/handshaking 清掉、
-            // 转出 connecting 并清 tun_interface，否则幂等判断会持续认为"还在连接"，
-            // 用户永远无法重连（真机实测：state 卡 connecting 而接口已消失）。
-            {
-                if let Ok(mut t) = ts_diag.lock() {
-                    if !t.shutdown {
-                        t.connected = false;
-                        t.handshaking = false;
-                        t.link_state = "down".to_string();
-                        t.tun_interface = None;
-                        t.log.push("❌ 隧道任务已退出（未握手成功/异常），接口已释放".to_string());
-                        log::warn!("[WG] 隧道任务异常退出（非用户断开）");
-                    }
+            // 2) **直写** WireGuardStatus（面板直接读；不依赖轮询镜像）
+            if let Ok(mut s) = panel_for_task.lock() {
+                s.connected = false;
+                s.handshaking = false;
+                s.link_state = "down".to_string();
+                s.tun_interface = None;
+                // 非用户主动断开 → 必须脱离 connecting（否则幂等永久阻塞重连）
+                if outcome.force_disconnected && s.state != "disconnected" {
+                    s.state = "disconnected".to_string();
+                }
+                s.log.push(format!("❌ {}", reason));
+                if s.log.len() > max_log {
+                    let drain_to = s.log.len() - max_log;
+                    s.log.drain(0..drain_to);
                 }
             }
         });
@@ -1355,8 +1380,18 @@ async fn sync_tunnel_status(
             if let Some(lh) = snapshot.latest_handshake {
                 s.latest_handshake = Some(lh);
             }
+            // 日志镜像：**追加式合并**而非整体覆盖——避免把任务退出时直写的
+            // 「❌ 退出原因」用旧快照冲掉（真机静默死亡的另一诱因）。
             if !snapshot.log.is_empty() {
-                s.log = snapshot.log.clone();
+                for line in &snapshot.log {
+                    if !s.log.contains(line) {
+                        s.log.push(line.clone());
+                    }
+                }
+                if s.log.len() > 500 {
+                    let drain_to = s.log.len() - 500;
+                    s.log.drain(0..drain_to);
+                }
             }
             // tun_interface：连接中/已连接时取任务值；任务已结束（含异常退出）时清空，
             // 避免残留一个已不存在的接口名（真机实测 state 卡 connecting 而 utun4 已消失）。
@@ -1457,6 +1492,27 @@ fn decide_connect_action(
     } else {
         ConnectAction::Fresh
     }
+}
+
+/// 隧道任务退出时的收敛结果（纯函数，可单测）：由退出结果 + 是否用户主动断开
+/// 推导「必须写什么状态 / 什么原因」——保证任何退出路径都脱离 connecting 且原因可见。
+#[derive(Debug, PartialEq)]
+struct TunnelExitOutcome {
+    /// 退出原因文案（写面板 + 日志）
+    reason: String,
+    /// 是否应把 state 强制转出 connecting（用户主动断开时保留，其余一律脱离）
+    force_disconnected: bool,
+}
+
+fn tunnel_exit_outcome(result_is_ok: bool, err: Option<&str>, user_shutdown: bool, elapsed_secs: f32) -> TunnelExitOutcome {
+    let reason = if user_shutdown {
+        "用户主动断开".to_string()
+    } else if result_is_ok {
+        format!("隧道任务正常退出（未握手成功即结束，耗时 {:.1}s）", elapsed_secs)
+    } else {
+        format!("隧道任务异常退出: {}", err.unwrap_or("未知错误"))
+    };
+    TunnelExitOutcome { reason, force_disconnected: !user_shutdown }
 }
 
 /// 清理本次连接的临时产物（conf + sidecar + helper 日志），用于 connect 的失败分支。
@@ -1714,6 +1770,25 @@ mod conn_state_tests {
             decide_connect_action(false, None, false, "disconnected", "cfgA"),
             ConnectAction::Fresh
         );
+    }
+
+    /// 任务退出（Ok 与 Err）都必须收敛出「脱离 connecting」的结果 + 可见原因。
+    #[test]
+    fn tunnel_exit_outcome_covers_ok_and_err() {
+        // Ok 正常退出（非用户断开）→ 必须 force_disconnected + 有原因文案
+        let o = tunnel_exit_outcome(true, None, false, 3.2);
+        assert!(o.force_disconnected, "正常退出也必须脱离 connecting（防幂等死锁）");
+        assert!(o.reason.contains("正常退出"), "{}", o.reason);
+
+        // Err 异常退出（非用户断开）→ 必须 force_disconnected + 含错误详情
+        let o = tunnel_exit_outcome(false, Some("从 fd 构造 TUN 设备失败: EBADF"), false, 0.1);
+        assert!(o.force_disconnected);
+        assert!(o.reason.contains("异常退出") && o.reason.contains("EBADF"), "{}", o.reason);
+
+        // 用户主动断开 → 不强制改 state（disconnect 自己会置 disconnected），原因标注清晰
+        let o = tunnel_exit_outcome(true, None, true, 12.0);
+        assert!(!o.force_disconnected);
+        assert_eq!(o.reason, "用户主动断开");
     }
 
     /// 本 bug 真身：connect 启动新隧道前必须把 TunnelStatus.shutdown 重置为 false，
