@@ -35,7 +35,7 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 ### AI 配置助手（2026-09-09 技能化）
 
 - **系统提示词 = 宪法 + 技能段**。宪法（能力边界/凭据/交互录入/风格）永远常驻在 `agent.rs::system_prompt`；功能操作指导一律进技能（`assistant_skills` 表，9 个内置技能 seed 在 `core/src/db/assistant_skills.rs`），运行时 `assistant/skills.rs` 按「用户消息+最近 2 条历史」关键词匹配注入（上限 3 个），模型可用 `load_skill` 工具主动拉取。**别再往 system_prompt 里堆功能细节，加到技能里**；技能文案设置页可编辑、改完即时生效（每轮实时读库）。
-- **seed 幂等铁律**：内置技能只在缺 id 时插入，启动 seed 不覆盖用户改动；「恢复默认」= `reset_builtin_skills`（DELETE builtin=1 再重插，用户自建技能不动）。`builtin` 标记由后端以库内现值裁决，前端传值无效。
+- **seed 幂等 + 版本升级铁律**：内置技能 seed 只在缺 id 时插入；已存在且**用户未改动**（`builtinVersion > 0`）的按版本号刷新文案，用户改过的（版本归零）永不覆盖。**改任何内置技能的 prompt 必须递增 `BUILTIN_SKILLS_VERSION`**，否则老用户拿不到更新（技能文案改不动曾是这个原因）。老库迁移把 `createdAt == updatedAt`（从未编辑过）的内置技能标记为可升级。**启停必须走 `assistant_set_skill_enabled` 独立命令**——走 `save_skill` 会把版本清零并被判定为「用户已改动」，从此阻断该技能的所有后续升级。`builtin` 标记由后端以库内现值裁决，前端传值无效。
 - **写操作后必须广播数据变更**：`save_cicd_config`/`delete_cicd_config` 成功后 emit `data-changed {type:'cicd'}`——ServerManager/LogAggregator/WeeklyReport/DeployPanel 四处页面靠它刷新；此前该事件从未被发出过（监听全是死代码）。**新增写库命令时应 emit 对应 type 的 data-changed**。
 - **助手提案写入的归一化**：CICD 配置级 `servers`/`environments` 是 JSON 字符串列（`Option<String>`），模型提案 fields 给数组时必须先 `normalizeCicdFields()` 序列化再落库，否则 serde 解析失败保存静默报错。助手 `applyProposal` 落库成功后要刷新对应共享数据（cicd → `useSharedCicdData().refresh()`，单例 `_loaded=true` 后 `load()` 永久跳过）。
 - 完整设计/根因/修复见 [docs/assistant-skills.md](docs/assistant-skills.md)。
@@ -67,6 +67,7 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 - **时间参数校验**：`--date` 必须是 `YYYY-MM-DD` 且为真实日历日，入口 `log_presets::normalize_search_date()` 校验，非法直接报错。历史缺陷：`date_name_filters` 解析失败返回空串 → 调用方走「无过滤」分支，**静默退化成全量搜索**（用户以为查某天，实际拿到无关全量）。任何"过滤条件构造失败"都绝不能退化为"不过滤"。
 - **输出截断必须结构化回传**：`ssh::ExecResult.truncated`（上限 `MAX_COMMAND_OUTPUT`，16MB）。远程命令输出被截断 = 结果不完整，调用方**必须**显式判断并告知用户；`log_search` 返回顶层 `truncated` + 每服务器 `truncated` + `scope`（检索范围）。曾因 1MB 上限截断（`-C` 上下文放大后极易撞顶）导致「带时间参数只搜到 1 条」被误读为「线上只发生过一次」。
 - 详见 [docs/log-search-fixes.md](docs/log-search-fixes.md)。
+- **检索失败 ≠ 无匹配（2026-09-21 防幻觉）**：`log_search` 在**全部**服务器连接/执行失败时返回 `Err`（不是 `Ok`+空匹配）→ CLI 非 0 退出码、MCP 报错；部分失败时返回 `failedServers`/`failedCount` + `hint`（明示结果不代表全貌）。**任何查询类命令都不得把执行失败伪装成空结果**——AI 会据此断言「线上未发生」。MCP 工具描述与 `logs`/`deploy-troubleshoot` 技能都写了四条判定铁律（有错必须原样报告、部分失败要声明、截断要重查、只有零失败+未截断+0 命中才能说「没有」），并禁止自创参数或用 server_exec 手拼 grep 绕过。详见 [docs/log-search-hallucination-guard.md](docs/log-search-hallucination-guard.md)。
 
 ### 打包 / 分发（2026-09-01）
 
