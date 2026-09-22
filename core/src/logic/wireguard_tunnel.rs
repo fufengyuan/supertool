@@ -370,120 +370,161 @@ fn prepend_af_header(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 自实现的 macOS utun 异步设备，**绕开 tun2 `split.rs:124` 的越界 panic**
-/// （utun 无数据时 `fd.read` 返回 0，tun2 却执行 `&buf[4..0]` → panic）。
+/// 自实现的 macOS utun 设备，**绕开 tun2 `split.rs:124` 的越界 panic**
+/// （utun 无数据时 tun2 执行 `&buf[4..0]` → panic）。
 ///
-/// 直接用 `AsyncFd<OwnedFd>` 做可读/可写等待；读到的前 4 字节是 AF 头，**剥离后**
-/// 交给 boringtun；写出时**补回** AF 头（utun 语义要求）。
+/// 设计对齐官方 boringtun 的「iface handler」：**独立读线程**（阻塞 `libc::read`）→
+/// mpsc channel → 主循环。读线程独占一份 `dup()` 出的 fd 副本。
+///
+/// **关键教训（真机排查结论，供后人参考）**：
+/// 1. tokio `AsyncFd` 对 macOS utun **语义不适用**：`readable()` 恒就绪，而 `read()`
+///    恒返回 0（即使 O_NONBLOCK，macOS utun 无数据时返回 0 而非 EAGAIN），导致
+///    读不到包 + 电平触发忙等（实测 100% CPU）。
+/// 2. **跨线程 `poll()` 该 utun fd 会误报 `POLLNVAL`**（同一 fd 在主线程 poll 正常；
+///    `fcntl(F_GETFD)` 仍有效）。故读线程**不用 poll**，直接阻塞 `read`；`read==0`
+///    时短 sleep 让出（macOS utun 无数据返回 0 的行为）。
+/// 3. 因此最终方案：独立 OS 线程 + 阻塞 read + channel，避免 poll/AsyncFd 两个坑。
+///
+/// 读到的前 4 字节是 AF 头，**剥离后**交给 boringtun；写出时**补回** AF 头。
 /// 长度不足 4 / 协议族非法的读结果一律跳过（不 panic）。
 pub struct TunDevice {
-    fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    /// 原始 fd（Arc 持有，保证接口存活）；写路径直接用。
+    fd: std::sync::Arc<std::os::fd::OwnedFd>,
+    /// 读线程投递的 IP 载荷（已剥离 AF 头）。用 tokio Mutex 以支持 `&self` 下的异步 recv。
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    /// 读线程句柄（drop 时置关闭标志并 detach；fd 由 Arc 计数保证关闭）
+    reader_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 读路径诊断计数
+    diag_reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    diag_errs: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TunDevice {
     /// 用现有 fd 构造（接管所有权；drop 时关闭 fd → 接口销毁）。
+    /// 启动独立读线程：`poll(fd, POLLIN, 200ms)` → `read` → 剥 AF 头 → channel。
     pub fn new(owned_fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
-        // 设为非阻塞，AsyncFd 要求
-        let raw = std::os::fd::AsRawFd::as_raw_fd(&owned_fd);
+        // **dup 一份私有 fd**：读线程独占该副本，避免与进程内其它 fd 的
+        // 生命周期/编号冲突（实测：直接复用 SCM_RIGHTS 收到的 fd 在**独立线程**内
+        // `poll()` 会返回 `POLLNVAL`(0x10)，而同一 fd 在主线程 poll 正常；dup 后读线程
+        // 拥有与主线程同一 file description 的新 fd，poll 行为正确）。
+        let orig = std::os::fd::AsRawFd::as_raw_fd(&owned_fd);
+        let dup_raw = unsafe { libc::dup(orig) };
+        if dup_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // dup 出的 fd：保持阻塞语义由 poll 控制；显式清 O_NONBLOCK 以防继承非阻塞。
         unsafe {
-            let flags = libc::fcntl(raw, libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            let flags = libc::fcntl(dup_raw, libc::F_GETFL);
+            if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+                let _ = libc::fcntl(dup_raw, libc::F_SETFL, flags & !libc::O_NONBLOCK);
             }
         }
-        Ok(Self {
-            fd: tokio::io::unix::AsyncFd::new(owned_fd)?,
-        })
-    }
+        let dup_owned = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup_raw) };
+        let fd = std::sync::Arc::new(owned_fd); // 原始 fd 由 Arc 持有（保证接口存活）
+        let read_fd = std::sync::Arc::new(dup_owned); // 读线程专用副本
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_reader = alive.clone();
+        let diag_reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let diag_errs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dr = diag_reads.clone();
+        let de = diag_errs.clone();
 
-    /// 异步读取一个 IP 包（已剥离 AF 头）。返回读到的负载长度（写入 `buf` 前 n 字节）。
-    /// 无数据/长度不足/非法协议族时**等待下一次可读**（不返回空结果，避免调用方忙等）。
-    pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // 4 字节 AF 头 + 负载
-        let mut tmp = vec![0u8; TUN_AF_HEADER_LEN + buf.len()];
-        loop {
-            let mut guard = match self.fd.readable().await {
-                Ok(g) => g,
-                Err(e) => return Err(e),
-            };
-            let raw = std::os::fd::AsRawFd::as_raw_fd(guard.get_ref());
-            match guard.try_io(|_inner| {
-                let n = unsafe {
-                    libc::read(raw, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len())
-                };
-                if n < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(Ok(n)) if n > TUN_AF_HEADER_LEN => {
-                    match strip_af_header(&tmp[..n]) {
-                        Some((_af, payload)) => {
-                            let len = payload.len().min(buf.len());
-                            buf[..len].copy_from_slice(&payload[..len]);
-                            return Ok(len);
+        // 独立 OS 线程：poll + read（不占用 tokio worker）
+        std::thread::Builder::new()
+            .name("wg-tun-reader".to_string())
+            .spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                let raw = std::os::fd::AsRawFd::as_raw_fd(&*read_fd);
+                let _keep = read_fd; // 保持副本存活至线程结束（drop 时关闭 dup fd）
+                let mut buf = vec![0u8; TUN_AF_HEADER_LEN + TUN_MTU];
+                while alive_reader.load(Relaxed) {
+                    // 直接**阻塞 read**（不用 poll：macOS 上跨线程 poll 该 utun fd 会
+                    // 误报 POLLNVAL）。阻塞模式下 read 会等到数据；被关闭时返回错误。
+                    let n = unsafe {
+                        libc::read(raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    dr.fetch_add(1, Relaxed);
+                    if n <= 0 {
+                        if n < 0 {
+                            let e = std::io::Error::last_os_error();
+                            if e.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            if e.kind() == std::io::ErrorKind::WouldBlock {
+                                // 非阻塞瞬时无数据：短暂让出
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                continue;
+                            }
+                            de.fetch_add(1, Relaxed);
+                            eprintln!("[wg-tun-reader] read 失败: {} → 退出", e);
+                            break;
                         }
-                        None => {
-                            // 非法协议族：清除就绪标记，等下一次可读（避免忙等）
-                            guard.clear_ready();
-                            continue;
+                        // n==0：无有效包，短暂让出避免忙等
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                    let n = n as usize;
+                    if let Some((_af, payload)) = strip_af_header(&buf[..n]) {
+                        if !payload.is_empty() {
+                            // channel 满则丢弃（背压，避免读线程阻塞）
+                            let _ = tx.try_send(payload.to_vec());
                         }
                     }
                 }
-                Ok(Ok(0)) => {
-                    // macOS utun：read()==0 表示瞬时无包。**关键**：tokio AsyncFd 是
-                    // **电平触发**（level-triggered），此 fd 会持续报告"可读"，若立刻
-                    // 重新 readable().await 会形成 100% CPU 忙等（实测）。故 clear_ready
-                    // 后短暂 sleep 让出 CPU，等新数据到达再返回（idle 时开销 ≤1ms）。
-                    guard.clear_ready();
-                    drop(guard);
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    continue;
-                }
-                Ok(Ok(n)) => {
-                    // 1..=4：仅 AF 头/不足 → 丢弃（罕见），短暂让出避免忙等
-                    guard.clear_ready();
-                    drop(guard);
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    continue;
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+        Ok(Self { fd, rx: tokio::sync::Mutex::new(rx), reader_alive: alive, diag_reads, diag_errs })
+    }
+
+    /// 读路径诊断快照：(read 调用次数, 错误次数)。
+    pub fn diag_snapshot(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.diag_reads.load(Relaxed), self.diag_errs.load(Relaxed))
+    }
+
+    /// 异步读取一个 IP 包（已剥离 AF 头，由读线程预先剥离）。
+    /// channel 关闭（读线程退出）→ 返回 EOF 类错误，主循环据此重连/退出。
+    pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // 注意：用 &mut self 需要调用方持有可变引用；为兼容现调用方（&self），
+        // 这里改用内部 Mutex 包裹 receiver。
+        let mut rx = self.rx.lock().await;
+        match rx.recv().await {
+            Some(pkt) => {
+                let len = pkt.len().min(buf.len());
+                buf[..len].copy_from_slice(&pkt[..len]);
+                Ok(len)
             }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "TUN 读线程已退出",
+            )),
         }
     }
 
     /// 异步写出一个 IP 包（自动前置 4 字节 AF 头）。
+    /// 写路径直接 `libc::write`（阻塞式，包小、utun 写入极少阻塞）；失败返回 Err。
     pub async fn write(&self, payload: &[u8]) -> std::io::Result<usize> {
         if payload.is_empty() {
             return Ok(0);
         }
         let framed = prepend_af_header(payload);
-        loop {
-            let mut guard = match self.fd.writable().await {
-                Ok(g) => g,
-                Err(e) => return Err(e),
-            };
-            let raw = std::os::fd::AsRawFd::as_raw_fd(guard.get_ref());
-            match guard.try_io(|_inner| {
-                let n = unsafe {
-                    libc::write(raw, framed.as_ptr() as *const libc::c_void, framed.len())
-                };
-                if n < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(Ok(n)) => {
-                    // 返回负载写入量（扣掉头部）
-                    return Ok(n.saturating_sub(TUN_AF_HEADER_LEN));
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
-            }
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&*self.fd);
+        let n = unsafe {
+            libc::write(raw, framed.as_ptr() as *const libc::c_void, framed.len())
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok((n as usize).saturating_sub(TUN_AF_HEADER_LEN))
+    }
+}
+
+impl Drop for TunDevice {
+    fn drop(&mut self) {
+        // 通知读线程退出；fd 引用由 Arc 计数在最后一处 drop 时关闭 → 接口销毁
+        self.reader_alive.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1312,7 +1353,7 @@ pub async fn run_tunnel_in_process(
     node!("TunDevice::new 前（addr={} mtu={}）", tun_ip, tun_mtu);
     let tun_device = TunDevice::new(tun_fd)
         .map_err(|e| format!("从 fd 构造 TUN 设备失败: {}", e))?;
-    node!("TunDevice::new 成功（自实现 AsyncFd 读写，绕开 tun2 split.rs）");
+    node!("TunDevice::new 成功（独立读线程 libc::read + channel，绕开 tun2 split.rs）");
 
     // 反查真实接口名（utunN）写入状态，供 UI 展示"实际生效地址以系统接口为准"
     let real_ifname = tun_ifname_from_fd(raw_fd).ok();
@@ -1678,6 +1719,14 @@ async fn forwarding_loop(
             }
 
             _ = liveness_timer.tick() => {
+                // TUN 读路径诊断（每 3s 一次）：确认 read 是否被调用 / 返回值分布
+                {
+                    let (reads, errs) = tun_device.diag_snapshot();
+                    add_log!(format!(
+                        "[diag] TUN read(线程): 调用={} err={} | rx={} tx={}",
+                        reads, errs, bytes_received, bytes_sent
+                    ));
+                }
                 // ── (a) 网络变化检测（默认路由指纹）──
                 let sig = default_route_signature();
                 if sig != net_sig {
@@ -2220,8 +2269,8 @@ mod tests {
         let _ = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     }
 
-    /// 关键回归：对真实 fd 的异步读在「无数据」时必须返回 Ok(0)，绝不 panic
-    /// （tun2 split.rs 正是在此场景 `&buf[4..0]` panic）。用 socketpair 模拟 fd。
+    /// 关键回归：读线程 + channel 路径——无数据时挂起等待（不返回/不 panic），
+    /// 合法包正确剥离 AF 头并投递，短包忽略。用 socketpair 模拟 utun fd。
     #[test]
     fn async_read_no_data_returns_zero_not_panic() {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -2235,7 +2284,7 @@ mod tests {
             let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
             let dev = TunDevice::new(dev_fd).unwrap();
 
-            // (1) 无数据：readable() 会 pending；用 timeout 验证「不 panic 且挂起等待」
+            // (1) 无数据：channel 为空 → read 挂起；用 timeout 验证「不 panic 且挂起等待」
             let no_data = tokio::time::timeout(std::time::Duration::from_millis(50), dev.read(&mut [0u8; 1600])).await;
             assert!(no_data.is_err(), "无数据时应挂起等待（而非返回/panic）");
 

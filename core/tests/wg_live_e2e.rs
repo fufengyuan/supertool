@@ -66,7 +66,10 @@ fn create_tun_fd_via_helper() -> std::os::fd::OwnedFd {
     }
     let raw = got.expect("接收 TUN fd");
     let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-    let _ = child.wait();
+    // 诊断：先不 wait（保持 helper 存活），观察 poll 是否仍 NVAL
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     let _ = std::fs::remove_file(&conf_path);
     let _ = std::fs::remove_file(&sock_path);
     owned
@@ -128,21 +131,32 @@ fn live_connect_handshake_succeeds() {
         }
 
         // 数据面验证：ping 隧道内 VPS 地址（走 TUN↔socket 转发）。
-        // 用独立 OS 线程 + `ping -c 2 -t 5`（自带超时），避免阻塞 runtime。
+        // 用 spawn_blocking 跑 ping，避免阻塞 runtime 工作线程（否则隧道 task 可能被卡）。
         if connected {
-            let ping = std::process::Command::new("ping")
-                .args(["-c", "2", "-t", "5", PEER_TUN_IP])
-                .output();
-            match ping {
-                Ok(o) => {
-                    let out = String::from_utf8_lossy(&o.stdout);
-                    eprintln!("ping {} 输出:\n{}", PEER_TUN_IP, out);
+            let ip = PEER_TUN_IP.to_string();
+            let out = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("ping")
+                    .args(["-c", "3", "-t", "5", &ip])
+                    .output()
+            })
+            .await;
+            match out {
+                Ok(Ok(o)) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    eprintln!("ping {} 输出:\n{}", PEER_TUN_IP, stdout);
                     if !o.status.success() {
-                        eprintln!("⚠️ ping 失败——数据面可能未通（见上方隧道日志）");
+                        eprintln!("⚠️ ping 失败——见下方 TUN read 诊断与隧道日志");
                     }
                 }
-                Err(e) => eprintln!("执行 ping 失败: {}", e),
+                Ok(Err(e)) => eprintln!("执行 ping 失败: {}", e),
+                Err(e) => eprintln!("ping join 失败: {}", e),
             }
+            // ping 后 dump 诊断（TUN read 调用/返回值 + rx/tx）
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let s = status.lock().unwrap();
+            eprintln!("=== ping 后 TunnelStatus ===");
+            eprintln!("bytes_sent={} bytes_received={}", s.bytes_sent, s.bytes_received);
+            eprintln!("日志尾部:\n{}", s.log.iter().rev().take(25).cloned().collect::<Vec<_>>().join("\n"));
         }
 
         // 主动断开（无论成败都要收尾，避免 fd/接口残留）
