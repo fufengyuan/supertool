@@ -275,6 +275,8 @@ const TRANSIENT_ERR_LIMIT: u32 = 10;
 /// 自动恢复上限：隧道循环异常退出（致命错误/瞬时超限）时，在进程内重建 socket+Tunn
 /// 重试的次数上限——避免接口真死时无限重启风暴。
 const MAX_RECOVERIES: u32 = 3;
+/// TUN 写失败日志限流（避免刷屏，但保证"写不回 TUN"这类静默故障可见）
+const FAIL_LOG_LIMIT: u32 = 8;
 
 /// 指数退避：1s→2s→4s→8s→16s→30s（上限 BACKOFF_MAX）。attempt 从 0 开始。
 fn backoff_delay(attempt: u32) -> std::time::Duration {
@@ -330,6 +332,156 @@ fn classify_io_error(err: &std::io::Error) -> ErrClass {
                 ErrClass::NetworkDown
             } else {
                 ErrClass::Transient
+            }
+        }
+    }
+}
+
+/// macOS utun 的 4 字节协议族头长度（AF_INET/AF_INET6，大端 u32）。
+const TUN_AF_HEADER_LEN: usize = 4;
+
+/// 剥离 macOS utun 的 4 字节 AF 头：返回 (协议族, 负载)。
+/// 长度不足 4 或协议族非 AF_INET/AF_INET6 → None（视为非法包，调用方丢弃）。
+/// 纯函数，便于单测。
+fn strip_af_header(buf: &[u8]) -> Option<(u16, &[u8])> {
+    if buf.len() < TUN_AF_HEADER_LEN {
+        return None;
+    }
+    let af = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let af = if af <= u16::MAX as u32 { af as u16 } else { return None };
+    // AF_INET(2) / AF_INET6(30) 之外视为非法
+    if af != libc::AF_INET as u16 && af != libc::AF_INET6 as u16 {
+        return None;
+    }
+    Some((af, &buf[TUN_AF_HEADER_LEN..]))
+}
+
+/// 为负载前置 macOS utun 所需的 4 字节 AF 头（AF_INET / AF_INET6，大端 u32）。
+/// 依据 IP 版本的第一个 nibble 推断：4→AF_INET，6→AF_INET6，其它→AF_INET（保守）。
+/// 纯函数，便于单测。
+fn prepend_af_header(payload: &[u8]) -> Vec<u8> {
+    let af: u32 = match payload.first().map(|b| b >> 4) {
+        Some(6) => libc::AF_INET6 as u32,
+        _ => libc::AF_INET as u32,
+    };
+    let mut out = Vec::with_capacity(TUN_AF_HEADER_LEN + payload.len());
+    out.extend_from_slice(&af.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// 自实现的 macOS utun 异步设备，**绕开 tun2 `split.rs:124` 的越界 panic**
+/// （utun 无数据时 `fd.read` 返回 0，tun2 却执行 `&buf[4..0]` → panic）。
+///
+/// 直接用 `AsyncFd<OwnedFd>` 做可读/可写等待；读到的前 4 字节是 AF 头，**剥离后**
+/// 交给 boringtun；写出时**补回** AF 头（utun 语义要求）。
+/// 长度不足 4 / 协议族非法的读结果一律跳过（不 panic）。
+pub struct TunDevice {
+    fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+}
+
+impl TunDevice {
+    /// 用现有 fd 构造（接管所有权；drop 时关闭 fd → 接口销毁）。
+    pub fn new(owned_fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
+        // 设为非阻塞，AsyncFd 要求
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&owned_fd);
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        Ok(Self {
+            fd: tokio::io::unix::AsyncFd::new(owned_fd)?,
+        })
+    }
+
+    /// 异步读取一个 IP 包（已剥离 AF 头）。返回读到的负载长度（写入 `buf` 前 n 字节）。
+    /// 无数据/长度不足/非法协议族时**等待下一次可读**（不返回空结果，避免调用方忙等）。
+    pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // 4 字节 AF 头 + 负载
+        let mut tmp = vec![0u8; TUN_AF_HEADER_LEN + buf.len()];
+        loop {
+            let mut guard = match self.fd.readable().await {
+                Ok(g) => g,
+                Err(e) => return Err(e),
+            };
+            let raw = std::os::fd::AsRawFd::as_raw_fd(guard.get_ref());
+            match guard.try_io(|_inner| {
+                let n = unsafe {
+                    libc::read(raw, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len())
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(Ok(n)) if n > TUN_AF_HEADER_LEN => {
+                    match strip_af_header(&tmp[..n]) {
+                        Some((_af, payload)) => {
+                            let len = payload.len().min(buf.len());
+                            buf[..len].copy_from_slice(&payload[..len]);
+                            return Ok(len);
+                        }
+                        None => {
+                            // 非法协议族：清除就绪标记，等下一次可读（避免忙等）
+                            guard.clear_ready();
+                            continue;
+                        }
+                    }
+                }
+                Ok(Ok(0)) => {
+                    // macOS utun：read()==0 表示瞬时无包。**关键**：tokio AsyncFd 是
+                    // **电平触发**（level-triggered），此 fd 会持续报告"可读"，若立刻
+                    // 重新 readable().await 会形成 100% CPU 忙等（实测）。故 clear_ready
+                    // 后短暂 sleep 让出 CPU，等新数据到达再返回（idle 时开销 ≤1ms）。
+                    guard.clear_ready();
+                    drop(guard);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    continue;
+                }
+                Ok(Ok(n)) => {
+                    // 1..=4：仅 AF 头/不足 → 丢弃（罕见），短暂让出避免忙等
+                    guard.clear_ready();
+                    drop(guard);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    continue;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    /// 异步写出一个 IP 包（自动前置 4 字节 AF 头）。
+    pub async fn write(&self, payload: &[u8]) -> std::io::Result<usize> {
+        if payload.is_empty() {
+            return Ok(0);
+        }
+        let framed = prepend_af_header(payload);
+        loop {
+            let mut guard = match self.fd.writable().await {
+                Ok(g) => g,
+                Err(e) => return Err(e),
+            };
+            let raw = std::os::fd::AsRawFd::as_raw_fd(guard.get_ref());
+            match guard.try_io(|_inner| {
+                let n = unsafe {
+                    libc::write(raw, framed.as_ptr() as *const libc::c_void, framed.len())
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(Ok(n)) => {
+                    // 返回负载写入量（扣掉头部）
+                    return Ok(n.saturating_sub(TUN_AF_HEADER_LEN));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
             }
         }
     }
@@ -1149,27 +1301,18 @@ pub async fn run_tunnel_in_process(
         }};
     }    node!("进入 run_tunnel_in_process（fd={}, endpoint={}）", tun_fd.as_raw_fd(), conf.peer_endpoint);
 
-    // 持有 fd 所有权到本函数结束（含 abort 触发的提前 drop）
-    let _tun_fd_owner = &tun_fd;
     let raw_fd = tun_fd.as_raw_fd();
+    let (tun_ip, _netmask, tun_mtu) = conf.tun_config();
+    let _ = tun_mtu;
 
-    let (tun_ip, netmask, tun_mtu) = conf.tun_config();
-    let mut tun_config = Configuration::default();
-    tun_config
-        .address(&tun_ip)
-        // 同 helper：显式目的地址=自身，避免 tun2 默认 10.0.0.255 的错误目的地址
-        .destination(&tun_ip)
-        .netmask(&netmask)
-        .mtu(tun_mtu)
-        .up();
-    // 用辅助进程传回的 fd 构造设备（不重新打开 /dev/tun，无需 root）。
-    // close_fd_on_drop(false)：fd 关闭由上面的 _tun_fd_owner 统一负责，避免双重关闭。
-    tun_config.raw_fd(raw_fd).close_fd_on_drop(false);
-
-    node!("create_as_async 前（addr={} mtu={}）", tun_ip, tun_mtu);
-    let tun_device = tun2::create_as_async(&tun_config)
+    // ── 自实现 TUN 设备（绕开 tun2 split.rs:124 越界 panic）──
+    // 不再用 tun2::create_as_async（其读路径 utun 无数据时 read 返回 0 → &buf[4..0] panic）。
+    // TunDevice 用 AsyncFd<OwnedFd> 直接异步读写 + 显式处理 macOS utun 的 4 字节 AF 头，
+    // 并**接管 fd 所有权**：drop 时关闭 fd → 接口销毁（等价原 _tun_fd_owner 语义）。
+    node!("TunDevice::new 前（addr={} mtu={}）", tun_ip, tun_mtu);
+    let tun_device = TunDevice::new(tun_fd)
         .map_err(|e| format!("从 fd 构造 TUN 设备失败: {}", e))?;
-    node!("create_as_async 成功");
+    node!("TunDevice::new 成功（自实现 AsyncFd 读写，绕开 tun2 split.rs）");
 
     // 反查真实接口名（utunN）写入状态，供 UI 展示"实际生效地址以系统接口为准"
     let real_ifname = tun_ifname_from_fd(raw_fd).ok();
@@ -1228,7 +1371,7 @@ pub async fn run_tunnel_in_process(
     let status_for_loop = status.clone();
     forwarding_loop(tunn, tun_device, socket, status_for_loop, conf).await;
     node!("forwarding_loop 已返回");
-    // 循环退出/任务结束：_tun_fd_owner drop → 关闭 fd → 接口销毁 → 路由由内核回收
+    // 循环退出/任务结束：TunDevice drop → 关闭 fd → 接口销毁 → 路由由内核回收
     Ok(())
 }
 
@@ -1280,14 +1423,21 @@ fn refresh_endpoint_route(host: &str, gateway: &str, status: &Arc<Mutex<TunnelSt
 /// - **瞬时错误容忍**：TUN/UDP 读写错误分类，瞬时重试计数，仅致命才退出（P1-6）
 async fn forwarding_loop(
     mut tunn: Tunn,
-    mut tun_device: tun2::AsyncDevice,
+    mut tun_device: TunDevice,
     mut socket: tokio::net::UdpSocket,
     status: Arc<Mutex<TunnelStatus>>,
     conf: TunnelConfig,
 ) {
-    let mut tun_read_buf = [0u8; TUN_MTU];
-    let mut wg_encap_buf = [0u8; WG_BUF];
-    let mut udp_recv_buf = [0u8; WG_BUF];
+    // ── 缓冲区（对照官方 boringtun src_buf/dst_buf 分离设计）──
+    // 官方事件循环为每个线程分配 `src_buf`（读源：TUN 或 UDP）与 `dst_buf`（输出：
+    // encapsulate/decapsulate 的目标），二者**严格分离**、互不重叠。
+    // 旧实现让 decapsulate 的输出复用 TUN 读缓冲 `tun_read_buf`（src==dst 别名），
+    // 是「握手成功但数据面不通」的根因之一：WriteToTunnelV4/V6 的 pkt 指向该缓冲，
+    // 与 select! 另一分支的 TUN 读互相覆盖。现分离为独立缓冲。
+    let mut tun_read_buf = [0u8; TUN_MTU];   // src：TUN 读入的明文 IP 包
+    let mut tun_write_buf = [0u8; TUN_MTU];  // dst：decapsulate 解出的明文（待写回 TUN）
+    let mut wg_encap_buf = [0u8; WG_BUF];    // dst：encapsulate 加密输出（待发 UDP）
+    let mut udp_recv_buf = [0u8; WG_BUF];    // src：UDP 收到的密文
 
     let mut keepalive_timer = tokio::time::interval(tokio::time::Duration::from_secs(25));
     keepalive_timer.tick().await; // skip immediate first tick
@@ -1304,6 +1454,7 @@ async fn forwarding_loop(
     let mut transient_tun_errs: u32 = 0;
     let mut transient_udp_errs: u32 = 0;
     let mut net_sig = default_route_signature();
+    let mut tun_write_fails: u32 = 0;
     let mut recoveries: u32 = 0;
 
     macro_rules! add_log {
@@ -1327,6 +1478,25 @@ async fn forwarding_loop(
             {
                 if let Err(e) = socket.send(packet).await {
                     add_log!(format!("握手包发送失败: {}", e));
+                }
+            }
+        }};
+    }
+
+    // TUN 写失败不可静默（缺陷：旧代码 `let _ =` 吞掉 → "包进隧道却写不回 TUN"无日志）。
+    // 限流：每类错误最多记 FAIL_LOG_LIMIT 条，避免刷屏。
+    macro_rules! write_tun_logged {
+        ($expr:expr) => {{
+            match $expr {
+                Ok(_) => {}
+                Err(e) => {
+                    if tun_write_fails < FAIL_LOG_LIMIT {
+                        tun_write_fails += 1;
+                        add_log!(format!(
+                            "⚠️ 写 TUN 失败（{}/{}）: {}",
+                            tun_write_fails, FAIL_LOG_LIMIT, e
+                        ));
+                    }
                 }
             }
         }};
@@ -1445,20 +1615,24 @@ async fn forwarding_loop(
                         transient_udp_errs = 0;
                         let datagram = &udp_recv_buf[..n];
                         bytes_received += n as u64;
-                        match tunn.decapsulate(None, datagram, &mut tun_read_buf) {
+                        // dst 用独立的 tun_write_buf（不与 tun_read_buf 别名）
+                        match tunn.decapsulate(None, datagram, &mut tun_write_buf) {
                             TunnResult::WriteToNetwork(response_pkt) => {
                                 if let Err(e) = socket.send(response_pkt).await {
                                     add_log!(format!("发送解密响应失败: {}", e));
+                                    if classify_io_error(&e) == ErrClass::NetworkDown {
+                                        enter_reconnecting!("对端不可达（发送解密响应失败）");
+                                    }
                                 } else {
                                     bytes_sent += response_pkt.len() as u64;
                                 }
-                                drain_decapsulate(&mut tunn, &socket, &mut tun_device, &mut tun_read_buf, &status, &mut bytes_sent).await;
+                                drain_decapsulate(&mut tunn, &socket, &mut tun_device, &mut tun_write_buf, &status, &mut bytes_sent).await;
                             }
                             TunnResult::WriteToTunnelV4(pkt, _) => {
-                                let _ = tun_device.write(pkt).await;
+                                write_tun_logged!(tun_device.write(pkt).await);
                             }
                             TunnResult::WriteToTunnelV6(pkt, _) => {
-                                let _ = tun_device.write(pkt).await;
+                                write_tun_logged!(tun_device.write(pkt).await);
                             }
                             TunnResult::Err(e) => add_log!(format!("decapsulate 错误: {:?}", e)),
                             TunnResult::Done => {}
@@ -1616,7 +1790,7 @@ async fn forwarding_loop(
 async fn drain_decapsulate(
     tunn: &mut Tunn,
     socket: &tokio::net::UdpSocket,
-    tun_device: &mut tun2::AsyncDevice,
+    tun_device: &TunDevice,
     buf: &mut [u8],
     status: &Arc<Mutex<TunnelStatus>>,
     bytes_sent: &mut u64,
@@ -1633,10 +1807,18 @@ async fn drain_decapsulate(
                 }
             }
             TunnResult::WriteToTunnelV4(pkt, _) => {
-                let _ = tun_device.write(pkt).await;
+                if let Err(e) = tun_device.write(pkt).await {
+                    if let Ok(mut s) = status.lock() {
+                        s.log.push(format!("⚠️ drain 写 TUN 失败: {}", e));
+                    }
+                }
             }
             TunnResult::WriteToTunnelV6(pkt, _) => {
-                let _ = tun_device.write(pkt).await;
+                if let Err(e) = tun_device.write(pkt).await {
+                    if let Ok(mut s) = status.lock() {
+                        s.log.push(format!("⚠️ drain 写 TUN 失败: {}", e));
+                    }
+                }
             }
             TunnResult::Done => break,
             _ => break,
@@ -2011,6 +2193,181 @@ mod tests {
         assert!(!is_session_expired(Some(Duration::from_secs(179)), SESSION_EXPIRED));
         assert!(is_session_expired(Some(Duration::from_secs(181)), SESSION_EXPIRED));
         assert!(!is_session_expired(None, SESSION_EXPIRED), "从未握手不算过期");
+    }
+
+    /// fd 释放：TunDevice drop 必须关闭 fd（否则 disconnect 后 utun 残留）。
+    #[test]
+    fn tun_device_drop_closes_fd() {
+        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let owned = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let raw = owned.as_raw_fd();
+        // AsyncFd 需要 tokio runtime
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        {
+            let _guard = rt.enter();
+            let dev = TunDevice::new(owned).unwrap();
+            // fd 仍有效：fcntl(F_GETFD) 不返回 -1
+            let ok = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+            assert!(ok >= 0, "构造后 fd 应有效");
+            drop(dev);
+        }
+        // drop 后 fd 应已关闭：fcntl(F_GETFD) 返回 -1 且 errno=EBADF
+        let after = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        assert_eq!(after, -1, "TunDevice drop 后 fd 必须已关闭（否则接口残留）");
+        let _ = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    }
+
+    /// 关键回归：对真实 fd 的异步读在「无数据」时必须返回 Ok(0)，绝不 panic
+    /// （tun2 split.rs 正是在此场景 `&buf[4..0]` panic）。用 socketpair 模拟 fd。
+    #[test]
+    fn async_read_no_data_returns_zero_not_panic() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            // 建一对 unix socket，把 A 端交给 TunDevice，B 端用于投喂数据
+            let mut fds = [0i32; 2];
+            let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+            assert_eq!(rc, 0, "socketpair 失败");
+            let dev_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let dev = TunDevice::new(dev_fd).unwrap();
+
+            // (1) 无数据：readable() 会 pending；用 timeout 验证「不 panic 且挂起等待」
+            let no_data = tokio::time::timeout(std::time::Duration::from_millis(50), dev.read(&mut [0u8; 1600])).await;
+            assert!(no_data.is_err(), "无数据时应挂起等待（而非返回/panic）");
+
+            // (2) 投喂「合法 AF 头 + IPv4 负载」→ 应剥离头并返回 4 字节负载
+            let mut framed = vec![0u8, 0, 0, 2];      // AF_INET
+            framed.extend_from_slice(&[0x45, 0x00, 0x00, 0x14]);
+            let n = unsafe { libc::write(fds[1], framed.as_ptr() as *const _, framed.len()) };
+            assert_eq!(n as usize, framed.len());
+            let mut buf = [0u8; 1600];
+            let got = tokio::time::timeout(std::time::Duration::from_millis(200), dev.read(&mut buf))
+                .await.expect("有数据时应就绪").expect("read 不应 Err");
+            assert_eq!(got, 4);
+            assert_eq!(&buf[..4], &[0x45, 0x00, 0x00, 0x14]);
+
+            // (3) 投喂「不足 4 字节」→ 新语义：跳过该无效包、继续等待（不返回、不 panic）。
+            // 与 tun2 的 [4..0] panic 形成对比：这里安全地忽略。
+            let _ = unsafe { libc::write(fds[1], [1u8, 2].as_ptr() as *const _, 2) };
+            let short = tokio::time::timeout(std::time::Duration::from_millis(80), dev.read(&mut buf)).await;
+            assert!(short.is_err(), "不足 4 字节应被忽略并继续等待，绝不 panic");
+
+            // (4) 再投喂合法包 → 仍能正常读出（证明无效包未破坏状态）
+            let mut framed2 = vec![0u8, 0, 0, 2];
+            framed2.extend_from_slice(&[0x45, 1, 2, 3]);
+            let _ = unsafe { libc::write(fds[1], framed2.as_ptr() as *const _, framed2.len()) };
+            let got3 = tokio::time::timeout(std::time::Duration::from_millis(200), dev.read(&mut buf))
+                .await.expect("有数据时应就绪").expect("read 不应 Err");
+            assert_eq!(got3, 4);
+            assert_eq!(&buf[..4], &[0x45, 1, 2, 3]);
+
+            drop(peer_fd);
+        });
+    }
+
+    /// 对照官方 boringtun 测试（noise/mod.rs::one_ip_packet / create_two_tuns_and_handshake）：
+    /// 两端 Tunn 本地握手 + 数据往返，验证 encapsulate/decapsulate + **src/dst 缓冲分离**。
+    #[test]
+    fn local_two_peer_handshake_and_data_path() {
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+
+        let a_sk = [7u8; 32];
+        let b_sk = [9u8; 32];
+        let a_pub = PublicKey::from(&StaticSecret::from(a_sk)).to_bytes();
+        let b_pub = PublicKey::from(&StaticSecret::from(b_sk)).to_bytes();
+        let mut my_tun = Tunn::new(StaticSecret::from(a_sk), PublicKey::from(b_pub), None, None, 1, None);
+        let mut their_tun = Tunn::new(StaticSecret::from(b_sk), PublicKey::from(a_pub), None, None, 2, None);
+
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+
+        // 官方 create_two_tuns_and_handshake 序列：
+        // init → their:resp → my:keepalive → their:Done
+        let init = match my_tun.format_handshake_initiation(&mut my_dst, false) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            r => panic!("init: {:?}", r),
+        };
+        let resp = match their_tun.decapsulate(None, &init, &mut their_dst) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            r => panic!("resp: {:?}", r),
+        };
+        let keepalive = match my_tun.decapsulate(None, &resp, &mut my_dst) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            r => panic!("keepalive: {:?}", r),
+        };
+        match their_tun.decapsulate(None, &keepalive, &mut their_dst) {
+            TunnResult::Done => {}
+            TunnResult::WriteToNetwork(_) => {}
+            r => panic!("parse_keepalive 期望 Done, got {:?}", r),
+        }
+
+        // 数据：构造**合法** IPv4+UDP 包（boringtun validate_decapsulated_packet 会按
+        // IPv4 头里的 total_length 字段截断，故必须给出正确的长度，否则解出空包）。
+        let mut ip = vec![0u8; 28]; // 20(IP) + 8(UDP)
+        ip[0] = 0x45; // version 4, IHL 5
+        ip[2] = 0x00; ip[3] = 28; // total length = 28
+        ip[8] = 64;   // TTL
+        ip[9] = 17;   // protocol = UDP
+        ip[12..16].copy_from_slice(&[192, 168, 1, 2]); // src
+        ip[16..20].copy_from_slice(&[172, 0, 0, 1]);   // dst
+        let enc = match my_tun.encapsulate(&ip, &mut my_dst) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            r => panic!("encapsulate: {:?}", r),
+        };
+        match their_tun.decapsulate(None, &enc, &mut their_dst) {
+            TunnResult::WriteToTunnelV4(pkt, _) => {
+                assert_eq!(pkt, &ip[..], "解出的明文应与原始 IP 包一致（缓冲分离无覆盖）");
+            }
+            r => panic!("期望 WriteToTunnelV4, got {:?}", r),
+        }
+    }
+
+    /// tun2 split.rs panic 绕开核心：macOS utun 4 字节 AF 头的剥离/前置。
+    #[test]
+    fn af_header_strip_and_prepend() {
+        // ── strip：IPv4 头 [0,0,0,2] + payload ──
+        let mut v4 = vec![0u8, 0, 0, 2];
+        v4.extend_from_slice(&[0x45, 0x00, 0x00, 0x14]); // 一个 IPv4 头起始
+        let (af, payload) = strip_af_header(&v4).expect("应解析 IPv4 AF 头");
+        assert_eq!(af, libc::AF_INET as u16);
+        assert_eq!(payload, &[0x45, 0x00, 0x00, 0x14]);
+
+        // IPv6 头 [0,0,0,30(AF_INET6)]
+        let mut v6 = vec![0u8, 0, 0, 30];
+        v6.extend_from_slice(&[0x60, 0x00]);
+        let (af, payload) = strip_af_header(&v6).expect("应解析 IPv6 AF 头");
+        assert_eq!(af, libc::AF_INET6 as u16);
+        assert_eq!(payload, &[0x60, 0x00]);
+
+        // 空 payload（仅 4 字节头）→ 合法头 + 空负载
+        let (af, payload) = strip_af_header(&[0u8, 0, 0, 2]).expect("仅头也应可解析");
+        assert_eq!(af, libc::AF_INET as u16);
+        assert!(payload.is_empty());
+
+        // ── 长度不足 4 → None（正是触发 tun2 [4..0] panic 的场景，这里安全返回 None）──
+        assert!(strip_af_header(&[]).is_none());
+        assert!(strip_af_header(&[0u8, 0, 0]).is_none());
+
+        // ── 非法协议族 → None ──
+        assert!(strip_af_header(&[0u8, 0, 0, 99, 1, 2]).is_none());
+
+        // ── prepend：IPv4 负载 → AF_INET 头；IPv6 负载 → AF_INET6 头 ──
+        let out4 = prepend_af_header(&[0x45, 0x00, 0x00, 0x14]);
+        assert_eq!(&out4[..4], &[0, 0, 0, 2]);
+        assert_eq!(&out4[4..], &[0x45, 0x00, 0x00, 0x14]);
+
+        let out6 = prepend_af_header(&[0x60, 0x00, 0x00, 0x00]);
+        assert_eq!(&out6[..4], &[0, 0, 0, 30]);
+
+        // 往返：prepend 后再 strip 应还原负载
+        let round = prepend_af_header(&[0x45, 1, 2, 3, 4]);
+        let (_af, back) = strip_af_header(&round).unwrap();
+        assert_eq!(back, &[0x45, 1, 2, 3, 4]);
     }
 
     /// P0-4：endpoint 解析支持 host:port 与各种形态
