@@ -1,6 +1,6 @@
 [package]
 name = "supertool"
-version = "7.16.3"
+version = "7.16.4"
 description = "SuperTool - Tauri 2.0 Migration"
 authors = ["fufengyuan"]
 edition = "2024"
@@ -62,9 +62,9 @@ jwalk = "0.8"
 hmac = "0.13.0"
 sha1 = "0.11.0"
 log = { version = "0.4.29", features = ["std"] }
-# 把 webserver 等 crate 的 `tracing` 日志桥接到 `log`（见 system_logger::init）
+# 把 webserver 等 crate 的 `tracing` 日志写进同一份日志文件（见 system_logger::init）
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0.102"
 ssh2 = "0.9.5"
 notify-rust = "4"

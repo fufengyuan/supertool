@@ -170,7 +170,7 @@
 defineOptions({ name: 'AccountManagementCard' })
 import { ref, onMounted } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { adminApi, getToken, type AdminUser } from '@/utils/tauri-api'
+import { adminApi, getToken, getImToken, isTauri, type AdminUser } from '@/utils/tauri-api'
 import { useToast } from '@/composables/useToast'
 
 const toast = useToast()
@@ -189,12 +189,16 @@ const formError = ref('')
 const showPassword = ref(false)
 const form = ref({ username: '', password: '', role: 'user' })
 
-/** 当前登录账号 id（从主 token 解析，用于禁用"删除自己"） */
+/** 当前登录账号 id（用于禁用"删除自己"）。
+ *  token 口径必须与 `adminApi` 一致：桌面端用 IM token（desktop 身份），
+ *  Web 端用主 token —— 否则桌面端解析出空 id，「删除」按钮对自己的行不会禁用。 */
 const currentUserId = ref('')
-try {
-  const token = getToken()
-  if (token) currentUserId.value = JSON.parse(atob(token.split('.')[1]))?.sub || ''
-} catch { /* ignore */ }
+function readCurrentUserId() {
+  try {
+    const token = isTauri() ? getImToken() : getToken()
+    if (token) currentUserId.value = JSON.parse(atob(token.split('.')[1]))?.sub || ''
+  } catch { /* ignore */ }
+}
 
 function formatTime(iso: string): string {
   if (!iso) return '-'
@@ -207,8 +211,11 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
+    // token 已由 adminApi 内部按端解析（桌面端 IM token / Web 端主 token），
+    // 但 IM token 可能是本次调用才自动登录拿到的 → 列表回来后同步一次当前账号 id。
     const res = await adminApi.listUsers()
     users.value = res?.users ?? []
+    readCurrentUserId()
   } catch (e: any) {
     loadError.value = e?.message || '加载账号失败'
   } finally {

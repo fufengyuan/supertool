@@ -125,6 +125,12 @@ async function handleSubmit() {
     } catch {
       throw new Error(`服务响应异常（HTTP ${res.status}）`)
     }
+    // HTTP 层失败（如 401「用户名或密码错误」）：错误提示优先取后端文案，
+    // 且**必须带真实状态码** —— 后端返回 JSON 时 res.json() 是成功的，
+    // 只靠 try/catch 兜底会把非 2xx 静默当作成功解析继续往下走，文案变得不可信。
+    if (!res.ok) {
+      throw new Error(data?.error || `请求失败（HTTP ${res.status}）`)
+    }
 
     if (data.success && data.data?.token) {
       setToken(data.data.token)

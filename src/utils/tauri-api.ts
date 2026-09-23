@@ -3382,13 +3382,19 @@ export interface AdminUser {
   created_at: string
 }
 
-/** 统一请求：带主 token，非 2xx 或 success:false 一律抛错（含后端中文提示）。 */
+/** 统一请求：带身份 token，非 2xx 或 success:false 一律抛错（含后端中文提示）。
+ *
+ *  **token 口径（关键）**：桌面端 App `supertool_token`（Web 登录态）是**空的** ——
+ *  桌面端免登录，只自动持有 `IM_TOKEN`（desktop 身份）用于 IM。因此桌面端必须走
+ *  [`ensureImToken`]（本机服务自动登录 desktop → 拿到 JWT），否则请求不带
+ *  `Authorization`，被 `auth_middleware` 判为「未登录」直接 401。
+ *  Web 端仍复用主 token（同源已有登录态）。 */
 async function adminRequest<T>(
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const token = getToken()
+  const token = isTauri() ? await ensureImToken() : getToken()
   const res = await fetch(`${API_BASE}${path}`, {
     method,
     headers: {
@@ -3397,16 +3403,21 @@ async function adminRequest<T>(
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
+  // 先按文本读，再尝试 JSON —— 避免「后端返回 JSON 但 HTTP 非 2xx」时把状态码
+  // 误报成解析失败（历史 bug：401 的 JSON 体被解析成功，文案却显示另一个状态码）。
+  const text = await res.text()
   let data: any
-  try {
-    data = await res.json()
-  } catch {
-    throw new Error(`服务响应异常（HTTP ${res.status}）`)
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      throw new Error(`服务响应异常（HTTP ${res.status}）`)
+    }
   }
   if (!res.ok || data?.success === false) {
     throw new Error(data?.error || `请求失败（HTTP ${res.status}）`)
   }
-  return (data.data ?? data) as T
+  return (data?.data ?? data) as T
 }
 
 export const adminApi = {
