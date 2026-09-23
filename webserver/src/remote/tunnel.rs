@@ -183,6 +183,10 @@ impl TunnelManager {
         self.destroy();
         self.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
         *self.target.lock().unwrap() = Some(target_url.to_string());
+        // ⚠️ 代次必须在 destroy() **之后**取：
+        // `destroy()` 内部会 fetch_add(generation)，若先取号再 destroy，本任务拿到的
+        // generation 会立刻落后于当前值 → `run_loop` 一进循环 `is_stale` 即为真 →
+        // 静默 return，隧道永远停在 `off`（子进程从未被 spawn）。
         let generation = self
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -495,6 +499,46 @@ mod tests {
         assert_eq!(mgr.state(), TunnelState::Off);
         mgr.stop();
         assert_eq!(mgr.state(), TunnelState::Off);
+    }
+
+    /// 回归：`start()` 取代次必须在 `destroy()` 之后。
+    ///
+    /// 历史缺陷：先 `fetch_add` 取号再 `destroy()`（内部又自增一次 generation），
+    /// 导致新任务的 generation 立即落后 → `run_loop` 首轮 `is_stale` 命中 → 静默退出，
+    /// cloudflared **从未被 spawn**，`tunnel.state` 永远停在 `off`（公网隧道完全起不来）。
+    #[tokio::test]
+    async fn start_does_not_self_invalidate_generation() {
+        // ⚠️ 必须包 `Arc`：`start` 的接收者是 `self: &Arc<Self>`（内部 `tokio::spawn`
+        // 需要 `'static` 的所有权句柄），裸 `TunnelManager` 上调不到该方法。
+        let mgr = Arc::new(TunnelManager::new(std::env::temp_dir()));
+        // 指向必然不存在的二进制，使 attempt_once 走 BinaryMissing 而非真正拉进程；
+        // 关键是验证 run_loop **确实进入了循环体**（状态被改写，而不是停在 off）。
+        let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
+        std::env::set_var("SUPERTOOL_CLOUDFLARED", "/definitely/not/here/cloudflared-diagnostic");
+
+        mgr.start("http://127.0.0.1:14200");
+        // 若代次自失效，状态会一直是 Off；进入循环后至少会被改写成 Starting/BinaryMissing。
+        let mut observed = TunnelState::Off;
+        for _ in 0..100 {
+            observed = mgr.state();
+            if !matches!(observed, TunnelState::Off) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // 端口/二进制相关：要么找到了二进制（后续可能 Failed），要么明确报 BinaryMissing；
+        // 无论哪种，都**不能**是 Off（Off 说明任务根本没跑）。
+        assert_ne!(
+            observed,
+            TunnelState::Off,
+            "run_loop 未进入循环体 —— 代次被 destroy() 自失效（隧道将永远停在 off）"
+        );
+
+        match original {
+            Some(v) => std::env::set_var("SUPERTOOL_CLOUDFLARED", v),
+            None => std::env::remove_var("SUPERTOOL_CLOUDFLARED"),
+        }
+        mgr.stop();
     }
 
     #[test]

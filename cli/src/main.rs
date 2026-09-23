@@ -288,6 +288,8 @@ async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::
 
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // 绑定成功：回填真实监听端口（隧道转发目标依赖它；端口 0 时隧道必然起不来）
+    state.set_remote_port(port);
     // with_connect_info：让 handler 能拿到客户端 IP（登录/注册限流按 IP 计数）
     let serve_future = axum::serve(
         listener,

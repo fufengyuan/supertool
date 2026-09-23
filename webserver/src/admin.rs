@@ -15,6 +15,7 @@
 
 use axum::{
     extract::{ConnectInfo, Path, State},
+    http::HeaderMap,
     Extension, Json,
 };
 use serde::Deserialize;
@@ -27,32 +28,26 @@ use crate::auth::{
     MIN_PASSWORD_LEN,
 };
 use crate::error::AppError;
-use crate::remote::gate::is_loopback_addr;
+use crate::remote::gate::is_local_request_from;
 use crate::state::AppState;
 
 /// 账号管理操作统一返回体（成功路径）。
 type ApiResult = Result<Json<serde_json::Value>, AppError>;
 
-/// 准入判定（纯函数，便于单测覆盖全部分支）：**仅回环来源**放行，其余一律 403。
+/// 准入判定（纯函数，便于单测覆盖全部分支）：**仅真本机**放行，其余一律 403。
 ///
 /// 账号管理是【桌面端独占】功能：
-/// - 桌面端 App 从本机（回环）调用 → 放行
-/// - Web 端（浏览器/局域网/公网隧道）→ 一律 403（功能不暴露，与角色无关）
+/// - 桌面端 App 从本机（回环，且非隧道转发）调用 → 放行
+/// - Web 端（浏览器/局域网/**经隧道的公网**）→ 一律 403（功能不暴露，与角色无关）
 ///
 /// 注意：这里**刻意不看角色**。历史实现曾保留 `role == admin` 的回落分支，
 /// 导致 Web 端管理员仍能看到并使用账号管理——那不是产品要的形态。
 ///
-/// ⚠️ **已知风险（本任务不修，属后续任务）**：cloudflared 与 SuperTool 同机运行时，
-/// 隧道回连的 TCP 对端物理上就是 `127.0.0.1`，会被误判为本机 → 公网请求走本机
-/// 放行分支。历史教训同 `auth.rs:190`（注册端点曾因此被公网自助开户，最终改为
+/// 「来源」口径由 `gate.rs` 统一提供（[`crate::remote::gate::is_local_request`]）：
+/// **TCP 回环 且 不带 Cloudflare 隧道头**才算本机。cloudflared 与本服务同机运行时，
+/// 隧道回连的物理对端就是 `127.0.0.1`，只用 `ConnectInfo` 会把公网请求误判为本机 →
+/// 管理面经隧道裸奔。历史教训同 `auth.rs`（注册端点曾因此被公网自助开户，最终改为
 /// 进程内建号）。
-///
-/// 缓解现状：`gate.rs::decide()` 对 `/api/*`（`/api/admin/*` 含在内）要求**有效设备
-/// 会话 Cookie**，未配对设备拿不到 Cookie，公网在到达本 handler 前已被 401 拦下；
-/// 且 `/api/admin/*` **不在** `PUBLIC_API_PATHS` 白名单内。因此当前风险面 = 「已配对的
-/// 远程设备 + 该设备登录了任意账号」才可达管理 API，而非匿名公网可达。
-/// 彻底修复需要基于 `CF-Connecting-IP` / `CF-Ray`（`gate.rs` 目前**尚未**处理这两个头，
-/// 故此处无法复用）区分「真本机」与「隧道回连」，见后续任务。
 fn authorize(is_loopback: bool) -> Result<(), AppError> {
     if is_loopback {
         Ok(())
@@ -64,9 +59,13 @@ fn authorize(is_loopback: bool) -> Result<(), AppError> {
     }
 }
 
-/// 从 `ConnectInfo` 判定当前请求是否来自本机（复用 `gate.rs` 的回环判定，避免两份口径漂移）。
-fn request_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
-    is_loopback_addr(connect_info.map(|c| &c.0))
+/// 从 `ConnectInfo` + 请求头判定当前请求是否来自**真本机**
+/// （复用 `gate.rs` 的判定，避免两份口径漂移）。
+fn request_is_loopback(
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> bool {
+    is_local_request_from(connect_info, headers)
 }
 
 /// 校验调用者是否可操作账号管理，否则 403。
@@ -75,17 +74,19 @@ fn request_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
 fn require_desktop(
     _user: &CurrentUser,
     connect_info: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
 ) -> Result<(), AppError> {
-    authorize(request_is_loopback(connect_info))
+    authorize(request_is_loopback(connect_info, headers))
 }
 
 /// `GET /api/admin/users`：列出账号（**绝不返回 password_hash**）。
 pub async fn list_users(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Extension(user): Extension<CurrentUser>,
 ) -> ApiResult {
-    require_desktop(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref(), &headers)?;
 
     let db = state
         .core
@@ -135,10 +136,11 @@ pub struct CreateUserRequest {
 pub async fn create_user(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Extension(user): Extension<CurrentUser>,
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult {
-    require_desktop(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref(), &headers)?;
 
     let role = req.role.as_deref().map(|r| UserRole::from(r.to_string()));
     let db = state
@@ -167,11 +169,12 @@ pub struct UpdateUserRequest {
 pub async fn update_user(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
 ) -> ApiResult {
-    require_desktop(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref(), &headers)?;
 
     if req.password.is_none() && req.role.is_none() {
         return Err(AppError::BadRequest("没有需要修改的字段".into()));
@@ -234,10 +237,11 @@ pub async fn update_user(
 pub async fn delete_user(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_desktop(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref(), &headers)?;
 
     let db = state
         .core
@@ -346,28 +350,64 @@ mod tests {
 
     #[test]
     fn require_desktop_uses_shared_loopback_detection() {
-        // 复用 gate.rs 的 is_loopback_addr：构造真实 ConnectInfo 验证端到端判定
+        // 复用 gate.rs 的 is_local_request_from：构造真实 ConnectInfo + 请求头验证端到端判定
         let user = current(UserRole::User);
         // 连 admin 角色也不能从非本机访问（角色不参与判定）
         let admin_user = current(UserRole::Admin);
         let local = ConnectInfo::<SocketAddr>("127.0.0.1:5555".parse().unwrap());
         let mapped = ConnectInfo::<SocketAddr>("[::ffff:127.0.0.1]:5555".parse().unwrap());
         let lan = ConnectInfo::<SocketAddr>("192.168.1.20:5555".parse().unwrap());
-        assert!(request_is_loopback(Some(&local)));
-        assert!(request_is_loopback(Some(&mapped)));
-        assert!(!request_is_loopback(Some(&lan)));
-        assert!(!request_is_loopback(None));
+        let no_headers = HeaderMap::new();
+        assert!(request_is_loopback(Some(&local), &no_headers));
+        assert!(request_is_loopback(Some(&mapped), &no_headers));
+        assert!(!request_is_loopback(Some(&lan), &no_headers));
+        assert!(!request_is_loopback(None, &no_headers));
         // 本机放行（无论角色）
-        assert!(require_desktop(&user, Some(&local)).is_ok());
-        assert!(require_desktop(&user, Some(&mapped)).is_ok());
+        assert!(require_desktop(&user, Some(&local), &no_headers).is_ok());
+        assert!(require_desktop(&user, Some(&mapped), &no_headers).is_ok());
         // 非本机一律 403（无论角色，含 admin）
-        assert!(require_desktop(&user, Some(&lan)).is_err());
-        assert!(require_desktop(&user, None).is_err());
+        assert!(require_desktop(&user, Some(&lan), &no_headers).is_err());
+        assert!(require_desktop(&user, None, &no_headers).is_err());
         assert!(
-            require_desktop(&admin_user, Some(&lan)).is_err(),
+            require_desktop(&admin_user, Some(&lan), &no_headers).is_err(),
             "局域网来源的 admin 也必须 403（账号管理不看角色）"
         );
-        assert!(require_desktop(&admin_user, None).is_err());
+        assert!(require_desktop(&admin_user, None, &no_headers).is_err());
+    }
+
+    #[test]
+    fn tunneled_public_request_is_rejected_as_desktop_only() {
+        // ⚠️ 本次修复的关键回归：cloudflared 同机 → 隧道回连 TCP 对端是 127.0.0.1，
+        // 但带 CF 转发头，必须判定为「非本机」→ 账号管理 403（桌面端独占）
+        let mut h = HeaderMap::new();
+        h.insert("cf-ray", "8a1b2c3d4e5f6789-SJC".parse().unwrap());
+        let user = current(UserRole::Admin);
+        let local = ConnectInfo::<SocketAddr>("127.0.0.1:57561".parse().unwrap());
+        assert!(
+            !request_is_loopback(Some(&local), &h),
+            "隧道请求即使 TCP 对端是回环也不能算本机"
+        );
+        let err = require_desktop(&user, Some(&local), &h).unwrap_err();
+        assert!(
+            matches!(err, AppError::Forbidden(_, Some("desktop-only"))),
+            "经隧道的公网请求访问账号管理必须 403 desktop-only"
+        );
+        // CF-Connecting-IP 单独出现同样拦截
+        let mut h2 = HeaderMap::new();
+        h2.insert("cf-connecting-ip", "203.0.113.7".parse().unwrap());
+        assert!(require_desktop(&user, Some(&local), &h2).is_err());
+        // 对照：同样来源但不带隧道头 → 本机放行（不破坏桌面端体验）
+        assert!(require_desktop(&user, Some(&local), &HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_source_cannot_forge_tunnel_headers() {
+        // ⚠️ 防伪造：局域网来源手工带 CF 头 → 头被忽略，仍按非本机 403
+        let mut h = HeaderMap::new();
+        h.insert("cf-ray", "forged-SJC".parse().unwrap());
+        let lan = ConnectInfo::<SocketAddr>("192.168.1.20:5555".parse().unwrap());
+        assert!(!request_is_loopback(Some(&lan), &h));
+        assert!(require_desktop(&current(UserRole::Admin), Some(&lan), &h).is_err());
     }
 
     #[test]

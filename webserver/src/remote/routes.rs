@@ -238,9 +238,14 @@ async fn remote_pair(
 
     // 可选：本次同时开启隧道（URL 就绪后经 on_url 写回 public base）
     if req.auto_tunnel == Some(true) {
-        let port = app.remote_port;
+        let port = app.remote_port();
         let target = format!("http://127.0.0.1:{}", port);
+        tracing::info!("[远程访问] 收到开启隧道请求，转发目标={} (remote_port={})", target, port);
+        if port == 0 {
+            tracing::error!("[远程访问] remote_port 仍为 0（端口未回填），隧道无法启动");
+        }
         remote.tunnel.start(&target);
+        tracing::info!("[远程访问] tunnel.start 已调用，当前状态={:?}", remote.tunnel.state());
     }
 
     let issued = remote.with_pairing(|svc| svc.issue(req.address.as_deref()));

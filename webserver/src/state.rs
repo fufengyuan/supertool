@@ -22,7 +22,11 @@ pub struct AppState {
     /// 远程访问（手机扫码配对 + 门控 + 隧道）。`None` 表示未启用。
     pub remote: Option<Arc<RemoteAccess>>,
     /// 本服务实际监听的端口（隧道转发目标与二维码构造用）。
-    pub remote_port: u16,
+    ///
+    /// **必须可回填**：`embedded_web.rs` 在绑定前构造 `AppState`（端口未知，填 0），
+    /// 绑定成功后才把真实端口写回来。若恒为 0，隧道会去转发 `http://127.0.0.1:0`
+    /// （必然失败且状态停在 `off`），二维码也无法构造。
+    pub remote_port: std::sync::atomic::AtomicU16,
 }
 
 impl AppState {
@@ -54,7 +58,7 @@ impl AppState {
             // 登录：同 IP 或 同 IP+用户名 5 分钟内最多 10 次失败
             login_limiter: RateLimiter::new(Duration::from_secs(300), 10),
             remote: None,
-            remote_port,
+            remote_port: std::sync::atomic::AtomicU16::new(remote_port),
         });
         if remote_enabled {
             let remote = RemoteAccess::new(&state);
@@ -69,13 +73,18 @@ impl AppState {
         state
     }
 
-    /// 在服务端口确定后启用远程访问（保留已构造状态）。
-    pub fn enable_remote(self: &Arc<Self>, port: u16) -> Arc<Self> {
-        if self.remote.is_some() {
-            return Arc::clone(self);
-        }
-        let _ = port;
-        Arc::clone(self)
+    /// 取当前监听端口（0 表示尚未绑定）。
+    pub fn remote_port(&self) -> u16 {
+        self.remote_port.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 绑定成功后回填真实监听端口（隧道转发目标依赖它）。
+    ///
+    /// 就地写回（`&self` + 原子量），无需重建 `Arc<AppState>`——服务启动时
+    /// `build_router` 已按旧 `Arc` 克隆出 `State`，重生 `Arc` 只会让路由拿到旧端口。
+    pub fn set_remote_port(&self, port: u16) {
+        self.remote_port
+            .store(port, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -99,4 +108,21 @@ fn wire_tunnel_url(remote: &Arc<RemoteAccess>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 只需验证端口回填语义，不依赖真实 CoreService：直接构造最小 state 不可行，
+    /// 故此处只覆盖 `AtomicU16` 读写契约（构造侧由 `with_remote` 保证初值）。
+    #[test]
+    fn remote_port_backfill_is_visible_after_bind() {
+        let port = std::sync::atomic::AtomicU16::new(0);
+        // 绑定前：0 表示端口未知（此时隧道不应被启动）
+        assert_eq!(port.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // 绑定后回填：立即对后续读取可见（同线程顺序一致性）
+        port.store(14200, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(port.load(std::sync::atomic::Ordering::SeqCst), 14200);
+    }
 }

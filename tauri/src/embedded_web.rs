@@ -95,6 +95,11 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
         match TcpListener::bind(addr) {
             Ok(listener) => {
                 log::info!("[EmbeddedWeb] 内置 Web 服务启动: http://{} （局域网可访问，手机连 http://<本机IP>:{}）", addr, port);
+                // 关键：把**真实监听端口**回填进 state。
+                // 构造 state 时端口未知（填 0），若不回填，隧道会去转发 `http://127.0.0.1:0`
+                // 导致 cloudflared 起不来、`tunnel.state` 永远停在 `off`。
+                // 必须就地写（&self + 原子量）：build_router 已克隆出 State，重建 Arc 无效。
+                state.set_remote_port(port);
                 // 远程访问：注入本端口（隧道转发目标）与局域网基址（二维码可用地址）
                 if let Some(remote) = state.remote.clone() {
                     let lan = lan_bases_for_port(port);
