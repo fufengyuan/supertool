@@ -34,10 +34,13 @@ const PAIR_PREFIX: &str = "/pair/";
 const REMOTE_ADMIN_PREFIX: &str = "/api/remote/";
 /// WebSocket 实时通道（需有效设备会话）。
 const GATED_WS_PATH: &str = "/ws";
-/// 免门控的公开 API（登录/注册链路必须在配对之前可达）。
+/// 免门控的公开 API（登录链路必须在配对之前可达）。
+///
+/// **注意**：这里没有注册端点——账号一律由进程内部创建（首启引导 / desktop IM /
+/// 管理员添加），HTTP 层不存在自助开户入口。`/api/admin/*` 也**必须不在**本白名单，
+/// 它挂在需要 JWT 的路由下，另由 handler 校验 admin 角色。
 const PUBLIC_API_PATHS: &[&str] = &[
     "/api/auth/login",
-    "/api/auth/register",
     "/api/auth/has-users",
     "/api/health",
 ];
@@ -282,9 +285,26 @@ mod tests {
     fn login_chain_stays_public_so_first_login_works() {
         // 关键：公网设备配对后必须先能登录（JWT 是内层认证）
         assert_eq!(decide(false, "/api/auth/login"), GateDecision::Allow);
-        assert_eq!(decide(false, "/api/auth/register"), GateDecision::Allow);
         assert_eq!(decide(false, "/api/auth/has-users"), GateDecision::Allow);
         assert_eq!(decide(false, "/api/health"), GateDecision::Allow);
+    }
+
+    #[test]
+    fn register_endpoint_is_gone_from_public_whitelist() {
+        // 注册端点已删除：既不在白名单，也不再有任何放行语义
+        assert!(!PUBLIC_API_PATHS.contains(&"/api/auth/register"));
+        // 即便有请求打过来，也一律按未配对处理（401），绝不放行
+        assert_eq!(decide(false, "/api/auth/register"), GateDecision::RequiresDevice);
+    }
+
+    #[test]
+    fn admin_api_is_never_public() {
+        // 管理 API 必须走「配对门控 + JWT + admin 角色」三重校验
+        assert!(!PUBLIC_API_PATHS.contains(&"/api/admin/users"));
+        assert_eq!(decide(false, "/api/admin/users"), GateDecision::RequiresDevice);
+        assert_eq!(decide(false, "/api/admin/users/abc"), GateDecision::RequiresDevice);
+        // 已配对（门控放行）后仍由内层 auth_middleware + handler 角色校验拦截
+        assert_eq!(decide(false, "/api/admin/users"), GateDecision::RequiresDevice);
     }
 
     #[test]

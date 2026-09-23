@@ -5,6 +5,7 @@ use axum::{
 use serde_json::json;
 
 /// 统一错误类型
+#[derive(Debug)]
 pub enum AppError {
     Unauthorized(String),
     BadRequest(String),
@@ -12,6 +13,20 @@ pub enum AppError {
     Forbidden(String),
     TooManyRequests(String),
     Internal(String),
+}
+
+impl AppError {
+    /// 取出错误消息（进程内调用方需要把业务错误转成 `String` 时使用）。
+    pub fn message(&self) -> String {
+        match self {
+            AppError::Unauthorized(m)
+            | AppError::BadRequest(m)
+            | AppError::NotFound(m)
+            | AppError::Forbidden(m)
+            | AppError::TooManyRequests(m)
+            | AppError::Internal(m) => m.clone(),
+        }
+    }
 }
 
 impl IntoResponse for AppError {

@@ -242,13 +242,23 @@ async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::
         let db = rt.core.db().lock().map_err(|e| anyhow::anyhow!("数据库锁失败: {}", e))?;
         auth::init_users_table(&db.conn())?;
         ownership::init_ownership_table(&db.conn())?;
+
+        // 首启引导：库中无任何账号 → 建 admin，随机密码打印到控制台。
+        // **不走 HTTP 注册端点**（该端点已删除，公网无法自助开户）。
+        match auth::bootstrap_admin(&db.conn()).map_err(|e| anyhow::anyhow!(e))? {
+            Some(password) => {
+                println!("  已自动创建管理员账号 admin，初始密码: {}", password);
+                println!("  （请登录后尽快在「设置 → 账号管理」修改）");
+            }
+            None => {}
+        }
     }
 
     let addr = format!("{}:{}", host, port);
     println!("SuperTool Web 服务启动中...");
     println!("  地址: http://{}", addr);
     println!("  数据目录: {}", rt.data_dir.display());
-    println!("  首次访问请注册管理员账号");
+    println!("  账号由管理员在「设置 → 账号管理」维护（本服务不提供注册入口）");
 
     let state = AppState::with_remote(
         rt.core,

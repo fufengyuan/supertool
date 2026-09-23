@@ -19,8 +19,6 @@ pub struct AppState {
     pub wg: WireGuardManager,
     /// 登录失败限流（按 IP 与 IP+用户名 双 key，5 分钟窗口）
     pub login_limiter: RateLimiter,
-    /// 注册限流（按 IP，5 分钟窗口）
-    pub register_limiter: RateLimiter,
     /// 远程访问（手机扫码配对 + 门控 + 隧道）。`None` 表示未启用。
     pub remote: Option<Arc<RemoteAccess>>,
     /// 本服务实际监听的端口（隧道转发目标与二维码构造用）。
@@ -55,8 +53,6 @@ impl AppState {
             wg: WireGuardManager::new(),
             // 登录：同 IP 或 同 IP+用户名 5 分钟内最多 10 次失败
             login_limiter: RateLimiter::new(Duration::from_secs(300), 10),
-            // 注册：同 IP 5 分钟内最多 5 次
-            register_limiter: RateLimiter::new(Duration::from_secs(300), 5),
             remote: None,
             remote_port,
         });

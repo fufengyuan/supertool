@@ -35,6 +35,29 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
         auth::init_users_table(&db.conn()).map_err(|e| format!("init users 表失败: {}", e))?;
         ownership::init_ownership_table(&db.conn())
             .map_err(|e| format!("init ownership 表失败: {}", e))?;
+
+        // 首启引导：库中无任何账号 → 建 admin，随机密码写日志。
+        // **不走 HTTP 注册端点**（该端点已删除，公网无法自助开户）。
+        match auth::bootstrap_admin(&db.conn()) {
+            Ok(Some(password)) => {
+                log::warn!(
+                    "[EmbeddedWeb] 已自动创建管理员账号 admin，初始密码: {} （请登录后尽快在「设置 → 账号管理」修改）",
+                    password
+                );
+            }
+            Ok(None) => log::info!("[EmbeddedWeb] 已存在账号，跳过首启引导"),
+            Err(e) => log::error!("[EmbeddedWeb] 首启创建 admin 失败: {}", e),
+        }
+
+        // 桌面端 IM 本地身份：幂等保证 desktop 账号存在（前端只 login，不再走 HTTP 注册）。
+        if let Err(e) = auth::ensure_user_internal(
+            &db.conn(),
+            auth::DESKTOP_USERNAME,
+            auth::DESKTOP_PASSWORD,
+            None,
+        ) {
+            log::error!("[EmbeddedWeb] 保证 desktop 账号存在失败: {}", e);
+        }
     }
 
     // JWT secret：优先环境变量，否则从数据目录 .web_secret 读/写固定值（保证桌面前端 token 校验一致）
