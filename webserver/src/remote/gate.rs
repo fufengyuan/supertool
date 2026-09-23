@@ -38,7 +38,7 @@ const GATED_WS_PATH: &str = "/ws";
 ///
 /// **注意**：这里没有注册端点——账号一律由进程内部创建（首启引导 / desktop IM /
 /// 管理员添加），HTTP 层不存在自助开户入口。`/api/admin/*` 也**必须不在**本白名单，
-/// 它挂在需要 JWT 的路由下，另由 handler 校验 admin 角色。
+/// 它挂在需要 JWT 的路由下，另由 handler 校验请求来源是否为回环（桌面端独占）。
 const PUBLIC_API_PATHS: &[&str] = &[
     "/api/auth/login",
     "/api/auth/has-users",
@@ -299,11 +299,12 @@ mod tests {
 
     #[test]
     fn admin_api_is_never_public() {
-        // 管理 API 必须走「配对门控 + JWT + admin 角色」三重校验
+        // 管理 API 必须走「配对门控 + JWT + 回环来源」三重校验
+        // （账号管理是桌面端独占功能，**不看角色**，见 admin.rs::authorize）
         assert!(!PUBLIC_API_PATHS.contains(&"/api/admin/users"));
         assert_eq!(decide(false, "/api/admin/users"), GateDecision::RequiresDevice);
         assert_eq!(decide(false, "/api/admin/users/abc"), GateDecision::RequiresDevice);
-        // 已配对（门控放行）后仍由内层 auth_middleware + handler 角色校验拦截
+        // 已配对（门控放行）后仍由内层 auth_middleware + handler 回环校验拦截
         assert_eq!(decide(false, "/api/admin/users"), GateDecision::RequiresDevice);
     }
 

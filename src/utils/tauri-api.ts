@@ -3367,11 +3367,12 @@ export function getTauriAPI(): TauriAPI {
   return cachedAPI as TauriAPI
 }
 
-// ============ 账号管理 API（仅管理员）============
+// ============ 账号管理 API（【桌面端独占】）============
 //
-// 注册端点已删除：账号一律由管理员在「设置 → 账号管理」维护。
-// 后端双重防线：本组接口挂在需要 JWT 的路由下，且 handler 内校验 role == admin
-// （非 admin 一律 403）；前端隐藏 Tab 只是体验优化，不是安全边界。
+// 账号管理只在桌面端 App 可见可用；Web 端（浏览器 / 局域网 / 公网隧道）不暴露。
+// 后端双重防线：本组接口挂在需要 JWT 的路由下，且 handler 内校验**请求来源是否为
+// 回环**（非回环一律 403，`code: "desktop-only"`，与角色无关）；
+// 前端隐藏 Tab 只是体验优化，不是安全边界。
 
 /** 账号信息（后端**永不返回 password_hash**）。 */
 export interface AdminUser {
@@ -3379,18 +3380,6 @@ export interface AdminUser {
   username: string
   role: string
   created_at: string
-}
-
-/** 当前 Web 会话是否管理员（解析主 token 的 role，仅用于 UI 显隐）。 */
-export function isCurrentUserAdmin(): boolean {
-  try {
-    const token = getToken()
-    if (!token) return false
-    const payload = JSON.parse(atob(token.split('.')[1]))
-    return payload?.role === 'admin'
-  } catch {
-    return false
-  }
 }
 
 /** 统一请求：带主 token，非 2xx 或 success:false 一律抛错（含后端中文提示）。 */

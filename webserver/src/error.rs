@@ -10,7 +10,8 @@ pub enum AppError {
     Unauthorized(String),
     BadRequest(String),
     NotFound(String),
-    Forbidden(String),
+    /// 403。第二项为可选机器可读 `code`（如 `desktop-only`），供前端区分拦截原因。
+    Forbidden(String, Option<&'static str>),
     TooManyRequests(String),
     Internal(String),
 }
@@ -22,7 +23,7 @@ impl AppError {
             AppError::Unauthorized(m)
             | AppError::BadRequest(m)
             | AppError::NotFound(m)
-            | AppError::Forbidden(m)
+            | AppError::Forbidden(m, _)
             | AppError::TooManyRequests(m)
             | AppError::Internal(m) => m.clone(),
         }
@@ -31,23 +32,23 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        let (status, message) = match self {
-            AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
-            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
-            AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
-            AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        let (status, message, code) = match self {
+            AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg, None),
+            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None),
+            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg, None),
+            AppError::Forbidden(msg, code) => (StatusCode::FORBIDDEN, msg, code),
+            AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg, None),
+            AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg, None),
         };
 
-        (
-            status,
-            Json(json!({
-                "success": false,
-                "error": message,
-            })),
-        )
-            .into_response()
+        let mut body = json!({
+            "success": false,
+            "error": message,
+        });
+        if let Some(code) = code {
+            body["code"] = json!(code);
+        }
+        (status, Json(body)).into_response()
     }
 }
 

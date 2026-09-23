@@ -1,13 +1,13 @@
-//! 账号管理 API（**本机免角色，远程仅管理员**）。
+//! 账号管理 API（**桌面端独占**）。
 //!
 //! 设计要点：
 //! - 路由挂在 `api_routes`（`lib.rs`）下 → 外层已有 `auth_middleware` 强制 JWT；
 //!   本模块再按**请求来源**做二次校验（见 [`authorize`]）。
-//! - **准入维度是「来源」而非「角色」**：账号管理是桌面端本机功能，本机（回环）
-//!   打开就应直接可用，不要求登录成 admin；只有经隧道 / 局域网进来的远程请求才
-//!   回落到 `role == admin`。这与 `remote/gate.rs` 的回环放行策略同构。
-//! - 公网无法自助开户：所有建号都经 `auth::create_user_internal`，且本模块要求
-//!   「本机 或 admin」二者之一。
+//! - **准入维度是「来源」而非「角色」**：账号管理是**桌面端独占**功能，Web 端
+//!   （浏览器 / 局域网 / 公网隧道）**一律不暴露**，与调用者是什么角色无关。
+//!   只有桌面端 App 从本机（回环）发起的请求才放行，这与 `remote/gate.rs` 的
+//!   回环放行策略同构。
+//! - 公网无法自助开户：所有建号都经 `auth::create_user_internal`。
 //! - 防呆（避免把自己永久锁在门外）：
 //!   * 不允许删除 / 降级**最后一个 admin**
 //!   * 不允许删除**当前登录的自己**
@@ -30,32 +30,37 @@ use crate::error::AppError;
 use crate::remote::gate::is_loopback_addr;
 use crate::state::AppState;
 
-/// 管理员操作统一返回体（成功路径）。
+/// 账号管理操作统一返回体（成功路径）。
 type ApiResult = Result<Json<serde_json::Value>, AppError>;
 
-/// 准入判定（纯函数，便于单测覆盖全部分支）：本机来源免角色，其余必须是 admin。
+/// 准入判定（纯函数，便于单测覆盖全部分支）：**仅回环来源**放行，其余一律 403。
 ///
-/// - `is_loopback == true`（TCP 对端回环）→ **无条件放行**：
-///   账号管理是桌面端本机功能，本机 webview 的内置身份（`desktop`）是 `user` 角色，
-///   此前靠 `v-if="isAdmin"` + 后端 403 把它挡在外面，导致老板在本机也用不了。
-/// - `is_loopback == false`（局域网 / 公网隧道）→ 回落 `role == admin`：
-///   远程设备即使配对成功，也只能由管理员维护账号。
+/// 账号管理是【桌面端独占】功能：
+/// - 桌面端 App 从本机（回环）调用 → 放行
+/// - Web 端（浏览器/局域网/公网隧道）→ 一律 403（功能不暴露，与角色无关）
+///
+/// 注意：这里**刻意不看角色**。历史实现曾保留 `role == admin` 的回落分支，
+/// 导致 Web 端管理员仍能看到并使用账号管理——那不是产品要的形态。
 ///
 /// ⚠️ **已知风险（本任务不修，属后续任务）**：cloudflared 与 SuperTool 同机运行时，
-/// 隧道回连的 TCP 对端物理上就是 `127.0.0.1`，会被误判为本机 → 公网请求走本机免角色
-/// 分支。历史教训同 `auth.rs:190`（注册端点曾因此被公网自助开户，最终改为进程内建号）。
+/// 隧道回连的 TCP 对端物理上就是 `127.0.0.1`，会被误判为本机 → 公网请求走本机
+/// 放行分支。历史教训同 `auth.rs:190`（注册端点曾因此被公网自助开户，最终改为
+/// 进程内建号）。
 ///
 /// 缓解现状：`gate.rs::decide()` 对 `/api/*`（`/api/admin/*` 含在内）要求**有效设备
 /// 会话 Cookie**，未配对设备拿不到 Cookie，公网在到达本 handler 前已被 401 拦下；
 /// 且 `/api/admin/*` **不在** `PUBLIC_API_PATHS` 白名单内。因此当前风险面 = 「已配对的
-/// 远程设备 + 该设备登录了任意角色账号」才可达管理 API，而非匿名公网可达。
+/// 远程设备 + 该设备登录了任意账号」才可达管理 API，而非匿名公网可达。
 /// 彻底修复需要基于 `CF-Connecting-IP` / `CF-Ray`（`gate.rs` 目前**尚未**处理这两个头，
 /// 故此处无法复用）区分「真本机」与「隧道回连」，见后续任务。
-fn authorize(is_loopback: bool, role: &UserRole) -> Result<(), AppError> {
-    if is_loopback || *role == UserRole::Admin {
+fn authorize(is_loopback: bool) -> Result<(), AppError> {
+    if is_loopback {
         Ok(())
     } else {
-        Err(AppError::Forbidden("需要管理员权限".into()))
+        Err(AppError::Forbidden(
+            "账号管理仅限桌面端使用".into(),
+            Some("desktop-only"),
+        ))
     }
 }
 
@@ -65,11 +70,13 @@ fn request_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
 }
 
 /// 校验调用者是否可操作账号管理，否则 403。
-fn require_admin(
-    user: &CurrentUser,
+///
+/// `user` 仅用于日志/审计，**不参与准入判定**（账号管理不看角色）。
+fn require_desktop(
+    _user: &CurrentUser,
     connect_info: Option<&ConnectInfo<SocketAddr>>,
 ) -> Result<(), AppError> {
-    authorize(request_is_loopback(connect_info), &user.role)
+    authorize(request_is_loopback(connect_info))
 }
 
 /// `GET /api/admin/users`：列出账号（**绝不返回 password_hash**）。
@@ -78,7 +85,7 @@ pub async fn list_users(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     Extension(user): Extension<CurrentUser>,
 ) -> ApiResult {
-    require_admin(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref())?;
 
     let db = state
         .core
@@ -131,7 +138,7 @@ pub async fn create_user(
     Extension(user): Extension<CurrentUser>,
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult {
-    require_admin(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref())?;
 
     let role = req.role.as_deref().map(|r| UserRole::from(r.to_string()));
     let db = state
@@ -164,7 +171,7 @@ pub async fn update_user(
     Path(id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
 ) -> ApiResult {
-    require_admin(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref())?;
 
     if req.password.is_none() && req.role.is_none() {
         return Err(AppError::BadRequest("没有需要修改的字段".into()));
@@ -230,7 +237,7 @@ pub async fn delete_user(
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_admin(&user, connect_info.as_ref())?;
+    require_desktop(&user, connect_info.as_ref())?;
 
     let db = state
         .core
@@ -321,27 +328,28 @@ mod tests {
     }
 
     #[test]
-    fn loopback_bypasses_role_requirement() {
-        // 本机（回环）来源：任何角色都放行 —— 账号管理是桌面端本机功能
-        assert!(authorize(true, &UserRole::Admin).is_ok());
+    fn loopback_is_allowed_regardless_of_role() {
+        // 本机（回环）来源：无条件放行 —— 账号管理是桌面端独占功能
+        assert!(authorize(true).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_is_always_forbidden_even_for_admin() {
+        // 非本机来源：**与角色无关，一律 403** —— Web 端不暴露账号管理
+        let err = authorize(false).unwrap_err();
         assert!(
-            authorize(true, &UserRole::User).is_ok(),
-            "本机来源必须免角色（desktop 是 user 角色，也要能用）"
+            matches!(err, AppError::Forbidden(_, Some("desktop-only"))),
+            "非本机来源必须 403 且 code=desktop-only"
         );
+        // 该判定不接收 role 参数，结构上已不可能按角色放行（编译期保证）
     }
 
     #[test]
-    fn non_loopback_requires_admin_role() {
-        // 非本机来源：admin 放行，user 一律 403
-        assert!(authorize(false, &UserRole::Admin).is_ok());
-        let err = authorize(false, &UserRole::User).unwrap_err();
-        assert!(matches!(err, AppError::Forbidden(_)), "远程普通用户必须 403");
-    }
-
-    #[test]
-    fn require_admin_uses_shared_loopback_detection() {
+    fn require_desktop_uses_shared_loopback_detection() {
         // 复用 gate.rs 的 is_loopback_addr：构造真实 ConnectInfo 验证端到端判定
         let user = current(UserRole::User);
+        // 连 admin 角色也不能从非本机访问（角色不参与判定）
+        let admin_user = current(UserRole::Admin);
         let local = ConnectInfo::<SocketAddr>("127.0.0.1:5555".parse().unwrap());
         let mapped = ConnectInfo::<SocketAddr>("[::ffff:127.0.0.1]:5555".parse().unwrap());
         let lan = ConnectInfo::<SocketAddr>("192.168.1.20:5555".parse().unwrap());
@@ -349,11 +357,17 @@ mod tests {
         assert!(request_is_loopback(Some(&mapped)));
         assert!(!request_is_loopback(Some(&lan)));
         assert!(!request_is_loopback(None));
-        // user 角色：本机放行、局域网 403
-        assert!(require_admin(&user, Some(&local)).is_ok());
-        assert!(require_admin(&user, Some(&mapped)).is_ok());
-        assert!(require_admin(&user, Some(&lan)).is_err());
-        assert!(require_admin(&user, None).is_err());
+        // 本机放行（无论角色）
+        assert!(require_desktop(&user, Some(&local)).is_ok());
+        assert!(require_desktop(&user, Some(&mapped)).is_ok());
+        // 非本机一律 403（无论角色，含 admin）
+        assert!(require_desktop(&user, Some(&lan)).is_err());
+        assert!(require_desktop(&user, None).is_err());
+        assert!(
+            require_desktop(&admin_user, Some(&lan)).is_err(),
+            "局域网来源的 admin 也必须 403（账号管理不看角色）"
+        );
+        assert!(require_desktop(&admin_user, None).is_err());
     }
 
     #[test]

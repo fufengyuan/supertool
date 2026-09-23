@@ -46,7 +46,7 @@
         <SvgIcon name="globe" size="16" />
         <span>远程访问</span>
       </button>
-      <!-- 账号管理：桌面端无条件可见（本机功能）；Web 端仅管理员可见（后端 API 另有来源校验兜底） -->
+      <!-- 账号管理：【桌面端独占】功能，Web 端（浏览器/公网）完全不渲染（后端 API 另有来源校验兜底） -->
       <button v-if="canManageAccounts" class="tab tab-bordered tab-sm flex items-center gap-1"
         :class="tab === 'accounts' ? 'tab-active' : ''"
         @click="tab = 'accounts'">
@@ -149,7 +149,7 @@
       <RemoteAccessCard />
     </div>
 
-    <!-- ==================== 账号管理 Tab（桌面端本机无条件；Web 端仅管理员） ==================== -->
+    <!-- ==================== 账号管理 Tab（桌面端独占；Web 端不渲染） ==================== -->
     <AccountManagementCard v-if="tab === 'accounts' && canManageAccounts" />
 
     <!-- ==================== About Tab ==================== -->
@@ -209,7 +209,7 @@ import { useSettingsStore } from '@/utils/settings'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from '@/utils/theme'
 import { useLanguage } from '@/utils/i18n'
-import { getTauriAPI, isTauri, setToken, isCurrentUserAdmin } from '@/utils/tauri-api'
+import { getTauriAPI, isTauri, setToken } from '@/utils/tauri-api'
 import { appConfigDir } from '@tauri-apps/api/path'
 
 const route = useRoute()
@@ -227,13 +227,12 @@ const tab = ref<SettingsTab>(ALL_TABS.includes(initialTab) ? initialTab : 'gener
 const appVersion = ref(__APP_VERSION__ || '')
 const dataDir = ref('')
 
-// ===== 是否是管理员（仅 Web 端用于决定「账号管理」Tab 是否可见；后端 API 另有来源校验兜底）=====
-const isAdmin = ref(false)
-
 // ===== 能否管理账号 =====
-// 桌面端：本机功能，**无条件可见可用**（内置身份 desktop 是 user 角色，不该被角色挡住）。
-// Web 端：可能有多个用户共用同一服务，保留管理员判断。
-const canManageAccounts = computed(() => isTauri() || isAdmin.value)
+// 账号管理是【桌面端独占】功能：**只有桌面端 App 显示该 Tab**。
+// Web 端（浏览器 / 局域网 / 公网隧道）一律不渲染，**与角色无关** ——
+// 不再有 `isAdmin` 这个维度（历史实现曾让 Web 端管理员看到该 Tab，那不是产品形态）。
+// 前端隐藏只是体验优化，真正的边界在后端：非回环来源一律 403（webserver/src/admin.rs）。
+const canManageAccounts = computed(() => isTauri())
 
 // ===== Web 模式账户（登录用户信息 + 退出登录；桌面端无登录概念，不渲染）=====
 const router = useRouter()
@@ -278,9 +277,8 @@ watch(
 )
 
 onMounted(async () => {
-  isAdmin.value = isCurrentUserAdmin()
-  // Web 端非管理员可能会话中途被降级：停在账号管理页时回落（后端同样会 403）。
-  // 桌面端无此限制（本机免角色），故只在 Web 端回落。
+  // Web 端停留 / 手动切到 ?tab=accounts 也不渲染（该 Tab 是桌面端独占）。
+  // 桌面端无此限制，故只在 Web 端回落。
   if (tab.value === 'accounts' && !canManageAccounts.value && !isTauri()) tab.value = 'general'
   await loadAppInfo()
 })
