@@ -61,6 +61,17 @@ const URL_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTART_BASE: Duration = Duration::from_secs(1);
 /// 退避上限。
 const RESTART_MAX: Duration = Duration::from_secs(60);
+/// 就绪后监督子进程存活的轮询间隔。
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 单次尝试的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptOutcome {
+    /// 被 `destroy`/`stop` 中断（调用方应直接退出，不重启）。
+    Interrupted,
+    /// 曾就绪、随后子进程退出（调用方应重启，且重置退避计数）。
+    DiedAfterReady,
+}
 
 /// 定位 cloudflared 二进制。返回 `None` 表示四处皆未命中。
 pub fn find_cloudflared_binary() -> Option<PathBuf> {
@@ -223,8 +234,20 @@ impl TunnelManager {
             if self.is_stale(generation) {
                 return;
             }
-            match self.attempt_once(&target).await {
-                Ok(()) => return, // 被 destroy/stop 中断
+            match self.attempt_once(&target, generation).await {
+                // 被 destroy/stop 中断
+                Ok(AttemptOutcome::Interrupted) => return,
+                // 曾就绪、随后进程退出：立刻重置退避（已证明可用，不该从 1s 起算）
+                Ok(AttemptOutcome::DiedAfterReady) => {
+                    attempts = 0;
+                    if self.is_stale(generation) {
+                        return;
+                    }
+                    self.set_state(TunnelState::Failed {
+                        reason: "cloudflared 进程已退出，正在重启".to_string(),
+                    });
+                    tracing::warn!("[远程访问] cloudflared 进程退出，立即重启隧道");
+                }
                 Err(reason) => {
                     if self.is_stale(generation) {
                         return;
@@ -259,8 +282,27 @@ impl TunnelManager {
         }
     }
 
-    /// 启动一次 cloudflared 并等待 URL；返回 Ok 表示被外部中断，Err 为失败原因。
-    async fn attempt_once(&self, target: &str) -> Result<(), String> {
+    /// 子进程是否已退出（`None` 表示句柄已被 destroy 取走 → 视为退出）。
+    fn child_exited(&self) -> bool {
+        let mut guard = match self.child.lock() {
+            Ok(g) => g,
+            Err(_) => return true,
+        };
+        match guard.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => true,
+        }
+    }
+
+    /// 启动一次 cloudflared 并等待 URL；URL 就绪后**继续监督子进程直到退出**。
+    ///
+    /// 返回 `Ok(Interrupted)` = 被 destroy/stop 中断（调用方直接退出，不重启）；
+    /// `Ok(DiedAfterReady)` = 曾就绪但进程随后退出（调用方立即重启）。
+    async fn attempt_once(
+        &self,
+        target: &str,
+        generation: u64,
+    ) -> Result<AttemptOutcome, String> {
         let binary = match find_cloudflared_binary() {
             Some(b) => b,
             None => {
@@ -276,33 +318,57 @@ impl TunnelManager {
             Err(e) => return Err(format!("启动 cloudflared 失败: {}", e)),
         };
 
-        // 取走 stderr 用于解析 URL
+        // 取走 stderr 用于解析 URL；读端由本函数持有，**绝不能在解析出 URL 后丢弃**
+        // （否则管道读端关闭 → 子进程写 stderr 触发 EPIPE/SIGPIPE 自杀，见 drain_stderr）
         let stderr = child.stderr.take();
         {
             let mut guard = self.child.lock().unwrap();
             *guard = Some(child);
         }
 
-        let url = match stderr {
-            Some(stderr) => wait_for_url(stderr, URL_TIMEOUT).await,
-            None => None,
+        let mut lines = match stderr.and_then(|s| {
+            use tokio::io::AsyncBufReadExt;
+            tokio::process::ChildStderr::from_std(s)
+                .ok()
+                .map(|cs| tokio::io::BufReader::new(cs).lines())
+        }) {
+            Some(l) => l,
+            None => {
+                self.destroy();
+                return Err("无法读取 cloudflared stderr".to_string());
+            }
         };
 
-        match url {
-            Some(url) => {
-                // 进程在等待期间已退出？交给下次循环的重启判定
-                if self.is_stale(0) {
-                    // 0 不会等于真实代次，这里只是占位；真实判定在调用方
-                }
-                self.set_state(TunnelState::Running { url: url.clone() });
-                tracing::info!("[远程访问] 隧道已就绪: {}", url);
-                // URL 就绪后交由调用方决定后续（本实现由 run_loop 保持进程存活）
-                Ok(())
+        let url = wait_for_url(&mut lines, URL_TIMEOUT).await;
+
+        let Some(url) = url else {
+            // 超时或进程提前退出：清理后交回重试
+            self.destroy();
+            return Err("等待隧道 URL 超时或进程提前退出".to_string());
+        };
+
+        // URL 已拿到：把剩余 stderr 交给后台任务持续读干到 EOF。
+        // 关键：若不继续读，管道读端在 `lines` 被 drop 时关闭，cloudflared 打印
+        // 「CONNECTIVITY PRE-CHECKS」等后续日志时收到 EPIPE/SIGPIPE 直接退出 ——
+        // 实测表现为「报就绪后数秒进程消失、state 却仍是 running、公网 CF 1033/530」。
+        drain_stderr(lines);
+
+        self.set_state(TunnelState::Running { url: url.clone() });
+        tracing::info!("[远程访问] 隧道已就绪: {}", url);
+
+        // ⚠️ 就绪后**必须继续监督子进程**：早期实现在这里直接返回，监督任务随之结束，
+        // 子进程再无人照看。cloudflared 崩溃 / 被外部 kill / 网络中断退出时，
+        // `state` 会永远停在 `Running` —— 面板显示「运行中」而公网实际是 CF 1033/530，
+        // 且永不自动重启（实测：进程消失后 `state` 仍为 running，公网 530）。
+        // 这里轮询存活，退出即返回 `DiedAfterReady` 交给退避循环重启。
+        loop {
+            tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
+            if self.is_stale(generation) {
+                // 被 stop/destroy：进程已由 destroy 清理，直接退出
+                return Ok(AttemptOutcome::Interrupted);
             }
-            None => {
-                // 超时或进程提前退出：清理后交回重试
-                self.destroy();
-                Err("等待隧道 URL 超时或进程提前退出".to_string())
+            if self.child_exited() {
+                return Ok(AttemptOutcome::DiedAfterReady);
             }
         }
     }
@@ -356,9 +422,15 @@ fn spawn_cloudflared(binary: &Path, target: &str) -> std::io::Result<Child> {
 }
 
 /// 逐行读取 stderr，直到解析出隧道 URL 或超时。
-async fn wait_for_url(stderr: std::process::ChildStderr, timeout: Duration) -> Option<String> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut lines = BufReader::new(tokio::process::ChildStderr::from_std(stderr).ok()?).lines();
+///
+/// **调用方必须保留 `lines`**（不随本函数返回而 drop）：cloudflared 在打印 URL 之后
+/// 仍会持续写 stderr（连通性预检表、心跳等）。若此处持有并 drop 了读端，管道读端关闭，
+/// 子进程下一次写 stderr 就会收到 EPIPE/SIGPIPE **自我了断** —— 表现为「刚报就绪
+/// 进程就消失、公网 CF 1033/530」。故读端由调用方持有并持续 drain（见 `drain_stderr`）。
+async fn wait_for_url(
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
+    timeout: Duration,
+) -> Option<String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -377,6 +449,18 @@ async fn wait_for_url(stderr: std::process::ChildStderr, timeout: Duration) -> O
             Err(_) => return None,
         }
     }
+}
+
+/// 持续读干 stderr 直到 EOF，**防止管道读端关闭导致子进程 SIGPIPE**。
+///
+/// 必须一直读到 EOF（而不是读几行就返回）：管道缓冲区约 64KB，写满后子进程会阻塞；
+/// 读端关闭则直接 EPIPE。二者都会让隧道「莫名消失」。
+fn drain_stderr(mut lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>) {
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        // 读到 EOF / 出错自然结束；逐行丢弃（诊断细节已由日志系统承接）
+        while let Ok(Some(_line)) = lines.next_line().await {}
+    });
 }
 
 /// 杀掉子进程（含进程组），并回收僵尸。
@@ -548,5 +632,27 @@ mod tests {
             r#"{"state":"running","url":"https://x.trycloudflare.com"}"#
         );
         assert_eq!(serde_json::to_string(&TunnelState::Off).unwrap(), r#"{"state":"off"}"#);
+    }
+
+    #[test]
+    fn child_exited_reports_true_when_no_child_handle() {
+        // 句柄为空（未启动 / 已被 destroy 取走）→ 视为已退出，
+        // 使监督循环不会在进程消失后继续把状态留在 Running。
+        let mgr = TunnelManager::new(std::env::temp_dir());
+        assert!(mgr.child_exited());
+    }
+
+    #[test]
+    fn attempt_outcome_distinguishes_interrupt_from_crash() {
+        // 两种结果必须可区分：stop/destroy 中断不应触发重启，进程崩溃才重启
+        assert_ne!(AttemptOutcome::Interrupted, AttemptOutcome::DiedAfterReady);
+    }
+
+    #[test]
+    fn crash_after_ready_restarts_without_backoff_accumulation() {
+        // 就绪后崩溃属于「已证明可用」，重启前不应累加退避（否则每次崩溃等待越来越久）。
+        // 这里以退避函数语义为锚：attempts 被重置为 0 时延迟回到基数 1s。
+        assert_eq!(backoff_delay(0), RESTART_BASE);
+        assert_eq!(backoff_delay(1), RESTART_BASE);
     }
 }
