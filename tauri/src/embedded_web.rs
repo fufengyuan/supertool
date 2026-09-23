@@ -24,6 +24,7 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
     use supertool_webserver::{auth, ownership, state::AppState, build_router};
 
     // 建表：users + ownership（IM 表在 CoreService::new 的 init_db 里已建）
+    log::info!("[EmbeddedWeb][trace] 步骤1/6 建表开始");
     {
         let db = core
             .db()
@@ -33,6 +34,7 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
         ownership::init_ownership_table(&db.conn())
             .map_err(|e| format!("init ownership 表失败: {}", e))?;
     }
+    log::info!("[EmbeddedWeb][trace] 步骤2/6 建表完成");
 
     // JWT secret：优先环境变量，否则从数据目录 .web_secret 读/写固定值（保证桌面前端 token 校验一致）
     let secret = match std::env::var("SUPERTOOL_JWT_SECRET") {
@@ -53,6 +55,7 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
     };
 
     let state = AppState::with_remote(core, data_dir, secret, true, 0);
+    log::info!("[EmbeddedWeb][trace] 步骤3/6 AppState 构造完成（含 RemoteAccess）");
 
     // 端口候选：14200 优先（与独立部署地址一致），失败退 14999..+8
     let mut ports = vec![PRIMARY_PORT];
@@ -77,13 +80,26 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
                     remote.set_lan_bases(lan);
                 }
                 let app = build_router(Arc::clone(&state));
+                log::info!("[EmbeddedWeb][trace] 步骤4/6 build_router 完成");
+                // 关键：`std::net::TcpListener::bind` 产出的是**阻塞**套接字，必须先切
+                // 非阻塞再交给 tokio，否则把阻塞套接字注册进 tokio I/O 驱动：
+                //   - dev 下 `from_std` 的 debug_assert 直接 panic；
+                //   - release 下 debug_assert 被编译掉，**不报错但静默失效** —— accept
+                //     循环挂上了，accept 出的连接却永不被 poll，端口只 LISTEN 不响应，
+                //     所有路径（含静态资源）全部挂起（tokio#7172）。
+                // 二者都致命，故此处显式切非阻塞。
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|e| format!("TcpListener 设置非阻塞失败: {}", e))?;
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .map_err(|e| format!("TcpListener 转换失败: {}", e))?;
+                log::info!("[EmbeddedWeb][trace] 步骤5/6 开始 axum::serve（进入 accept 循环）");
                 let serve_result = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .await;
+                log::info!("[EmbeddedWeb][trace] 步骤6/6 axum::serve 已退出");
                 // 服务结束（应用退出）：清理 cloudflared 子进程，防孤儿
                 if let Some(remote) = state.remote.clone() {
                     remote.shutdown();

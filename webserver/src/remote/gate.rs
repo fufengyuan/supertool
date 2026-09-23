@@ -126,6 +126,20 @@ pub async fn gate_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // 诊断：证明请求真正进入中间件（限流，避免刷屏）
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 10 || n % 500 == 0 {
+            tracing::info!(
+                "[gate][trace] 请求进入门控 #{} {} {}",
+                n,
+                req.method(),
+                req.uri().path()
+            );
+        }
+    }
     let Some(remote) = app.remote.clone() else {
         // 未启用远程访问：保持原有行为，完全放行
         return next.run(req).await;

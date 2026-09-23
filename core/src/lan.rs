@@ -287,10 +287,19 @@ impl LanService {
                         if !is_local {
                             external_recv_count += 1;
                             last_external_recv_time = std::time::Instant::now();
-                            log::info!(
-                                "[UDP RECV] *** EXTERNAL packet #{} from {}:{} len={} ***",
-                                external_recv_count, addr.ip(), addr.port(), len
-                            );
+                            // 每包一条 INFO 会在多机局域网里刷屏（实测 2-3 秒数条），
+                            // 降到 debug；只在头几条给 INFO 以便首次连通时可观测。
+                            if external_recv_count <= 3 || external_recv_count % 100 == 0 {
+                                log::info!(
+                                    "[UDP RECV] EXTERNAL packet #{} from {}:{} len={}",
+                                    external_recv_count, addr.ip(), addr.port(), len
+                                );
+                            } else {
+                                log::debug!(
+                                    "[UDP RECV] EXTERNAL packet #{} from {}:{} len={}",
+                                    external_recv_count, addr.ip(), addr.port(), len
+                                );
+                            }
                         }
                         if recv_count <= 5 || recv_count % 50 == 0 {
                             Self::add_log_static(
@@ -402,22 +411,25 @@ impl LanService {
                     });
                     if let Ok(msg) = serde_json::to_string(&hb) {
                         // 一次心跳周期内至少一路发成功即视为网络可用
+                        // 注意：单路失败（尤其 multicast/广播在无对应网络时必然 ENETUNREACH）
+                        // 属预期情况，日志降到 debug —— 否则会以 5 秒周期刷屏，
+                        // 既淹没真正的问题，也让日志文件无谓膨胀。
                         let mut any_success = false;
                         if let Err(e) = hb_udp.send_to(msg.as_bytes(), broadcast_addr) {
-                            log::warn!("[LAN] HB#{} broadcast FAILED: {}", hb_count, e);
+                            log::debug!("[LAN] HB#{} broadcast FAILED: {}", hb_count, e);
                         } else {
                             any_success = true;
                         }
                         // Also send to multicast group (239.255.0.1)
                         if let Err(e) = hb_udp.send_to(msg.as_bytes(), multicast_addr) {
-                            log::warn!("[LAN] HB#{} multicast FAILED: {}", hb_count, e);
+                            log::debug!("[LAN] HB#{} multicast FAILED: {}", hb_count, e);
                         } else {
                             any_success = true;
                         }
                         // Also send to directed broadcast (192.168.x.255) if available
                         if let Some(ref dbc) = directed_broadcast {
                             if let Err(e) = hb_udp.send_to(msg.as_bytes(), dbc) {
-                                log::warn!("[LAN] HB#{} directed_broadcast {} FAILED: {}", hb_count, dbc, e);
+                                log::debug!("[LAN] HB#{} directed_broadcast {} FAILED: {}", hb_count, dbc, e);
                             } else {
                                 any_success = true;
                             }
