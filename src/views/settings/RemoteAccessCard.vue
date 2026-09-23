@@ -1,0 +1,382 @@
+<template>
+  <div class="bg-base-100 border border-base-content/10 rounded-xl p-5 flex flex-col gap-4">
+    <!-- 标题 + 安全提示 -->
+    <div class="flex items-center gap-2 font-semibold text-sm text-base-content">
+      <SvgIcon name="globe" size="15" />
+      <span>远程访问</span>
+      <span v-if="enabled" class="badge badge-success badge-sm">已启用</span>
+      <span v-else class="badge badge-ghost badge-sm">未启用</span>
+    </div>
+
+    <div class="px-3 py-2 rounded-md text-xs border bg-warning/10 text-warning border-warning/30 leading-relaxed">
+      <b>配对设备拥有完全控制权。</b>配对成功后该设备可访问你的全部数据与配置，等同于本机操作。
+      只配对你自己的设备；不再使用时请在下方「逐设备撤销」或点「停止远程访问」。
+    </div>
+
+    <!-- 管理面仅本机 -->
+    <div v-if="!isLoopback" class="px-3 py-2 rounded-md text-xs border bg-info/10 text-info border-info/30">
+      配对面板仅限本机使用。请在运行 SuperTool 的这台电脑上打开本页面。
+    </div>
+
+    <template v-else>
+      <!-- 状态区 -->
+      <div class="flex items-center justify-between text-xs">
+        <span class="text-base-content/60">{{ phaseLabel }}</span>
+        <span class="text-base-content/60">
+          设备 {{ deviceCount }} 台 · 在线 {{ onlineCount }}
+        </span>
+      </div>
+
+      <!-- 未绑定局域网提示 -->
+      <div v-if="!lanAvailable && !publicUrl" class="px-3 py-2 rounded-md text-xs border bg-error/10 text-error border-error/30 leading-relaxed">
+        服务当前仅绑定回环地址，手机无法直连。请用 <code class="font-mono">--host 0.0.0.0</code> 启动，
+        或开启下方「公网隧道」。
+      </div>
+
+      <!-- 操作按钮 -->
+      <div class="flex flex-wrap gap-2">
+        <button
+          class="btn btn-primary btn-sm"
+          :disabled="busy || (!lanAvailable && !publicUrl)"
+          @click="generateQr"
+        >
+          {{ busy ? '生成中...' : qrDataUrl ? '刷新二维码' : '生成二维码' }}
+        </button>
+        <button
+          v-if="!tunnelOn"
+          class="btn btn-outline btn-sm"
+          :disabled="busy"
+          @click="startTunnel"
+        >
+          开启公网隧道
+        </button>
+        <button v-else class="btn btn-outline btn-sm" :disabled="busy" @click="stopTunnel">
+          关闭公网隧道
+        </button>
+        <button class="btn btn-ghost btn-sm text-error" :disabled="busy" @click="stopAll">
+          停止远程访问
+        </button>
+      </div>
+
+      <!-- 二维码 -->
+      <div v-if="qrDataUrl" class="flex flex-col items-center gap-2 py-1">
+        <img :src="qrDataUrl" alt="配对二维码" class="w-48 h-48 rounded-lg bg-white p-2" />
+        <div class="text-xs text-base-content/60 text-center break-all max-w-full px-2">
+          {{ pairUrl }}
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-ghost btn-xs" @click="copyPairUrl">复制配对链接</button>
+        </div>
+        <div v-if="tokenExpiresAt" class="text-[11px] text-base-content/50">
+          链接有效期至 {{ formatTime(tokenExpiresAt) }}（过期后请刷新二维码）
+        </div>
+      </div>
+
+      <!-- 隧道状态 -->
+      <div v-if="tunnelOn || tunnelState !== 'off'" class="text-xs flex flex-col gap-1">
+        <span class="text-base-content/60">
+          隧道：{{ tunnelLabel }}
+        </span>
+        <span v-if="publicUrl" class="font-mono text-[11px] break-all text-base-content/70">{{ publicUrl }}</span>
+        <span v-if="tunnelHint" class="text-[11px] text-warning whitespace-pre-line">{{ tunnelHint }}</span>
+      </div>
+
+      <!-- 设备列表 -->
+      <div class="flex flex-col gap-2">
+        <div class="text-xs font-semibold text-base-content/70">已配对设备</div>
+        <div v-if="devices.length === 0" class="text-xs text-base-content/50 py-1">
+          暂无设备配对。生成二维码后用手机扫描即可。
+        </div>
+        <div
+          v-for="d in devices"
+          :key="d.id"
+          class="flex items-center justify-between px-3 py-2 rounded-lg border border-base-content/10"
+        >
+          <div class="flex flex-col min-w-0">
+            <span class="text-xs font-medium truncate">
+              <span
+                class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle"
+                :class="d.online ? 'bg-success' : 'bg-base-content/30'"
+              ></span>
+              {{ deviceName(d) }}
+            </span>
+            <span class="text-[11px] text-base-content/50">
+              配对 {{ formatTime(d.createdAt) }} · 最后活跃 {{ formatTime(d.lastSeenAt) }}
+            </span>
+          </div>
+          <button class="btn btn-ghost btn-xs text-error shrink-0" :disabled="busy" @click="revoke(d.id)">
+            撤销
+          </button>
+        </div>
+      </div>
+
+      <!-- 反馈 -->
+      <div
+        v-if="message"
+        class="px-3 py-1.5 rounded-md text-xs border"
+        :class="{
+          'bg-success/10 text-success border-success/30': messageType === 'success',
+          'bg-error/10 text-error border-error/30': messageType === 'error',
+        }"
+      >
+        {{ message }}
+      </div>
+    </template>
+  </div>
+</template>
+
+<script setup lang="ts">
+import SvgIcon from '@/components/ui/SvgIcon.vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import qr from 'qrcode-generator'
+import { remoteApi } from '@/utils/tauri-api'
+import { applyMobileAdaptation, isPortraitTouchDevice } from '@/utils/mobile-adapt'
+
+interface RemoteDevice {
+  id: string
+  createdAt: number
+  lastSeenAt: number
+  online: boolean
+  userAgent?: string
+}
+
+interface RemoteStatus {
+  enabled: boolean
+  phase: string
+  lanAvailable: boolean
+  lanAddresses: string[]
+  publicUrl?: string
+  tokenId?: string
+  tokenExpiresAt?: number
+  deviceCount: number
+  onlineCount: number
+  devices: RemoteDevice[]
+  tunnel: { state: string; url?: string; reason?: string; hint?: string }
+  cloudflaredPath?: string
+  controlNote: string
+}
+
+const status = ref<RemoteStatus | null>(null)
+const qrDataUrl = ref('')
+const pairUrl = ref('')
+const tokenExpiresAt = ref<number | null>(null)
+const busy = ref(false)
+const message = ref('')
+const messageType = ref<'success' | 'error'>('success')
+const tunnelOn = ref(false)
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
+// 管理面仅回环：非回环（公网/局域网打开的桌面浏览器）不给配对入口
+const isLoopback = computed(() => {
+  if (typeof location === 'undefined') return true
+  const h = location.hostname
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
+})
+
+const enabled = computed(() => status.value?.enabled ?? false)
+const lanAvailable = computed(() => status.value?.lanAvailable ?? false)
+const publicUrl = computed(() => status.value?.publicUrl)
+const deviceCount = computed(() => status.value?.deviceCount ?? 0)
+const onlineCount = computed(() => status.value?.onlineCount ?? 0)
+const devices = computed(() => status.value?.devices ?? [])
+const tunnelState = computed(() => status.value?.tunnel?.state ?? 'off')
+const tunnelHint = computed(() => {
+  const t = status.value?.tunnel
+  if (!t) return ''
+  if (t.state === 'failed') return t.reason || '隧道启动失败，将自动重试'
+  if (t.state === 'binaryMissing') return t.hint || ''
+  return ''
+})
+
+const PHASE_LABELS: Record<string, string> = {
+  'lan-required': '未绑定局域网（二维码不可用）',
+  stopped: '已停止',
+  waiting: '等待设备连接',
+  connected: '已连接',
+  disconnected: '设备离线',
+}
+
+const phaseLabel = computed(() =>
+  status.value ? PHASE_LABELS[status.value.phase] || status.value.phase : '加载中...',
+)
+
+const TUNNEL_LABELS: Record<string, string> = {
+  off: '已关闭',
+  starting: '启动中...',
+  running: '运行中',
+  failed: '启动失败（自动重试中）',
+  binaryMissing: '未找到 cloudflared',
+}
+
+const tunnelLabel = computed(() => TUNNEL_LABELS[tunnelState.value] || tunnelState.value)
+
+/** 由 User-Agent 推断设备名（回退到短 id）。 */
+function deviceName(d: RemoteDevice): string {
+  const ua = d.userAgent || ''
+  if (/iPhone/i.test(ua)) return 'iPhone'
+  if (/iPad/i.test(ua)) return 'iPad'
+  if (/Android.*Mobile/i.test(ua)) return 'Android 手机'
+  if (/Android/i.test(ua)) return 'Android 平板'
+  if (/Macintosh/i.test(ua)) return 'Mac'
+  if (/Windows/i.test(ua)) return 'Windows 电脑'
+  if (/Linux/i.test(ua)) return 'Linux 电脑'
+  return '未知设备'
+}
+
+function formatTime(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** 用 qrcode-generator 渲染成 dataURL（与开发工具里的二维码工具同源用法）。 */
+function renderQr(text: string) {
+  const code = qr(0, 'M')
+  code.addData(text)
+  code.make()
+  const count = code.getModuleCount()
+  const cell = 6
+  const margin = cell * 3
+  const size = count * cell + margin * 2
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.fillStyle = '#FFFFFF'
+  ctx.fillRect(0, 0, size, size)
+  ctx.fillStyle = '#000000'
+  for (let r = 0; r < count; r++) {
+    for (let c = 0; c < count; c++) {
+      if (code.isDark(r, c)) {
+        ctx.fillRect(margin + c * cell, margin + r * cell, cell, cell)
+      }
+    }
+  }
+  qrDataUrl.value = canvas.toDataURL('image/png')
+}
+
+async function refresh() {
+  const res = await remoteApi<RemoteStatus>('status')
+  if (res.success && res.data) {
+    status.value = res.data
+    if (res.data.tunnel?.state === 'running') tunnelOn.value = true
+    if (res.data.tunnel?.state === 'off' && !res.data.publicUrl) tunnelOn.value = false
+  }
+}
+
+async function generateQr() {
+  busy.value = true
+  message.value = ''
+  try {
+    const res = await remoteApi<{
+      url: string
+      token: string
+      expiresAt: number
+      base: string
+    }>('pair', { method: 'POST', body: { autoTunnel: tunnelOn.value } })
+    if (!res.success || !res.data) {
+      message.value = res.error || '生成失败'
+      messageType.value = 'error'
+      return
+    }
+    pairUrl.value = res.data.url
+    tokenExpiresAt.value = res.data.expiresAt
+    renderQr(res.data.url)
+    message.value = '二维码已生成。用手机扫码即可配对（令牌有效期 10 分钟）。'
+    messageType.value = 'success'
+    await refresh()
+  } finally {
+    busy.value = false
+  }
+}
+
+async function startTunnel() {
+  busy.value = true
+  message.value = ''
+  try {
+    // 开启隧道并同时铸造一枚新二维码（隧道 URL 就绪后二维码需刷新）
+    await generateQr()
+    tunnelOn.value = true
+    message.value = '公网隧道启动中。URL 就绪后请点「刷新二维码」，扫码即可从外网访问。'
+    messageType.value = 'success'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function stopTunnel() {
+  busy.value = true
+  try {
+    const res = await remoteApi('stop', { method: 'POST', body: {} })
+    if (res.success) {
+      tunnelOn.value = false
+      qrDataUrl.value = ''
+      pairUrl.value = ''
+      tokenExpiresAt.value = null
+      message.value = '已停止远程访问并关闭隧道。'
+      messageType.value = 'success'
+      await refresh()
+    }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function stopAll() {
+  busy.value = true
+  try {
+    const res = await remoteApi('stop', { method: 'POST', body: {} })
+    if (res.success) {
+      qrDataUrl.value = ''
+      pairUrl.value = ''
+      tokenExpiresAt.value = null
+      tunnelOn.value = false
+      message.value = '已停止远程访问：全部设备已撤销，隧道已关闭。'
+      messageType.value = 'success'
+      await refresh()
+    }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function revoke(deviceId: string) {
+  busy.value = true
+  try {
+    const res = await remoteApi('revoke', { method: 'POST', body: { deviceId } })
+    message.value = res.success ? '设备已撤销（其下一次请求即被切断）。' : res.error || '撤销失败'
+    messageType.value = res.success ? 'success' : 'error'
+    await refresh()
+  } finally {
+    busy.value = false
+  }
+}
+
+async function copyPairUrl() {
+  if (!pairUrl.value) return
+  try {
+    await navigator.clipboard.writeText(pairUrl.value)
+    message.value = '配对链接已复制'
+    messageType.value = 'success'
+  } catch {
+    message.value = '复制失败，请手动选中复制'
+    messageType.value = 'error'
+  }
+}
+
+onMounted(async () => {
+  // 移动端竖屏访问设置页时启用触控适配（与桌面端同一份界面）
+  if (isPortraitTouchDevice()) applyMobileAdaptation()
+  await refresh()
+  // 轻量轮询：设备在线状态与隧道状态变化（10s，页面隐藏时暂停）
+  pollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    void refresh()
+  }, 10_000)
+})
+
+onUnmounted(() => {
+  if (pollTimer) clearInterval(pollTimer)
+})
+</script>

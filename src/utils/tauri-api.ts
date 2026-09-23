@@ -419,6 +419,41 @@ async function tauriCall<T>(command: string, args: Record<string, unknown> = {},
   return res.data as T
 }
 
+// ============ 远程访问（/api/remote/*，仅回环可调） ============
+// 这组端点是**独立于 /api/invoke 的管理面**：它们不携带 JWT（配对是外层门控，
+// JWT 是内层认证），因此不走 tauriInvoke。回环访问天然放行；公网调用会被门控
+// 以 403 拒绝（见 webserver/src/remote/gate.rs）。
+//
+// 桌面端（Tauri）：本机 webview 的 origin 是 tauri://localhost，直接 fetch
+// 内置服务 http://127.0.0.1:14200 属跨域，CORS 已放行（见 webserver/src/lib.rs）。
+
+/** 远程访问管理面的基址（桌面端指向内置服务；Web 端同源）。 */
+function remoteBase(): string {
+  if (isTauri()) return imBaseResolved || EMBEDDED_WEB_CANDIDATES[0]
+  return API_BASE || ''
+}
+
+/** 调用 /api/remote/* 管理端点，返回统一 { success, data, error } 结构。 */
+export async function remoteApi<T = unknown>(
+  path: string,
+  init?: { method?: string; body?: unknown },
+): Promise<{ success: boolean; data?: T; error?: string; code?: string }> {
+  const method = init?.method || 'GET'
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  try {
+    const res = await fetch(`${remoteBase()}/api/remote/${path}`, {
+      method,
+      headers,
+      body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+    })
+    const payload = await res.json().catch(() => null)
+    if (payload && typeof payload === 'object') return payload
+    return { success: false, error: `请求失败（HTTP ${res.status}）` }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : '网络错误' }
+  }
+}
+
 export { tauriInvoke, tauriCall, getImHttpBase, ensureImToken, getImToken, setImToken }
 
 // ============ 项目 ============

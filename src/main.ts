@@ -3,6 +3,7 @@ import { createPinia } from "pinia";
 import { createI18n } from "vue-i18n";
 import App from "./App.vue";
 import router from "./router";
+import { installMobileAdaptation } from "./utils/mobile-adapt";
 
 // Tailwind CSS + daisyUI + global CSS variables
 import "./styles.css";
@@ -37,6 +38,11 @@ const pinia = createPinia();
 app.use(pinia);
 app.use(router);
 app.use(i18n);
+
+// 移动端竖屏触控适配层：手机浏览时在官方界面上注入安全区 / 44px 触控目标 /
+// 16px 输入框（防 iOS 聚焦缩放）。桌面与横屏永不触碰；可用
+// sessionStorage['supertool-remote-force-desktop'] = '1' 手动关闭。
+installMobileAdaptation();
 
 // Global error handler
 window.onerror = function (msg, url, line, col, error) {

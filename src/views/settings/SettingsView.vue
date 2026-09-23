@@ -41,6 +41,12 @@
         <span>数据与维护</span>
       </button>
       <button class="tab tab-bordered tab-sm flex items-center gap-1"
+        :class="tab === 'remote' ? 'tab-active' : ''"
+        @click="tab = 'remote'">
+        <SvgIcon name="globe" size="16" />
+        <span>远程访问</span>
+      </button>
+      <button class="tab tab-bordered tab-sm flex items-center gap-1"
         :class="tab === 'about' ? 'tab-active' : ''"
         @click="tab = 'about'">
         <SvgIcon name="info" size="16" />
@@ -131,6 +137,11 @@
       </div>
     </div>
 
+    <!-- ==================== 远程访问 Tab ==================== -->
+    <div v-if="tab === 'remote'" class="space-y-4">
+      <RemoteAccessCard />
+    </div>
+
     <!-- ==================== About Tab ==================== -->
     <div v-if="tab === 'about'" class="space-y-4">
       <div class="bg-base-100 border border-base-content/10 rounded-xl p-5">
@@ -178,6 +189,7 @@ import ShortcutSettings from './ShortcutSettings.vue'
 import AiModelSettings from './AiModelSettings.vue'
 import DataBackup from '@/views/backup/DataBackup.vue'
 import EncryptionKeyCard from './EncryptionKeyCard.vue'
+import RemoteAccessCard from './RemoteAccessCard.vue'
 import DiskCleaner from '@/components/DiskCleaner.vue'
 import AuditView from '@/views/audit/AuditView.vue'
 import { ref, computed, watch, onMounted } from 'vue'
@@ -196,10 +208,10 @@ const settingsStore = useSettingsStore()
 const { toggleTheme } = useTheme()
 const { switchLanguage } = useLanguage()
 
-type SettingsTab = 'general' | 'notifications' | 'shortcuts' | 'about' | 'ai' | 'data'
+type SettingsTab = 'general' | 'notifications' | 'shortcuts' | 'about' | 'ai' | 'data' | 'remote'
 // 支持 /settings?tab=ai 直达（AI 助手的「去配置模型」按钮会带这个参数过来）
 const initialTab = (route.query?.tab as SettingsTab) || 'general'
-const tab = ref<SettingsTab>(['general', 'notifications', 'shortcuts', 'about', 'ai', 'data'].includes(initialTab) ? initialTab : 'general')
+const tab = ref<SettingsTab>(['general', 'notifications', 'shortcuts', 'about', 'ai', 'data', 'remote'].includes(initialTab) ? initialTab : 'general')
 const appVersion = ref(__APP_VERSION__ || '')
 const dataDir = ref('')
 

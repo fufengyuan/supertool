@@ -10,6 +10,14 @@ const routes = [
     meta: { requiresAuth: false },
   },
   {
+    // 远程访问拦截页：未配对设备（或服务端交付的兜底页转到此）的配对指引。
+    // 免鉴权——未配对设备本就没有 JWT，必须能看到这一页。
+    path: '/pair',
+    name: 'RemotePair',
+    component: () => import('../views/RemotePair.vue'),
+    meta: { requiresAuth: false },
+  },
+  {
     path: '/',
     component: MainLayout,
     children: [
@@ -171,6 +179,12 @@ router.beforeEach((to, _from, next) => {
 
   // 登录页放行
   if (to.path === '/login') {
+    next()
+    return
+  }
+
+  // 远程访问拦截页放行：未配对设备没有 JWT，必须能进入配对指引
+  if (to.path === '/pair') {
     next()
     return
   }
