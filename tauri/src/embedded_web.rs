@@ -7,6 +7,7 @@
 //!    只跑一个服务实例，避免"桌面库/部署库"两个 IM 宇宙分裂导致互不见在线）。
 
 use std::net::{TcpListener, SocketAddr};
+use std::sync::Arc;
 
 use supertool_core::logic::CoreService;
 
@@ -51,7 +52,7 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
         }
     };
 
-    let state = AppState::new(core, data_dir, secret);
+    let state = AppState::with_remote(core, data_dir, secret, true, 0);
 
     // 端口候选：14200 优先（与独立部署地址一致），失败退 14999..+8
     let mut ports = vec![PRIMARY_PORT];
@@ -67,15 +68,27 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
         match TcpListener::bind(addr) {
             Ok(listener) => {
                 log::info!("[EmbeddedWeb] 内置 Web 服务启动: http://{} （局域网可访问，手机连 http://<本机IP>:{}）", addr, port);
-                let app = build_router(state);
+                // 远程访问：注入本端口（隧道转发目标）与局域网基址（二维码可用地址）
+                if let Some(remote) = state.remote.clone() {
+                    let lan = lan_bases_for_port(port);
+                    if !lan.is_empty() {
+                        log::info!("[EmbeddedWeb] 远程访问已启用：{} 个局域网地址可配对", lan.len());
+                    }
+                    remote.set_lan_bases(lan);
+                }
+                let app = build_router(Arc::clone(&state));
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .map_err(|e| format!("TcpListener 转换失败: {}", e))?;
-                axum::serve(
+                let serve_result = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
-                .await
-                .map_err(|e| format!("Web 服务运行失败: {}", e))?;
+                .await;
+                // 服务结束（应用退出）：清理 cloudflared 子进程，防孤儿
+                if let Some(remote) = state.remote.clone() {
+                    remote.shutdown();
+                }
+                serve_result.map_err(|e| format!("Web 服务运行失败: {}", e))?;
                 return Ok(());
             }
             Err(e) => {
@@ -85,6 +98,24 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
         }
     }
     Err(format!("内置 Web 服务端口全部被占用: {}", last_err))
+}
+
+/// 枚举可构造二维码的局域网基址（IP 字面量, base_url）。
+///
+/// 只做标准库 UDP connect 探测默认出口地址，**不修改任何网络配置**。
+fn lan_bases_for_port(port: u16) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = socket.local_addr() {
+                let ip = local.ip();
+                if !ip.is_loopback() {
+                    out.push((ip.to_string(), format!("http://{}:{}", ip, port)));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 生成并持久化一个随机 JWT secret（32 字节 hex）

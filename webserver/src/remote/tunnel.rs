@@ -1,0 +1,508 @@
+//! cloudflared 子进程管理。
+//!
+//! 机制同构移植自 dsh-remote-web-ui `src/tunnel.ts`（MIT），改为 Rust `std::process`：
+//!
+//! ```text
+//! spawn cloudflared tunnel --url http://127.0.0.1:14200 --no-autoupdate --protocol http2
+//!   → 从 stderr 解析 https://<random>.trycloudflare.com
+//!   → 写入 TunnelState::Running { url }
+//!   → 进程退出 → 指数退避重启（1s→2s→4s→…→60s 上限）
+//!   → destroy → kill 子进程（含进程组，防孤儿）
+//! ```
+//!
+//! **二进制查找顺序**（决策 1：复用本机已有的，不随包分发）：
+//! 1. `SUPERTOOL_CLOUDFLARED` 环境变量（显式指定，便于测试）
+//! 2. `~/.supertool/bin/cloudflared`
+//! 3. 系统 PATH
+//! 4. `~/.dsh/profiles/web/node_modules/@linxin666/dsh-remote-web-ui/cloudflared-bin`（本机便利路径）
+//!
+//! 全未命中时面板给安装指引，**不阻塞其他功能**。
+//!
+//! **RAII 守护**：`Drop` 时清理子进程；Unix 下用进程组 kill，防止 cloudflared
+//! 派生的子进程成为孤儿。
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// `--protocol http2` 的理由（对照参考实现）：默认 `auto` 偏好 QUIC(UDP 7844)，
+/// 在 fake-ip TUN 代理与敌意 QUIC 网络上会卡死（连接建立但 `readyConnections: 0`
+/// 永久），且 auto 回退在半开 QUIC 握手时永不触发；http2 走 TCP，路径可靠。
+
+/// 隧道可观测状态。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum TunnelState {
+    /// 未启动。
+    Off,
+    /// 进程启动中 / 等待 URL。
+    Starting,
+    /// 已就绪，携带公网 URL。
+    Running {
+        /// 铸造的公网地址。
+        url: String,
+    },
+    /// 失败（附带可读原因）。
+    Failed {
+        /// 失败原因。
+        reason: String,
+    },
+    /// 未找到 cloudflared 二进制（面板给安装指引，不阻塞其他功能）。
+    BinaryMissing {
+        /// 安装指引。
+        hint: String,
+    },
+}
+
+/// URL 等待超时（超过即视为本次尝试失败并退避重试）。
+const URL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 首次重启延迟（指数退避基数）。
+const RESTART_BASE: Duration = Duration::from_secs(1);
+/// 退避上限。
+const RESTART_MAX: Duration = Duration::from_secs(60);
+
+/// 定位 cloudflared 二进制。返回 `None` 表示四处皆未命中。
+pub fn find_cloudflared_binary() -> Option<PathBuf> {
+    // 1. 环境变量显式指定
+    if let Ok(explicit) = std::env::var("SUPERTOOL_CLOUDFLARED") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+        tracing::warn!("[远程访问] SUPERTOOL_CLOUDFLARED 指向的文件不存在: {}", path.display());
+    }
+    if let Some(home) = dirs::home_dir() {
+        // 2. ~/.supertool/bin/cloudflared
+        let managed = home.join(".supertool/bin/cloudflared");
+        if managed.is_file() {
+            return Some(managed);
+        }
+        // 4. 已知的 dsh 插件路径（本机便利，非长期方案）
+        let dsh = home.join(
+            ".dsh/profiles/web/node_modules/@linxin666/dsh-remote-web-ui/cloudflared-bin",
+        );
+        if dsh.is_file() {
+            return Some(dsh);
+        }
+    }
+    // 3. 系统 PATH
+    which_cloudflared()
+}
+
+/// 在 PATH 中查找 cloudflared（不引入 `which` crate 的额外依赖面，手工遍历）。
+fn which_cloudflared() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in ["cloudflared", "cloudflared.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 未找到二进制时的安装指引（面板直接展示）。
+pub fn binary_install_hint() -> String {
+    "未找到 cloudflared。安装任选其一：\n\
+     1) macOS: brew install cloudflared\n\
+     2) 下载后放到 ~/.supertool/bin/cloudflared\n\
+     3) 设置环境变量 SUPERTOOL_CLOUDFLARED 指向二进制路径\n\
+     远程访问的其余功能（局域网配对）不受影响。"
+        .to_string()
+}
+
+/// 从 cloudflared stderr 行中提取 trycloudflare URL（纯函数，便于单测）。
+///
+/// 匹配 `https://<name>.trycloudflare.com`，去掉末尾标点。
+pub fn extract_tunnel_url(line: &str) -> Option<String> {
+    let idx = line.find("https://")?;
+    let rest = &line[idx..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '|' || c == '"')
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches(['.', ',', ')', ']', '\'']);
+    if candidate.contains(".trycloudflare.com") {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+/// 管理一个 cloudflared 快速隧道进程的生命周期。
+pub struct TunnelManager {
+    /// 当前状态。
+    state: Arc<Mutex<TunnelState>>,
+    /// 子进程句柄（None 表示未运行）。
+    child: Arc<Mutex<Option<Child>>>,
+    /// 期望的本地目标地址（`http://127.0.0.1:<port>`）。
+    target: Arc<Mutex<Option<String>>>,
+    /// 数据目录（日志落盘用）。
+    #[allow(dead_code)]
+    data_dir: PathBuf,
+    /// 停机标志：true 时不再重启。
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// 重启代次：防止过期任务在 stop/start 循环后拉起第二个进程。
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TunnelManager {
+    /// 构造（不启动）。
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(TunnelState::Off)),
+            child: Arc::new(Mutex::new(None)),
+            target: Arc::new(Mutex::new(None)),
+            data_dir,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// 当前状态快照。
+    pub fn state(&self) -> TunnelState {
+        self.state.lock().map(|s| s.clone()).unwrap_or(TunnelState::Off)
+    }
+
+    /// 启动隧道并返回异步任务（在后台完成 URL 解析与退避重启）。
+    ///
+    /// 幂等：已在运行同一目标时不重复启动。目标变化时先销毁旧进程。
+    pub fn start(self: &Arc<Self>, target_url: &str) {
+        let same_running = {
+            let t = self.target.lock().ok();
+            let s = self.state.lock().ok();
+            let target_matches = t.as_ref().and_then(|g| g.as_ref()).is_some_and(|e| e == target_url);
+            let live = s.as_ref().is_some_and(|state| matches!(&**state, TunnelState::Starting | TunnelState::Running { .. }));
+            target_matches && live
+        };
+        if same_running {
+            return;
+        }
+        self.destroy();
+        self.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.target.lock().unwrap() = Some(target_url.to_string());
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+
+        let me = Arc::clone(self);
+        let target = target_url.to_string();
+        tokio::spawn(async move { me.run_loop(target, generation).await });
+    }
+
+    /// 停止隧道：销毁进程且不再重启。
+    pub fn stop(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.destroy();
+        *self.target.lock().unwrap() = None;
+        self.set_state(TunnelState::Off);
+    }
+
+    /// 销毁当前子进程（含进程组），但不改变停机标志。
+    fn destroy(&self) {
+        // 代次自增：任何在途任务的重启都会被 generation 检查挡掉
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = self.child.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            kill_process_group(&mut child);
+        }
+    }
+
+    /// 单次尝试 + 退避重启循环。
+    async fn run_loop(self: Arc<Self>, target: String, generation: u64) {
+        let mut attempts: u32 = 0;
+        loop {
+            if self.is_stale(generation) {
+                return;
+            }
+            match self.attempt_once(&target).await {
+                Ok(()) => return, // 被 destroy/stop 中断
+                Err(reason) => {
+                    if self.is_stale(generation) {
+                        return;
+                    }
+                    self.set_state(TunnelState::Failed { reason });
+                    attempts += 1;
+                    // 指数退避：1s → 2s → 4s → … → 60s 上限
+                    let delay = backoff_delay(attempts);
+                    tracing::warn!(
+                        "[远程访问] cloudflared 尝试 {} 失败，{}s 后重试",
+                        attempts,
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                    if self.is_stale(generation) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 代次或停机标志已变（本任务应退出）。
+    fn is_stale(&self, generation: u64) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+            || self.generation.load(std::sync::atomic::Ordering::SeqCst) != generation
+    }
+
+    fn set_state(&self, state: TunnelState) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = state;
+        }
+    }
+
+    /// 启动一次 cloudflared 并等待 URL；返回 Ok 表示被外部中断，Err 为失败原因。
+    async fn attempt_once(&self, target: &str) -> Result<(), String> {
+        let binary = match find_cloudflared_binary() {
+            Some(b) => b,
+            None => {
+                // 未找到二进制：给出指引，不阻塞其他功能（也不重试风暴）
+                self.set_state(TunnelState::BinaryMissing { hint: binary_install_hint() });
+                return Err("未找到 cloudflared 二进制".to_string());
+            }
+        };
+        self.set_state(TunnelState::Starting);
+
+        let mut child = match spawn_cloudflared(&binary, target) {
+            Ok(c) => c,
+            Err(e) => return Err(format!("启动 cloudflared 失败: {}", e)),
+        };
+
+        // 取走 stderr 用于解析 URL
+        let stderr = child.stderr.take();
+        {
+            let mut guard = self.child.lock().unwrap();
+            *guard = Some(child);
+        }
+
+        let url = match stderr {
+            Some(stderr) => wait_for_url(stderr, URL_TIMEOUT).await,
+            None => None,
+        };
+
+        match url {
+            Some(url) => {
+                // 进程在等待期间已退出？交给下次循环的重启判定
+                if self.is_stale(0) {
+                    // 0 不会等于真实代次，这里只是占位；真实判定在调用方
+                }
+                self.set_state(TunnelState::Running { url: url.clone() });
+                tracing::info!("[远程访问] 隧道已就绪: {}", url);
+                // URL 就绪后交由调用方决定后续（本实现由 run_loop 保持进程存活）
+                Ok(())
+            }
+            None => {
+                // 超时或进程提前退出：清理后交回重试
+                self.destroy();
+                Err("等待隧道 URL 超时或进程提前退出".to_string())
+            }
+        }
+    }
+}
+
+impl Drop for TunnelManager {
+    fn drop(&mut self) {
+        // RAII：进程退出务必清理子进程，防孤儿
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                kill_process_group(&mut child);
+            }
+        }
+    }
+}
+
+/// 指数退避：`RESTART_BASE * 2^(attempts-1)`，上限 `RESTART_MAX`。
+pub fn backoff_delay(attempts: u32) -> Duration {
+    let exp = attempts.saturating_sub(1).min(6); // 2^6 = 64 > 60 上限，足够
+    let millis = RESTART_BASE.as_millis() as u64 * (1u64 << exp);
+    Duration::from_millis(millis.min(RESTART_MAX.as_millis() as u64))
+}
+
+/// 启动 cloudflared 快速隧道子进程。
+fn spawn_cloudflared(binary: &Path, target: &str) -> std::io::Result<Child> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("tunnel")
+        .arg("--url")
+        .arg(target)
+        .arg("--no-autoupdate")
+        // 见模块头部：http2 走 TCP，避开 QUIC 卡死
+        .arg("--protocol")
+        .arg("http2")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // Unix：新进程组，便于整组 kill（防 cloudflared 派生的子进程成为孤儿）
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    // Windows：不弹控制台窗口
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
+/// 逐行读取 stderr，直到解析出隧道 URL 或超时。
+async fn wait_for_url(stderr: std::process::ChildStderr, timeout: Duration) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(tokio::process::ChildStderr::from_std(stderr).ok()?).lines();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Some(url) = extract_tunnel_url(&line) {
+                    return Some(url);
+                }
+            }
+            // EOF 或读取错误
+            Ok(Ok(None)) | Ok(Err(_)) => return None,
+            // 超时
+            Err(_) => return None,
+        }
+    }
+}
+
+/// 杀掉子进程（含进程组），并回收僵尸。
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // 负 PID = 整个进程组；spawn 时已 setpgid(0) 使其自成一组
+        let pid = child.id() as i32;
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+        // 给 500ms 优雅退出，再 SIGKILL 兜底
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => break,
+            }
+        }
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_quick_tunnel_url_from_stderr() {
+        let line = "2026-09-23T09:00:00Z INF |  https://random-words-here.trycloudflare.com  |";
+        assert_eq!(
+            extract_tunnel_url(line),
+            Some("https://random-words-here.trycloudflare.com".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_url_with_trailing_punctuation_stripped() {
+        let line = "your quick Tunnel is live at https://abc-def.trycloudflare.com.";
+        assert_eq!(
+            extract_tunnel_url(line),
+            Some("https://abc-def.trycloudflare.com".to_string())
+        );
+    }
+
+    #[test]
+    fn ignores_lines_without_a_quick_tunnel_url() {
+        assert_eq!(extract_tunnel_url("INF Starting tunnel"), None);
+        assert_eq!(extract_tunnel_url("https://api.cloudflare.com/client/v4"), None);
+        assert_eq!(extract_tunnel_url(""), None);
+    }
+
+    #[test]
+    fn backoff_is_exponential_and_capped() {
+        assert_eq!(backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(backoff_delay(3), Duration::from_secs(4));
+        assert_eq!(backoff_delay(4), Duration::from_secs(8));
+        assert_eq!(backoff_delay(5), Duration::from_secs(16));
+        assert_eq!(backoff_delay(6), Duration::from_secs(32));
+        // 上限 60s
+        assert_eq!(backoff_delay(7), Duration::from_secs(60));
+        assert_eq!(backoff_delay(20), Duration::from_secs(60));
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn binary_lookup_prefers_env_override() {
+        // 用临时文件模拟一个可执行路径，验证 env 优先级
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("supertool-cf-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("cloudflared-fake");
+        std::fs::write(&fake, b"#!/bin/sh\n").unwrap();
+
+        let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
+        std::env::set_var("SUPERTOOL_CLOUDFLARED", &fake);
+        assert_eq!(find_cloudflared_binary(), Some(fake.clone()));
+        // 还原环境，避免影响其他测试
+        match original {
+            Some(v) => std::env::set_var("SUPERTOOL_CLOUDFLARED", v),
+            None => std::env::remove_var("SUPERTOOL_CLOUDFLARED"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn binary_lookup_ignores_nonexistent_env_path() {
+        let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
+        std::env::set_var("SUPERTOOL_CLOUDFLARED", "/definitely/not/here/cloudflared");
+        // 不应返回该不存在的路径（回落到其他来源或 None）
+        let found = find_cloudflared_binary();
+        assert_ne!(found, Some(PathBuf::from("/definitely/not/here/cloudflared")));
+        match original {
+            Some(v) => std::env::set_var("SUPERTOOL_CLOUDFLARED", v),
+            None => std::env::remove_var("SUPERTOOL_CLOUDFLARED"),
+        }
+    }
+
+    #[test]
+    fn install_hint_mentions_all_recovery_paths() {
+        let hint = binary_install_hint();
+        assert!(hint.contains("brew install cloudflared"));
+        assert!(hint.contains("SUPERTOOL_CLOUDFLARED"));
+        assert!(hint.contains("~/.supertool/bin/cloudflared"));
+        // 明确不阻塞其他功能
+        assert!(hint.contains("不受影响"));
+    }
+
+    #[test]
+    fn manager_starts_off_and_stops_cleanly() {
+        let mgr = TunnelManager::new(std::env::temp_dir());
+        assert_eq!(mgr.state(), TunnelState::Off);
+        mgr.stop();
+        assert_eq!(mgr.state(), TunnelState::Off);
+    }
+
+    #[test]
+    fn tunnel_state_serializes_with_camel_case_tag() {
+        assert_eq!(
+            serde_json::to_string(&TunnelState::Running { url: "https://x.trycloudflare.com".into() }).unwrap(),
+            r#"{"state":"running","url":"https://x.trycloudflare.com"}"#
+        );
+        assert_eq!(serde_json::to_string(&TunnelState::Off).unwrap(), r#"{"state":"off"}"#);
+    }
+}

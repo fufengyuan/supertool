@@ -250,23 +250,93 @@ async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::
     println!("  数据目录: {}", rt.data_dir.display());
     println!("  首次访问请注册管理员账号");
 
-    let state = AppState::new(
+    let state = AppState::with_remote(
         rt.core,
         rt.data_dir,
         std::env::var("SUPERTOOL_JWT_SECRET")
             .unwrap_or_else(|_| "supertool-dev-secret-change-me-please".to_string()),
+        true,
+        port,
     );
 
-    let app = build_router(state);
+    // 远程访问：注入局域网基址（二维码可用的 IP 字面量）。
+    // 仅当绑定全部网卡时才可构造局域网链接；回环绑定下二维码留待隧道提供。
+    if let Some(remote) = state.remote.clone() {
+        let lan = lan_bases_for_bind(host, port);
+        if !lan.is_empty() {
+            println!(
+                "  远程访问: 已启用（手机可配对访问，{} 个局域网地址）",
+                lan.len()
+            );
+        } else if host == "0.0.0.0" || host == "::" {
+            println!("  远程访问: 已启用（局域网地址探测为空，可在设置中开启隧道）");
+        } else {
+            println!("  远程访问: 已启用（绑定回环，手机访问请开启隧道）");
+        }
+        remote.set_lan_bases(lan);
+    }
+
+    let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     // with_connect_info：让 handler 能拿到客户端 IP（登录/注册限流按 IP 计数）
-    axum::serve(
+    let serve_future = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
+    );
+
+    // RAII 守护：进程退出（含 Ctrl-C）时清理 cloudflared 子进程，防孤儿。
+    let shutdown = async move {
+        let _ = tokio::signal::ctrl_c().await;
+        if let Some(remote) = state.remote.clone() {
+            remote.shutdown();
+        }
+    };
+
+    tokio::select! {
+        result = serve_future => { result?; }
+        _ = shutdown => {
+            println!("\nSuperTool Web 服务已停止");
+        }
+    }
 
     Ok(())
+}
+
+/// 依据绑定地址枚举可构造二维码的局域网基址 `(IP 字面量, base_url)`。
+///
+/// `0.0.0.0` / `::` 表示监听全部网卡：枚举非回环的私有网卡地址。
+/// 具体字面量绑定则直接使用该字面量（回环除外——回环地址对手机不可达）。
+fn lan_bases_for_bind(host: &str, port: u16) -> Vec<(String, String)> {
+    let is_wildcard = host == "0.0.0.0" || host == "::" || host == "[::]";
+    if !is_wildcard {
+        if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+            return Vec::new();
+        }
+        return vec![(host.to_string(), format!("http://{}:{}", host, port))];
+    }
+    local_ip_addresses()
+        .into_iter()
+        .map(|ip| (ip.clone(), format!("http://{}:{}", ip, port)))
+        .collect()
+}
+
+/// 枚举本机非回环 IPv4 地址（局域网可达地址）。
+///
+/// 只用标准库的 UDP connect 技巧探测默认出口地址，不做任何网络配置改动。
+fn local_ip_addresses() -> Vec<String> {
+    let mut out = Vec::new();
+    // 探测默认出口地址（不发送任何数据包，仅让内核选源地址）
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = socket.local_addr() {
+                let ip = local.ip();
+                if !ip.is_loopback() {
+                    out.push(ip.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 初始化 runtime 并注入全局 --json 模式
