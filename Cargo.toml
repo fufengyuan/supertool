@@ -75,7 +75,13 @@ incremental = true
 codegen-units = 256
 
 [profile.release]
-strip = true
+# 只剥 DWARF 调试信息，**保留符号表**。
+#
+# 原为 `strip = true`（连符号表一起剥），后果：线上真实 panic 抓到的调用栈全是
+# `???`，无法定位。7.13.0 的「Web 服务全挂起」排查中，正因如此只能靠手动加 trace
+# 日志逐层缩小范围，代价极高。
+# `strip = "debuginfo"` 可让真机栈直接显示函数名与源文件行号，体积增量可接受。
+strip = "debuginfo"
 lto = true
 codegen-units = 1
 opt-level = "z"
