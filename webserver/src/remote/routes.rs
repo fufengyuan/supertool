@@ -217,11 +217,16 @@ async fn remote_status(State(app): State<Arc<AppState>>) -> Response {
 
 /// 签发请求体。
 #[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct PairRequest {
     /// 可选：指定二维码使用的局域网字面量。
     #[serde(default)]
     pub address: Option<String>,
     /// 是否同时启动公网隧道（快速隧道）。
+    ///
+    /// ⚠️ 前端 `RemoteAccessCard.vue` 发送的是 `{"autoTunnel": true}`（camelCase），
+    /// 故本结构体必须带 `rename_all = "camelCase"`；否则该字段恒为 `None`，
+    /// 下方的隧道分支永不执行 —— 表现为桌面端开关点了没反应、`tunnel.state` 恒为 `off`。
     #[serde(default)]
     pub auto_tunnel: Option<bool>,
 }
@@ -415,6 +420,29 @@ mod tests {
         assert_eq!(urlencode("abc123"), "abc123");
         assert_eq!(urlencode("a b"), "a%20b");
         assert_eq!(urlencode("x/y"), "x%2Fy");
+    }
+
+    /// 回归：前端以 camelCase 提交（`RemoteAccessCard.vue` → `{ autoTunnel: true }`），
+    /// `PairRequest` 必须能解析该键，否则隧道分支恒不执行（`tunnel.state` 永远 `off`）。
+    #[test]
+    fn pair_request_accepts_camel_case_auto_tunnel() {
+        let req: PairRequest = serde_json::from_str(r#"{"autoTunnel":true}"#).unwrap();
+        assert_eq!(
+            req.auto_tunnel,
+            Some(true),
+            "camelCase 的 autoTunnel 未被解析，隧道开关将失效"
+        );
+        // 省略该字段时保持默认（不开隧道），不影响纯配对场景
+        let bare: PairRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(bare.auto_tunnel, None);
+        // 显式关闭
+        let off: PairRequest = serde_json::from_str(r#"{"autoTunnel":false}"#).unwrap();
+        assert_eq!(off.auto_tunnel, Some(false));
+        // address 同样按 camelCase 解析（结构体口径统一）
+        let addr: PairRequest =
+            serde_json::from_str(r#"{"address":"192.168.1.9","autoTunnel":true}"#).unwrap();
+        assert_eq!(addr.address.as_deref(), Some("192.168.1.9"));
+        assert_eq!(addr.auto_tunnel, Some(true));
     }
 
     #[test]
