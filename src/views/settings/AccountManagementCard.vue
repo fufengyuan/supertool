@@ -6,13 +6,13 @@
         <h2 class="flex items-center gap-2 text-base font-semibold text-base-content m-0">
           <SvgIcon name="user" size="16" />
           账号管理
-          <span class="badge badge-ghost badge-sm">仅管理员</span>
+          <span class="badge badge-ghost badge-sm">{{ isDesktop ? '本机可用' : '仅管理员' }}</span>
         </h2>
         <button class="btn btn-primary btn-sm" @click="openCreate">新建账号</button>
       </div>
 
       <p class="text-xs text-base-content/60 mb-4 leading-relaxed">
-        本服务不提供公网注册入口，账号一律在此维护。内置
+        {{ isDesktop ? '本机可随时维护账号' : '本服务不提供公网注册入口，账号一律在此维护' }}。内置
         <code class="bg-base-200 px-1 rounded">desktop</code>
         账号供桌面端 IM 使用，不可删除。
       </p>
@@ -170,10 +170,13 @@
 defineOptions({ name: 'AccountManagementCard' })
 import { ref, onMounted } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { adminApi, getToken, type AdminUser } from '@/utils/tauri-api'
+import { adminApi, getToken, isTauri, type AdminUser } from '@/utils/tauri-api'
 import { useToast } from '@/composables/useToast'
 
 const toast = useToast()
+
+/** 桌面端 = 本机功能，文案与「仅管理员」的措辞区分开 */
+const isDesktop = isTauri()
 
 const users = ref<AdminUser[]>([])
 const loading = ref(true)

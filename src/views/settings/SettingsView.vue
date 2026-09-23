@@ -46,8 +46,8 @@
         <SvgIcon name="globe" size="16" />
         <span>远程访问</span>
       </button>
-      <!-- 账号管理：仅管理员可见（后端 API 另有 403 兜底，隐藏只是体验优化） -->
-      <button v-if="isAdmin" class="tab tab-bordered tab-sm flex items-center gap-1"
+      <!-- 账号管理：桌面端无条件可见（本机功能）；Web 端仅管理员可见（后端 API 另有来源校验兜底） -->
+      <button v-if="canManageAccounts" class="tab tab-bordered tab-sm flex items-center gap-1"
         :class="tab === 'accounts' ? 'tab-active' : ''"
         @click="tab = 'accounts'">
         <SvgIcon name="user" size="16" />
@@ -149,8 +149,8 @@
       <RemoteAccessCard />
     </div>
 
-    <!-- ==================== 账号管理 Tab（仅管理员） ==================== -->
-    <AccountManagementCard v-if="tab === 'accounts' && isAdmin" />
+    <!-- ==================== 账号管理 Tab（桌面端本机无条件；Web 端仅管理员） ==================== -->
+    <AccountManagementCard v-if="tab === 'accounts' && canManageAccounts" />
 
     <!-- ==================== About Tab ==================== -->
     <div v-if="tab === 'about'" class="space-y-4">
@@ -227,8 +227,13 @@ const tab = ref<SettingsTab>(ALL_TABS.includes(initialTab) ? initialTab : 'gener
 const appVersion = ref(__APP_VERSION__ || '')
 const dataDir = ref('')
 
-// ===== 是否是管理员（决定「账号管理」Tab 是否可见；后端 API 另有 403 兜底）=====
+// ===== 是否是管理员（仅 Web 端用于决定「账号管理」Tab 是否可见；后端 API 另有来源校验兜底）=====
 const isAdmin = ref(false)
+
+// ===== 能否管理账号 =====
+// 桌面端：本机功能，**无条件可见可用**（内置身份 desktop 是 user 角色，不该被角色挡住）。
+// Web 端：可能有多个用户共用同一服务，保留管理员判断。
+const canManageAccounts = computed(() => isTauri() || isAdmin.value)
 
 // ===== Web 模式账户（登录用户信息 + 退出登录；桌面端无登录概念，不渲染）=====
 const router = useRouter()
@@ -274,8 +279,9 @@ watch(
 
 onMounted(async () => {
   isAdmin.value = isCurrentUserAdmin()
-  // 非管理员可能会话中途被降级：停在账号管理页时回落（后端同样会 403）
-  if (tab.value === 'accounts' && !isAdmin.value) tab.value = 'general'
+  // Web 端非管理员可能会话中途被降级：停在账号管理页时回落（后端同样会 403）。
+  // 桌面端无此限制（本机免角色），故只在 Web 端回落。
+  if (tab.value === 'accounts' && !canManageAccounts.value && !isTauri()) tab.value = 'general'
   await loadAppInfo()
 })
 </script>
