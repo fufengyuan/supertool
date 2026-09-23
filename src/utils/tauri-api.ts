@@ -37,19 +37,6 @@ export function setToken(token: string | null) {
 /** Web 模式下的 API base（默认同源） */
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
-/**
- * 当前是否本机（回环）访问。
- *
- * 注册已被后端限制为「仅回环来源」（403 `register-loopback-only`），这里仅用于
- * 前端提前隐藏注册入口，**不是**安全边界；权威判定在 `has-users` 的
- * `registerAllowed` 字段（后端按真实来源 IP 判定，Host 头伪装无效）。
- */
-export function isLoopbackHost(): boolean {
-  if (typeof location === 'undefined') return true
-  const h = location.hostname
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
-}
-
 // ============ 多用户 IM 通道（桌面端走本机内置 Web 服务，Web 端走同源 /api） ============
 // 桌面端启动时顺带起了 127.0.0.1:14999 的本机 Web 服务（embedded_web.rs），
 // 桌面端 IM 调用走该本机服务（HTTP + WS 定向推送）；Web 端走正常同源路径。
@@ -93,8 +80,10 @@ function setImToken(token: string | null) {
 }
 
 /** 桌面端：确保有本机 Web 服务的 JWT（**开箱即用**）。
- *  无 token 时自动注册/登录默认身份（desktop / 内置密码，用户名=主机名兜底），
- *  用户之后可在 IM 页「身份」入口重命名或登录其他已有账号。Web 端复用主 token。 */
+ *  无 token 时直接登录内置身份（desktop / 后端启动时幂等创建），
+ *  用户之后可在 IM 页「身份」入口重命名或登录其他已有账号。Web 端复用主 token。
+ *
+ *  注意：这里**没有注册**——HTTP 注册端点已删除，账号只在进程内部创建。 */
 async function ensureImToken(): Promise<string | null> {
   // Web 端复用主 token（同源）
   if (!isTauri()) return getToken()
@@ -107,28 +96,15 @@ async function ensureImToken(): Promise<string | null> {
   // 有 im token 直接用（无效时 imInvoke 会收到 401 并清理）
   const existing = getImToken()
   if (existing) return existing
-  // 自动创建/登录默认身份（desktop / 内置密码），保证开箱即用
+  // 登录内置身份（desktop 账号由 webserver 启动时幂等创建，前端只做 login）
   try {
     const CRED = { username: 'desktop', password: 'desktop-embedded' }
-    const hasRes = await fetch(`${base}/api/auth/has-users`).then(r => r.json())
-    if (!hasRes?.data?.hasUsers) {
-      await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) })
-    }
     const loginRes = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) }).then(r => r.json())
     if (loginRes?.success && loginRes.data?.token) {
       setImToken(loginRes.data.token)
       return loginRes.data.token
     }
-    // 登录失败（desktop 不存在）：注册后重登
-    const regRes = await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) }).then(r => r.json())
-    if (regRes?.success) {
-      const l2 = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CRED) }).then(r => r.json())
-      if (l2?.success && l2.data?.token) {
-        setImToken(l2.data.token)
-        return l2.data.token
-      }
-    }
-    console.error('[IM] 默认身份自动登录失败', loginRes, regRes)
+    console.error('[IM] 内置身份自动登录失败', loginRes)
     return null
   } catch (e) {
     console.error('[IM] 桌面端无法连本机 Web 服务（内置服务未启动？）', e)
@@ -1272,22 +1248,6 @@ export function useImAPI() {
       const tok = await ensureImToken()
       return !!tok
     },
-    /** 桌面端：注册身份（本机服务 web_users）并自动登录 */
-    imRegister: async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
-      const base = await resolveImBase()
-      if (!base) return { success: false, error: '本机内置 Web 服务未启动' }
-      try {
-        await fetch(`${base}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
-        const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) }).then(r => r.json())
-        if (login?.success && login.data?.token) {
-          setImToken(login.data.token)
-          return { success: true }
-        }
-        return { success: false, error: login?.error || '登录失败' }
-      } catch (e) {
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    },
     /** 桌面端：登录已有身份 */
     imLogin: async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
       const base = await resolveImBase()
@@ -2368,7 +2328,6 @@ export interface TauriAPI {
   imOnFile: (handler: (data: any) => void) => Promise<() => void>
   imOnRead: (handler: (data: any) => void) => Promise<() => void>
   imHasIdentity: () => Promise<boolean>
-  imRegister: (username: string, password: string) => Promise<{ success: boolean; error?: string }>
   imLogin: (username: string, password: string) => Promise<{ success: boolean; error?: string }>
   imLogoutIdentity: () => Promise<void>
   imCurrentUserId: () => Promise<string>
@@ -3406,4 +3365,81 @@ export function getTauriAPI(): TauriAPI {
   }
 
   return cachedAPI as TauriAPI
+}
+
+// ============ 账号管理 API（仅管理员）============
+//
+// 注册端点已删除：账号一律由管理员在「设置 → 账号管理」维护。
+// 后端双重防线：本组接口挂在需要 JWT 的路由下，且 handler 内校验 role == admin
+// （非 admin 一律 403）；前端隐藏 Tab 只是体验优化，不是安全边界。
+
+/** 账号信息（后端**永不返回 password_hash**）。 */
+export interface AdminUser {
+  id: string
+  username: string
+  role: string
+  created_at: string
+}
+
+/** 当前 Web 会话是否管理员（解析主 token 的 role，仅用于 UI 显隐）。 */
+export function isCurrentUserAdmin(): boolean {
+  try {
+    const token = getToken()
+    if (!token) return false
+    const payload = JSON.parse(atob(token.split('.')[1]))
+    return payload?.role === 'admin'
+  } catch {
+    return false
+  }
+}
+
+/** 统一请求：带主 token，非 2xx 或 success:false 一律抛错（含后端中文提示）。 */
+async function adminRequest<T>(
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const token = getToken()
+  const res = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+  let data: any
+  try {
+    data = await res.json()
+  } catch {
+    throw new Error(`服务响应异常（HTTP ${res.status}）`)
+  }
+  if (!res.ok || data?.success === false) {
+    throw new Error(data?.error || `请求失败（HTTP ${res.status}）`)
+  }
+  return (data.data ?? data) as T
+}
+
+export const adminApi = {
+  /** 列出全部账号（用户名/角色/创建时间）。 */
+  listUsers: (): Promise<{ users: AdminUser[] }> =>
+    adminRequest('GET', '/api/admin/users'),
+
+  /** 新建账号（role 缺省为普通用户）。 */
+  createUser: (username: string, password: string, role?: string): Promise<{ user: AdminUser }> =>
+    adminRequest('POST', '/api/admin/users', { username, password, role: role ?? null }),
+
+  /** 改密 / 改角色（至少给一项）。 */
+  updateUser: (
+    id: string,
+    patch: { password?: string; role?: string },
+  ): Promise<{ user: AdminUser }> =>
+    adminRequest('PATCH', `/api/admin/users/${encodeURIComponent(id)}`, {
+      password: patch.password ?? null,
+      role: patch.role ?? null,
+    }),
+
+  /** 删除账号（后端防呆：最后一个 admin / 自己 / desktop 均拒绝）。 */
+  deleteUser: (id: string): Promise<void> =>
+    adminRequest('DELETE', `/api/admin/users/${encodeURIComponent(id)}`),
 }

@@ -46,6 +46,13 @@
         <SvgIcon name="globe" size="16" />
         <span>远程访问</span>
       </button>
+      <!-- 账号管理：仅管理员可见（后端 API 另有 403 兜底，隐藏只是体验优化） -->
+      <button v-if="isAdmin" class="tab tab-bordered tab-sm flex items-center gap-1"
+        :class="tab === 'accounts' ? 'tab-active' : ''"
+        @click="tab = 'accounts'">
+        <SvgIcon name="user" size="16" />
+        <span>账号管理</span>
+      </button>
       <button class="tab tab-bordered tab-sm flex items-center gap-1"
         :class="tab === 'about' ? 'tab-active' : ''"
         @click="tab = 'about'">
@@ -142,6 +149,9 @@
       <RemoteAccessCard />
     </div>
 
+    <!-- ==================== 账号管理 Tab（仅管理员） ==================== -->
+    <AccountManagementCard v-if="tab === 'accounts' && isAdmin" />
+
     <!-- ==================== About Tab ==================== -->
     <div v-if="tab === 'about'" class="space-y-4">
       <div class="bg-base-100 border border-base-content/10 rounded-xl p-5">
@@ -190,6 +200,7 @@ import AiModelSettings from './AiModelSettings.vue'
 import DataBackup from '@/views/backup/DataBackup.vue'
 import EncryptionKeyCard from './EncryptionKeyCard.vue'
 import RemoteAccessCard from './RemoteAccessCard.vue'
+import AccountManagementCard from './AccountManagementCard.vue'
 import DiskCleaner from '@/components/DiskCleaner.vue'
 import AuditView from '@/views/audit/AuditView.vue'
 import { ref, computed, watch, onMounted } from 'vue'
@@ -198,7 +209,7 @@ import { useSettingsStore } from '@/utils/settings'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from '@/utils/theme'
 import { useLanguage } from '@/utils/i18n'
-import { getTauriAPI, isTauri, setToken } from '@/utils/tauri-api'
+import { getTauriAPI, isTauri, setToken, isCurrentUserAdmin } from '@/utils/tauri-api'
 import { appConfigDir } from '@tauri-apps/api/path'
 
 const route = useRoute()
@@ -208,12 +219,16 @@ const settingsStore = useSettingsStore()
 const { toggleTheme } = useTheme()
 const { switchLanguage } = useLanguage()
 
-type SettingsTab = 'general' | 'notifications' | 'shortcuts' | 'about' | 'ai' | 'data' | 'remote'
+type SettingsTab = 'general' | 'notifications' | 'shortcuts' | 'about' | 'ai' | 'data' | 'remote' | 'accounts'
+const ALL_TABS: SettingsTab[] = ['general', 'notifications', 'shortcuts', 'about', 'ai', 'data', 'remote', 'accounts']
 // 支持 /settings?tab=ai 直达（AI 助手的「去配置模型」按钮会带这个参数过来）
 const initialTab = (route.query?.tab as SettingsTab) || 'general'
-const tab = ref<SettingsTab>(['general', 'notifications', 'shortcuts', 'about', 'ai', 'data', 'remote'].includes(initialTab) ? initialTab : 'general')
+const tab = ref<SettingsTab>(ALL_TABS.includes(initialTab) ? initialTab : 'general')
 const appVersion = ref(__APP_VERSION__ || '')
 const dataDir = ref('')
+
+// ===== 是否是管理员（决定「账号管理」Tab 是否可见；后端 API 另有 403 兜底）=====
+const isAdmin = ref(false)
 
 // ===== Web 模式账户（登录用户信息 + 退出登录；桌面端无登录概念，不渲染）=====
 const router = useRouter()
@@ -253,11 +268,14 @@ watch(
   () => route.query?.tab,
   value => {
     const next = value as SettingsTab | undefined
-    if (next && ['general', 'notifications', 'shortcuts', 'about', 'ai', 'data'].includes(next)) {tab.value = next}
+    if (next && ALL_TABS.includes(next)) {tab.value = next}
   },
 )
 
 onMounted(async () => {
+  isAdmin.value = isCurrentUserAdmin()
+  // 非管理员可能会话中途被降级：停在账号管理页时回落（后端同样会 403）
+  if (tab.value === 'accounts' && !isAdmin.value) tab.value = 'general'
   await loadAppInfo()
 })
 </script>

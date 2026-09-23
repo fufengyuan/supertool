@@ -12,7 +12,7 @@
         </div>
         <div>
           <h1 class="text-xl font-bold leading-tight m-0">SuperTool</h1>
-          <p class="text-[13px] opacity-60 mt-0.5">{{ isLogin ? '登录以继续' : '创建管理员账号' }}</p>
+          <p class="text-[13px] opacity-60 mt-0.5">登录以继续</p>
         </div>
       </div>
 
@@ -53,20 +53,6 @@
           </label>
         </div>
 
-        <div v-if="!isLogin">
-          <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">确认密码</label>
-          <label class="auth-field">
-            <SvgIcon name="key" :size="16" class="shrink-0 opacity-45" />
-            <input
-              v-model="form.confirmPassword"
-              :type="showPassword ? 'text' : 'password'"
-              placeholder="请再次输入密码"
-              autocomplete="new-password"
-              class="auth-input"
-            />
-          </label>
-        </div>
-
         <div v-if="error" class="alert alert-error text-[13px] py-2.5 rounded-lg">
           <SvgIcon name="x" :size="15" class="shrink-0" />
           <span>{{ error }}</span>
@@ -74,18 +60,12 @@
 
         <button type="submit" class="btn btn-primary w-full h-12 text-[15px] tracking-wide mt-1" :disabled="loading">
           <span v-if="loading" class="loading loading-spinner loading-sm"></span>
-          <span>{{ loading ? '请稍候…' : (isLogin ? '登 录' : '注 册') }}</span>
+          <span>{{ loading ? '请稍候…' : '登 录' }}</span>
         </button>
       </form>
 
-      <div class="mt-5 pt-4 border-t border-base-content/8 text-center text-[13.5px]">
-        <template v-if="registerAllowed">
-          <span class="opacity-60">{{ isLogin ? '还没有账号？' : '已经有账号了？' }}</span>
-          <button class="link link-primary font-semibold no-underline ml-1" @click="toggleMode">
-            {{ isLogin ? '立即注册' : '去登录' }}
-          </button>
-        </template>
-        <span v-else class="opacity-60 text-[12.5px]">账号只能在桌面端本机创建</span>
+      <div class="mt-5 pt-4 border-t border-base-content/8 text-center text-[13px] opacity-60">
+        账号由管理员在「设置 → 账号管理」中创建
       </div>
     </div>
   </div>
@@ -95,23 +75,19 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { setToken, isTauri, isLoopbackHost } from '@/utils/tauri-api'
+import { setToken, isTauri } from '@/utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 
 const toast = useToast()
 
 const router = useRouter()
-const isLogin = ref(true)
 const loading = ref(false)
 const error = ref('')
 const showPassword = ref(false)
-// 注册仅限桌面端本机：非本机环境隐藏注册入口（后端同样会 403 兜底）
-const registerAllowed = ref(isLoopbackHost())
 
 const form = ref({
   username: '',
   password: '',
-  confirmPassword: '',
 })
 
 onMounted(() => {
@@ -122,44 +98,19 @@ onMounted(() => {
   if (localStorage.getItem('supertool_token')) {
     router.replace('/')
   }
-  checkHasUsers()
 })
 
-async function checkHasUsers() {
-  try {
-    const res = await fetch('/api/auth/has-users')
-    const data = await res.json()
-    const hasUsers = data?.data?.hasUsers ?? data?.hasUsers
-    // 后端按真实来源 IP 判定的权威结果（缺失时退回本机 hostname 判定）
-    const allowed = data?.data?.registerAllowed
-    if (typeof allowed === 'boolean') registerAllowed.value = allowed
-    if (hasUsers === false && registerAllowed.value) {
-      isLogin.value = false
-    }
-    // 非本机环境若停在注册态（后端通知不允许注册），回落到登录
-    if (!registerAllowed.value && !isLogin.value) {
-      isLogin.value = true
-    }
-  } catch {
-    // 接口不通时默认显示登录
-  }
-}
-
+/** 登录（**没有注册**：HTTP 注册端点已删除，账号由管理员在设置页维护） */
 async function handleSubmit() {
   error.value = ''
   if (!form.value.username || !form.value.password) {
     error.value = '请填写用户名和密码'
     return
   }
-  if (!isLogin.value && form.value.password !== form.value.confirmPassword) {
-    error.value = '两次密码不一致'
-    return
-  }
 
   loading.value = true
   try {
-    const endpoint = isLogin.value ? '/api/auth/login' : '/api/auth/register'
-    const res = await fetch(endpoint, {
+    const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -176,14 +127,10 @@ async function handleSubmit() {
     }
 
     if (data.success && data.data?.token) {
-      // 与登录成功同一路径：写 token → 跳主界面（注册接口本身返回 token，自动登录）
       setToken(data.data.token)
-      if (!isLogin.value) {
-        toast.success('注册成功，已自动登录', 5000)
-      }
       router.replace('/')
     } else {
-      const msg = data.error || (isLogin.value ? '登录失败' : '注册失败')
+      const msg = data.error || '登录失败'
       error.value = msg
       // 行内 alert + toast 双通道，10s 不至于一闪而过看不到
       toast.error(msg, 10000)
@@ -195,12 +142,6 @@ async function handleSubmit() {
   } finally {
     loading.value = false
   }
-}
-
-function toggleMode() {
-  if (!registerAllowed.value) return
-  isLogin.value = !isLogin.value
-  error.value = ''
 }
 </script>
 

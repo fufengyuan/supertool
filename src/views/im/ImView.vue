@@ -13,7 +13,8 @@
           </div>
         </div>
         <p class="text-xs text-base-content/50 leading-relaxed mb-4">
-          这台机器已内置消息服务。创建或登录一个身份后，你就可以和其他登录了 SuperTool 的设备互发消息与文件。
+          这台机器已内置消息服务。登录一个已有身份后，你就可以和其他登录了 SuperTool 的设备互发消息与文件。
+          账号由管理员在「设置 → 账号管理」中创建。
         </p>
 
         <form class="flex flex-col gap-3" @submit.prevent="submitIdentity">
@@ -27,24 +28,12 @@
             <input v-model="idForm.password" type="password" placeholder="至少 6 位"
               class="input input-bordered w-full h-10 text-[15px]" autocomplete="current-password" />
           </div>
-          <div v-if="identityMode === 'create'">
-            <label class="block text-[12px] font-medium opacity-70 mb-1">确认密码</label>
-            <input v-model="idForm.confirm" type="password" placeholder="再输入一次密码"
-              class="input input-bordered w-full h-10 text-[15px]" autocomplete="new-password" />
-          </div>
           <div v-if="idError" class="alert alert-error text-[12.5px] py-2 rounded-lg">{{ idError }}</div>
           <button type="submit" class="btn btn-primary w-full h-11 font-semibold" :disabled="idLoading">
             <span v-if="idLoading" class="loading loading-spinner loading-sm"></span>
-            {{ idLoading ? '请稍候…' : (identityMode === 'create' ? '创建身份并进入' : '登录并进入') }}
+            {{ idLoading ? '请稍候…' : '登录并进入' }}
           </button>
         </form>
-
-        <div class="mt-4 pt-3 border-t border-base-content/8 text-center text-[12.5px]">
-          <span class="opacity-60">{{ identityMode === 'create' ? '已有身份？' : '还没有身份？' }}</span>
-          <button class="link link-primary font-semibold no-underline ml-1" @click="toggleIdentityMode">
-            {{ identityMode === 'create' ? '用已有身份登录' : '创建新身份' }}
-          </button>
-        </div>
       </div>
     </div>
 
@@ -145,30 +134,21 @@ function resolveCurrentUserId(): string {
   return ''
 }
 
-// ===== 身份初始化（桌面端方案A：首次用 IM 时设置身份，本机功能不拦）=====
+// ===== 身份初始化（桌面端方案A：首次用 IM 时登录已有身份，本机功能不拦）=====
+// 注意：没有"创建身份"——注册端点已删除，账号由管理员在设置页维护。
 const identitySetup = ref(false)
-const identityMode = ref<'create' | 'login'>('create')
 const idLoading = ref(false)
 const idError = ref('')
-const idForm = ref({ username: '', password: '', confirm: '' })
-
-function toggleIdentityMode() {
-  identityMode.value = identityMode.value === 'create' ? 'login' : 'create'
-  idError.value = ''
-}
+const idForm = ref({ username: '', password: '' })
 
 async function submitIdentity() {
   idError.value = ''
-  const { username, password, confirm } = idForm.value
+  const { username, password } = idForm.value
   if (!username || !password) { idError.value = '请填写用户名和密码'; return }
-  if (identityMode.value === 'create' && password !== confirm) { idError.value = '两次密码不一致'; return }
-  if (password.length < 6) { idError.value = '密码至少 6 位'; return }
 
   idLoading.value = true
   try {
-    const r = identityMode.value === 'create'
-      ? await api.imRegister(username, password)
-      : await api.imLogin(username, password)
+    const r = await api.imLogin(username, password)
     if (!r.success) { idError.value = r.error || '操作失败'; return }
     // 成功：解析新身份并进入消息列表
     identitySetup.value = false
@@ -281,12 +261,11 @@ let unsubs: Array<() => void> = []
 onMounted(async () => {
   currentUserId.value = resolveCurrentUserId()
 
-  // 桌面端：先自动确保默认身份（开箱即用）；失败才落向导让用户手动创建/登录
+  // 桌面端：先自动确保默认身份（开箱即用）；失败才落向导让用户手动登录
   if (isTauri()) {
     const ok = await api.imHasIdentity()
     if (!ok) {
       identitySetup.value = true
-      identityMode.value = (await hasAnyUser()) ? 'login' : 'create'
       return
     }
     currentUserId.value = resolveCurrentUserId()
@@ -294,16 +273,6 @@ onMounted(async () => {
 
   await initImSession()
 })
-
-/** 库里是否已有任何 IM 用户（决定向导默认是"创建"还是"登录"） */
-async function hasAnyUser(): Promise<boolean> {
-  try {
-    const users = await api.imGetUsers()
-    return (users ?? []).length > 0
-  } catch {
-    return false
-  }
-}
 
 /** 身份就绪后的会话/事件初始化（onMounted 与向导提交共用） */
 async function initImSession() {
