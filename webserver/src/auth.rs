@@ -193,6 +193,28 @@ fn client_ip(addr: Option<&SocketAddr>) -> String {
     addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
 }
 
+/// 注册是否仅限本机：非回环来源一律禁止创建账号。
+///
+/// 与门控（`remote::gate`）同源：服务经隧道暴露到公网后，注册接口仍是公开路径
+/// （登录链路必须在配对前可达），若不加来源校验，任何人都能在公网创建账号。
+/// 这里**复用** `remote::gate::is_loopback_addr`，保证两处判定完全一致。
+fn is_loopback_client(addr: Option<&SocketAddr>) -> bool {
+    crate::remote::gate::is_loopback_addr(addr)
+}
+
+/// 拒绝注册的响应体（403 + 稳定错误码，便于前端识别）。
+fn register_loopback_only_response() -> axum::response::Response {
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        Json(json!({
+            "success": false,
+            "error": "账户只能在桌面端本机创建",
+            "code": "register-loopback-only",
+        })),
+    )
+        .into_response()
+}
+
 /// 登录
 pub async fn login_handler(
     State(state): State<Arc<AppState>>,
@@ -262,11 +284,18 @@ pub async fn login_handler(
 }
 
 /// 注册（首次注册自动成为管理员）
+///
+/// **仅限本机回环来源**：公网/局域网访问时返回 403（`register-loopback-only`）。
+/// 校验置于限流之前——非回环直接拒绝，既不消耗配额，也不给公网探测者额外信息。
 pub async fn register_handler(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<RegisterRequest>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    if !is_loopback_client(connect_info.as_ref().map(|c| &c.0)) {
+        return Ok(register_loopback_only_response());
+    }
+
     let ip = client_ip(connect_info.as_ref().map(|c| &c.0));
     let ip_key = format!("register:ip:{ip}");
     // 记录本次尝试并判断是否超限（注册是敏感动作，每次尝试都计数）
@@ -333,13 +362,19 @@ pub async fn register_handler(
                 "createdAt": now,
             }
         }
-    })))
+    }))
+    .into_response())
 }
 
 /// 检查是否已有用户注册
+///
+/// 同时返回 `registerAllowed`：**由后端基于真实来源 IP 判定**注册是否可用
+/// （前端 `location.hostname` 可能被 Host 头伪装，后端判定才是权威）。
 pub async fn has_users_handler(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> Result<impl IntoResponse, AppError> {
+    let register_allowed = is_loopback_client(connect_info.as_ref().map(|c| &c.0));
     let db = state
         .core
         .db()
@@ -355,6 +390,7 @@ pub async fn has_users_handler(
         "success": true,
         "data": {
             "hasUsers": count > 0,
+            "registerAllowed": register_allowed,
         }
     })))
 }
@@ -409,4 +445,50 @@ pub async fn auth_middleware(
     req.extensions_mut().insert(user);
 
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn register_allows_all_loopback_forms() {
+        // IPv4 回环、::1、IPv4-mapped 回环（127/8 全段）→ 放行
+        assert!(is_loopback_client(Some(&addr("127.0.0.1:5000"))));
+        assert!(is_loopback_client(Some(&addr("127.9.9.9:5000"))));
+        assert!(is_loopback_client(Some(&addr("[::1]:5000"))));
+        assert!(is_loopback_client(Some(&addr("[::ffff:127.0.0.1]:5000"))));
+    }
+
+    #[test]
+    fn register_rejects_non_loopback_sources() {
+        // 局域网 / 公网来源（含 IPv4-mapped 非回环）→ 拒绝
+        assert!(!is_loopback_client(Some(&addr("192.168.1.69:5000"))));
+        assert!(!is_loopback_client(Some(&addr("10.0.0.3:5000"))));
+        assert!(!is_loopback_client(Some(&addr("203.0.113.7:5000"))));
+        assert!(!is_loopback_client(Some(&addr("[::ffff:192.168.1.69]:5000"))));
+    }
+
+    #[test]
+    fn register_rejects_when_connect_info_missing() {
+        // 拿不到对端地址时安全优先：拒绝
+        assert!(!is_loopback_client(None));
+    }
+
+    #[tokio::test]
+    async fn loopback_only_response_is_403_with_stable_code() {
+        let res = register_loopback_only_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["success"], serde_json::json!(false));
+        assert_eq!(body["code"], serde_json::json!("register-loopback-only"));
+        assert_eq!(body["error"], serde_json::json!("账户只能在桌面端本机创建"));
+    }
 }

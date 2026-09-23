@@ -79,10 +79,13 @@
       </form>
 
       <div class="mt-5 pt-4 border-t border-base-content/8 text-center text-[13.5px]">
-        <span class="opacity-60">{{ isLogin ? '还没有账号？' : '已经有账号了？' }}</span>
-        <button class="link link-primary font-semibold no-underline ml-1" @click="toggleMode">
-          {{ isLogin ? '立即注册' : '去登录' }}
-        </button>
+        <template v-if="registerAllowed">
+          <span class="opacity-60">{{ isLogin ? '还没有账号？' : '已经有账号了？' }}</span>
+          <button class="link link-primary font-semibold no-underline ml-1" @click="toggleMode">
+            {{ isLogin ? '立即注册' : '去登录' }}
+          </button>
+        </template>
+        <span v-else class="opacity-60 text-[12.5px]">账号只能在桌面端本机创建</span>
       </div>
     </div>
   </div>
@@ -92,7 +95,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { setToken, isTauri } from '@/utils/tauri-api'
+import { setToken, isTauri, isLoopbackHost } from '@/utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 
 const toast = useToast()
@@ -102,6 +105,8 @@ const isLogin = ref(true)
 const loading = ref(false)
 const error = ref('')
 const showPassword = ref(false)
+// 注册仅限桌面端本机：非本机环境隐藏注册入口（后端同样会 403 兜底）
+const registerAllowed = ref(isLoopbackHost())
 
 const form = ref({
   username: '',
@@ -125,8 +130,15 @@ async function checkHasUsers() {
     const res = await fetch('/api/auth/has-users')
     const data = await res.json()
     const hasUsers = data?.data?.hasUsers ?? data?.hasUsers
-    if (hasUsers === false) {
+    // 后端按真实来源 IP 判定的权威结果（缺失时退回本机 hostname 判定）
+    const allowed = data?.data?.registerAllowed
+    if (typeof allowed === 'boolean') registerAllowed.value = allowed
+    if (hasUsers === false && registerAllowed.value) {
       isLogin.value = false
+    }
+    // 非本机环境若停在注册态（后端通知不允许注册），回落到登录
+    if (!registerAllowed.value && !isLogin.value) {
+      isLogin.value = true
     }
   } catch {
     // 接口不通时默认显示登录
@@ -186,6 +198,7 @@ async function handleSubmit() {
 }
 
 function toggleMode() {
+  if (!registerAllowed.value) return
   isLogin.value = !isLogin.value
   error.value = ''
 }

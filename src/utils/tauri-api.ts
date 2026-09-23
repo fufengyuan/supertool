@@ -37,6 +37,19 @@ export function setToken(token: string | null) {
 /** Web 模式下的 API base（默认同源） */
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
+/**
+ * 当前是否本机（回环）访问。
+ *
+ * 注册已被后端限制为「仅回环来源」（403 `register-loopback-only`），这里仅用于
+ * 前端提前隐藏注册入口，**不是**安全边界；权威判定在 `has-users` 的
+ * `registerAllowed` 字段（后端按真实来源 IP 判定，Host 头伪装无效）。
+ */
+export function isLoopbackHost(): boolean {
+  if (typeof location === 'undefined') return true
+  const h = location.hostname
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
+}
+
 // ============ 多用户 IM 通道（桌面端走本机内置 Web 服务，Web 端走同源 /api） ============
 // 桌面端启动时顺带起了 127.0.0.1:14999 的本机 Web 服务（embedded_web.rs），
 // 桌面端 IM 调用走该本机服务（HTTP + WS 定向推送）；Web 端走正常同源路径。
