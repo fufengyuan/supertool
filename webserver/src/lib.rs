@@ -12,6 +12,7 @@ pub mod error;
 pub mod im_download;
 pub mod ownership;
 pub mod ratelimit;
+pub mod remote;
 pub mod security;
 pub mod state;
 pub mod static_files;
@@ -49,6 +50,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // 静态资源（嵌入编译期）
     let static_routes = static_files::static_router();
 
+    // 远程访问：配对路由族 /pair/* + 管理 API /api/remote/*（管理面仅回环，见 gate.rs）
+    let remote_routes = remote::routes::remote_router();
+
     // CORS：桌面端 Tauri webview 的 origin 是 `tauri://localhost`（桌面端 IM 通道从
     // webview fetch 本机服务 http://127.0.0.1:14200 属跨域 + JSON 触发预检），
     // 必须显式放行，否则桌面端所有 IM 认证/会话请求在 webview 内部被静默拦截。
@@ -64,7 +68,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api", api_routes)
         .merge(public_routes)
+        .merge(remote_routes)
         .merge(static_routes)
+        // 远程访问门控：回环放行 / 配对链路放行 / 其余 /api 与 /ws 需设备会话。
+        // 位置在安全头与 CORS 之下，业务路由由内层 auth_middleware 继续校验 JWT。
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            remote::gate::gate_middleware,
+        ))
         // 全局安全响应头（含静态资源、健康检查，统一加，不影响可用性；不加 HSTS）
         .layer(axum::middleware::from_fn(
             security::security_headers_middleware,
