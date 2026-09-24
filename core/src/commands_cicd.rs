@@ -292,6 +292,47 @@ pub struct ProjectScanResult {
     pub suggested_deploy_path: Option<String>,
 }
 
+/// 把 Maven `<module>` 声明解析成实际目录。
+///
+/// `<module>` 可能是简单名（`seller-api`）、带前缀（`./src/mall`）或相对上级
+/// （`../common`）。直接 `base.join(m)` 对 `../` 会拼出含 `..` 的路径，
+/// 在 `Path::exists()` 判目录存在性时虽然通常有效，但配合后续 canonicalize
+/// 与跨平台处理容易出偏差，这里统一走一次规范化。
+fn normalize_module_dir(base: &Path, module: &str) -> std::path::PathBuf {
+    let m = module.trim();
+    if m.is_empty() {
+        return base.to_path_buf();
+    }
+    let joined = base.join(m);
+    // 优先用 canonicalize 得到真实绝对路径；失败（路径不存在）时退回逻辑规范化
+    match std::fs::canonicalize(&joined) {
+        Ok(p) => p,
+        Err(_) => lexically_normalize(&joined),
+    }
+}
+
+/// 词法规范化路径：消解 `.` 与 `..`，不访问文件系统。
+fn lexically_normalize(p: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out: Vec<Component> = Vec::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // 只有前一层是普通目录名时才可回退，否则保留（如根目录下的 ..）
+                match out.last() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    _ => out.push(comp),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.iter().collect()
+}
+
 // =================== Implementation Functions ===================
 
 pub fn detect_tools_impl() -> HashMap<String, ToolDetectionResult> {
@@ -410,12 +451,14 @@ pub fn scan_project_impl(local_path: &str) -> ProjectScanResult {
                         result.is_multi_module = Some(true);
                         // 只保留 Spring Boot 可部署模块（含 @SpringBootApplication 启动类）；
                         // 纯依赖模块（framework/common 等）不作为部署单元
+                        let base = Path::new(local_path);
                         let deployable: Vec<String> = modules
                             .iter()
                             .filter(|m| {
-                                crate::logic::cicd_tools::has_spring_boot_main(
-                                    &Path::new(local_path).join(m),
-                                )
+                                // <module> 可能是 "../common" 这类相对路径：
+                                // 先规范化再拼，避免拼出不存在的位置导致启动类被漏判
+                                let dir = normalize_module_dir(base, m);
+                                crate::logic::cicd_tools::has_spring_boot_main(&dir)
                             })
                             .cloned()
                             .collect();
@@ -2106,5 +2149,53 @@ mod deploy_override_tests {
         assert_eq!(dc.branch, "release-1.2");
         assert_eq!(dc.deploy_dir, "/data/staging");
         assert_eq!(dc.environment_name.as_deref(), Some("预发"));
+    }
+}
+
+#[cfg(test)]
+mod module_dir_normalize_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn norm(base: &str, m: &str) -> String {
+        lexically_normalize(&Path::new(base).join(m))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    #[test]
+    fn resolves_curdir_prefix() {
+        assert_eq!(norm("/p", "./seller-api"), "/p/seller-api");
+        assert_eq!(norm("/p", "seller-api"), "/p/seller-api");
+    }
+
+    #[test]
+    fn resolves_parent_dir() {
+        // ../common 从 /p/sub 出发应回到 /p/common
+        let base = PathBuf::from("/p/sub");
+        let got = lexically_normalize(&base.join("../common"));
+        assert_eq!(got.to_string_lossy(), "/p/common");
+    }
+
+    #[test]
+    fn keeps_leading_parent_at_root() {
+        // 根目录下的 .. 无法回退，必须保留而不是越界
+        let got = lexically_normalize(Path::new("/../common"));
+        assert_eq!(got.to_string_lossy(), "/../common");
+    }
+
+    #[test]
+    fn collapses_redundant_segments() {
+        let got = lexically_normalize(Path::new("/a/./b/../c"));
+        assert_eq!(got.to_string_lossy(), "/a/c");
+    }
+
+    /// normalize_module_dir 对存在的路径走 canonicalize，对不存在的走词法规范化，
+    /// 两者都必须能定位到同一目标目录（启动类检测据此判可部署性）。
+    #[test]
+    fn normalize_module_dir_handles_nonexistent() {
+        let base = Path::new("/no/such/base");
+        let got = normalize_module_dir(base, "../common");
+        assert_eq!(got.to_string_lossy(), "/no/such/common");
     }
 }

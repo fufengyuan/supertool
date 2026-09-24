@@ -1555,10 +1555,23 @@ async fn build_single_module(
 
         // 注入配置的工具路径，确保自定义命令能找到 mvn/npm/node
         // 只在命令包含 mvn 时设置 JAVA_HOME，避免前端项目污染
+        // 有效性校验同 run_maven_build：无效值（如 macOS stub 目录 /usr）会让 mvn 死循环
         if cmd.contains("mvn") {
             if let Some(ref java_home) = config.java_home {
-                emit("build", "info", &format!("JAVA_HOME: {}", java_home));
-                child_cmd.env("JAVA_HOME", java_home);
+                let jh = java_home.trim();
+                if !jh.is_empty() && is_valid_java_home(jh) {
+                    emit("build", "info", &format!("JAVA_HOME: {}", jh));
+                    child_cmd.env("JAVA_HOME", jh);
+                } else if !jh.is_empty() {
+                    emit(
+                        "build",
+                        "warn",
+                        &format!(
+                            "JAVA_HOME 无效（{}）：目录下没有 bin/java，已跳过注入，改用系统 PATH 中的 Java",
+                            jh
+                        ),
+                    );
+                }
             }
         }
         extend_path(&mut child_cmd, &config.java_home, &config.maven_home);
@@ -1672,8 +1685,26 @@ async fn run_maven_build(
     cmd.args(&args).current_dir(build_path);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    if let Some(ref java_home) = config.java_home {
-        cmd.env("JAVA_HOME", java_home);
+    // JAVA_HOME 注入前必须校验有效性：历史上有配置被自动检测填成了 `/usr`
+    // （macOS `which java` 命中 Apple stub /usr/bin/java，剥壳剥成 /usr）。
+    // 该 stub 自带 JAVA_HOME 转发语义，注入后会去 exec `/usr/bin/java` 自身 →
+    // 无限递归，构建挂死且无任何输出。此处兜底：无效就不注入，让 mvn 走
+    // 用户登录 shell 的 PATH/JAVA_HOME（extend_path 已保证 PATH 优先）。
+    match config.java_home.as_deref().filter(|h| !h.trim().is_empty()) {
+        Some(jh) if is_valid_java_home(jh) => {
+            cmd.env("JAVA_HOME", jh);
+        }
+        Some(jh) => {
+            emit(
+                "maven",
+                "warn",
+                &format!(
+                    "JAVA_HOME 无效（{}）：目录下没有 bin/java，已跳过注入，改用系统 PATH 中的 Java。请在构建配置中修正 JDK 路径",
+                    jh
+                ),
+            );
+        }
+        None => {}
     }
     extend_path(&mut cmd, &config.java_home, &config.maven_home);
     apply_env_vars(&mut cmd, config);
@@ -2014,6 +2045,12 @@ fn resolve_npm_cmd(config: &DeployConfig, tool: &str) -> String {
     }
     // 3. 实在没有配置，回退到系统 PATH 里的命令
     tool.to_string()
+}
+
+/// 该路径是否可作为 JAVA_HOME 注入子进程。
+/// 判据与检测侧统一（含 macOS Apple stub 目录排除），见 `cicd_tools::is_valid_java_home`。
+fn is_valid_java_home(home: &str) -> bool {
+    crate::logic::cicd_tools::is_valid_java_home(home)
 }
 
 /// Resolve the Maven binary: if maven_home is a file (e.g., /opt/homebrew/bin/mvn),
@@ -3817,5 +3854,44 @@ mod single_deploy_tests {
         assert_eq!(m2.build_path, None);
         assert_eq!(m2.build_command, None);
         assert_eq!(m2.lib_filter_rules, None);
+    }
+}
+
+#[cfg(test)]
+mod java_home_validation_tests {
+    use super::*;
+
+    /// 无效 JAVA_HOME 判据：macOS Apple stub 目录 /usr 必须判否（这是死锁根因）。
+    #[test]
+    fn apple_stub_dir_is_rejected() {
+        assert!(!is_valid_java_home("/usr"));
+        assert!(!is_valid_java_home(""));
+        assert!(!is_valid_java_home("   "));
+        assert!(!is_valid_java_home("/no/such/jdk"));
+    }
+
+    /// homebrew 的 PATH 前缀目录也判否：bin/ 下没有 java。
+    #[test]
+    fn path_prefix_dir_is_rejected() {
+        // 不假设测试机装了 homebrew，只验证「目录存在但无 bin/java」这一事实分支
+        let tmp = std::env::temp_dir().join("supertool_java_home_probe");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(!is_valid_java_home(&tmp.to_string_lossy()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 有效判据：目录下造一个 bin/java 即通过。
+    #[test]
+    fn valid_java_home_is_accepted() {
+        let tmp = std::env::temp_dir().join(format!(
+            "supertool_java_home_ok_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::write(tmp.join("bin/java"), b"#!/bin/sh\n").unwrap();
+        assert!(is_valid_java_home(&tmp.to_string_lossy()));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

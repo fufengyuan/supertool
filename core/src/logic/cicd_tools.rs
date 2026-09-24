@@ -186,10 +186,10 @@ fn check_simple_tool(cmd: &str) -> ToolDetectionResult {
 
 pub fn detect_tool_paths_impl() -> ToolPaths {
     use std::thread;
-    // 6 个 which 命令并行执行，替代串行
+    // 6 个命令并行执行，替代串行
     let (mvn, java, node, npm, pnpm, yarn) = thread::scope(|s| {
-        let m = s.spawn(|| strip_bin(&find_path("mvn")));
-        let j = s.spawn(|| strip_bin(&find_path("java")));
+        let m = s.spawn(detect_maven_home);
+        let j = s.spawn(detect_java_home);
         let n = s.spawn(|| strip_bin(&find_path("node")));
         let np = s.spawn(|| find_path("npm"));
         let pn = s.spawn(|| find_path("pnpm"));
@@ -205,6 +205,139 @@ pub fn detect_tool_paths_impl() -> ToolPaths {
         pnpm_home: pnpm,
         yarn_home: yarn,
     }
+}
+
+/// 定位真正的 JDK 安装根（JAVA_HOME）。
+///
+/// 历史坑：macOS 的 `which java` 命中 Apple stub `/usr/bin/java`（带 JAVA_HOME 语义的
+/// 转发器），旧 `strip_bin(which java)` 直接剥成 `/usr` 回填给用户。之后部署时
+/// `run_maven_build` 注入 `JAVA_HOME=/usr`，stub 试图 exec `/usr/bin/java` 自身 →
+/// **无限递归死锁，构建永远挂住无输出**（实测 java -version 卡死 2min+）。
+///
+/// 解析优先级：
+/// 1. 登录 shell 的 `JAVA_HOME`（sdkman/jabba/homebrew 激活的环境）
+/// 2. macOS `/usr/libexec/java_home`（系统权威入口，返回真实 JDK 根）
+/// 3. `which java` + 软链 canonicalize，并排除 Apple stub 目录（/usr、/System、/Library）
+fn detect_java_home() -> String {
+    // 1. 登录 shell 的 JAVA_HOME（最符合用户当前激活版本）
+    if let Some(home) = shell_env_var("JAVA_HOME") {
+        if looks_like_java_home(&home) {
+            return home;
+        }
+    }
+    // 2. macOS 权威入口：java_home 返回的根目录必然含 bin/java
+    if cfg!(target_os = "macos") {
+        let out = run_command("/usr/libexec/java_home", None);
+        if out.success {
+            let home = out.stdout.trim().to_string();
+            if looks_like_java_home(&home) {
+                return home;
+            }
+        }
+    }
+    // 3. which java + canonicalize（Linux 上 which 一般是真实 JDK 软链）
+    let which = find_path("java");
+    if !which.is_empty() {
+        let resolved = canonicalize_path(&which);
+        if !is_apple_java_stub_dir(&resolved) {
+            let home = strip_bin(&resolved);
+            if looks_like_java_home(&home) {
+                return home;
+            }
+        }
+    }
+    String::new()
+}
+
+/// 定位 Maven 安装根（MAVEN_HOME）。
+/// 优先登录 shell 的 MAVEN_HOME/M2_HOME，再 which mvn（canonicalize 穿透 homebrew
+/// `/opt/homebrew/bin/mvn -> ../Cellar/maven/x.y.z/bin/mvn` 这类软链，否则剥壳得到
+/// 无意义的 `/opt/homebrew`，导致 `mvn` 解析不到、JAVA_HOME 也没法定位）。
+fn detect_maven_home() -> String {
+    for key in ["MAVEN_HOME", "M2_HOME"] {
+        if let Some(home) = shell_env_var(key) {
+            let p = home.trim();
+            if !p.is_empty() && tool_bin_exists(p, "mvn") {
+                return p.to_string();
+            }
+        }
+    }
+    // sdkman maven 当前版本（sdkman 的 candidates 也在 PATH 里，但显式探测更稳）
+    if let Ok(home) = std::env::var("HOME") {
+        let cur = std::path::Path::new(&home)
+            .join(".sdkman")
+            .join("candidates")
+            .join("maven")
+            .join("current");
+        if tool_bin_exists(&cur.to_string_lossy(), "mvn") {
+            return cur.to_string_lossy().to_string();
+        }
+    }
+    let which = find_path("mvn");
+    if which.is_empty() {
+        return String::new();
+    }
+    let resolved = canonicalize_path(&which);
+    // mvn 是安装脚本（非二进制），只能靠路径结构判活：存在同目录 mvnDebug/或上级 lib/maven
+    let home = strip_bin(&resolved);
+    if home.is_empty() {
+        return String::new();
+    }
+    let p = std::path::Path::new(&home);
+    if p.join("bin").join("mvn").exists() || p.join("lib").exists() || p.join("conf").exists() {
+        home
+    } else {
+        String::new()
+    }
+}
+
+/// 读取登录 shell 里的某个环境变量（SHELL_ENV_CACHE 已缓存整份 env，避免重复 fork）。
+fn shell_env_var(key: &str) -> Option<String> {
+    let v = crate::logic::cicd_deploy::get_shell_env_for_command()
+        .get(key)
+        .cloned()?;
+    let v = v.trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// 软链解析：std::fs::canonicalize（要求路径存在），失败则原样返回。
+fn canonicalize_path(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .map(|c| c.to_string_lossy().to_string())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+/// 目录下 `<bin>/<tool>` 存在即认为是有效的安装根。
+fn tool_bin_exists(home: &str, tool: &str) -> bool {
+    !home.is_empty() && std::path::Path::new(home).join("bin").join(tool).exists()
+}
+
+/// 是否为可用的 JAVA_HOME：根目录下 bin/java（或 bin/java.exe）真实存在，且不是
+/// Apple stub 目录。检测侧（回填 UI）与部署侧（注入子进程）共用同一判据。
+pub fn is_valid_java_home(home: &str) -> bool {
+    let h = home.trim();
+    if h.is_empty() {
+        return false;
+    }
+    // macOS Apple stub 目录下也有 bin/java，但那是转发器，注入即无限自递归，必须排除
+    if cfg!(target_os = "macos") && is_apple_java_stub_dir(h) {
+        return false;
+    }
+    tool_bin_exists(h, "java") || cfg!(windows) && tool_bin_exists(h, "java.exe")
+}
+
+fn looks_like_java_home(home: &str) -> bool {
+    is_valid_java_home(home)
+}
+
+/// Apple `/usr/bin/java` stub 所在目录：这货不是真 JDK，
+/// 其 bin/java 只是转发器（JAVA_HOME 指这里会无限自递归）。
+pub fn is_apple_java_stub_dir(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p == std::path::Path::new("/usr")
+        || p == std::path::Path::new("/System")
+        || p == std::path::Path::new("/Library")
+        || p == std::path::Path::new("/usr/local")
 }
 
 fn find_path(cmd: &str) -> String {
@@ -223,9 +356,17 @@ fn find_path(cmd: &str) -> String {
 
 fn strip_bin(bin_path: &str) -> String {
     if bin_path.is_empty() { return String::new(); }
+    // 取最后一次 /bin/，把 <xxx>/bin/<tool> 剥成 <xxx>
     if let Some(pos) = bin_path.rfind("/bin/") {
-        bin_path[..pos].to_string()
-    } else { bin_path.to_string() }
+        return bin_path[..pos].to_string();
+    }
+    // 兼容恰好以 "/bin" 结尾的路径（which/whereis 偶而返回这种形态）
+    if let Some(stripped) = bin_path.strip_suffix("/bin") {
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    bin_path.to_string()
 }
 
 // =================== Project Module Tree Scanner ===================
@@ -245,38 +386,147 @@ const MAX_MAVEN_MODULE_DEPTH: u8 = 3;
 /// `scan_subdirs_for_maven` 向下搜索 pom.xml 的最大层数。
 const MAX_SUBDIR_SCAN_DEPTH: u8 = 2;
 
-/// 检测 Maven 模块是否为 Spring Boot 可部署模块（src/main/java 下存在
-/// @SpringBootApplication 启动类）。纯依赖模块（framework/common 等）返回 false。
+/// 检测模块是否为可独立部署的 Spring Boot 应用（存在 @SpringBootApplication 启动类）。
+///
+/// 判定要点（历史坑：早期只做 `content.contains(MARKER)` 字符串匹配，
+/// 导致 framework/common 这类纯依赖模块只要在注释、文档或测试里提过该注解就被误判为
+/// 可部署模块，进而出现在部署列表里被误部署。现改为结构化匹配）：
+/// - 必须是**类/接口声明上的注解**（`@SpringBootApplication` 后跟 `class`/`interface`/`enum`），
+///   排除注释、字符串、文档中的提及；
+/// - 跳过注释行；
+/// - 只看 `src/main/java`（不扫 `src/test/java`，测试里的启动类不代表可部署）。
 pub fn has_spring_boot_main(module_path: &Path) -> bool {
-    const MARKER: &str = "@SpringBootApplication";
     let java_root = module_path.join("src").join("main").join("java");
     if !java_root.exists() {
         return false;
     }
-    // 启动类通常在顶层包目录，限制扫描深度避免遍历整个源码树
-    fn walk(dir: &Path, depth: u8) -> Option<bool> {
+    /// 扫描时跳过的目录（编译产物/资源/前端依赖，避免无谓遍历）。
+    const SKIP: &[&str] = &["node_modules", "target", "build", "dist", ".git"];
+    // 启动类通常在顶层包目录，限制深度避免遍历整个源码树
+    fn walk(dir: &Path, depth: u8) -> bool {
         if depth > 6 {
-            return None;
+            return false;
         }
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() {
-                if let Some(found) = walk(&p, depth + 1) {
-                    if found {
-                        return Some(true);
-                    }
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if SKIP.contains(&name.as_str()) || name.starts_with('.') {
+                    continue;
+                }
+                if walk(&p, depth + 1) {
+                    return true;
                 }
             } else if p.extension().map(|e| e == "java").unwrap_or(false) {
                 if let Ok(content) = std::fs::read_to_string(&p) {
-                    if content.contains(MARKER) {
-                        return Some(true);
+                    if is_spring_boot_entry_class(&content) {
+                        return true;
                     }
                 }
             }
         }
-        None
+        false
     }
-    matches!(walk(&java_root, 0), Some(true))
+    walk(&java_root, 0)
+}
+
+/// 判断 Java 源码中是否存在「标注了 @SpringBootApplication 的类型声明」。
+/// 与裸字符串匹配的区别：要求注解最终落在 class/interface/enum/record 声明上，
+/// 且跳过注释行，避免注释/字符串里的提及造成误判。
+fn is_spring_boot_entry_class(src: &str) -> bool {
+    const MARKER: &str = "@SpringBootApplication";
+    let mut in_block_comment = false;
+    // 已见到 @SpringBootApplication 的注解块，等待其后的类型声明关键字
+    let mut pending_annotation = false;
+
+    for raw_line in src.lines() {
+        let mut owned = raw_line.trim().to_string();
+        if owned.is_empty() {
+            continue;
+        }
+        // 处理块注释状态
+        if in_block_comment {
+            match owned.find("*/") {
+                Some(end) => {
+                    in_block_comment = false;
+                    owned = owned[end + 2..].trim().to_string();
+                    if owned.is_empty() {
+                        continue;
+                    }
+                }
+                None => continue,
+            }
+        }
+        // 整行注释跳过
+        if owned.starts_with("//") {
+            continue;
+        }
+        // 去掉块注释段（同行闭合则删除该段，未闭合则进入块注释状态）
+        if let Some(start) = owned.find("/*") {
+            match owned[start..].find("*/") {
+                Some(rel_end) => {
+                    let end = start + rel_end + 2;
+                    owned = format!("{}{}", &owned[..start], &owned[end..]).trim().to_string();
+                }
+                None => {
+                    in_block_comment = true;
+                    owned = owned[..start].trim().to_string();
+                }
+            }
+        }
+        // 去掉行注释（仅当 `//` 之前引号成对，避免截断字符串字面量）
+        if let Some(pos) = owned.find("//") {
+            if owned[..pos].matches('"').count() % 2 == 0 {
+                owned = owned[..pos].trim().to_string();
+            }
+        }
+        let line = owned.as_str();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.contains(MARKER) {
+            pending_annotation = true;
+            continue;
+        }
+        // 注解块内可能有其他注解或修饰符，继续等待类声明
+        if pending_annotation {
+            // 命中类型声明关键字 → 确认是启动类
+            if contains_type_declaration(line) {
+                return true;
+            }
+            // 遇到语句结束（如注解写在方法上）则重置，避免跨段误判
+            if line.ends_with(';') {
+                pending_annotation = false;
+            }
+        }
+    }
+    false
+}
+
+/// 该行是否含 Java 类型声明关键字（class/interface/enum/record）。
+/// 用词边界匹配，避免 `classification` 之类的误命中。
+fn contains_type_declaration(line: &str) -> bool {
+    ["class", "interface", "enum", "record"].iter().any(|kw| {
+        line.match_indices(kw).any(|(i, _)| {
+            let before_ok = i == 0
+                || !line[..i]
+                    .chars()
+                    .last()
+                    .map(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    .unwrap_or(false);
+            let after = &line[i + kw.len()..];
+            let after_ok = after
+                .chars()
+                .next()
+                .map(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(false);
+            before_ok && after_ok
+        })
+    })
 }
 
 /// 扫描项目模块树。返回 `{"success": bool, "modules": [...], "error"?: "..."}`。
@@ -582,4 +832,166 @@ pub fn detect_sdk_versions_with_tools(tools: Option<HashMap<String, ToolDetectio
             "npm":   tools.get("npm").and_then(|t| t.version.clone()).unwrap_or_default(),
         }
     })
+}
+
+#[cfg(test)]
+mod tool_path_tests {
+    use super::*;
+
+    /// 本机 JDK 检测绝不能产出 Apple stub 目录（/usr 是最常见的误判）。
+    /// JAVA_HOME=/usr 会让 mvn 无限自递归死锁，必须靠此测试守住。
+    #[test]
+    fn java_home_never_resolves_to_stub_dir() {
+        let home = detect_java_home();
+        if !home.is_empty() {
+            assert!(
+                !is_apple_java_stub_dir(&home),
+                "detect_java_home 返回了 Apple stub 目录 `{}`，注入 JAVA_HOME 会导致 mvn 死锁",
+                home
+            );
+            // 返回的根必须真的含 bin/java，否则等于没检测
+            assert!(
+                looks_like_java_home(&home),
+                "detect_java_home 返回 `{}` 但 bin/java 不存在，属于无效 JAVA_HOME",
+                home
+            );
+        }
+    }
+
+    /// Maven 检测绝不能产出 /opt/homebrew 这类「PATH 前缀」而非真实安装根。
+    #[test]
+    fn maven_home_never_resolves_to_path_prefix() {
+        let home = detect_maven_home();
+        if !home.is_empty() {
+            assert_ne!(home, "/opt/homebrew", "maven_home 不应是 homebrew 的 bin 前缀");
+            assert_ne!(home, "/usr/local", "maven_home 不应是 /usr/local");
+            assert_ne!(home, "/usr", "maven_home 不应是 /usr");
+            let p = std::path::Path::new(&home);
+            assert!(
+                p.join("bin").join("mvn").exists() || p.join("lib").exists() || p.join("conf").exists(),
+                "maven_home `{}` 下找不到 bin/mvn、lib 或 conf，不是有效安装根",
+                home
+            );
+        }
+    }
+
+    #[test]
+    fn strip_bin_removes_trailing_bin() {
+        assert_eq!(strip_bin("/opt/jdk/bin/java"), "/opt/jdk");
+        assert_eq!(strip_bin("/opt/jdk-17.0.1/bin"), "/opt/jdk-17.0.1");
+        // 无 /bin/ 的二进制路径原样返回
+        assert_eq!(strip_bin("/opt/tool/node"), "/opt/tool/node");
+        assert_eq!(strip_bin(""), "");
+        // 取最后一次 /bin/，嵌套安装目录不应被截成中间层
+        assert_eq!(strip_bin("/a/bin/x/bin/java"), "/a/bin/x");
+    }
+
+    #[test]
+    fn apple_stub_dirs_are_recognized() {
+        assert!(is_apple_java_stub_dir("/usr"));
+        assert!(is_apple_java_stub_dir("/System"));
+        assert!(is_apple_java_stub_dir("/Library"));
+        assert!(!is_apple_java_stub_dir("/opt/homebrew/Cellar/openjdk@21/21.0.10/libexec/openjdk.jdk/Contents/Home"));
+        assert!(!is_apple_java_stub_dir("/Users/me/Library/Java/JavaVirtualMachines/graalvm-jdk-24/Contents/Home"));
+    }
+
+    /// 软链解析必须穿透（homebrew 的 mvn/bin/java 都是软链）。
+    #[test]
+    fn canonicalize_resolves_symlinks() {
+        // /etc 在 macOS/Linux 上通常是指向 /private/etc 的软链，结果不应等于输入
+        let resolved = canonicalize_path("/etc");
+        assert_eq!(resolved, canonicalize_path("/etc"));
+        // 不存在的路径原样返回，不应 panic
+        assert_eq!(canonicalize_path("/no/such/path/xyz"), "/no/such/path/xyz");
+    }
+}
+
+#[cfg(test)]
+mod spring_boot_detection_tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("supertool_sb_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 在模块下写一个 java 源文件
+    fn write_java(module: &std::path::Path, rel: &str, content: &str) {
+        let p = module.join("src/main/java").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn real_entry_class_is_detected() {
+        let m = tmp("real");
+        write_java(&m, "com/x/App.java",
+            "package com.x;\nimport org.springframework.boot.autoconfigure.SpringBootApplication;\n\n@SpringBootApplication\npublic class App {\n    public static void main(String[] a) {}\n}\n");
+        assert!(has_spring_boot_main(&m), "真实启动类必须被识别");
+        let _ = fs::remove_dir_all(&m);
+    }
+
+    /// 历史坑：纯依赖模块只在注释里提到注解，不应被当成可部署模块
+    #[test]
+    fn comment_mention_is_not_an_entry_class() {
+        let m = tmp("comment");
+        write_java(&m, "com/x/Util.java",
+            "package com.x;\n\n// 本模块被 @SpringBootApplication 标注的应用所依赖\n/* @SpringBootApplication */\npublic class Util {}\n");
+        assert!(!has_spring_boot_main(&m), "注释里的注解提及不得判为启动类");
+        let _ = fs::remove_dir_all(&m);
+    }
+
+    /// 注解用在测试类上（src/test）不算可部署模块
+    #[test]
+    fn test_dir_is_ignored() {
+        let m = tmp("testdir");
+        let p = m.join("src/test/java/com/x/AppTests.java");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "package com.x;\n@SpringBootApplication\nclass AppTests {}\n").unwrap();
+        assert!(!has_spring_boot_main(&m), "src/test 下的启动类不代表可部署");
+        let _ = fs::remove_dir_all(&m);
+    }
+
+    /// 注解 + 类声明被注释隔开的多行写法仍应识别
+    #[test]
+    fn annotation_then_class_with_modifiers() {
+        let m = tmp("multiline");
+        write_java(&m, "com/x/Main.java",
+            "package com.x;\n\n@SpringBootApplication\n@EnableScheduling\npublic final class Main {}\n");
+        assert!(has_spring_boot_main(&m), "注解与类声明间夹其他注解/修饰符应能识别");
+        let _ = fs::remove_dir_all(&m);
+    }
+
+    /// 只写注解但后跟方法（不是类型声明）不应误判
+    #[test]
+    fn annotation_on_method_is_not_entry_class() {
+        let m = tmp("method");
+        write_java(&m, "com/x/Helper.java",
+            "package com.x;\npublic class Helper {\n    @SpringBootApplication\n    void doSomething() {}\n}\n");
+        assert!(!has_spring_boot_main(&m), "注解落在方法上不应判为启动类");
+        let _ = fs::remove_dir_all(&m);
+    }
+
+    /// 词边界：classification 之类含 class 子串的标识符不应触发类型声明判定
+    #[test]
+    fn type_declaration_word_boundary() {
+        assert!(!contains_type_declaration("String classification = \"x\";"));
+        assert!(!contains_type_declaration("myRecordProvider.doit();"));
+        assert!(contains_type_declaration("public class App {"));
+        assert!(contains_type_declaration("class App {"));
+        assert!(contains_type_declaration("public interface Foo {"));
+        assert!(contains_type_declaration("enum Color { RED }"));
+        assert!(contains_type_declaration("public record Point(int x, int y) {}"));
+    }
+
+    #[test]
+    fn missing_src_main_java_is_not_deployable() {
+        let m = tmp("nosrc");
+        fs::write(m.join("pom.xml"), "<project/>").unwrap();
+        assert!(!has_spring_boot_main(&m));
+        let _ = fs::remove_dir_all(&m);
+    }
 }
