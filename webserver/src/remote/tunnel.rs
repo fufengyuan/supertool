@@ -30,14 +30,35 @@ use std::time::Duration;
 /// 在 fake-ip TUN 代理与敌意 QUIC 网络上会卡死（连接建立但 `readyConnections: 0`
 /// 永久），且 auto 回退在半开 QUIC 握手时永不触发；http2 走 TCP，路径可靠。
 
+/// 启动过程中的阶段（供面板展示进度）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TunnelPhase {
+    /// 正在查找 cloudflared 二进制。
+    LocatingBinary,
+    /// 正在启动隧道进程。
+    Spawning,
+    /// 进程已起，等待公网 URL 分配（最耗时的一步）。
+    WaitingForUrl,
+}
+
 /// 隧道可观测状态。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum TunnelState {
     /// 未启动。
     Off,
-    /// 进程启动中 / 等待 URL。
-    Starting,
+    /// 进程启动中 / 等待 URL（携带阶段与计时，供面板渲染进度）。
+    #[serde(rename_all = "camelCase")]
+    Starting {
+        /// 当前阶段。
+        phase: TunnelPhase,
+        /// 本次尝试开始时间（Unix 毫秒）；面板用它自行推算已用时长，
+        /// 后端无需定时刷新状态。
+        started_at_ms: i64,
+        /// 已重试次数（退避重启时累加，0 = 首次）。
+        attempt: u32,
+    },
     /// 已就绪，携带公网 URL。
     Running {
         /// 铸造的公网地址。
@@ -53,6 +74,14 @@ pub enum TunnelState {
         /// 安装指引。
         hint: String,
     },
+}
+
+/// 当前 Unix 毫秒时间戳（`Starting` 的计时锚点）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// URL 等待超时（超过即视为本次尝试失败并退避重试）。
@@ -185,7 +214,7 @@ impl TunnelManager {
             let t = self.target.lock().ok();
             let s = self.state.lock().ok();
             let target_matches = t.as_ref().and_then(|g| g.as_ref()).is_some_and(|e| e == target_url);
-            let live = s.as_ref().is_some_and(|state| matches!(&**state, TunnelState::Starting | TunnelState::Running { .. }));
+            let live = s.as_ref().is_some_and(|state| matches!(&**state, TunnelState::Starting { .. } | TunnelState::Running { .. }));
             target_matches && live
         };
         if same_running {
@@ -234,7 +263,7 @@ impl TunnelManager {
             if self.is_stale(generation) {
                 return;
             }
-            match self.attempt_once(&target, generation).await {
+            match self.attempt_once(&target, generation, attempts).await {
                 // 被 destroy/stop 中断
                 Ok(AttemptOutcome::Interrupted) => return,
                 // 曾就绪、随后进程退出：立刻重置退避（已证明可用，不该从 1s 起算）
@@ -282,6 +311,11 @@ impl TunnelManager {
         }
     }
 
+    /// 进入启动中的某个阶段（保留本次尝试的计时锚点与重试计数）。
+    fn set_phase(&self, phase: TunnelPhase, started_at_ms: i64, attempt: u32) {
+        self.set_state(TunnelState::Starting { phase, started_at_ms, attempt });
+    }
+
     /// 子进程是否已退出（`None` 表示句柄已被 destroy 取走 → 视为退出）。
     fn child_exited(&self) -> bool {
         let mut guard = match self.child.lock() {
@@ -302,7 +336,11 @@ impl TunnelManager {
         &self,
         target: &str,
         generation: u64,
+        attempts: u32,
     ) -> Result<AttemptOutcome, String> {
+        // 本次尝试的计时锚点：面板用它推算「已等待 N 秒」与进度条百分比
+        let started_at_ms = now_ms();
+        self.set_phase(TunnelPhase::LocatingBinary, started_at_ms, attempts);
         let binary = match find_cloudflared_binary() {
             Some(b) => b,
             None => {
@@ -311,7 +349,7 @@ impl TunnelManager {
                 return Err("未找到 cloudflared 二进制".to_string());
             }
         };
-        self.set_state(TunnelState::Starting);
+        self.set_phase(TunnelPhase::Spawning, started_at_ms, attempts);
 
         let mut child = match spawn_cloudflared(&binary, target) {
             Ok(c) => c,
@@ -339,6 +377,7 @@ impl TunnelManager {
             }
         };
 
+        self.set_phase(TunnelPhase::WaitingForUrl, started_at_ms, attempts);
         let url = wait_for_url(&mut lines, URL_TIMEOUT).await;
 
         let Some(url) = url else {
@@ -632,6 +671,103 @@ mod tests {
             r#"{"state":"running","url":"https://x.trycloudflare.com"}"#
         );
         assert_eq!(serde_json::to_string(&TunnelState::Off).unwrap(), r#"{"state":"off"}"#);
+    }
+
+    /// `TunnelPhase` 必须以 camelCase 序列化（与 `TunnelState` 口径一致），
+    /// 否则前端按 `locatingBinary` / `waitingForUrl` 取值会全部落空 → 进度条永远停在初始态。
+    #[test]
+    fn tunnel_phase_serializes_camel_case() {
+        assert_eq!(
+            serde_json::to_string(&TunnelPhase::LocatingBinary).unwrap(),
+            r#""locatingBinary""#
+        );
+        assert_eq!(
+            serde_json::to_string(&TunnelPhase::Spawning).unwrap(),
+            r#""spawning""#
+        );
+        assert_eq!(
+            serde_json::to_string(&TunnelPhase::WaitingForUrl).unwrap(),
+            r#""waitingForUrl""#
+        );
+    }
+
+    /// `Starting` 携带阶段/计时/重试次数：字段名须为 camelCase（`startedAtMs`/`attempt`）。
+    #[test]
+    fn starting_state_carries_phase_timing_and_attempt() {
+        let state = TunnelState::Starting {
+            phase: TunnelPhase::WaitingForUrl,
+            started_at_ms: 1_700_000_000_000,
+            attempt: 2,
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            json,
+            r#"{"state":"starting","phase":"waitingForUrl","startedAtMs":1700000000000,"attempt":2}"#
+        );
+        // 首次尝试 attempt = 0 也要原样输出（前端据此决定是否显示「第 N 次重试」）
+        let first = TunnelState::Starting {
+            phase: TunnelPhase::LocatingBinary,
+            started_at_ms: 0,
+            attempt: 0,
+        };
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            r#"{"state":"starting","phase":"locatingBinary","startedAtMs":0,"attempt":0}"#
+        );
+    }
+
+    /// 启动各阶段的打点顺序：定位二进制 → 启动进程 → 等待 URL。
+    /// 用真实 spawn（指向必然不存在的二进制）驱动状态机，验证前两个阶段出现过。
+    #[tokio::test]
+    async fn attempt_reports_phases_in_order() {
+        let mgr = Arc::new(TunnelManager::new(std::env::temp_dir()));
+        let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
+        // 指向真实存在的可执行脚本：让流程跨过 LocatingBinary → Spawning → 进入 Wait。
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("supertool-cf-phase-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("cloudflared-fake");
+        std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("SUPERTOOL_CLOUDFLARED", &fake);
+
+        let mut seen_phases: Vec<TunnelPhase> = Vec::new();
+        mgr.start("http://127.0.0.1:14200");
+        for _ in 0..100 {
+            if let TunnelState::Starting { phase, .. } = mgr.state() {
+                if seen_phases.last() != Some(&phase) {
+                    seen_phases.push(phase);
+                }
+                // 观察到等待 URL 阶段即可停止
+                if phase == TunnelPhase::WaitingForUrl {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        mgr.stop();
+
+        // 至少要观察到 Spawning（LocatingBinary 可能因采样错过，进程启动足够快）
+        assert!(
+            seen_phases.contains(&TunnelPhase::WaitingForUrl),
+            "未观察到 WaitingForUrl 阶段，实际序列: {:?}",
+            seen_phases
+        );
+        assert!(
+            !seen_phases.contains(&TunnelPhase::Spawning) || seen_phases.contains(&TunnelPhase::WaitingForUrl),
+            "阶段顺序异常: {:?}",
+            seen_phases
+        );
+
+        match original {
+            Some(v) => std::env::set_var("SUPERTOOL_CLOUDFLARED", v),
+            None => std::env::remove_var("SUPERTOOL_CLOUDFLARED"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

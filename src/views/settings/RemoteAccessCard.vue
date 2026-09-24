@@ -73,11 +73,28 @@
       </div>
 
       <!-- 隧道状态 -->
-      <div v-if="tunnelOn || tunnelState !== 'off'" class="text-xs flex flex-col gap-1">
-        <span class="text-base-content/60">
-          隧道：{{ tunnelLabel }}
-        </span>
-        <span v-if="publicUrl" class="font-mono text-[11px] break-all text-base-content/70">{{ publicUrl }}</span>
+      <div v-if="tunnelOn || tunnelState !== 'off'" class="text-xs flex flex-col gap-1.5">
+        <!-- 启动中：进度条 + 阶段文案 + 预期时长 -->
+        <div v-if="tunnelState === 'starting'" class="flex flex-col gap-1">
+          <progress
+            class="progress progress-primary w-full h-1.5"
+            :value="tunnelPercent"
+            max="100"
+          ></progress>
+          <div class="flex items-center justify-between text-[11px] text-base-content/60">
+            <span>{{ tunnelPhaseLabel }}</span>
+            <span>通常需要 3~15 秒</span>
+          </div>
+          <span v-if="publicUrl" class="font-mono text-[11px] break-all text-base-content/70">{{ publicUrl }}</span>
+        </div>
+
+        <!-- 运行中 / 其他终态：文字 + URL -->
+        <template v-else>
+          <span class="text-base-content/60">
+            隧道：{{ tunnelLabel }}
+          </span>
+          <span v-if="publicUrl" class="font-mono text-[11px] break-all text-base-content/70">{{ publicUrl }}</span>
+        </template>
         <span v-if="tunnelHint" class="text-[11px] text-warning whitespace-pre-line">{{ tunnelHint }}</span>
       </div>
 
@@ -131,6 +148,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import qr from 'qrcode-generator'
 import { remoteApi } from '@/utils/tauri-api'
 import { applyMobileAdaptation, isPortraitTouchDevice } from '@/utils/mobile-adapt'
+import { phaseLabel as tunnelPhaseText, progressPercent } from './tunnelProgress'
 
 interface RemoteDevice {
   id: string
@@ -151,7 +169,15 @@ interface RemoteStatus {
   deviceCount: number
   onlineCount: number
   devices: RemoteDevice[]
-  tunnel: { state: string; url?: string; reason?: string; hint?: string }
+  tunnel: {
+    state: string
+    phase?: string
+    startedAtMs?: number
+    attempt?: number
+    url?: string
+    reason?: string
+    hint?: string
+  }
   cloudflaredPath?: string
   controlNote: string
 }
@@ -164,7 +190,12 @@ const busy = ref(false)
 const message = ref('')
 const messageType = ref<'success' | 'error'>('success')
 const tunnelOn = ref(false)
+/** 长轮询定时器：设备在线状态（10s，页面隐藏时暂停）。 */
 let pollTimer: ReturnType<typeof setInterval> | null = null
+/** 隧道启动期间的高频轮询（1s），终态或卸载时清理。 */
+let tunnelTimer: ReturnType<typeof setInterval> | null = null
+/** 每秒推进的「当前时间」，驱动进度条与「已等待 N 秒」文案刷新。 */
+const nowMs = ref(Date.now())
 
 // 管理面仅回环：非回环（公网/局域网打开的桌面浏览器）不给配对入口
 const isLoopback = computed(() => {
@@ -209,6 +240,30 @@ const TUNNEL_LABELS: Record<string, string> = {
 }
 
 const tunnelLabel = computed(() => TUNNEL_LABELS[tunnelState.value] || tunnelState.value)
+
+/** 当前隧道状态片段（进度推算与阶段文案的输入）。 */
+const tunnelInfo = computed(() => status.value?.tunnel)
+
+/** 进度条百分比（启动中按已用时长推算，running → 100，其余 → 0）。 */
+const tunnelPercent = computed(() =>
+  progressPercent({
+    state: tunnelState.value,
+    phase: tunnelInfo.value?.phase,
+    startedAtMs: tunnelInfo.value?.startedAtMs,
+    nowMs: nowMs.value,
+  }),
+)
+
+/** 启动阶段文案（含「已等待 N 秒」与「第 N 次重试」）。 */
+const tunnelPhaseLabel = computed(() =>
+  tunnelPhaseText({
+    state: tunnelState.value,
+    phase: tunnelInfo.value?.phase,
+    startedAtMs: tunnelInfo.value?.startedAtMs,
+    attempt: tunnelInfo.value?.attempt,
+    nowMs: nowMs.value,
+  }),
+)
 
 /** 由 User-Agent 推断设备名（回退到短 id）。 */
 function deviceName(d: RemoteDevice): string {
@@ -262,6 +317,32 @@ async function refresh() {
     status.value = res.data
     if (res.data.tunnel?.state === 'running') tunnelOn.value = true
     if (res.data.tunnel?.state === 'off' && !res.data.publicUrl) tunnelOn.value = false
+    // 状态驱动轮询开关：启动中保持高频刷新，终态即停
+    if (res.data.tunnel?.state === 'starting') startTunnelPolling()
+    else stopTunnelPolling()
+  }
+}
+
+/**
+ * 启动期间的高频轮询（1s）：既拉取后端状态变化，也驱动进度条与「已等待 N 秒」前进。
+ *
+ * 为什么需要：状态接口此前只在手动操作/事件时刷新，启动期间界面完全静止，
+ * 用户既看不到进度也感知不到「还在动」。
+ */
+function startTunnelPolling() {
+  if (tunnelTimer) return
+  nowMs.value = Date.now()
+  tunnelTimer = setInterval(() => {
+    nowMs.value = Date.now()
+    void refresh()
+  }, 1000)
+}
+
+/** 停止高频轮询（终态或组件卸载时调用，避免定时器泄漏）。 */
+function stopTunnelPolling() {
+  if (tunnelTimer) {
+    clearInterval(tunnelTimer)
+    tunnelTimer = null
   }
 }
 
@@ -298,7 +379,7 @@ async function startTunnel() {
     // 开启隧道并同时铸造一枚新二维码（隧道 URL 就绪后二维码需刷新）
     await generateQr()
     tunnelOn.value = true
-    message.value = '公网隧道启动中。URL 就绪后请点「刷新二维码」，扫码即可从外网访问。'
+    message.value = '公网隧道启动中，进度见下方（通常 3~15 秒）。URL 就绪后请点「刷新二维码」扫码。'
     messageType.value = 'success'
   } finally {
     busy.value = false
@@ -378,5 +459,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
+  stopTunnelPolling()
 })
 </script>
