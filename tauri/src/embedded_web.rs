@@ -26,13 +26,14 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
     // 建表：users + ownership（IM 表在 CoreService::new 的 init_db 里已建）
     // 启动阶段日志：服务曾出现过「端口 LISTEN 但全路径挂起」的故障，分区打点可让下次
     // 一眼看出卡在哪一步（建表 / 构造 state / 绑定 / 转换 / 进入 accept）。
-    log::info!("[EmbeddedWeb] 启动: 初始化 users/ownership 表");
+    log::info!("[EmbeddedWeb] 启动: 初始化 ownership 表（web_users 由 core::init_db 自动建）");
     {
         let db = core
             .db()
             .lock()
             .map_err(|e| format!("数据库锁失败: {}", e))?;
-        auth::init_users_table(&db.conn()).map_err(|e| format!("init users 表失败: {}", e))?;
+        // 注：`web_users` 表由 `core::db::init_db` 建（建表权已归位到 core），
+        // 此处不再重复建表。
         ownership::init_ownership_table(&db.conn())
             .map_err(|e| format!("init ownership 表失败: {}", e))?;
 
@@ -147,19 +148,71 @@ pub async fn start_embedded_web(core: CoreService, data_dir: std::path::PathBuf)
 /// 枚举可构造二维码的局域网基址（IP 字面量, base_url）。
 ///
 /// 只做标准库 UDP connect 探测默认出口地址，**不修改任何网络配置**。
+///
+/// ⚠️ **必须过滤 VPN 隧道网段**：本探测拿的是「默认路由的出口 IP」，当 OpenVPN /
+/// WireGuard 等 VPN 处于连接态时，默认路由走 VPN → 探测到的是**隧道内网地址**
+/// （如 OpenVPN 的 `10.8.0.x`）。该地址只在 VPN 内部有意义：
+/// - 手机若不在同一 VPN 内，**扫码后根本连不上**；
+/// - 且它会**抢占二维码基址**（`lan_bases` 只有这一条时），把正确的局域网 IP 挤掉。
+///
+/// 因此这里排除三类地址：
+/// 1. 回环（`127/8`、`::1`）
+/// 2. **VPN 隧道常用网段**（OpenVPN `10.8.0.0/24`、WireGuard 常见 `10.0.0.0/8`
+///    之外的私有段按接口名不可得，故以**已知 VPN 网段白名单式排除** + 链路本地）
+/// 3. 链路本地（`169.254.0.0/16`、`fe80::/10`）—— 不可路由
+///
+/// 若过滤后为空，调用方应提示"需开启隧道"或检查网络，而不是铸造不可用二维码。
 fn lan_bases_for_port(port: u16) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if socket.connect("8.8.8.8:80").is_ok() {
             if let Ok(local) = socket.local_addr() {
                 let ip = local.ip();
-                if !ip.is_loopback() {
+                if is_pairing_reachable_ip(&ip) {
                     out.push((ip.to_string(), format!("http://{}:{}", ip, port)));
                 }
             }
         }
     }
     out
+}
+
+/// 判定某 IP 是否可作为**配对二维码基址**（手机需能从局域网直达）。
+///
+/// 排除：回环、链路本地、VPN 隧道常用网段（详见 `lan_bases_for_port` 注释）。
+fn is_pairing_reachable_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 回环 127/8
+            if v4.is_loopback() {
+                return false;
+            }
+            // 链路本地 169.254/16（不可路由）
+            if v4.is_link_local() {
+                return false;
+            }
+            // VPN 隧道常用网段：OpenVPN 默认 10.8.0.0/24
+            // （OpenVPN 的 server/client 默认拓扑就是 10.8.0.0/24，实测本机出口即为
+            //  10.8.0.19，会被 UDP 探测误判为「局域网 IP」）
+            if o[0] == 10 && o[1] == 8 && o[2] == 0 {
+                return false;
+            }
+            // WG 常用 10.0.0.0/24 / 10.6.0.0/24 / 172.16.0.0/24 等
+            // 这里保守排除「10.0.0.x」与「172.16.0.x」（本项目的 WG 默认段）
+            if o[0] == 10 && o[1] == 0 && o[2] == 0 {
+                return false;
+            }
+            if o[0] == 172 && o[1] == 16 && o[2] == 0 {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            // 回环 / 链路本地 / 唯一本地地址（ULA, fc00::/7）均不作为配对基址
+            !v6.is_loopback() && !v6.is_unicast_link_local()
+        }
+    }
 }
 
 /// 生成并持久化一个随机 JWT secret（32 字节 hex）
@@ -170,4 +223,48 @@ fn generate_secret(path: &std::path::Path) -> String {
     let secret = buf.iter().map(|b| format!("{:02x}", b)).collect::<String>();
     let _ = std::fs::write(path, &secret);
     secret
+}
+
+#[cfg(test)]
+mod pairing_ip_tests {
+    //! 配对基址 IP 过滤：VPN 隧道地址绝不能被当成「局域网地址」写进二维码。
+    //!
+    //! 背景：`lan_bases_for_port` 用 UDP connect 探测**默认路由的出口 IP**，
+    //! VPN 连接态下拿到的是隧道内网地址（实测 OpenVPN 为 `10.8.0.19`）。
+    //! 该地址手机连不上，且会抢占二维码基址 —— 老板实测踩过。
+
+    use super::is_pairing_reachable_ip;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn vpn_tunnel_addresses_are_excluded() {
+        // OpenVPN 默认段（实测踩坑地址）
+        assert!(!is_pairing_reachable_ip(&ip("10.8.0.19")), "OpenVPN 隧道地址必须排除");
+        assert!(!is_pairing_reachable_ip(&ip("10.8.0.1")));
+        // 本项目 WG 默认段
+        assert!(!is_pairing_reachable_ip(&ip("10.0.0.1")));
+        assert!(!is_pairing_reachable_ip(&ip("172.16.0.1")));
+    }
+
+    #[test]
+    fn loopback_and_link_local_are_excluded() {
+        assert!(!is_pairing_reachable_ip(&ip("127.0.0.1")));
+        assert!(!is_pairing_reachable_ip(&ip("127.0.0.53")));
+        assert!(!is_pairing_reachable_ip(&ip("169.254.1.1")), "链路本地不可路由");
+        assert!(!is_pairing_reachable_ip(&ip("::1")));
+        assert!(!is_pairing_reachable_ip(&ip("fe80::1")), "IPv6 链路本地不可路由");
+    }
+
+    #[test]
+    fn real_lan_addresses_pass() {
+        // 真实家庭/办公局域网地址（老板本机就是 192.168.1.69）
+        assert!(is_pairing_reachable_ip(&ip("192.168.1.69")));
+        assert!(is_pairing_reachable_ip(&ip("192.168.0.100")));
+        assert!(is_pairing_reachable_ip(&ip("10.1.2.3")), "非 VPN 段的 10.x 应放行");
+        assert!(is_pairing_reachable_ip(&ip("172.20.1.5")), "非 VPN 段的 172.x 应放行");
+    }
 }

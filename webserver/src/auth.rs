@@ -16,42 +16,23 @@ use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use base64::Engine;
-use scrypt::{
-    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
-    Scrypt,
-};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use uuid::Uuid;
 
 use crate::{error::AppError, state::AppState};
 
-/// 用户角色
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum UserRole {
-    Admin,
-    User,
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// 账号存储与认证原语：**唯一实现在 core**（`supertool_core::db::web_users`）。
+// 本文件只 re-export + 保留 Web 层专属的 JWT / handler / 中间件。
+// 建表由 core 的 `db::init_db` 自动完成，三个入口（GUI/CLI/Web）不再各自建表。
+// ─────────────────────────────────────────────────────────────────────────────
+pub use supertool_core::db::web_users::{
+    all_users, bootstrap_admin, count_by_role, create_user_internal, delete_user,
+    ensure_user_internal, find_user_by_id, find_user_by_name, generate_random_password,
+    has_any_user, hash_password, init_users_table, list_users, update_password_hash,
+    update_role, user_exists, user_names_map, verify_password, UserInfo, UserRole,
+    DESKTOP_PASSWORD, DESKTOP_USERNAME, MIN_PASSWORD_LEN,
+};
 
-impl From<String> for UserRole {
-    fn from(s: String) -> Self {
-        match s.to_lowercase().as_str() {
-            "admin" => UserRole::Admin,
-            _ => UserRole::User,
-        }
-    }
-}
-
-impl From<UserRole> for String {
-    fn from(role: UserRole) -> String {
-        match role {
-            UserRole::Admin => "admin".to_string(),
-            UserRole::User => "user".to_string(),
-        }
-    }
-}
 
 /// JWT Claims
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,66 +67,6 @@ pub struct AuthResponse {
     pub user: UserInfo,
 }
 
-#[derive(Debug, Serialize)]
-pub struct UserInfo {
-    pub id: String,
-    pub username: String,
-    pub role: String,
-    pub created_at: String,
-}
-
-/// 初始化 users 表（webserver 启动时调用）
-pub fn init_users_table(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS web_users (
-            id TEXT PRIMARY KEY,
-            username TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'user',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_web_users_username ON web_users(username);
-        "#,
-    )?;
-    Ok(())
-}
-
-/// 密码哈希（scrypt + 随机 salt）
-pub fn hash_password(password: &str) -> Result<String, AppError> {
-    let salt = SaltString::generate(&mut OsRng);
-    let hash = Scrypt
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| AppError::Internal(format!("密码哈希失败: {}", e)))?;
-    Ok(hash.to_string())
-}
-
-fn verify_password(password: &str, hash: &str) -> bool {
-    use scrypt::password_hash::{PasswordHash, PasswordVerifier};
-    match PasswordHash::new(hash) {
-        Ok(parsed_hash) => Scrypt.verify_password(password.as_bytes(), &parsed_hash).is_ok(),
-        Err(_) => {
-            // 兼容旧格式（SHA256）—— 首次迁移时可能存在旧哈希
-            verify_password_sha256(password, hash)
-        }
-    }
-}
-
-/// 旧版 SHA256 哈希验证（兼容用，后续可删除）
-fn verify_password_sha256(password: &str, hash: &str) -> bool {
-    let salt = "supertool-salt-2026";
-    let mut hasher = Sha256::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(password.as_bytes());
-    let result = hasher.finalize();
-    let expected = format!(
-        "sha256:{}",
-        base64::engine::general_purpose::STANDARD.encode(result)
-    );
-    expected == hash
-}
 
 /// 生成 JWT token
 pub fn generate_token(user_id: &str, username: &str, role: &str, secret: &str) -> Result<String, AppError> {
@@ -191,33 +112,6 @@ fn client_ip(addr: Option<&SocketAddr>) -> String {
 // 同机运行时隧道回连的对端物理上就是 127.0.0.1 —— 判定必然误判为本机，公网可自助开户。
 // 结论：**彻底取消 HTTP 注册端点**，账号只在进程内部创建，来源判定不再是安全边界。
 
-/// 内置桌面 IM 身份的用户名与密码（前端只做 login，不再传密码）。
-pub const DESKTOP_USERNAME: &str = "desktop";
-pub const DESKTOP_PASSWORD: &str = "desktop-embedded";
-
-/// 密码最短长度（内部创建与管理员建号共用同一校验口径）。
-pub const MIN_PASSWORD_LEN: usize = 6;
-
-/// 判断是否已存在任何账号。
-pub fn has_any_user(conn: &rusqlite::Connection) -> bool {
-    /// 注意：这条 COUNT 必须带 `FROM web_users`。
-    /// AGENTS.md 记载过批量替换把 `FROM` 吞掉导致聚合恒返回 1、首用户拿不到 admin 的事故。
-    const SQL: &str = "SELECT COUNT(*) FROM web_users";
-    conn.query_row(SQL, [], |row: &rusqlite::Row| row.get::<_, i64>(0))
-        .map(|n| n > 0)
-        .unwrap_or(false)
-}
-
-/// 统计指定角色的账号数量（用于「最后一个 admin」防呆）。
-pub fn count_by_role(conn: &rusqlite::Connection, role: &str) -> i64 {
-    conn.query_row(
-        "SELECT COUNT(*) FROM web_users WHERE role = ?1",
-        rusqlite::params![role],
-        |row: &rusqlite::Row| row.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
-}
-
 /// 校验建号参数（用户名非空、密码长度）。
 ///
 /// 返回**业务错误串**（供 `Result<_, String>` 的内部建号接口直接透出）。
@@ -229,122 +123,6 @@ fn validate_credentials(username: &str, password: &str) -> Result<(), String> {
         return Err(format!("密码至少 {} 位", MIN_PASSWORD_LEN));
     }
     Ok(())
-}
-
-/// 进程内创建账号（**不走 HTTP**）。
-///
-/// 三个调用方共用这一份逻辑：
-/// 1. 首启引导自动创建 `admin`（随机密码）
-/// 2. 桌面端内置 Web 服务幂等创建 `desktop`（固定内置密码，IM 本地身份）
-/// 3. 管理员在设置页「账号管理」添加账号
-///
-/// `role` 为 `None` 时沿用既有规则：**库中无任何账号 → 首个用户自动 admin**，否则普通用户。
-pub fn create_user_internal(
-    conn: &rusqlite::Connection,
-    username: &str,
-    password: &str,
-    role: Option<UserRole>,
-) -> Result<UserInfo, String> {
-    let username = username.trim();
-    validate_credentials(username, password)?;
-
-    let role = role.unwrap_or_else(|| {
-        if has_any_user(conn) {
-            UserRole::User
-        } else {
-            UserRole::Admin
-        }
-    });
-
-    let user_id = Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
-    let password_hash = hash_password(password).map_err(|e| e.message())?;
-    let role_str: String = role.clone().into();
-
-    conn.execute(
-        "INSERT INTO web_users (id, username, password_hash, role, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![user_id, username, password_hash, role_str, now, now],
-    )
-    .map_err(|e: rusqlite::Error| {
-        if e.to_string().contains("UNIQUE constraint failed") {
-            "用户名已存在".to_string()
-        } else {
-            format!("创建账号失败: {}", e)
-        }
-    })?;
-
-    Ok(UserInfo {
-        id: user_id,
-        username: username.to_string(),
-        role: role_str,
-        created_at: now,
-    })
-}
-
-/// 幂等创建内置账号：已存在则原样返回（不改密码、不改角色）。
-///
-/// 供 `desktop` 身份使用——重命名过该账号的用户不会被每次启动重置。
-pub fn ensure_user_internal(
-    conn: &rusqlite::Connection,
-    username: &str,
-    password: &str,
-    role: Option<UserRole>,
-) -> Result<UserInfo, String> {
-    if let Some(existing) = find_user_by_name(conn, username)? {
-        return Ok(existing);
-    }
-    create_user_internal(conn, username, password, role)
-}
-
-/// 按用户名查账号（不含 password_hash）。
-pub fn find_user_by_name(
-    conn: &rusqlite::Connection,
-    username: &str,
-) -> Result<Option<UserInfo>, String> {
-    conn.query_row(
-        "SELECT id, username, role, created_at FROM web_users WHERE username = ?1",
-        rusqlite::params![username],
-        |row: &rusqlite::Row| {
-            Ok(UserInfo {
-                id: row.get(0)?,
-                username: row.get(1)?,
-                role: row.get(2)?,
-                created_at: row.get(3)?,
-            })
-        },
-    )
-    .map(Some)
-    .or_else(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(other.to_string()),
-    })
-}
-
-/// 生成随机密码（字母 + 数字，避免易混淆字符）。
-pub fn generate_random_password(len: usize) -> String {
-    use rand::Rng;
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    let mut rng = rand::thread_rng();
-    (0..len)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
-        .collect()
-}
-
-/// 首启引导：库中无任何账号时自动创建 `admin`，返回随机明文密码（**仅此一次可拿到**）。
-///
-/// 返回 `Some(密码)` 表示本次真正创建了 admin；`None` 表示已有账号（幂等，不重复建）。
-pub fn bootstrap_admin(conn: &rusqlite::Connection) -> Result<Option<String>, String> {
-    if has_any_user(conn) {
-        return Ok(None);
-    }
-    let password = generate_random_password(16);
-    create_user_internal(
-        conn,
-        "admin",
-        &password,
-        Some(UserRole::Admin),
-    )?;
-    Ok(Some(password))
 }
 
 /// 登录
