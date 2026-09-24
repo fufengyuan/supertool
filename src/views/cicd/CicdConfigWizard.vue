@@ -575,6 +575,8 @@ const repoSwitchConfirm = ref({
   toName: '',
   moduleCount: 0,
 })
+/** 是否已按项目结构给出过部署模式建议（只建议一次，之后完全由用户控制） */
+const deployModeSuggested = ref(false)
 
 // 多环境：添加 / 删除一个环境（服务器沿用全局勾选，回落为空以继承部署目标）
 function addEnv() {
@@ -645,6 +647,8 @@ function prefillFromInitial() {
   // 建立「当前生效仓库」基线：既是去重依据，也是取消换仓库时的回退目标
   _lastHandledRepoId = (c.gitRepoId as string) || ''
   repoSwitchConfirm.value = { ...repoSwitchConfirm.value, fromName: props.gitRepos.find(r => r.id === c.gitRepoId)?.name || '' }
+  // 编辑已有配置：部署模式来自库中记录，不再自动建议（用户可能已改过）
+  deployModeSuggested.value = true
   draft.name = (c.name as string) || ''
   draft.gitRepoId = (c.gitRepoId as string) || ''
   draft.groupName = (c.groupName as string) || '未分组'
@@ -900,14 +904,19 @@ function cancelRepoSwitch() {
 
 /// 重置上一仓库遗留的派生状态：分支、模块、扫描结果、推荐部署路径。
 /// 不清 name/localPath，由 onRepoChange 按场景决定是否覆盖。
+/**
+ * 重置与「上一个仓库」强绑定的派生状态：分支、模块勾选、扫描结果。
+ *
+ * **刻意不重置** `monolithMode`（部署模式）与 `libSeparate`（Jar/Lib 分离）：
+ * 二者是用户的显式选择，换仓库/重定位后仍应保持。曾经在此处强行置为默认值，
+ * 导致多模块项目在换仓库或点「重新定位」后被悄悄降级成单体部署。
+ * 部署模式只在**扫描结果首次就绪**时按项目结构给出建议（见 autoSelectDeployMode）。
+ */
 function resetRepoDerivedState() {
   branches.value = [];
   modules.value = [];
   scanned.value = {};
   expandedModuleIdx.value = null;
-  // 部署模式回到默认：上一仓库的多模块判定对新仓库不适用
-  monolithMode.value = true;
-  libSeparate.value = true;
   // 允许新仓库的推荐部署路径写入（旧仓库的值会随扫描结果被替换）
   userEditedDeployPath.value = false;
   draft.deployPath = '';
@@ -976,6 +985,7 @@ async function scanProject(path: string, opts: { force?: boolean } = {}) {
     if (!isMulti) {
       if (opts.force || !editing.value) { modules.value = []; }
       scanned.value.isMultiModule = false;
+      suggestDeployModeOnce(false);
       return;
     }
     const names = (r.moduleNames as string[]).filter(Boolean);
@@ -991,7 +1001,19 @@ async function scanProject(path: string, opts: { force?: boolean } = {}) {
       }));
       scanned.value.isMultiModule = true;
     }
+    suggestDeployModeOnce(isMulti);
   } finally { scanningProj.value = false; }
+}
+
+/**
+ * 首次识别到项目结构时给出部署模式建议（仅一次，之后完全由用户控制）。
+ * 编辑已有配置、或用户已手动选过部署模式时不动，避免覆盖用户意图。
+ */
+function suggestDeployModeOnce(isMulti: boolean) {
+  if (deployModeSuggested.value) {return;}
+  if (editing.value) { return; }
+  deployModeSuggested.value = true;
+  monolithMode.value = !isMulti;
 }
 
 const suggestedDeployPath = computed(() =>

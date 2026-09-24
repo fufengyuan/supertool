@@ -309,3 +309,93 @@ describe('存量脏路径纠正', () => {
     }
   })
 })
+
+describe('部署模式不被系统重置', () => {
+  beforeEach(() => { vi.clearAllMocks() })
+
+  /** 多模块项目的存量配置，用户已显式选择「多模块部署」 */
+  const MULTI_INITIAL = {
+    id: 'cfg-multi', name: '积分商城后端测试部署',
+    gitRepoId: 'repo-a', deployBranch: 'develop', buildTool: 'maven',
+    deployPath: '/opt/apphome', parentBuildMode: false,   // false = 多模块部署
+    libSeparate: true, localPath: '/work/alpha',
+    servers: JSON.stringify([{ serverId: 'srv-1', deployDir: '' }]),
+    modules: [
+      { id: 'm1', moduleName: 'buyer-api', modulePath: 'buyer-api', enabled: true, deployPath: 'buyer-api' },
+      { id: 'm2', moduleName: 'seller-api', modulePath: 'seller-api', enabled: true, deployPath: 'seller-api' },
+    ],
+  }
+
+  it('编辑多模块配置：打开时部署模式应为多模块', async () => {
+    const wrapper = createWizard({
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: MULTI_INITIAL,
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+    const vm = wrapper.vm as unknown as { monolithMode: boolean }
+    expect(vm.monolithMode).toBe(false)
+  })
+
+  it('编辑多模块配置：换仓库后部署模式必须保持多模块（曾被重置为单体）', async () => {
+    const wrapper = createWizard({
+      gitRepos: [REPO_A, { id: 'repo-b', name: 'beta-frontend', path: '/work/beta', branch: 'main' }],
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: MULTI_INITIAL,
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+    const vm = wrapper.vm as unknown as { monolithMode: boolean }
+
+    await selectRepo(wrapper, 'repo-b')
+    // 若有确认弹窗先确认
+    if (wrapper.text().includes('确认切换 Git 仓库')) {
+      const ok = wrapper.findAll('button').find(b => b.text().trim() === '确认切换')
+      if (ok) { await ok.trigger('click'); await flushPromises(); await nextTick(); await flushPromises() }
+    }
+
+    // 关键断言：用户的部署模式选择不得被系统悄悄改成单体
+    expect(vm.monolithMode).toBe(false)
+  })
+
+  it('编辑多模块配置：点「按仓库重新定位」后部署模式必须保持多模块', async () => {
+    const wrapper = createWizard({
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: MULTI_INITIAL,
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+    const vm = wrapper.vm as unknown as { monolithMode: boolean }
+
+    const realign = wrapper.findAll('button').find(b => b.attributes('title')?.includes('重新定位'))
+    expect(realign).toBeTruthy()
+    await realign!.trigger('click')
+    await flushPromises(); await nextTick(); await flushPromises()
+
+    expect(vm.monolithMode).toBe(false)
+  })
+
+  it('编辑多模块配置：Jar/Lib 开关也不应被换仓库重置', async () => {
+    const wrapper = createWizard({
+      gitRepos: [REPO_A, { id: 'repo-b', name: 'beta-frontend', path: '/work/beta', branch: 'main' }],
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: { ...MULTI_INITIAL, libSeparate: false },   // 用户显式关闭
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+    const vm = wrapper.vm as unknown as { libSeparate: boolean }
+    expect(vm.libSeparate).toBe(false)
+
+    await selectRepo(wrapper, 'repo-b')
+    if (wrapper.text().includes('确认切换 Git 仓库')) {
+      const ok = wrapper.findAll('button').find(b => b.text().trim() === '确认切换')
+      if (ok) { await ok.trigger('click'); await flushPromises(); await nextTick(); await flushPromises() }
+    }
+    expect(vm.libSeparate).toBe(false)
+  })
+
+  it('新建配置：扫描出多模块项目时建议多模块部署', async () => {
+    const wrapper = createWizard({ initial: null })
+    await flushPromises(); await nextTick()
+    const vm = wrapper.vm as unknown as { monolithMode: boolean }
+    // repo-a 的 mock 扫描结果是 isMultiModule=true
+    await selectRepo(wrapper, 'repo-a')
+    expect(vm.monolithMode).toBe(false)
+  })
+})
