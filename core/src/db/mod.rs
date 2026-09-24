@@ -15,6 +15,7 @@ pub mod nginx;
 pub mod projects;
 pub mod servers;
 pub mod db_connections;
+pub mod web_users;
 pub mod wireguard;
 pub use cicd::*;
 
@@ -840,6 +841,10 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     cicd_tables::init_cicd_tables(conn)?;
     lan::init_lan_tables(conn)?;
     im::init_im_tables(conn)?;
+    // 账号表：建表权归位到 core（此前由 webserver 建，导致 core 只能对 web_users
+    // 做「弱耦合 SELECT」并声明「表由 webserver 建」）。任何构造 Database 的入口
+    // （GUI / stool CLI / Web）都由这里自动建好，三个入口不再各自重复建表。
+    web_users::init_users_table(conn)?;
     // AI 助手技能库：建表 + 内置技能 seed（缺 id 才插，不覆盖用户改动）
     assistant_skills::init_assistant_skills_table(conn)?;
     assistant_skills::seed_builtin_skills(conn)?;

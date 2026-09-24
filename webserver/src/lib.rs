@@ -3,7 +3,6 @@
 //! HTTP/WebSocket 层，复用 supertool-core 的 CoreService。
 //! 支持：通用 API 分发、认证、静态资源嵌入（单二进制部署）、WebSocket 实时会话。
 
-pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod dispatch;
@@ -21,7 +20,7 @@ pub mod events;
 pub mod ws;
 
 use axum::{
-    routing::{get, patch, post},
+    routing::{get, post},
     Router,
 };
 use state::AppState;
@@ -30,16 +29,14 @@ use std::sync::Arc;
 /// 构建 Axum 应用路由
 pub fn build_router(state: Arc<AppState>) -> Router {
     // API 路由（需要鉴权）
-    // `/admin/*` 同样挂在此处 → 必须携带有效 JWT；管理员角色校验在 handler 内二次执行。
+    // 注意：**没有 `/admin/*` 路由**。账号管理是桌面端独占功能，桌面端走 Tauri IPC
+    // （`account_*` 命令 → core），Web 端结构性不可达（`/api/invoke` dispatch 不注册
+    // 这些命令）。此前误用 HTTP 导致桌面端因无主 token 而 401，且来源判定在
+    // cloudflared 同机回连场景下会失效（见 remote/gate.rs 的说明）。
     let api_routes = Router::new()
         .route("/invoke", post(dispatch::invoke_handler))
         .route("/auth/me", get(auth::me_handler))
         .route("/auth/logout", post(auth::logout_handler))
-        .route("/admin/users", get(admin::list_users).post(admin::create_user))
-        .route(
-            "/admin/users/:id",
-            patch(admin::update_user).delete(admin::delete_user),
-        )
         .route("/im/file/:fileId", get(im_download::im_download_handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

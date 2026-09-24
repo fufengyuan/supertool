@@ -1288,6 +1288,21 @@ impl CoreService {
     }
 }
 
+/// 账号命令的 DB 访问入口（见 `crate::commands_account::AccountDb`）。
+///
+/// Tauri IPC 路径直接传 `&CoreService`：锁在 `db()` 里，`account_*` 命令自行
+/// 加锁后调 `web_users::*` 纯逻辑。HTTP 路径不用本实现（见 webserver dispatch，
+/// 它包 `Arc<Mutex<&Database>>` 以避免与 `state.core` 争同一把锁）。
+impl crate::commands_account::AccountDb for CoreService {
+    fn with_conn<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> Result<T, String> {
+        self.db_read(f)
+    }
+
+    fn with_conn_mut<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> Result<T, String> {
+        self.db_write(f)
+    }
+}
+
 async fn connect_db(config: &crate::db_pool::DbConnectionConfig) -> Result<crate::db_pool::DbConnection, String> {
     match crate::db_pool::normalize_db_type(&config.db_type).as_str() {
         "mysql" => crate::db_pool::connect_mysql(config).await,

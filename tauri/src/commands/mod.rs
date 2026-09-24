@@ -1,3 +1,4 @@
+pub mod account;
 pub mod accounting;
 pub mod alert;
 pub mod audit;

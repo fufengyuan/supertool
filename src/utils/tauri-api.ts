@@ -3382,64 +3382,57 @@ export interface AdminUser {
   created_at: string
 }
 
-/** 统一请求：带身份 token，非 2xx 或 success:false 一律抛错（含后端中文提示）。
+/**
+ * 账号管理 API（**桌面端独占，走 IPC**）。
  *
- *  **token 口径（关键）**：桌面端 App `supertool_token`（Web 登录态）是**空的** ——
- *  桌面端免登录，只自动持有 `IM_TOKEN`（desktop 身份）用于 IM。因此桌面端必须走
- *  [`ensureImToken`]（本机服务自动登录 desktop → 拿到 JWT），否则请求不带
- *  `Authorization`，被 `auth_middleware` 判为「未登录」直接 401。
- *  Web 端仍复用主 token（同源已有登录态）。 */
-async function adminRequest<T>(
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
-  path: string,
-  body?: unknown,
-): Promise<T> {
-  const token = isTauri() ? await ensureImToken() : getToken()
-  const res = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  })
-  // 先按文本读，再尝试 JSON —— 避免「后端返回 JSON 但 HTTP 非 2xx」时把状态码
-  // 误报成解析失败（历史 bug：401 的 JSON 体被解析成功，文案却显示另一个状态码）。
-  const text = await res.text()
-  let data: any
-  if (text) {
-    try {
-      data = JSON.parse(text)
-    } catch {
-      throw new Error(`服务响应异常（HTTP ${res.status}）`)
-    }
-  }
-  if (!res.ok || data?.success === false) {
-    throw new Error(data?.error || `请求失败（HTTP ${res.status}）`)
-  }
-  return (data?.data ?? data) as T
-}
-
+ * **为什么是 IPC 而不是 HTTP**：账号管理是桌面端本机功能，桌面端 App 通过 Tauri
+ * IPC 直连 core（`account_*` 命令），**无需 JWT、无需本机 Web 服务在跑**。
+ * 历史实现误用 HTTP（`/api/admin/*`），导致桌面端因无 `supertool_token` 而 401。
+ *
+ * **不变量**：Web 端 `/api/invoke` dispatch **不注册** `account_*` 命令 ——
+ * 因此账号管理对 Web / 公网**结构性不可达**（不是靠运行时来源判定）。
+ * 前端 `SettingsView` 也仅在 `isTauri()` 时渲染该 Tab（双重）。
+ */
 export const adminApi = {
   /** 列出全部账号（用户名/角色/创建时间）。 */
-  listUsers: (): Promise<{ users: AdminUser[] }> =>
-    adminRequest('GET', '/api/admin/users'),
+  listUsers: async (): Promise<{ users: AdminUser[] }> => {
+    const res = await tauriInvoke<{ users: AdminUser[] }>('account_list_users')
+    if (!res.success) {throw new Error(res.error || '加载账号失败')}
+    return res.data as { users: AdminUser[] }
+  },
 
   /** 新建账号（role 缺省为普通用户）。 */
-  createUser: (username: string, password: string, role?: string): Promise<{ user: AdminUser }> =>
-    adminRequest('POST', '/api/admin/users', { username, password, role: role ?? null }),
+  createUser: async (
+    username: string,
+    password: string,
+    role?: string,
+  ): Promise<{ user: AdminUser }> => {
+    const res = await tauriInvoke<{ user: AdminUser }>('account_create_user', {
+      username,
+      password,
+      role: role ?? null,
+    })
+    if (!res.success) {throw new Error(res.error || '创建账号失败')}
+    return res.data as { user: AdminUser }
+  },
 
   /** 改密 / 改角色（至少给一项）。 */
-  updateUser: (
+  updateUser: async (
     id: string,
     patch: { password?: string; role?: string },
-  ): Promise<{ user: AdminUser }> =>
-    adminRequest('PATCH', `/api/admin/users/${encodeURIComponent(id)}`, {
+  ): Promise<{ user: AdminUser }> => {
+    const res = await tauriInvoke<{ user: AdminUser }>('account_update_user', {
+      id,
       password: patch.password ?? null,
       role: patch.role ?? null,
-    }),
+    })
+    if (!res.success) {throw new Error(res.error || '更新账号失败')}
+    return res.data as { user: AdminUser }
+  },
 
-  /** 删除账号（后端防呆：最后一个 admin / 自己 / desktop 均拒绝）。 */
-  deleteUser: (id: string): Promise<void> =>
-    adminRequest('DELETE', `/api/admin/users/${encodeURIComponent(id)}`),
+  /** 删除账号（后端防呆：最后一个 admin / 内置 desktop 均拒绝）。 */
+  deleteUser: async (id: string): Promise<void> => {
+    const res = await tauriInvoke<unknown>('account_delete_user', { id })
+    if (!res.success) {throw new Error(res.error || '删除账号失败')}
+  },
 }

@@ -1,6 +1,7 @@
 /// SuperTool Core Library
 /// Shared business logic, database operations, and models used by both
 /// the Tauri GUI and the CLI (stool).
+pub mod commands_account;
 pub mod commands_alert;
 pub mod commands_cicd;
 pub mod commands_data_backup;

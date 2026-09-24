@@ -767,6 +767,11 @@ fn main() {
             commands::data_backup::import_all_data,
             commands::data_backup::import_json,
             commands::data_backup::export_csv,
+            // 账号管理（桌面端独占，走 IPC；Web 端不注册这些命令）
+            commands::account::account_list_users,
+            commands::account::account_create_user,
+            commands::account::account_update_user,
+            commands::account::account_delete_user,
             // WireGuard commands
             commands::wireguard::wireguard_get_all,
             commands::wireguard::wireguard_get_by_id,

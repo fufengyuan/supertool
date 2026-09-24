@@ -237,10 +237,9 @@ async fn dispatch(cli: &Cli) -> Result<(), anyhow::Error> {
 async fn cmd_serve(rt: CliRuntime, host: &str, port: u16) -> Result<(), anyhow::Error> {
     use supertool_webserver::{auth, ownership, state::AppState, build_router};
 
-    // 初始化 users 表 + ownership 表
+    // 初始化 ownership 表（web_users 由 core::init_db 自动建，此处不再重复）
     {
         let db = rt.core.db().lock().map_err(|e| anyhow::anyhow!("数据库锁失败: {}", e))?;
-        auth::init_users_table(&db.conn())?;
         ownership::init_ownership_table(&db.conn())?;
 
         // 首启引导：库中无任何账号 → 建 admin，随机密码打印到控制台。

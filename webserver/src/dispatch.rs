@@ -1300,3 +1300,56 @@ async fn dispatch_command(
         _ => Err(format!("Web 端暂未实现命令: {}", cmd)),
     }
 }
+
+#[cfg(test)]
+mod account_isolation_tests {
+    //! 不变量：**账号管理对 Web / 公网结构性不可达**。
+    //!
+    //! 账号管理是桌面端独占功能，走 Tauri IPC（`account_*` 命令 → core）。
+    //! Web 端 `/api/invoke` 的 dispatch **不注册**这些命令，因此 Web / 公网
+    //! 无论带什么角色、什么来源，都拿不到账号管理能力。
+    //!
+    //! 这比此前的「运行时来源判定」（`admin.rs` 的 `require_desktop`）更硬：
+    //! 那套判定在 cloudflared 同机回连场景下会失效（TCP 对端恒为 127.0.0.1），
+    //! 而「命令不存在」是**结构性保证**，不受来源判定影响。
+
+    /// Web dispatch 的源码里不得出现任何 `account_*` 命令分支。
+    ///
+    /// 用源码断言而非运行时调用，避免依赖 AppState 构造（测试环境无 DB）。
+    #[test]
+    fn web_dispatch_never_registers_account_commands() {
+        let src = include_str!("dispatch.rs");
+        // 只检查 `match cmd` 的分支字面量（形如 "account_xxx" => ），
+        // 注释里提到 `account_*` 是允许的（本文档注释就提到了）。
+        for cmd in [
+            "account_list_users",
+            "account_create_user",
+            "account_update_user",
+            "account_delete_user",
+        ] {
+            let branch = format!("\"{}\" =>", cmd);
+            assert!(
+                !src.contains(&branch),
+                "Web dispatch 不得注册账号命令分支 {} —— 账号管理是桌面端独占，\
+                 必须保持对 Web/公网结构性不可达",
+                cmd
+            );
+        }
+    }
+
+    /// 生成的直通表与逐字移植表同样不得收录账号命令。
+    #[test]
+    fn generated_and_verbatim_tables_never_include_account_commands() {
+        let generated = include_str!("dispatch_generated.rs");
+        let verbatim = include_str!("dispatch_verbatim.rs");
+        for cmd in [
+            "account_list_users",
+            "account_create_user",
+            "account_update_user",
+            "account_delete_user",
+        ] {
+            assert!(!generated.contains(cmd), "dispatch_generated 不得收录 {}", cmd);
+            assert!(!verbatim.contains(cmd), "dispatch_verbatim 不得收录 {}", cmd);
+        }
+    }
+}
