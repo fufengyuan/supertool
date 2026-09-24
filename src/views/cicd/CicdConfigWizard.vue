@@ -38,7 +38,7 @@
           <div class="wizard-grid flex flex-col gap-y-3 md:grid md:grid-cols-2 md:gap-x-5 md:gap-y-4">
             <div class="col-span-2">
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">Git 仓库 <span class="text-error normal-case tracking-normal">*</span></label>
-              <select v-model="draft.gitRepoId" class="select select-bordered w-full bg-base-200" @change="onRepoChange">
+              <select v-model="draft.gitRepoId" class="select select-bordered w-full bg-base-200" @change="onRepoChange({ userInitiated: true })">
                 <option value="">选择 Git 仓库...</option>
                 <option v-for="repo in gitRepos" :key="repo.id" :value="repo.id">{{ repo.name }} — {{ repo.path }}</option>
               </select>
@@ -287,7 +287,7 @@
             </div>
             <div class="col-span-2">
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">部署路径 <span class="text-error normal-case tracking-normal">*</span></label>
-              <input v-model="draft.deployPath" class="input input-bordered w-full bg-base-200 font-mono" :placeholder="suggestedDeployPath" />
+              <input v-model="draft.deployPath" @input="userEditedDeployPath = true" class="input input-bordered w-full bg-base-200 font-mono" :placeholder="suggestedDeployPath" />
               <span class="block text-xs text-base-content/60 mt-1.5">{{ draft.buildTool === 'maven' ? '如 /opt/apphome' : '如 /home/nginxWebUI/ui' }}；多模块各子目录在其下增量拼接</span>
             </div>
           </div>
@@ -410,6 +410,31 @@
         </div>
       </div>
     </div>
+
+    <!-- 切换仓库确认弹窗：编辑已保存配置时换仓库会替换原有模块，属不可逆操作，必须先确认 -->
+    <div v-if="repoSwitchConfirm.show"
+      class="fixed inset-0 bg-black/60 flex items-center justify-center z-[10000]"
+      @click.self="cancelRepoSwitch">
+      <div class="bg-base-200 border border-base-content/10 rounded-xl p-6 w-[440px] max-w-[92vw] shadow-[0_20px_60px_rgba(0,0,0,0.5)]">
+        <h4 class="m-0 mb-3 text-base text-base-content flex items-center gap-2">
+          <SvgIcon name="alertTriangle" :size="18" class="text-warning" />
+          确认切换 Git 仓库？
+        </h4>
+        <p class="m-0 mb-2 text-sm text-base-content/80 leading-relaxed">
+          由 <span class="font-semibold">{{ repoSwitchConfirm.fromName }}</span>
+          切换到 <span class="font-semibold">{{ repoSwitchConfirm.toName }}</span>。
+        </p>
+        <p class="m-0 mb-4 text-sm text-base-content/70 leading-relaxed">
+          新仓库的代码目录与分支将重新扫描；当前配置下已保存的
+          <span class="font-semibold text-warning">{{ repoSwitchConfirm.moduleCount }} 个部署模块</span>
+          将被替换（<span class="text-base-content/60">保存后生效，不可撤销</span>）。
+        </p>
+        <div class="flex justify-end gap-2">
+          <button class="btn btn-ghost" @click="cancelRepoSwitch">保留原仓库</button>
+          <button class="btn btn-warning" @click="confirmRepoSwitch">确认切换</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -420,6 +445,7 @@ import SvgIcon from '@/components/ui/SvgIcon.vue'
 import GroupedServerSelector from '../server/GroupedServerSelector.vue'
 import DeployModeSelector from './DeployModeSelector.vue'
 import { getTauriAPI } from '../../utils/tauri-api'
+import { useToast } from '../../composables/useToast'
 import type { Server } from '../../types'
 
 interface GitRepoEntry { id: string; name: string; path?: string; branch?: string }
@@ -472,6 +498,7 @@ const emit = defineEmits<{
 const editing = computed(() => !!props.initial?.id)
 
 const router = useRouter()
+const toast = useToast()
 
 /** 跳转到「前置资源」页面（添加 Git 仓库 / 服务器），新手引导用 */
 function goAdd(path: string) {
@@ -529,6 +556,25 @@ const draft = reactive({
 })
 // 高级设置折叠面板是否展开
 const showAdvanced = ref(false)
+
+// ── 仓库切换相关状态（必须在 prefillFromInitial 的 immediate watch 之前声明，否则 TDZ 崩溃）──
+/** 用户是否手动选过实际代码目录：选过后换仓库不再用仓库默认路径覆盖它 */
+const userPickedLocalDir = ref(false)
+/** 最近一次项目扫描结果（构建工具/模块/推荐路径等） */
+const scanned = ref<Record<string, unknown>>({})
+const scanningProj = ref(false)
+/** 最近处理过的仓库 id：onRepoChange 有 @change 与 watch 两个触发源，靠它去重防双跑 */
+let _lastHandledRepoId = ''
+/** 用户是否手动改过部署路径：改过后不再被扫描推荐值覆盖（换仓库时会重置） */
+const userEditedDeployPath = ref(false)
+/** 换仓库确认弹窗状态（编辑已保存配置时换仓库会替换模块，需二次确认） */
+const repoSwitchConfirm = ref({
+  show: false,
+  pendingId: '',
+  fromName: '',
+  toName: '',
+  moduleCount: 0,
+})
 
 // 多环境：添加 / 删除一个环境（服务器沿用全局勾选，回落为空以继承部署目标）
 function addEnv() {
@@ -591,6 +637,14 @@ watch(libSeparate, (v) => {
 function prefillFromInitial() {
   const c = props.initial
   if (!c) {return;}
+  // 打开的是已存配置：已有 localPath 是用户当初的选择结果，视为「已手动指定」，
+  // 避免后续 watch 触发的 onRepoChange 用仓库默认路径把它覆盖掉
+  userPickedLocalDir.value = !!c.localPath
+  // 已存配置的部署路径是用户当初的设定，视为「已手动指定」，不被扫描推荐值覆盖
+  userEditedDeployPath.value = !!c.deployPath
+  // 建立「当前生效仓库」基线：既是去重依据，也是取消换仓库时的回退目标
+  _lastHandledRepoId = (c.gitRepoId as string) || ''
+  repoSwitchConfirm.value = { ...repoSwitchConfirm.value, fromName: props.gitRepos.find(r => r.id === c.gitRepoId)?.name || '' }
   draft.name = (c.name as string) || ''
   draft.gitRepoId = (c.gitRepoId as string) || ''
   draft.groupName = (c.groupName as string) || '未分组'
@@ -679,20 +733,17 @@ function prefillFromInitial() {
 // 编辑模式进入时预填
 watch(() => props.initial, (v) => { if (v?.id) { prefillFromInitial(); } }, { immediate: true })
 
-// Git 仓库列表就绪后：若当前已选仓库且分支列表为空，自动加载分支
-// （修复：编辑模式 prefill 设置 gitRepoId 时，gitRepoId 的 watch 尚未注册，需在此兜底）
+// 编辑模式 prefill 设置 gitRepoId 时，gitRepoId 的 watch 可能尚未注册（组件初始化顺序），
+// 这里等仓库列表就绪后兜底触发一次；onRepoChange 内部按仓库 id 去重，不会重复扫描。
 watch(() => props.gitRepos, (repos) => {
-  if (repos.length && draft.gitRepoId && !branches.value.length) {
+  if (repos.length && draft.gitRepoId) {
     onRepoChange();
   }
 }, { immediate: true })
 
-// 编辑模式 prefill 完成后：若已有 gitRepoId 且分支为空，主动加载（不依赖 gitRepoId watch 时序）
-watch(() => props.initial?.id, (id) => {
-  if (id && draft.gitRepoId && !branches.value.length) {
-    loadBranches();
-  }
-}, { immediate: true })
+// gitRepoId 变化兜底：@change 已处理用户主动切换（会把 _lastHandledRepoId 置位），
+// 这里只负责「非用户交互」导致的变更（如 prefill、父组件改 props），靠 id 去重避免双跑。
+watch(() => draft.gitRepoId, (id) => { if (id) { onRepoChange() } })
 
 // 默认选中第一个可用构建工具
 watch(() => props.buildTools, (tools) => {
@@ -718,18 +769,122 @@ function applyDetectedPaths() {
 watch(() => props.defaultPaths, applyDetectedPaths, { deep: true, immediate: true })
 watch(() => draft.buildTool, applyDetectedPaths)
 
-// 选中仓库后自动填充名称/分支并加载分支列表
-watch(() => draft.gitRepoId, (id) => { if (id) { onRepoChange() } })
+// 选中仓库后自动填充名称/分支并加载分支列表。
+// 触发源有两个（@change 与 watch(gitRepoId)），用 _lastHandledRepoId（声明见上方共享状态区）去重，
+// 避免同一次选择把 scanProject/loadBranches 并发跑两遍、结果互相覆盖。
 
-async function onRepoChange() {
-  const repo = props.gitRepos.find(r => r.id === draft.gitRepoId)
+/**
+ * 仓库切换处理。
+ * @param opts.userInitiated 用户主动在下拉框里改选（区别于编辑模式回填/首屏初始化）：
+ *   主动切换意味着这是一个新项目，上一仓库的扫描产物（模块列表、分支、代码目录、名称）
+ *   全部作废，必须重置；否则会残留旧仓库模块并被部署到错误目录。
+ */
+async function onRepoChange(opts: { userInitiated?: boolean } = {}) {
+  const id = draft.gitRepoId
+  if (!id) {
+    // 清空选择：派生数据一律清掉，避免留下「无仓库却有旧仓库名称/路径」的孤儿状态
+    // （中途保存会存下脏数据）。仅新建模式清 name，编辑模式保留用户已存的配置名。
+    resetRepoDerivedState()
+    if (!editing.value) {
+      draft.name = ''
+      draft.localPath = ''
+      draft.deployBranch = 'main'
+    }
+    _lastHandledRepoId = ''
+    return
+  }
+  if (id === _lastHandledRepoId) {return;}
+  // 已有挂起的确认（用户改选后 @change 已弹窗）：不要再从 watch 路径直接落地，
+  // 否则会绕过确认把 _lastHandledRepoId 覆盖掉，导致「取消」无法回退
+  if (repoSwitchConfirm.value.show) {return;}
+
+  const repo = props.gitRepos.find(r => r.id === id)
   if (!repo) {return;}
-  if (!draft.name) {draft.name = repo.name;}
-  if (repo.branch) {draft.deployBranch = repo.branch;}
-  if (!draft.localPath) {draft.localPath = repo.path || '';}
-  loadBranches();
-  scanProject(draft.localPath);
+
+  const userInitiated = opts.userInitiated === true
+  // 编辑已保存配置 + 有新仓库 + 原模块会受影响 → 先弹确认，不确认就回退选择
+  if (userInitiated && needsRepoSwitchConfirm()) {
+    repoSwitchConfirm.value = {
+      show: true,
+      pendingId: id,
+      fromName: repoSwitchConfirm.value.fromName,
+      toName: repo.name,
+      moduleCount: modules.value.length,
+    }
+    return;
+  }
+  await applyRepoChange(id, userInitiated)
 }
+
+/** 真正落地仓库切换（确认弹窗通过后或无需确认时调用） */
+async function applyRepoChange(id: string, userInitiated: boolean) {
+  const repo = props.gitRepos.find(r => r.id === id)
+  if (!repo) {return;}
+  _lastHandledRepoId = id
+  // 记录当前生效仓库名，供换仓库确认弹窗展示「从哪切到哪」
+  repoSwitchConfirm.value = { ...repoSwitchConfirm.value, fromName: repo.name }
+
+  if (userInitiated) {
+    // 主动换仓库：整个项目语义变了，派生数据一律作废后重建
+    resetRepoDerivedState()
+  }
+
+  if (!draft.name || userInitiated) {draft.name = repo.name;}
+  if (repo.branch) {draft.deployBranch = repo.branch;}
+  // 代码目录必须跟随仓库，否则扫描的还是旧项目；用户手动选过子目录的场景由
+  // pickLocalDir 覆盖（选择后不再被仓库默认值改写，见 userPickedLocalDir）
+  if (userInitiated || !userPickedLocalDir.value || !draft.localPath) {
+    draft.localPath = repo.path || '';
+    userPickedLocalDir.value = false;
+  }
+  await loadBranches();
+  await scanProject(draft.localPath, { force: userInitiated });
+}
+
+/** 是否需要为「换仓库」弹确认：编辑已保存配置、且当前有模块会被替换时才需要 */
+function needsRepoSwitchConfirm(): boolean {
+  return editing.value && modules.value.length > 0;
+}
+
+/** 确认切换：落地挂起的仓库变更 */
+async function confirmRepoSwitch() {
+  const pending = repoSwitchConfirm.value.pendingId
+  repoSwitchConfirm.value = { ...repoSwitchConfirm.value, show: false, pendingId: '' }
+  if (!pending) {return;}
+  try {
+    await applyRepoChange(pending, true)
+    toast.success('已切换仓库，模块与分支已按新仓库重置')
+  } catch (e) {
+    // 切换失败（如分支加载/扫描异常）：已落地的部分保留，明确告知而非静默吞掉
+    toast.error(`切换仓库失败：${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
+/** 取消切换：把下拉框选择回退到当前生效的仓库 */
+function cancelRepoSwitch() {
+  const fallback = _lastHandledRepoId
+  repoSwitchConfirm.value = { ...repoSwitchConfirm.value, show: false, pendingId: '' }
+  if (fallback) {
+    draft.gitRepoId = fallback
+  }
+}
+
+/// 重置上一仓库遗留的派生状态：分支、模块、扫描结果、推荐部署路径。
+/// 不清 name/localPath，由 onRepoChange 按场景决定是否覆盖。
+function resetRepoDerivedState() {
+  branches.value = [];
+  modules.value = [];
+  scanned.value = {};
+  expandedModuleIdx.value = null;
+  // 部署模式回到默认：上一仓库的多模块判定对新仓库不适用
+  monolithMode.value = true;
+  libSeparate.value = true;
+  // 允许新仓库的推荐部署路径写入（旧仓库的值会随扫描结果被替换）
+  userEditedDeployPath.value = false;
+  draft.deployPath = '';
+}
+
+// 用户是否手动选过实际代码目录（选过后换仓库不再用仓库默认路径覆盖它）—— 声明见上方
 
 // 手动选择实际代码目录（模块可能不在 git 仓库根目录，如 src/xxx），并重新扫描
 async function pickLocalDir() {
@@ -743,7 +898,9 @@ async function pickLocalDir() {
     const dir = result?.filePaths?.[0]
     if (dir) {
       draft.localPath = dir
-      scanProject(dir)
+      // 标记用户已手动指定代码目录：换仓库时不再用仓库默认路径把它覆盖掉
+      userPickedLocalDir.value = true
+      scanProject(dir, { force: true })
       // 未命名时用选中目录名兜底
       if (!draft.name) {
         const name = dir.split(/[\\/]/).filter(Boolean).pop() || ''
@@ -755,8 +912,11 @@ async function pickLocalDir() {
 
 async function loadBranches() {
   const repo = props.gitRepos.find(r => r.id === draft.gitRepoId)
-  if (!repo?.path) {return;}
+  // 无仓库/无路径时清空而非静默 return：否则上一仓库的分支会一直残留在下拉框里
+  if (!repo?.path) { branches.value = []; return; }
   loadingBranches.value = true;
+  // 先清空：请求期间下拉框不应继续展示旧仓库分支
+  branches.value = [];
   try {
     const result = await getTauriAPI().getGitBranches(repo.path);
     branches.value = (result?.branches || result || []).map((b: unknown) => typeof b === 'string' ? b : (b as { name: string }).name);
@@ -765,32 +925,42 @@ async function loadBranches() {
 }
 
 // 扫描项目自动识别构建工具与推荐部署路径；多模块项目同时识别子模块
-const scanned = ref<Record<string, unknown>>({})
-const scanningProj = ref(false)
-async function scanProject(path: string) {
+
+/**
+ * 扫描项目目录并回填识别结果。
+ * @param opts.force true=强制用扫描结果重建模块列表（用户主动换仓库/换目录时），
+ *   false/省略=编辑模式下已有模块时保留（避免打开配置就被扫描结果覆盖掉用户配置）
+ */
+async function scanProject(path: string, opts: { force?: boolean } = {}) {
   if (!path) {return;}
   scanningProj.value = true;
   try {
     const result = await getTauriAPI().scanProject(path);
-    if (result && typeof result === 'object') {
-      const r = result as Record<string, unknown>;
-      scanned.value = r;
-      if (r.buildTool) {draft.buildTool = r.buildTool as string;}
-      if (r.currentBranch && !branches.value.length) {draft.deployBranch = r.currentBranch as string;}
-      if (r.recommendedScript) {draft.npmScript = r.recommendedScript as string;}
-      // 多模块识别：填充勾选列表（默认全选，父 POM 统一构建）
-      if (r.isMultiModule && Array.isArray(r.moduleNames)) {
-        const names = (r.moduleNames as string[]).filter(Boolean);
-        if (names.length) {
-          // 编辑模式且已回填已有模块时：保留已保存模块（含 src 元数据与勾选态），避免扫描覆盖
-          if (editing.value && modules.value.length) {
-            scanned.value.isMultiModule = true;
-          } else {
-            modules.value = names.map(n => ({ moduleName: n, modulePath: n, checked: true, deployPath: n, buildPath: '', outputPath: '', buildCommand: '', artifactName: '', artifactType: '', libFilterRules: '', buildTool: '' }));
-            scanned.value.isMultiModule = true;
-          }
-        }
-      }
+    if (!result || typeof result !== 'object') {return;}
+    const r = result as Record<string, unknown>;
+    scanned.value = r;
+    if (r.buildTool) {draft.buildTool = r.buildTool as string;}
+    if (r.currentBranch && !branches.value.length) {draft.deployBranch = r.currentBranch as string;}
+    if (r.recommendedScript) {draft.npmScript = r.recommendedScript as string;}
+    // 单模块仓库：清掉上一仓库遗留的多模块勾选列表（否则会残留旧模块并部署到错误目录）
+    const isMulti = !!r.isMultiModule && Array.isArray(r.moduleNames) && (r.moduleNames as string[]).length > 0;
+    if (!isMulti) {
+      if (opts.force || !editing.value) { modules.value = []; }
+      scanned.value.isMultiModule = false;
+      return;
+    }
+    const names = (r.moduleNames as string[]).filter(Boolean);
+    // 编辑模式且已回填已有模块时：保留已保存模块（含 src 元数据与勾选态），避免扫描覆盖；
+    // 但用户主动换仓库时模块语义已变，必须重建
+    if (editing.value && modules.value.length && !opts.force) {
+      scanned.value.isMultiModule = true;
+    } else {
+      modules.value = names.map(n => ({
+        moduleName: n, modulePath: n, checked: true, deployPath: n,
+        buildPath: '', outputPath: '', buildCommand: '', artifactName: '',
+        artifactType: '', libFilterRules: '', buildTool: '',
+      }));
+      scanned.value.isMultiModule = true;
     }
   } finally { scanningProj.value = false; }
 }
@@ -798,8 +968,12 @@ async function scanProject(path: string) {
 const suggestedDeployPath = computed(() =>
   (scanned.value.suggestedDeployPath as string) || (draft.buildTool === 'maven' ? '/opt/apphome' : '/home/nginxWebUI/ui'))
 
-// 扫描出推荐部署路径后自动填入（仅当用户未修改时）
-watch(suggestedDeployPath, (p) => { if (p && !draft.deployPath) {draft.deployPath = p;} }, { immediate: true })
+// 扫描出推荐部署路径后自动填入（仅当用户未手动改过）。
+// 注意：仅凭「deployPath 是否为空」判断不够——换仓库时它还带着上一仓库的值，
+// 会让新仓库的推荐路径永远填不进来。用 userEditedDeployPath 显式记录用户是否手动改过。
+watch(suggestedDeployPath, (p) => {
+  if (p && !userEditedDeployPath.value) { draft.deployPath = p; }
+}, { immediate: true })
 
 const stepValid = computed(() => {
   if (step.value === 0) {return !!draft.gitRepoId && !!draft.name.trim();}
