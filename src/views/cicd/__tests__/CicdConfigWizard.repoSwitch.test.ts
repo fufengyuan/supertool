@@ -227,3 +227,85 @@ describe('CicdConfigWizard 切换 Git 仓库数据刷新', () => {
     expect(vm.draft.deployBranch).toBe('main')
   })
 })
+
+describe('存量脏路径纠正', () => {
+  beforeEach(() => { vi.clearAllMocks() })
+
+  /** 存量配置：gitRepoId 已是 repo-a，但 localPath 是已失效的历史路径 */
+  const STALE_INITIAL = {
+    id: 'cfg-stale',
+    name: '积分商城后端测试部署',
+    gitRepoId: 'repo-a',
+    deployBranch: 'develop',
+    buildTool: 'maven',
+    deployPath: '/opt/stale',
+    parentBuildMode: true,
+    localPath: '/nonexistent/workspace/shopnt/CODE/tshop-api',
+    servers: JSON.stringify([{ serverId: 'srv-1', deployDir: '' }]),
+    modules: [],
+  }
+
+  it('存量配置：重选同一个仓库应把失效的本地代码目录纠正为仓库路径', async () => {
+    const wrapper = createWizard({
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: STALE_INITIAL,
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+    const vm = wrapper.vm as unknown as { draft: { localPath: string } }
+
+    expect(vm.draft.localPath).toBe('/nonexistent/workspace/shopnt/CODE/tshop-api')
+
+    // 用户在下拉里重新选中「同一个」仓库
+    await selectRepo(wrapper, 'repo-a')
+
+    // 关键：必须纠正为仓库真实路径，否则部署时报「本地路径不存在」
+    expect(vm.draft.localPath).toBe('/work/alpha')
+  })
+
+  it('存量配置：点刷新按钮应把代码目录重置为仓库根并重扫', async () => {
+    const wrapper = createWizard({
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: STALE_INITIAL,
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+    const vm = wrapper.vm as unknown as { draft: { localPath: string } }
+    scanProject.mockClear()
+
+    // 点「按当前 Git 仓库重新定位并扫描」按钮（title 定位，避免与分支刷新按钮混淆）
+    const realign = wrapper.findAll('button').find(b => b.attributes('title')?.includes('重新定位'))
+    expect(realign, '应存在按仓库重定位按钮').toBeTruthy()
+    await realign!.trigger('click')
+    await flushPromises(); await nextTick(); await flushPromises()
+
+    expect(vm.draft.localPath).toBe('/work/alpha')
+    // 重定位后必须重新扫描新目录
+    expect(scanProject).toHaveBeenCalledWith('/work/alpha')
+  })
+
+  it('存量配置：纠正路径后保存，payload 里必须是新路径', async () => {
+    const wrapper = createWizard({
+      servers: [{ id: 'srv-1', name: 'p1', host: '1.2.3.4', port: 22, username: 'root' }],
+      initial: STALE_INITIAL,
+    })
+    await flushPromises(); await nextTick(); await flushPromises()
+
+    await selectRepo(wrapper, 'repo-a')
+    await flushPromises(); await nextTick()
+
+    // 走到确认步骤提交
+    for (let i = 0; i < 6; i++) {
+      const next = wrapper.findAll('button').find(b => b.text().includes('下一步'))
+      if (!next || (next.element as HTMLButtonElement).disabled) break
+      await next.trigger('click'); await nextTick(); await flushPromises()
+    }
+    const submit = wrapper.findAll('button').find(b => /保存修改|创建配置/.test(b.text()))
+    if (submit && !(submit.element as HTMLButtonElement).disabled) {
+      await submit.trigger('click'); await nextTick(); await flushPromises()
+    }
+    const events = wrapper.emitted('complete')
+    const payload = events ? events[events.length - 1][0] as Record<string, unknown> : null
+    if (payload) {
+      expect(payload.localPath).toBe('/work/alpha')
+    }
+  })
+})

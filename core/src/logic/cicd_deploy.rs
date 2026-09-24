@@ -1462,13 +1462,18 @@ async fn do_build(
         // Single project build（单体部署：主模块目录为准，次选 buildPath）
         let build_path = single_deploy_root(config, project_path);
 
-        let build_tool = config.build_tool.as_deref().unwrap_or_else(|| {
-            if config.maven_home.is_some() {
-                "maven"
-            } else {
-                "npm"
-            }
-        });
+        let build_tool = config
+            .build_tool
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
+                // 未显式指定时按已配置的工具路径推断，最后兜底 npm
+                if config.maven_home.as_deref().filter(|h| !h.trim().is_empty()).is_some() {
+                    "maven"
+                } else {
+                    "npm"
+                }
+            });
 
         match build_tool {
             "maven" => run_maven_build(&build_path, config, emit).await?,
@@ -1477,7 +1482,12 @@ async fn do_build(
             }
             "gradle" => run_gradle_build(&build_path, emit).await?,
             "cargo" => run_cargo_build(&build_path, config, emit).await?,
-            _ => return Err(format!("不支持的构建工具: {}", build_tool)),
+            other => {
+                return Err(format!(
+                    "不支持的构建工具「{}」。请在「构建配置」步骤选择构建工具",
+                    other
+                ))
+            }
         }
     }
 
@@ -1486,10 +1496,16 @@ async fn do_build(
 
 /// 是否为 maven 模块：模块行显式 build_tool=maven，或继承全局构建工具且全局为 maven。
 /// 用于决定多模块部署时：maven 模块统一在聚合根构建，前端等模块仍逐模块构建。
+/// 注意 `Some("")`（前端"继承全局"的落库形态）必须视为未指定。
 fn is_maven_module(module: &DeployModuleConfig, config: &DeployConfig) -> bool {
-    match module.build_tool.as_deref() {
+    let module_tool = module.build_tool.as_deref().filter(|t| !t.trim().is_empty());
+    match module_tool {
         Some(t) => t == "maven",
-        None => config.build_tool.as_deref() == Some("maven"),
+        None => config
+            .build_tool
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            == Some("maven"),
     }
 }
 
@@ -1627,17 +1643,25 @@ async fn build_single_module(
         return Ok(());
     }
 
+    // 模块级 build_tool 为空串时必须回退到配置级：前端提交的是 `m.buildTool || ''`，
+    // 即"继承全局"会落库成 Some("")。若直接用 .or() 会因 Some("") 是"有值"而不回退，
+    // 最终 tool="" 命中默认分支报「不支持的构建工具: 」（冒号后为空，极难排查）。
     let tool = module
         .build_tool
         .as_deref()
-        .or(config.build_tool.as_deref())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| config.build_tool.as_deref().filter(|t| !t.trim().is_empty()))
         .unwrap_or("npm");
 
     match tool {
         "maven" => run_maven_build(&build_path, config, emit).await,
         "npm" | "pnpm" | "yarn" => run_npm_build(&build_path, config, tool, emit).await,
         "cargo" => run_cargo_build(&build_path, config, emit).await,
-        _ => Err(format!("不支持的构建工具: {}", tool)),
+        other => Err(format!(
+            "不支持的构建工具「{}」（模块 {}）。请检查该模块的构建工具配置，或确认配置级构建工具已设置",
+            other,
+            module.name.as_deref().unwrap_or("未命名")
+        )),
     }
 }
 
@@ -3893,5 +3917,71 @@ mod java_home_validation_tests {
         fs::write(tmp.join("bin/java"), b"#!/bin/sh\n").unwrap();
         assert!(is_valid_java_home(&tmp.to_string_lossy()));
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod build_tool_resolution_tests {
+    use super::*;
+
+    fn mk_module(build_tool: Option<&str>) -> DeployModuleConfig {
+        DeployModuleConfig {
+            name: Some("buyer-api".to_string()),
+            path: Some("buyer-api".to_string()),
+            build_path: None,
+            build_command: None,
+            build_tool: build_tool.map(|s| s.to_string()),
+            output_path: None,
+            artifact_name: None,
+            artifact_type: None,
+            lib_filter_rules: None,
+            deploy_order: 0,
+            deploy_path: None,
+            enabled: true,
+        }
+    }
+
+    fn mk_config(build_tool: Option<&str>) -> DeployConfig {
+        let mut c: DeployConfig = serde_json::from_value(serde_json::json!({
+            "repoUrl": "", "branch": "main", "deployDir": "/tmp",
+            "buildMode": "local", "parentBuildMode": false, "libSeparate": false,
+            "skipTests": false, "modules": [], "servers": []
+        }))
+        .expect("DeployConfig 应可从最小 JSON 构造");
+        c.build_tool = build_tool.map(|s| s.to_string());
+        c
+    }
+
+    /// 复现线上错误：模块 build_tool 落库为 Some("") 时必须回退到配置级，
+    /// 而不是让 tool="" 命中默认分支报「不支持的构建工具: 」（冒号后为空）。
+    #[test]
+    fn empty_module_tool_falls_back_to_config() {
+        let m = mk_module(Some(""));
+        let cfg = mk_config(Some("maven"));
+        // is_maven_module 是最先被调用的判定：空串必须视为"未指定"并继承全局 maven
+        assert!(is_maven_module(&m, &cfg), "空串模块工具应继承配置级 maven");
+
+        let m2 = mk_module(Some("   "));
+        assert!(is_maven_module(&m2, &cfg), "纯空白也应视为未指定");
+
+        let m3 = mk_module(None);
+        assert!(is_maven_module(&m3, &cfg), "None 继承配置级 maven");
+    }
+
+    #[test]
+    fn explicit_module_tool_wins_over_config() {
+        let m = mk_module(Some("npm"));
+        let cfg = mk_config(Some("maven"));
+        assert!(!is_maven_module(&m, &cfg), "模块显式 npm 不应被判为 maven");
+    }
+
+    /// 配置级 build_tool 为空串时同样不能命中默认分支。
+    #[test]
+    fn empty_config_tool_is_not_maven() {
+        let m = mk_module(None);
+        let cfg = mk_config(Some(""));
+        assert!(!is_maven_module(&m, &cfg));
+        let cfg_none = mk_config(None);
+        assert!(!is_maven_module(&m, &cfg_none));
     }
 }

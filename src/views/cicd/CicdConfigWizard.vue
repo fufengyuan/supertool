@@ -80,7 +80,7 @@
                 <button class="btn btn-ghost btn-sm whitespace-nowrap shrink-0" @click="pickLocalDir" title="选择实际代码目录（如 src/xxx，不在仓库根目录时）">
                   <SvgIcon name="folderOpen" :size="14" /> 选择目录
                 </button>
-                <button v-if="draft.localPath" class="btn btn-ghost btn-sm shrink-0" @click="scanProject(draft.localPath)" title="重新扫描" :disabled="scanningProj">
+                <button v-if="draft.localPath" class="btn btn-ghost btn-sm shrink-0" @click="realignToRepo" title="按当前 Git 仓库重新定位并扫描" :disabled="scanningProj">
                   <SvgIcon name="refresh" :size="14" :class="{ 'animate-spin': scanningProj }" />
                 </button>
               </div>
@@ -781,6 +781,7 @@ watch(() => draft.buildTool, applyDetectedPaths)
  */
 async function onRepoChange(opts: { userInitiated?: boolean } = {}) {
   const id = draft.gitRepoId
+  const userInitiated = opts.userInitiated === true
   if (!id) {
     // 清空选择：派生数据一律清掉，避免留下「无仓库却有旧仓库名称/路径」的孤儿状态
     // （中途保存会存下脏数据）。仅新建模式清 name，编辑模式保留用户已存的配置名。
@@ -793,7 +794,9 @@ async function onRepoChange(opts: { userInitiated?: boolean } = {}) {
     _lastHandledRepoId = ''
     return
   }
-  if (id === _lastHandledRepoId) {return;}
+  // 用户主动触发（下拉改选 / 点「按仓库重定位」）时忽略去重：
+  // 存量配置的 localPath 可能是历史错值，重选同一个仓库也应能把它纠正回来
+  if (!userInitiated && id === _lastHandledRepoId) {return;}
   // 已有挂起的确认（用户改选后 @change 已弹窗）：不要再从 watch 路径直接落地，
   // 否则会绕过确认把 _lastHandledRepoId 覆盖掉，导致「取消」无法回退
   if (repoSwitchConfirm.value.show) {return;}
@@ -801,9 +804,10 @@ async function onRepoChange(opts: { userInitiated?: boolean } = {}) {
   const repo = props.gitRepos.find(r => r.id === id)
   if (!repo) {return;}
 
-  const userInitiated = opts.userInitiated === true
-  // 编辑已保存配置 + 有新仓库 + 原模块会受影响 → 先弹确认，不确认就回退选择
-  if (userInitiated && needsRepoSwitchConfirm()) {
+  // 编辑已保存配置 + 当前有模块 → 换仓库会替换模块，先弹确认。
+  // 但「同一个仓库的重新对齐」不改变模块语义，无需确认。
+  const isSameRepo = id === _lastHandledRepoId
+  if (userInitiated && !isSameRepo && needsRepoSwitchConfirm()) {
     repoSwitchConfirm.value = {
       show: true,
       pendingId: id,
@@ -814,6 +818,31 @@ async function onRepoChange(opts: { userInitiated?: boolean } = {}) {
     return;
   }
   await applyRepoChange(id, userInitiated)
+}
+
+/**
+ * 「按当前 Git 仓库重新定位」：把本地代码目录重置为仓库根目录并重新扫描。
+ *
+ * 用途：存量配置的 localPath 可能是历史错值（如指向已不存在的工作区路径），
+ * 或用户手动选过子目录后想回到仓库根。旧实现只 `scanProject(localPath)`，
+ * 路径本身不会变，用户点「刷新」看不到任何效果。
+ */
+async function realignToRepo() {
+  const repo = props.gitRepos.find(r => r.id === draft.gitRepoId)
+  if (!repo?.path) {
+    toast.error('当前 Git 仓库没有本地路径，无法定位代码目录');
+    return;
+  }
+  // 用户明确要求回到仓库根：清掉「手动指定过子目录」的标记
+  userPickedLocalDir.value = false;
+  if (draft.localPath !== repo.path) {
+    draft.localPath = repo.path;
+    toast.info(`代码目录已重置为仓库根目录：${repo.path}`);
+  }
+  // 主动重定位视为「重新对准当前仓库」，与换仓库同样重置派生状态并强制重建
+  resetRepoDerivedState();
+  await loadBranches();
+  await scanProject(draft.localPath, { force: true });
 }
 
 /** 真正落地仓库切换（确认弹窗通过后或无需确认时调用） */
@@ -831,8 +860,8 @@ async function applyRepoChange(id: string, userInitiated: boolean) {
 
   if (!draft.name || userInitiated) {draft.name = repo.name;}
   if (repo.branch) {draft.deployBranch = repo.branch;}
-  // 代码目录必须跟随仓库，否则扫描的还是旧项目；用户手动选过子目录的场景由
-  // pickLocalDir 覆盖（选择后不再被仓库默认值改写，见 userPickedLocalDir）
+  // 代码目录：用户主动指定仓库时无条件以仓库路径为准（纠正存量错值，
+  // 如历史遗留的 /xxx/workspace/... 已不存在）；仅非主动场景才保护用户手动选的子目录
   if (userInitiated || !userPickedLocalDir.value || !draft.localPath) {
     draft.localPath = repo.path || '';
     userPickedLocalDir.value = false;
@@ -1054,6 +1083,8 @@ async function finish() {
           artifactName: m.artifactName || '',
           artifactType: m.artifactType || '',
           libFilterRules: m.libFilterRules || '',
+          // 空串 = 继承配置级构建工具（后端已按「空串视为未指定」处理，否则会报
+          // "不支持的构建工具: "，冒号后为空极难排查）
           buildTool: m.buildTool || '',
         }))
       : (monolith ? [] : selectedModules.value.map(m => ({
