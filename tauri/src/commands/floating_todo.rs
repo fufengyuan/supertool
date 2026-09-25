@@ -18,6 +18,10 @@ pub fn ensure_floating_todo<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
     .always_on_top(true)
     .decorations(false)
     .transparent(true)
+    // 治本：把原生 WebView/窗口底色设为全透明。daisyUI 会把主题 base-100（浅色≈白）
+    // 应用到 :root，CSS 层的覆盖在首帧前拦不住它，导致圆球外露出白色方块。
+    // 原生层透明后，DOM 底色不再可见；展开态的白色面板由自身 bg-base-100 提供。
+    .background_color(tauri::utils::config::Color(0, 0, 0, 0))
     // 关闭系统窗口阴影：透明窗口下它会在圆形球外形成一圈灰边（看起来像"白方块+描边"）
     .shadow(false)
     .accept_first_mouse(true)

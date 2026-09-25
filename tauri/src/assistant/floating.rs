@@ -22,6 +22,8 @@ pub fn ensure_floating_assistant<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri
         .always_on_top(true)
         .decorations(false)
         .transparent(true)
+        // 治本：原生层 WebView/窗口底色全透明（理由同 floating_todo）
+        .background_color(tauri::utils::config::Color(0, 0, 0, 0))
         // 关闭系统窗口阴影：透明窗口下它会在圆形球外形成一圈灰边（看起来像"白方块+描边"）
         .shadow(false)
         .accept_first_mouse(true)

@@ -115,6 +115,13 @@ onMounted(async () => {
     isFloatingTodo.value = label === 'floating-todo'
     isFloatingAssistant.value = label === 'floating-assistant'
     if (isFloatingTodo.value || isFloatingAssistant.value) {
+      // 悬浮窗是透明无边框窗口：daisyUI 会把主题 base-100（浅色主题≈白）应用到 :root，
+      // 必须在 JS 层再压一遍（URL query 在 dev 模式下不可靠），否则圆球外露出白色方块。
+      document.documentElement.setAttribute('data-transparent', '')
+      document.documentElement.style.background = 'transparent'
+      document.documentElement.style.backgroundColor = 'transparent'
+      document.body.style.background = 'transparent'
+      document.body.style.backgroundColor = 'transparent'
       showSplash.value = false // 悬浮窗不需要启动过渡页与全局监听
       return
     }

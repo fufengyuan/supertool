@@ -8,9 +8,19 @@
       // 悬浮窗（floating-todo / floating-assistant）是透明无边框窗口。
       // 必须尽早打上 data-transparent：daisyUI 会把主题 base-100（浅色下≈白）
       // 作为 :root 底色，晚一步就会在圆角球外露出白方块 + 灰描边。
+      //
+      // 判定策略（三重兜底，dev 模式下 URL query 可能丢失）：
+      //  1. URL query ?transparent=1（Rust 建窗时显式标记，最可靠）
+      //  2. URL query ?floating=1 或 hash 含 floating
+      //  3. 页面尺寸极小（≤80×80）—— 只有悬浮球会这么小
       (function () {
         try {
-          if (location.search.indexOf('transparent=1') >= 0) {
+          var isFloating =
+            location.search.indexOf('transparent=1') >= 0 ||
+            location.search.indexOf('floating=1') >= 0 ||
+            location.hash.indexOf('floating') >= 0 ||
+            (window.innerWidth <= 80 && window.innerHeight <= 80)
+          if (isFloating) {
             document.documentElement.setAttribute('data-transparent', '')
             // 双保险：内联样式直接压过任何同优先级规则
             var s = document.createElement('style')
