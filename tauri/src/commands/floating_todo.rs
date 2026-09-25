@@ -6,10 +6,11 @@ pub fn ensure_floating_todo<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
     if app.get_webview_window("floating-todo").is_some() {
         return Ok(());
     }
+    // 带 transparent=1 让 index.html 在首帧前就把底色置空，避免圆角外露出白色方块
     let window = WebviewWindowBuilder::new(
         app,
         "floating-todo",
-        WebviewUrl::App("index.html".into()),
+        WebviewUrl::App("index.html?transparent=1".into()),
     )
     .title("待办悬浮窗")
     .inner_size(340.0, 500.0)
@@ -17,6 +18,8 @@ pub fn ensure_floating_todo<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
     .always_on_top(true)
     .decorations(false)
     .transparent(true)
+    // 关闭系统窗口阴影：透明窗口下它会在圆形球外形成一圈灰边（看起来像"白方块+描边"）
+    .shadow(false)
     .accept_first_mouse(true)
     .skip_taskbar(true)
     .resizable(true)

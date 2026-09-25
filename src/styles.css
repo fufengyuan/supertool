@@ -17,6 +17,29 @@ html, body, #app {
   overflow: hidden;
 }
 
+/* ============================================================
+   透明窗口（floating-todo / floating-assistant）
+   ------------------------------------------------------------
+   daisyUI v5 会把主题的 base-100（浅色主题下≈白色）作为页面底色应用到
+   :root，导致无边框透明窗口在圆角球外露出一块白方块 + 灰描边。
+   这两个窗口在 index.html 里带 ?transparent=1 加载，脚本会给 <html> 打上
+   data-transparent 属性，这里据此把整条祖先链的底色彻底置空。
+   ============================================================ */
+html[data-transparent],
+html[data-transparent] body,
+html[data-transparent] #app,
+html[data-transparent] .app-root {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  border: none !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+}
+
 body {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   -webkit-font-smoothing: antialiased;

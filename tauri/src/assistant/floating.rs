@@ -14,13 +14,16 @@ pub fn ensure_floating_assistant<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri
     if app.get_webview_window(WINDOW_LABEL).is_some() {
         return Ok(());
     }
-    let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+    // 带 transparent=1 让 index.html 在首帧前就把底色置空，避免圆角外露出白色方块
+    let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("index.html?transparent=1".into()))
         .title("AI 配置助手")
         .inner_size(PANEL_WIDTH, PANEL_HEIGHT)
         .min_inner_size(BALL_SIZE, BALL_SIZE)
         .always_on_top(true)
         .decorations(false)
         .transparent(true)
+        // 关闭系统窗口阴影：透明窗口下它会在圆形球外形成一圈灰边（看起来像"白方块+描边"）
+        .shadow(false)
         .accept_first_mouse(true)
         .skip_taskbar(true)
         .resizable(true)

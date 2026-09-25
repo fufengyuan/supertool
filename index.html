@@ -4,6 +4,29 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SuperTool Tauri</title>
+    <script>
+      // 悬浮窗（floating-todo / floating-assistant）是透明无边框窗口。
+      // 必须尽早打上 data-transparent：daisyUI 会把主题 base-100（浅色下≈白）
+      // 作为 :root 底色，晚一步就会在圆角球外露出白方块 + 灰描边。
+      (function () {
+        try {
+          if (location.search.indexOf('transparent=1') >= 0) {
+            document.documentElement.setAttribute('data-transparent', '')
+            // 双保险：内联样式直接压过任何同优先级规则
+            var s = document.createElement('style')
+            s.id = 'transparent-window-override'
+            s.textContent =
+              'html[data-transparent],html[data-transparent] body,html[data-transparent] #app,' +
+              'html[data-transparent] .app-root{background:transparent !important;' +
+              'background-color:transparent !important;background-image:none !important;' +
+              'box-shadow:none !important;border:none !important;margin:0 !important;' +
+              'padding:0 !important;overflow:hidden !important}' +
+              '#initial-splash{display:none !important}'
+            ;(document.head || document.documentElement).appendChild(s)
+          }
+        } catch (e) { /* 忽略：非浏览器环境 */ }
+      })()
+    </script>
   </head>
   <body autocapitalize="off">
     <div id="app">

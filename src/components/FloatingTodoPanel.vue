@@ -5,18 +5,11 @@
       v-if="collapsed"
       class="ball"
       @mousedown="onBallMouseDown"
-      title="点击展开，拖拽移动"
+      @contextmenu.prevent="closeWindow"
+      title="点击展开，拖拽移动（右键关闭）"
     >
       <SvgIcon name="check" size="26" :stroke-width="3" class="ball-icon" />
       <span v-if="pendingCount > 0" class="ball-badge">{{ pendingCount > 99 ? '99+' : pendingCount }}</span>
-      <button
-        class="ball-close"
-        @mousedown.stop
-        @click.stop="closeWindow"
-        title="关闭悬浮待办（可从主窗口侧边栏重新打开）"
-      >
-        <SvgIcon name="x" size="10" />
-      </button>
     </div>
 
     <!-- 展开模式 -->
@@ -374,8 +367,15 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* 悬浮窗是透明无边框窗口：整条祖先链都必须无底色，
+   否则 WebView 默认白底会在球的圆角外露出方块（曾出现「球后面有白方块+灰边框」）。 */
 .floating-todo-panel {
   background: transparent;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
 }
 .floating-todo-panel.ball-mode {
   background: transparent;
@@ -391,68 +391,64 @@ onUnmounted(() => {
 
 /* 悬浮球：深色背景 + 白色对勾，任何主题下都清晰可见 */
 .ball {
+  /* 绝对定位铺满窗口，避免普通流下被祖先容器的 padding/对齐挤偏而露出白底 */
+  position: absolute;
+  inset: 0;
   width: 56px;
   height: 56px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #3b82f6, #1d4ed8);
+  /* 微渐变 + 内高光，避免纯平色显得廉价 */
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255,255,255,0.28), transparent 58%),
+    linear-gradient(150deg, #4b8ef7, #2563eb 55%, #1e40af);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: grab !important;
-  position: relative;
   user-select: none;
-  box-shadow: 0 1px 4px rgba(0,0,0,0.1);
-  transition: box-shadow 0.12s ease;
+  /* 双层阴影：近距离轮廓 + 远距离扩散，浮起感更自然 */
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.18),
+    0 6px 16px rgba(37, 99, 235, 0.32);
+  transition: box-shadow 0.16s ease, transform 0.16s ease;
 }
+/* hover 只用阴影表达浮起：窗口仅 56×56，位移会被系统裁掉 */
 .ball:hover {
-  box-shadow: 0 2px 10px rgba(59,130,246,0.5);
+  box-shadow:
+    0 2px 4px rgba(15, 23, 42, 0.2),
+    0 10px 24px rgba(37, 99, 235, 0.45);
 }
 .ball:active {
   cursor: grabbing !important;
-  box-shadow: 0 1px 4px rgba(59,130,246,0.3);
+  transform: scale(0.97);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.2),
+    0 4px 10px rgba(37, 99, 235, 0.3);
 }
 .ball-icon {
   color: #ffffff;
   pointer-events: none;
+  filter: drop-shadow(0 1px 1px rgba(15, 23, 42, 0.25));
 }
-/* 角标：右上角内嵌的小圆点，白底蓝字 */
+/* 角标：右上角内嵌的小圆点，白底蓝字（必须留在球内，窗口仅 56×56 会裁掉溢出部分） */
 .ball-badge {
   position: absolute;
-  top: 2px;
-  right: 2px;
-  min-width: 16px;
-  height: 16px;
-  border-radius: 50%;
+  top: 3px;
+  right: 3px;
+  min-width: 17px;
+  height: 17px;
+  border-radius: 9px;
   background: #ffffff;
   color: #1d4ed8;
   font-size: 10px;
   font-weight: 700;
+  line-height: 1;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 3px;
+  padding: 0 4px;
   pointer-events: none;
-}
-/* 悬浮球关闭按钮：左上角小圆 x，hover 时加深 */
-.ball-close {
-  position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: rgba(15, 23, 42, 0.4);
-  color: #ffffff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  border: none;
-  padding: 0;
-  transition: background-color 0.12s ease;
-}
-.ball-close:hover {
-  background: rgba(220, 38, 38, 0.85);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
 }
 
 .todo-list {
