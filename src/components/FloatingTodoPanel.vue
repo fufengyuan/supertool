@@ -406,24 +406,20 @@ onUnmounted(() => {
   justify-content: center;
   cursor: grab !important;
   user-select: none;
-  /* 双层阴影：近距离轮廓 + 远距离扩散，浮起感更自然 */
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.18),
-    0 6px 16px rgba(37, 99, 235, 0.32);
+  /* 阴影必须「紧且中性」：窗口与球同为 56×56，圆的四角在球外约 11px，
+     大范围或带蓝调的阴影会溢进四角，在圆外形成一圈淡蓝方形光晕（看着像边框）。
+     用中性深色 + 小 blur（溢出 ≈ blur/2 + offset ≈ 5px），确保四角仍是桌面底色。 */
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.3);
   transition: box-shadow 0.16s ease, transform 0.16s ease;
 }
-/* hover 只用阴影表达浮起：窗口仅 56×56，位移会被系统裁掉 */
+/* hover 只加深不扩大 blur，避免四角再次出现光晕 */
 .ball:hover {
-  box-shadow:
-    0 2px 4px rgba(15, 23, 42, 0.2),
-    0 10px 24px rgba(37, 99, 235, 0.45);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.42);
 }
 .ball:active {
   cursor: grabbing !important;
   transform: scale(0.97);
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.2),
-    0 4px 10px rgba(37, 99, 235, 0.3);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35);
 }
 .ball-icon {
   color: #ffffff;
