@@ -371,12 +371,11 @@ onUnmounted(() => {
    否则 WebView 默认白底会在球的圆角外露出方块（曾出现「球后面有白方块+灰边框」）。 */
 .floating-todo-panel {
   background: transparent;
-  width: 56px;
-  height: 56px;
   padding: 0;
   margin: 0;
-  overflow: visible;
 }
+/* 尺寸锁定只属于球模式：展开模式是 340×500，
+   若在基础类锁 56×56 会把展开面板裁得只剩标题（已踩坑） */
 .floating-todo-panel.ball-mode {
   background: transparent;
   overflow: visible;
