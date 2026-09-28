@@ -406,20 +406,18 @@ onUnmounted(() => {
   justify-content: center;
   cursor: grab !important;
   user-select: none;
-  /* 阴影必须「紧且中性」：窗口与球同为 56×56，圆的四角在球外约 11px，
-     大范围或带蓝调的阴影会溢进四角，在圆外形成一圈淡蓝方形光晕（看着像边框）。
-     用中性深色 + 小 blur（溢出 ≈ blur/2 + offset ≈ 5px），确保四角仍是桌面底色。 */
-  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.3);
-  transition: box-shadow 0.16s ease, transform 0.16s ease;
+  /* 无外阴影：老板明确要求"不要边框"——任何 box-shadow 在球外都会被看成描边。
+     立体感全部由球内渐变/高光表达。 */
+  transition: transform 0.16s ease;
 }
-/* hover 只加深不扩大 blur，避免四角再次出现光晕 */
 .ball:hover {
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.42);
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255,255,255,0.38), transparent 62%),
+    linear-gradient(150deg, #5596ff, #2b6cf0 55%, #1e46c0);
 }
 .ball:active {
   cursor: grabbing !important;
   transform: scale(0.97);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35);
 }
 .ball-icon {
   color: #ffffff;
@@ -444,7 +442,6 @@ onUnmounted(() => {
   justify-content: center;
   padding: 0 4px;
   pointer-events: none;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
 }
 
 .todo-list {
