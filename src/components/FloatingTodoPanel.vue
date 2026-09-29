@@ -15,6 +15,94 @@
     <!-- 展开模式 -->
     <template v-else>
       <div class="expanded-wrapper bg-base-100">
+
+      <!-- ═══ 详情视图：点击任务后展示完整内容（列表文本被 truncate 看不全）═══ -->
+      <template v-if="detailTodo">
+        <div
+          class="title-bar flex items-center justify-between px-3 py-2 bg-base-200 border-b border-base-content/10 select-none rounded-t-lg"
+          style="cursor: grab !important;"
+          @mousedown="onTitleMouseDown"
+        >
+          <button
+            @click.stop="detailTodo = null"
+            class="btn btn-xs btn-ghost px-1 -ml-1 text-base-content/70 hover:text-base-content"
+            title="返回列表"
+          ><SvgIcon name="arrowLeft" size="13" /> 返回</button>
+          <span class="text-xs font-semibold text-base-content tracking-wider">待办详情</span>
+          <button
+            @click.stop="detailTodo = null"
+            class="btn btn-xs btn-ghost px-1 text-base-content/50 hover:text-error"
+            title="关闭详情"
+          ><SvgIcon name="x" size="13" /></button>
+        </div>
+
+        <div class="content-area p-3 overflow-y-auto" style="max-height: 456px;">
+          <!-- 标题：完整文本，不截断 -->
+          <h3
+            class="text-sm font-semibold leading-relaxed break-words whitespace-pre-wrap"
+            :class="{ 'line-through text-base-content/40': detailTodo.completed }"
+          >{{ detailTodo.text || '（无内容）' }}</h3>
+
+          <!-- 完整描述（主窗口里填写的内容，悬浮窗纯文本展示） -->
+          <div
+            v-if="detailDescription"
+            class="mt-2.5 text-xs leading-relaxed text-base-content/70 whitespace-pre-wrap break-words pl-2.5 border-l-2 border-base-content/15"
+          >{{ detailDescription }}</div>
+
+          <!-- 元信息 -->
+          <div class="mt-3.5 space-y-1.5 text-xs">
+            <div class="flex gap-2">
+              <span class="text-base-content/45 w-14 flex-shrink-0">项目</span>
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span
+                  v-if="detailProjectColor" class="inline-block w-2 h-2 rounded-full flex-shrink-0"
+                  :style="{ backgroundColor: detailProjectColor }"
+                ></span>
+                <span class="truncate">{{ detailProjectName }}</span>
+              </span>
+            </div>
+            <div class="flex gap-2">
+              <span class="text-base-content/45 w-14 flex-shrink-0">优先级</span>
+              <span :class="detailPriorityClass">{{ detailPriorityLabel }}</span>
+            </div>
+            <div v-if="detailTodo.dueDate" class="flex gap-2">
+              <span class="text-base-content/45 w-14 flex-shrink-0">截止</span>
+              <span>{{ detailTodo.dueDate }}</span>
+            </div>
+            <div v-if="detailTodo.tag" class="flex gap-2">
+              <span class="text-base-content/45 w-14 flex-shrink-0">标签</span>
+              <span class="badge badge-ghost badge-xs">{{ detailTodo.tag }}</span>
+            </div>
+            <div v-if="detailTodo.createdAt" class="flex gap-2">
+              <span class="text-base-content/45 w-14 flex-shrink-0">创建</span>
+              <span class="text-base-content/60">{{ fmtTime(detailTodo.createdAt) }}</span>
+            </div>
+            <div v-if="detailTodo.completedAt" class="flex gap-2">
+              <span class="text-base-content/45 w-14 flex-shrink-0">完成于</span>
+              <span class="text-base-content/60">{{ fmtTime(detailTodo.completedAt) }}</span>
+            </div>
+          </div>
+
+          <!-- 操作 -->
+          <button
+            @click="toggleDone(detailTodo)"
+            class="btn w-full mt-4"
+            :class="detailTodo.completed ? 'btn-ghost btn-xs text-base-content/60' : 'btn-primary btn-xs'"
+          >
+            <SvgIcon name="check" size="12" />
+            {{ detailTodo.completed ? '标记为未完成' : '标记为已完成' }}
+          </button>
+          <button
+            @click="deleteTodo(detailTodo)"
+            class="btn btn-ghost btn-xs w-full mt-1.5 text-base-content/50 hover:text-error"
+          >
+            <SvgIcon name="x" size="12" /> 删除
+          </button>
+        </div>
+      </template>
+
+      <!-- ═══ 列表视图（原有）═══ -->
+      <template v-else>
       <div
         class="title-bar flex items-center justify-between px-3 py-2 bg-base-200 border-b border-base-content/10 select-none rounded-t-lg"
         style="cursor: grab !important;"
@@ -93,8 +181,10 @@
                 <SvgIcon v-if="todo.completed" name="check" size="10" class="text-white" />
               </button>
               <span
-                class="flex-1 text-xs text-base-content truncate"
+                class="flex-1 text-xs text-base-content truncate cursor-pointer hover:text-primary transition-colors"
                 :class="{ 'line-through text-base-content/40': todo.completed }"
+                title="点击查看详情"
+                @click.stop="detailTodo = todo"
               >{{ todo.text }}</span>
               <button
                 @click="deleteTodo(todo)"
@@ -107,11 +197,11 @@
           </div>
         </div>
       </div>
+      </template>
       </div>
     </template>
   </div>
 </template>
-
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { getTauriAPI } from '../utils/tauri-api'
@@ -130,6 +220,13 @@ interface Todo {
   completed: boolean
   priority?: string
   projectId?: string
+  // 详情视图用（后端 todos 表字段，旧数据可能没有）
+  description?: string
+  dueDate?: string | null
+  tag?: string | null
+  createdAt?: string | null
+  updatedAt?: string | null
+  completedAt?: string | null
 }
 
 interface TodoGroup {
@@ -156,6 +253,42 @@ const todos = ref<Todo[]>([])
 
 const pendingTodos = computed(() => todos.value.filter(t => !t.completed))
 const pendingCount = computed(() => pendingTodos.value.length)
+
+/** 详情视图：当前查看的任务（null = 列表视图） */
+const detailTodo = ref<Todo | null>(null)
+
+const detailDescription = computed(() => (detailTodo.value?.description || '').trim())
+const detailProjectName = computed(() => {
+  const pid = detailTodo.value?.projectId
+  if (!pid) {return '无项目'}
+  return projects.value.find(p => p.id === pid)?.name || '未知项目'
+})
+const detailProjectColor = computed(() => {
+  const pid = detailTodo.value?.projectId
+  return pid ? projects.value.find(p => p.id === pid)?.color : undefined
+})
+const detailPriorityLabel = computed(() => {
+  switch (detailTodo.value?.priority) {
+    case 'high': {return '高'}
+    case 'low': {return '低'}
+    default: {return '中'}
+  }
+})
+const detailPriorityClass = computed(() => {
+  switch (detailTodo.value?.priority) {
+    case 'high': {return 'text-error'}
+    case 'low': {return 'text-success'}
+    default: {return 'text-base-content/80'}
+  }
+})
+
+/** "2026-09-28T14:30:00" → "2026-09-28 14:30"（无效值原样返回） */
+function fmtTime(v: string | null | undefined): string {
+  if (!v) {return ''}
+  const m = v.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/)
+  return m ? `${m[1]} ${m[2]}` : v
+}
+
 
 const groupedTodos = computed<TodoGroup[]>(() => {
   const active = pendingTodos.value
@@ -235,6 +368,8 @@ async function deleteTodo(todo: Todo) {
   try {
     await getTauriAPI().deleteTodo?.(todo.id as any)
     todos.value = todos.value.filter(t => t.id !== todo.id)
+    // 正在详情里删掉的：返回列表（引用已失效，留在详情会显示幽灵数据）
+    if (detailTodo.value?.id === todo.id) {detailTodo.value = null}
   } catch {
     // ignore
   }
@@ -312,6 +447,8 @@ function onBallMouseDown(e: MouseEvent) {
 }
 
 // Watch collapsed state and resize window
+// 收起成球时退出详情视图：下次展开直接见列表
+watch(collapsed, (c) => { if (c) {detailTodo.value = null} })
 watch(collapsed, applyWindowSize)
 
 /** 按当前形态设置窗口尺寸：球 56×56，展开 340×500 */
