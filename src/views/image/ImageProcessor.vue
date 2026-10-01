@@ -733,6 +733,11 @@ async function processInBrowser() {
       }
       case 'convert': {
         const f = (targetFormat.value || 'PNG').toLowerCase()
+        // 浏览器 canvas.toBlob 只支持 jpeg/png/webp；gif/bmp 无法在前端编码。
+        // 不静默回退（否则用户选了 BMP 却拿到 PNG 会困惑），明确告知走桌面端。
+        if (f === 'gif' || f === 'bmp') {
+          throw new Error(`浏览器端不支持导出 ${f.toUpperCase()}，请在桌面端使用该格式`)
+        }
         mime = f === 'jpeg' || f === 'jpg' ? 'image/jpeg' : f === 'webp' ? 'image/webp' : 'image/png'
         break
       }
