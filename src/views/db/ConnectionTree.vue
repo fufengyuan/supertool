@@ -191,8 +191,8 @@
                     >
                       <SvgIcon :name="areDbTablesExpanded(conn.id, dbName) ? 'chevronDown' : 'chevronRight'" size="12" class="text-base-content/30 flex-shrink-0" />
                       <SvgIcon name="grid" size="12" class="text-green-600 flex-shrink-0" />
-                      <span class="flex-1 truncate text-sm leading-tight min-w-0 font-medium">Tables</span>
-                      <span v-if="dbTables[dbKey(conn.id, dbName)] !== undefined" class="text-xs text-base-content/40 tabular-nums flex-shrink-0 ml-auto">
+                      <span class="flex-1 truncate text-sm leading-tight min-w-0 font-semibold">表</span>
+                      <span v-if="dbTables[dbKey(conn.id, dbName)] !== undefined" class="tree-count flex-shrink-0 ml-auto">
                         {{ dbTables[dbKey(conn.id, dbName)]?.length ?? 0 }}
                       </span>
                     </div>
@@ -234,8 +234,8 @@
                     >
                       <SvgIcon :name="areDbViewsExpanded(conn.id, dbName) ? 'chevronDown' : 'chevronRight'" size="12" class="text-base-content/30 flex-shrink-0" />
                       <SvgIcon name="eye" size="12" class="text-purple-500 flex-shrink-0" />
-                      <span class="flex-1 truncate text-sm leading-tight min-w-0 font-medium">Views</span>
-                      <span v-if="dbViews[dbKey(conn.id, dbName)] !== undefined" class="text-xs text-base-content/40 tabular-nums flex-shrink-0 ml-auto">
+                      <span class="flex-1 truncate text-sm leading-tight min-w-0 font-semibold">视图</span>
+                      <span v-if="dbViews[dbKey(conn.id, dbName)] !== undefined" class="tree-count flex-shrink-0 ml-auto">
                         {{ dbViews[dbKey(conn.id, dbName)]?.length ?? 0 }}
                       </span>
                     </div>
@@ -302,8 +302,8 @@
                   >
                     <SvgIcon :name="areDbTablesExpanded(conn.id, 'sqlite_main') ? 'chevronDown' : 'chevronRight'" size="12" class="text-base-content/30 flex-shrink-0" />
                     <SvgIcon name="grid" size="12" class="text-green-600 flex-shrink-0" />
-                    <span class="flex-1 truncate text-sm leading-tight min-w-0 font-medium">Tables</span>
-                    <span v-if="dbTables[dbKey(conn.id, 'sqlite_main')] !== undefined" class="text-xs text-base-content/40 tabular-nums flex-shrink-0 ml-auto">
+                    <span class="flex-1 truncate text-sm leading-tight min-w-0 font-semibold">表</span>
+                    <span v-if="dbTables[dbKey(conn.id, 'sqlite_main')] !== undefined" class="tree-count flex-shrink-0 ml-auto">
                       {{ dbTables[dbKey(conn.id, 'sqlite_main')]?.length ?? 0 }}
                     </span>
                   </div>
@@ -344,8 +344,8 @@
                   >
                     <SvgIcon :name="areDbViewsExpanded(conn.id, 'sqlite_main') ? 'chevronDown' : 'chevronRight'" size="12" class="text-base-content/30 flex-shrink-0" />
                     <SvgIcon name="eye" size="12" class="text-purple-500 flex-shrink-0" />
-                    <span class="flex-1 truncate text-sm leading-tight min-w-0 font-medium">Views</span>
-                    <span v-if="dbViews[dbKey(conn.id, 'sqlite_main')] !== undefined" class="text-xs text-base-content/40 tabular-nums flex-shrink-0 ml-auto">
+                    <span class="flex-1 truncate text-sm leading-tight min-w-0 font-semibold">视图</span>
+                    <span v-if="dbViews[dbKey(conn.id, 'sqlite_main')] !== undefined" class="tree-count flex-shrink-0 ml-auto">
                       {{ dbViews[dbKey(conn.id, 'sqlite_main')]?.length ?? 0 }}
                     </span>
                   </div>
@@ -430,6 +430,21 @@ const props = defineProps<{
   areDbViewsExpanded: (connId: string, dbName: string) => boolean
   isRedisDatabaseExpanded: (connId: string, dbIndex: number) => boolean
   isRedisFolderExpanded: (connId: string, dbIndex: number, folderPath: string) => boolean
+  /**
+   * 展开状态的真实 Set（来自 useDBManager 的 expandedState）。
+   * 上面那几个 `areXxxExpanded` 是函数，watch 里调用它们**收集不到依赖**——
+   * 展开「表/视图」分组时不会触发加载，表现为点了分组一直显示「无表」。
+   * 因此需要把 Set 本体传进来供 watch 追踪。
+   */
+  expandedSets?: {
+    connections: Set<string>
+    tables: Set<string>
+    databases: Set<string>
+    dbTables: Set<string>
+    dbViews: Set<string>
+    redisDatabases: Set<string>
+    redisFolders: Set<string>
+  }
 }>()
 
 const emit = defineEmits<{

@@ -42,6 +42,16 @@ export function useConnectionTree(
     areDbViewsExpanded: (connId: string, dbName: string) => boolean
     isRedisDatabaseExpanded: (connId: string, dbIndex: number) => boolean
     isRedisFolderExpanded: (connId: string, dbIndex: number, folderPath: string) => boolean
+    /** 展开状态的真实 Set：watch 必须追踪 Set 本体，函数式 isXxxExpanded 收集不到依赖 */
+    expandedSets?: {
+      connections: Set<string>
+      tables: Set<string>
+      databases: Set<string>
+      dbTables: Set<string>
+      dbViews: Set<string>
+      redisDatabases: Set<string>
+      redisFolders: Set<string>
+    }
   },
   emit: ConnectionTreeEmit
 ) {
@@ -783,7 +793,7 @@ async function ensureConnected(conn: DBConnection) {
 
 // Load databases when connection expands
 watch(
-  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.isConnectionExpanded(c.id) })),
+  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.expandedSets ? props.expandedSets.connections.has(c.id) : props.isConnectionExpanded(c.id) })),
   async (items) => {
     for (const item of items) {
       if (item.expanded && !databases.value[item.id] && !loadingDatabases.value[item.id]) {
@@ -833,18 +843,33 @@ watch(
   { immediate: true }
 )
 
-// Load tables when database Tables folder expands
+// Load tables when database Tables folder expands.
+// 依赖追踪说明：`areDbTablesExpanded()` 是函数，watch 收集不到它的内部依赖；
+// 而 Set 直接传给 has() 也不总能建立依赖。这里显式读取 Set 的 size，
+// 并用展开项列表的快照做比较，确保「展开数据库」「展开表分组」都能触发加载。
 watch(
-  () => props.sortedConnections.flatMap(conn => {
-    if (conn.type === 'redis') {return []}
-    const dbList = databases.value[conn.id] || []
-    return dbList.map(dbName => ({
-      connId: conn.id,
-      dbName,
-      conn,
-      expanded: props.areDbTablesExpanded(conn.id, dbName)
-    }))
-  }),
+  () => {
+    const dbs = props.expandedSets?.databases
+    const tabs = props.expandedSets?.dbTables
+    const dbsSize = dbs ? dbs.size : -1
+    const tabsSize = tabs ? tabs.size : -1
+    // 把两个 size 拼进返回值，size 变化即触发（展开/收起必然改变 size）
+    return props.sortedConnections.flatMap(conn => {
+      if (conn.type === 'redis') {return []}
+      const dbList = databases.value[conn.id] || []
+      return dbList.map(dbName => {
+        const k = dbKey(conn.id, dbName)
+        return {
+          connId: conn.id,
+          dbName,
+          conn,
+          expanded: tabs ? tabs.has(k) : props.areDbTablesExpanded(conn.id, dbName),
+          _dbsSize: dbsSize,
+          _tabsSize: tabsSize,
+        }
+      })
+    })
+  },
   async (items) => {
     for (const item of items) {
       const key = dbKey(item.connId, item.dbName)
@@ -881,7 +906,10 @@ watch(
       connId: conn.id,
       dbName,
       conn,
-      expanded: props.areDbViewsExpanded(conn.id, dbName)
+      expanded: (() => {
+        const set = props.expandedSets?.dbViews
+        return set ? set.has(dbKey(conn.id, dbName)) : props.areDbViewsExpanded(conn.id, dbName)
+      })()
     }))
   }),
   async (items) => {
@@ -911,7 +939,7 @@ watch(
 
 // Load Redis databases when connection expands
 watch(
-  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.isConnectionExpanded(c.id) })),
+  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.expandedSets ? props.expandedSets.connections.has(c.id) : props.isConnectionExpanded(c.id) })),
   async (items) => {
     for (const item of items) {
       const conn = props.sortedConnections.find(c => c.id === item.id)
@@ -941,7 +969,7 @@ watch(
 
 // Load Elasticsearch indices when an ES connection expands
 watch(
-  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.isConnectionExpanded(c.id) })),
+  () => props.sortedConnections.map(c => ({ id: c.id, expanded: props.expandedSets ? props.expandedSets.connections.has(c.id) : props.isConnectionExpanded(c.id) })),
   async (items) => {
     for (const item of items) {
       const conn = props.sortedConnections.find(c => c.id === item.id)
@@ -983,7 +1011,9 @@ const redisDbExpansionState = computed(() => {
         connId: conn.id,
         dbIndex: redisDb.db,
         conn,
-        expanded: props.isRedisDatabaseExpanded(conn.id, redisDb.db)
+        expanded: props.expandedSets
+          ? props.expandedSets.redisDatabases.has(`${conn.id}:${redisDb.db}`)
+          : props.isRedisDatabaseExpanded(conn.id, redisDb.db)
       }))
     })
   logger.info('[ConnectionTree] redisDbExpansionState computed:', result.map(r => `${r.connId}:db${r.dbIndex}=${r.expanded}`).join(', '))

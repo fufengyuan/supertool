@@ -1,78 +1,77 @@
 <template>
   <div class="flex flex-col h-full min-h-0 max-w-full overflow-hidden bg-base-200">
-    <!-- Header bar -->
-    <div class="flex items-center justify-between px-4 py-2 bg-base-100 border-b border-base-content/10 gap-3 max-md:flex-wrap">
-      <div class="flex items-center gap-3 min-w-0">
+    <!-- ===== Navicat 风格图标工具条（图标在上、文字在下，选中态高亮） ===== -->
+    <div class="ng-toolbar shrink-0">
+      <div class="flex items-stretch gap-0.5 px-2 py-1.5 overflow-x-auto">
+        <!-- 返回连接列表（移动端） -->
         <button
           v-if="db.activeConnection.value"
-          class="md:hidden shrink-0 w-7 h-7 flex items-center justify-center rounded-lg hover:bg-base-200 text-base-content/70"
+          class="ng-tool ng-tool-mobile"
           title="返回连接列表"
-          @click="db.activeConnectionId.value = null"
-        >
-          <SvgIcon name="chevronLeft" size="16" />
+          @click="db.activeConnectionId.value = null">
+          <SvgIcon name="chevronLeft" size="18" />
+          <span>返回</span>
         </button>
-        <h2 class="text-sm font-semibold text-base-content m-0 whitespace-nowrap flex items-center gap-2">
-          <span class="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
-            <SvgIcon name="database" size="14" />
-          </span>
-          <span>数据库</span>
-        </h2>
-        <span v-if="db.activeConnection.value" class="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border"
-          :class="connectionBadgeClass">
-          <span class="w-1.5 h-1.5 rounded-full animate-pulse" :class="connectionDotClass"></span>
-          <span class="truncate max-w-[180px]">{{ db.activeConnection.value.name }}</span>
-          <span class="opacity-60 uppercase text-[9px]">{{ db.activeConnection.value.type }}</span>
+
+        <!-- Redis -->
+        <template v-if="db.activeConnection.value?.type === 'redis'">
+          <button class="ng-tool ng-tool-on" title="Redis 管理器" @click="openRedisManager">
+            <SvgIcon name="key" size="18" />
+            <span>管理器</span>
+          </button>
+          <button class="ng-tool" title="Redis 控制台" @click="db.openRedisConsoleTab(db.activeConnection.value!.id, db.activeConnection.value!.name)">
+            <SvgIcon name="terminal" size="18" />
+            <span>控制台</span>
+          </button>
+          <button class="ng-tool" title="消息队列" @click="db.openRedisQueueTab(db.activeConnection.value!.id, db.activeConnection.value!.name)">
+            <SvgIcon name="inbox" size="18" />
+            <span>消息队列</span>
+          </button>
+        </template>
+
+        <!-- Elasticsearch -->
+        <template v-else-if="db.activeConnection.value?.type === 'elasticsearch'">
+          <button class="ng-tool ng-tool-on" title="Elasticsearch 管理器" @click="openEsManager">
+            <SvgIcon name="search" size="18" />
+            <span>ES 管理器</span>
+          </button>
+        </template>
+
+        <!-- 关系型数据库：与 Navicat 工具条对齐 -->
+        <template v-else-if="db.activeConnection.value">
+          <button class="ng-tool" title="新建查询 (Ctrl+Q)" @click="db.openSqlTab(db.activeConnection.value.id, db.activeConnection.value.name)">
+            <SvgIcon name="pencil" size="18" />
+            <span>查询</span>
+          </button>
+          <span class="ng-tool-sep"></span>
+          <button class="ng-tool" title="结构同步" @click="db.openStructureSyncTab()">
+            <SvgIcon name="tool" size="18" />
+            <span>结构同步</span>
+          </button>
+          <button class="ng-tool" title="数据同步" @click="db.openDataSyncTab()">
+            <SvgIcon name="package" size="18" />
+            <span>数据同步</span>
+          </button>
+          <span class="ng-tool-sep"></span>
+          <button class="ng-tool" title="数据库备份" @click="openBackupTab">
+            <SvgIcon name="archive" size="18" />
+            <span>备份</span>
+          </button>
+        </template>
+
+        <!-- 未选连接时的提示 -->
+        <span v-else class="flex items-center px-2 text-[11px] text-base-content/40">
+          从左侧选择一个连接以启用工具栏
         </span>
-      </div>
-      <div class="flex gap-1.5 shrink-0 max-md:w-full max-md:overflow-x-auto" v-if="db.activeConnection.value">
-        <template v-if="db.activeConnection.value.type === 'redis'">
-          <button @click="openRedisManager" class="btn btn-primary btn-sm gap-1.5" title="Redis 管理器">
-            <SvgIcon name="key" size="14" />
-            Redis 管理器
-          </button>
-        </template>
-        <template v-else-if="db.activeConnection.value.type === 'elasticsearch'">
-          <button @click="openEsManager" class="btn btn-primary btn-sm gap-1.5" title="Elasticsearch 管理器">
-            <SvgIcon name="search" size="14" />
-            ES 管理器
-          </button>
-        </template>
-        <template v-else>
-          <div class="flex gap-0.5 p-0.5 bg-base-200 rounded-lg">
-            <button
-              @click="db.openSqlTab(db.activeConnection.value.id, db.activeConnection.value.name)"
-              class="btn btn-ghost btn-sm rounded-md gap-1.5 px-3"
-              title="新建查询"
-            >
-              <SvgIcon name="pencil" size="14" />
-              新建查询
-            </button>
-            <button
-              @click="db.openStructureSyncTab()"
-              class="btn btn-ghost btn-sm rounded-md gap-1.5 px-3"
-              title="结构同步"
-            >
-              <SvgIcon name="tool" size="14" />
-              结构同步
-            </button>
-            <button
-              @click="db.openDataSyncTab()"
-              class="btn btn-ghost btn-sm rounded-md gap-1.5 px-3"
-              title="数据同步"
-            >
-              <SvgIcon name="package" size="14" />
-              数据同步
-            </button>
-            <button
-              @click="openBackupTab"
-              class="btn btn-ghost btn-sm rounded-md gap-1.5 px-3"
-              title="数据库备份"
-            >
-              <SvgIcon name="folder" size="14" />
-              备份
-            </button>
-          </div>
-        </template>
+
+        <div class="flex-1 min-w-2"></div>
+
+        <!-- 右侧：当前连接状态 -->
+        <span v-if="db.activeConnection.value" class="flex items-center gap-1.5 px-2.5 text-[11px] font-medium" :class="connectionTextClass">
+          <span class="w-1.5 h-1.5 rounded-full animate-pulse" :class="connectionDotClass"></span>
+          <span class="truncate max-w-[220px]" :title="db.activeConnection.value.name">{{ db.activeConnection.value.name }}</span>
+          <span class="opacity-50 uppercase text-[9px]">{{ db.activeConnection.value.type }}</span>
+        </span>
       </div>
     </div>
 
@@ -111,6 +110,7 @@
           :are-db-views-expanded="db.areDbViewsExpanded"
           :is-redis-database-expanded="db.isRedisDatabaseExpanded"
           :is-redis-folder-expanded="db.isRedisFolderExpanded"
+          :expanded-sets="expandedSetsForTree"
           @select="db.setActiveConnection"
           @select-table="handleSelectTable"
           @open-table-data="handleOpenTableData"
@@ -204,23 +204,26 @@
 
         <!-- Tabbed workspace -->
         <template v-else>
-          <!-- Tab bar -->
-          <div class="flex items-center px-2 py-1.5 bg-base-100 border-b border-base-content/10 overflow-x-auto gap-1">
+          <!-- Navicat 风格页签：激活页白底 + 顶部高亮线，未激活灰底 -->
+          <div class="ng-tabbar shrink-0">
             <div
               v-for="(tab, idx) in db.tabs.value"
               :key="tab.id"
-              class="group flex items-center gap-2 pl-2.5 pr-1.5 py-1.5 min-w-[100px] max-w-[200px] cursor-pointer text-xs select-none rounded-md transition-all"
-              :class="[db.activeTabIndex.value === idx
-                ? 'bg-primary/10 text-primary border border-primary/20'
-                : 'text-base-content/60 hover:text-base-content hover:bg-base-200/70 border border-transparent']"
+              class="ng-tabitem group"
+              :class="{ 'ng-tabitem-on': db.activeTabIndex.value === idx }"
               @click="db.setActiveTab(idx)"
-            >
+              :title="tab.title">
               <SvgIcon :name="getTabIcon(tab)" size="13" class="shrink-0" :class="getTabIconClass(tab)" />
-              <span class="flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-medium" :title="tab.title">{{ tab.title }}</span>
-              <button class="flex items-center justify-center w-5 h-5 border-0 bg-transparent rounded-md cursor-pointer text-base-content/40 shrink-0 opacity-0 group-hover:opacity-100 hover:text-error hover:bg-error/10 transition-all" @click.stop="db.closeTab(tab.id)" title="关闭">
+              <span class="flex-1 overflow-hidden text-ellipsis whitespace-nowrap">{{ tab.title }}</span>
+              <button
+                class="ng-tabclose"
+                :class="{ 'opacity-100': db.activeTabIndex.value === idx }"
+                @click.stop="db.closeTab(tab.id)"
+                title="关闭">
                 <SvgIcon name="x" size="11" stroke-width="2" />
               </button>
             </div>
+            <div class="flex-1 min-w-2"></div>
           </div>
 
           <!-- Active tab content -->
@@ -650,14 +653,15 @@ async function copySelectSql() {
   }
 }
 
-// Database type → badge/dot color classes (continues tree colors into header)
-const connectionBadgeClass = computed(() => {
+// Database type → text/dot color classes (工具条右侧连接状态)
+const expandedSetsForTree = computed(() => db.expandedState.value)
+const connectionTextClass = computed(() => {
   const t = db.activeConnection.value?.type
   switch (t) {
-    case 'redis': return 'bg-red-500/10 text-red-500 border-red-500/20'
-    case 'sqlite': return 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
-    case 'postgresql': return 'bg-blue-500/10 text-blue-500 border-blue-500/20'
-    default: return 'bg-primary/10 text-primary border-primary/20'
+    case 'redis': return 'text-red-500'
+    case 'sqlite': return 'text-emerald-500'
+    case 'postgresql': return 'text-blue-500'
+    default: return 'text-base-content/70'
   }
 })
 const connectionDotClass = computed(() => {
@@ -1379,6 +1383,127 @@ watch(() => db.activeConnection.value, (conn) => {
 </script>
 
 <style scoped>
+/* ===== Navicat 风格图标工具条：图标在上、文字在下 ===== */
+.ng-toolbar {
+  background: var(--color-base-200);
+  border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
+}
+.ng-tool {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 56px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: color-mix(in oklab, var(--color-base-content) 75%, transparent);
+  font-size: 10.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.ng-tool:hover {
+  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
+  border-color: color-mix(in oklab, var(--color-primary) 25%, transparent);
+  color: var(--color-primary);
+}
+.ng-tool-on {
+  background: color-mix(in oklab, var(--color-primary) 14%, transparent);
+  border-color: color-mix(in oklab, var(--color-primary) 35%, transparent);
+  color: var(--color-primary);
+}
+.ng-tool-sep {
+  width: 1px;
+  margin: 4px 4px;
+  background: color-mix(in oklab, var(--color-base-content) 14%, transparent);
+  flex-shrink: 0;
+}
+/* 「返回」按钮仅移动端显示。
+   不能靠 Tailwind 的 md:hidden —— .ng-tool 的 display 在本文件后面定义会覆盖它 */
+.ng-tool-mobile { display: none; }
+@media (max-width: 767px) {
+  .ng-tool-mobile { display: inline-flex; }
+}
+
+/* ===== Navicat 风格页签：激活页白底 + 顶部高亮线 ===== */
+.ng-tabbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  padding: 3px 4px 0;
+  background: var(--color-base-200);
+  border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
+  overflow-x: auto;
+}
+.ng-tabitem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 96px;
+  max-width: 210px;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
+  border-bottom: 0;
+  border-radius: 5px 5px 0 0;
+  background: color-mix(in oklab, var(--color-base-content) 6%, var(--color-base-100));
+  color: color-mix(in oklab, var(--color-base-content) 60%, transparent);
+  font-size: 11.5px;
+  cursor: pointer;
+  position: relative;
+  transition: background 0.12s, color 0.12s;
+}
+.ng-tabitem:hover { color: var(--color-base-content); background: color-mix(in oklab, var(--color-primary) 8%, var(--color-base-100)); }
+/* 激活页：白底、文字加深、顶部 2px 主色高亮线（用 ::before 画） */
+.ng-tabitem-on {
+  background: var(--color-base-100);
+  color: var(--color-base-content);
+  font-weight: 600;
+  border-color: color-mix(in oklab, var(--color-base-content) 12%, transparent);
+}
+.ng-tabitem-on::before {
+  content: '';
+  position: absolute;
+  left: -1px; right: -1px; top: -1px;
+  height: 2px;
+  border-radius: 5px 5px 0 0;
+  background: var(--color-primary);
+}
+.ng-tabclose {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.ng-tabitem:hover .ng-tabclose { opacity: 1; }
+.ng-tabclose:hover { background: color-mix(in oklab, var(--color-error) 14%, transparent); color: var(--color-error); }
+
+/* ===== 连接树：Navicat 风格分组数量徽标 ===== */
+:deep(.tree-count) {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 16px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--color-base-content) 9%, transparent);
+  color: color-mix(in oklab, var(--color-base-content) 55%, transparent);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .db-empty { animation: dbEmptyIn .32s ease both; }
 @keyframes dbEmptyIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 .db-empty .w-20 { animation: dbEmptyFloat 3.2s ease-in-out infinite; }
