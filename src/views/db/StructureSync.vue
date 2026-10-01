@@ -1,6 +1,6 @@
 <template>
   <!-- Navicat 风格「结构同步」向导：连接选择 → 对象选择 → 结果概览 → 部署脚本 → 执行 -->
-  <div class="ng-wizard flex flex-col h-full overflow-hidden bg-base-100 text-base-content">
+  <div class="ng-wizard flex flex-col h-full w-full min-w-0 overflow-hidden bg-base-100 text-base-content">
     <!-- ===== 顶部标题栏：源 ⬌ 目标 ===== -->
     <header class="ng-header shrink-0">
       <div class="flex items-center justify-center gap-4 py-3">
