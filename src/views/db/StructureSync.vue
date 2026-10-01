@@ -142,7 +142,7 @@
           </div>
 
           <!-- 三栏：源对象 / 操作 / 目标对象 -->
-          <div class="ng-grid-head grid shrink-0">
+          <div class="ng-grid-head shrink-0">
             <span>源对象</span>
             <span class="text-center">操作</span>
             <span>目标对象</span>
@@ -164,16 +164,16 @@
               </div>
               <!-- 明细行 -->
               <template v-if="expandedGroups.has(g.key)">
-                <div v-for="it in g.items" :key="it.key" class="ng-diff-row grid" @click="toggleItem(it)">
+                <div v-for="it in g.items" :key="it.key" class="ng-diff-row" @click="toggleItem(it)">
                   <span class="flex items-center gap-1.5 min-w-0">
                     <span class="w-2.5"></span>
                     <input type="checkbox" class="checkbox checkbox-xs" :checked="it.selected" :disabled="it.isNoOp" @click.stop @change="toggleItem(it)" />
-                    <span class="font-mono text-[11.5px] truncate" :title="it.sourceLabel">{{ it.sourceLabel }}</span>
+                    <span class="font-mono text-[11.5px] truncate" :class="it.sourceLabel === '—' ? 'text-base-content/30' : ''" :title="it.sourceLabel">{{ it.sourceLabel }}</span>
                   </span>
                   <span class="text-center">
                     <span class="ng-action-icon" :class="it.iconClass" :title="it.actionLabel" v-html="it.icon"></span>
                   </span>
-                  <span class="font-mono text-[11.5px] truncate text-base-content/60" :title="it.targetLabel">
+                  <span class="font-mono text-[11.5px] truncate" :class="it.targetLabel === '—' ? 'text-base-content/30' : 'text-base-content/60'" :title="it.targetLabel">
                     {{ it.targetLabel }}
                     <span v-if="it.isNoOp" class="ml-1 ng-tag-manual">需人工</span>
                   </span>
@@ -657,13 +657,19 @@ const allDiffItems = computed<DiffItem[]>(() => {
     const meta = ACTION_META[action]
     const key = `${d.tableName}-${d.diffType}-${i}`
     const selected = executable && !deselectedKeys.value.has(key)
+    const src = getCompactValue(d.sourceValue)
+    const tgt = getCompactValue(d.targetValue)
+    // 对象级差异（整表）直接显示表名；字段/索引级差异补表名前缀，避免「只知道字段名不知属于哪张表」。
+    // '—' 表示该侧不存在该对象，原样保留作为明确的「无」占位。
+    const isTableLevel = d.diffType === 'table_only_in_source' || d.diffType === 'table_only_in_target'
+    const withTable = (v: string) => (isTableLevel || v === '—' ? v : `${d.tableName} · ${v}`)
     return {
       key,
       tableName: d.tableName,
       diffType: d.diffType,
       action,
-      sourceLabel: getCompactValue(d.sourceValue) === '—' ? d.tableName : getCompactValue(d.sourceValue),
-      targetLabel: getCompactValue(d.targetValue) === '—' ? d.tableName : getCompactValue(d.targetValue),
+      sourceLabel: withTable(src),
+      targetLabel: withTable(tgt),
       sql: d.sql,
       selected,
       isNoOp: !executable,
@@ -995,7 +1001,7 @@ watch(selectedTables, () => {
 
 /* ===== 差异表格 ===== */
 .ng-grid-head {
-  grid-template-columns: 1fr 80px 1fr;
+  display: grid; grid-template-columns: 1fr 80px 1fr;
   padding: 4px 10px; font-size: 11px; font-weight: 600;
   color: color-mix(in oklab, var(--color-base-content) 60%, transparent);
   background: var(--color-base-200);
@@ -1009,12 +1015,23 @@ watch(selectedTables, () => {
 }
 .ng-group-row:hover { background: var(--color-base-200); }
 .ng-diff-row {
+  display: grid; grid-template-columns: 1fr 80px 1fr;
   align-items: center; padding: 2px 10px; cursor: pointer;
   border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 4%, transparent);
 }
 .ng-diff-row:hover { background: color-mix(in oklab, var(--color-primary) 6%, transparent); }
+.ng-group-row > :first-child,
+.ng-group-row > :last-child,
+.ng-diff-row > :first-child,
+.ng-diff-row > :last-child { min-width: 0; }
 
 .ng-action-icon { display: inline-flex; align-items: center; justify-content: center; }
+/* 中间「操作」列统一居中（源/目标对象列左对齐） */
+.ng-grid-head > :nth-child(2),
+.ng-group-row > :nth-child(2),
+.ng-diff-row > :nth-child(2) {
+  display: flex; align-items: center; justify-content: center;
+}
 .ng-ic-mod { color: #3b82f6; }
 .ng-ic-add { color: #22c55e; }
 .ng-ic-del { color: #ef4444; }

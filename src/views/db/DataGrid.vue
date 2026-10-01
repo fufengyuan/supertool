@@ -7,14 +7,13 @@
         <SvgIcon name="filter" size="14" />
       </button>
       <span class="ng-tb-sep"></span>
-      <!-- 排序指示 -->
-      <button v-if="sortColumn" class="ng-tb-btn ng-tb-btn-on" :title="`排序: ${sortColumn} ${sortDirection === 'asc' ? '升序' : '降序'}（点击清除）`" @click="clearSort">
+      <!-- 排序状态：有排序时可点击清除，无排序时仅作提示 -->
+      <button v-if="sortColumn" class="ng-tb-btn ng-tb-btn-on" :title="`排序: ${sortColumn} ${sortDirection === 'asc' ? '升序' : '降序'}（点击清除排序）`" @click="clearSort">
         <SvgIcon name="arrowUp" v-if="sortDirection === 'asc'" size="14" />
         <SvgIcon name="arrowDown" v-else size="14" />
+        <span class="max-w-[80px] truncate">{{ sortColumn }}</span>
       </button>
-      <span v-else class="ng-tb-btn ng-tb-btn-disabled" title="点击列头排序">
-        <SvgIcon name="menu" size="14" />
-      </span>
+      <span v-else class="ng-tb-hint" title="点击列头可排序">未排序</span>
       <span class="ng-tb-sep"></span>
       <!-- 复制 -->
       <button class="ng-tb-btn" :disabled="!rows.length" title="复制选中单元格" @click="copySelection">
@@ -90,19 +89,19 @@
                 :class="{ 'ng-th-sorted': sortColumn === col }"
                 :title="columnComments && columnComments[col] ? `${col}: ${columnComments[col]}` : col"
                 @click.stop="toggleSort(col)">
-              <div class="flex flex-col items-start px-2.5 py-1.5 min-h-8 gap-px">
+              <div class="ng-th-inner">
                 <!-- 第一行：字段名 + 主键钥匙 -->
                 <div class="flex items-center gap-1 w-full">
                   <SvgIcon v-if="(primaryKeyColumns ?? []).includes(col)" name="key" size="10" class="text-warning shrink-0" />
                   <span class="font-semibold text-[11px] leading-4 flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap"
                         :class="sortColumn === col ? 'text-primary' : ''">{{ col }}</span>
                   <span v-if="sortColumn === col" class="text-primary font-bold text-[9px] shrink-0">{{ sortDirection === 'asc' ? '▲' : '▼' }}</span>
-                  <span v-else class="text-base-content/40 opacity-40 text-[10px] shrink-0 group-hover:opacity-80">⇅</span>
+                  <span v-else class="text-base-content/40 opacity-40 text-[10px] shrink-0">{{ sortDirection === 'asc' ? '⇅' : '⇅' }}</span>
                 </div>
                 <!-- 第二行：类型 -->
-                <span v-if="columnTypes && columnTypes[col]" class="text-[9px] leading-3 font-mono text-base-content/45 max-w-[140px] overflow-hidden text-ellipsis whitespace-nowrap">{{ columnTypes[col] }}</span>
+                <span v-if="columnTypes && columnTypes[col]" class="ng-th-type">{{ columnTypes[col] }}</span>
                 <!-- 第三行：注释 -->
-                <span v-if="columnComments && columnComments[col]" class="text-[9px] leading-3 text-base-content/45 max-w-[140px] overflow-hidden text-ellipsis whitespace-nowrap" :title="columnComments[col]">{{ columnComments[col] }}</span>
+                <span v-if="columnComments && columnComments[col]" class="ng-th-comment" :title="columnComments[col]">{{ columnComments[col] }}</span>
               </div>
             </th>
             <th v-if="editableRows.length" class="ng-th ng-th-actions sticky top">操作</th>
@@ -801,6 +800,11 @@ watch(() => props.rows.length, () => { selectedCell.value = { row: -1, col: '' }
 .ng-tb-btn-on { background: color-mix(in oklab, var(--color-primary) 15%, transparent); color: var(--color-primary); opacity: 1; }
 .ng-tb-btn-text { padding: 0 8px; }
 .ng-tb-btn-disabled { opacity: 0.25; }
+.ng-tb-hint {
+  display: inline-flex; align-items: center; height: 24px; padding: 0 6px;
+  font-size: 10.5px; color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  white-space: nowrap;
+}
 .ng-tb-sep { width: 1px; height: 16px; background: var(--color-base-content); opacity: 0.12; margin: 0 3px; flex-shrink: 0; }
 .ng-tb-badge-warn {
   display: inline-flex; align-items: center; gap: 3px;
@@ -825,6 +829,37 @@ watch(() => props.rows.length, () => { selectedCell.value = { row: -1, col: '' }
 }
 .ng-th:hover { background: color-mix(in oklab, var(--color-primary) 8%, var(--color-base-200)); }
 .ng-th-sorted { color: var(--color-primary); }
+
+/* 列头三行：字段名 / 类型 / 注释，各自独占一行。
+   用 scoped 样式而非 Tailwind 任意值类，避免间距被压缩或类名未生成。 */
+.ng-th-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 5px 10px;
+}
+.ng-th-type {
+  display: block;
+  width: 100%;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 9px;
+  line-height: 1.25;
+  color: color-mix(in oklab, var(--color-base-content) 45%, transparent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ng-th-comment {
+  display: block;
+  width: 100%;
+  font-size: 9px;
+  line-height: 1.25;
+  color: color-mix(in oklab, var(--color-base-content) 38%, transparent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ng-th-rownum { width: 44px; min-width: 44px; text-align: center; font-family: ui-monospace, monospace; cursor: default; }
 .ng-th-actions { width: 60px; min-width: 60px; text-align: center; cursor: default; }
 .sticky-left { position: sticky; left: 0; z-index: 6; }
