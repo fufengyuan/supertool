@@ -309,7 +309,10 @@ import CropOverlay from '@/components/CropOverlay.vue'
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import { convertFileSrc } from '@tauri-apps/api/core'
+// 注意：不再直接用 convertFileSrc —— 它在 Web 端不存在，会抛异常。
+// 统一走 resolveImageUrl（桌面端 asset 协议 / Web 端 data URL）。
+import { resolveImageUrl } from './imageUrl'
+import { isTauri } from '@/utils/tauri-api'
 import { copyFile, stat } from '@tauri-apps/plugin-fs'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 
@@ -339,6 +342,10 @@ onUnmounted(() => {
 const originalPath = ref('')
 const processedPath = ref('')
 const processedKey = ref(0) // bump on each successful process to bust browser cache
+/** Web 端选中的浏览器 File 对象（走纯前端 Canvas 处理，不依赖后端） */
+const browserFile = ref<File | null>(null)
+/** Web 端处理结果的 blob URL */
+const browserResultUrl = ref('')
 const originalSize = ref(0)
 const processedSize = ref(0)
 const originalWidth = ref(0)
@@ -445,15 +452,27 @@ const fileName = computed(() => {
   return parts[parts.length - 1] || ''
 })
 
-const originalUrl = computed(() => {
-  if (!originalPath.value) {return ''}
-  return convertFileSrc(originalPath.value)
-})
+/**
+ * 图片 URL：桌面端走 Tauri asset 协议，Web 端走 data URL。
+ * 原来是同步 computed + convertFileSrc，在 Web 端（无 __TAURI_INTERNALS__）
+ * 会直接抛异常导致预览不可用，故改为 watch + 异步解析。
+ */
+const originalUrl = ref('')
+const processedUrl = ref('')
 
-const processedUrl = computed(() => {
-  if (!processedPath.value) {return ''}
-  return `${convertFileSrc(processedPath.value)}?k=${processedKey.value}`
-})
+watch([originalPath, processedPath, processedKey], async () => {
+  // Web 端纯前端处理：URL 由 processInBrowser 直接写入，不做后端解析
+  if (!isTauri() && browserFile.value) {return}
+  // 原图
+  originalUrl.value = originalPath.value ? await resolveImageUrl(originalPath.value) : ''
+  // 处理结果（processedKey 变化用于强制刷新同路径缓存）
+  if (processedPath.value) {
+    const url = await resolveImageUrl(processedPath.value)
+    processedUrl.value = url ? `${url}${url.startsWith('data:') ? '' : `?k=${processedKey.value}`}` : ''
+  } else {
+    processedUrl.value = ''
+  }
+}, { immediate: true })
 
 // ============ Functions ============
 
@@ -468,6 +487,19 @@ const functions = [
 // ============ Methods ============
 
 async function selectFile() {
+  // Web 端没有 Tauri dialog：直接触发浏览器原生 <input type=file>，
+  // 用户选中后同样能拿到可预览的 URL（浏览器里用 blob URL）。
+  if (!isTauri()) {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = 'image/*'
+    input.onchange = () => {
+      const f = input.files?.[0]
+      if (f) { loadBrowserFile(f) }
+    }
+    input.click()
+    return
+  }
   try {
     const selected = await open({
       multiple: false,
@@ -479,6 +511,25 @@ async function selectFile() {
   } catch (e: any) {
     console.error('Failed to open file dialog:', e)
   }
+}
+
+/**
+ * Web 端：浏览器 File 对象 → blob URL 预览，并用 Canvas 做本地处理。
+ * 走这条路径时完全不依赖后端（浏览器本身就能压缩/缩放/转格式/裁剪）。
+ */
+function loadBrowserFile(file: File) {
+  clearFile()
+  browserFile.value = file
+  originalPath.value = file.name          // 仅作为"已选择"的标记与文件名展示
+  originalUrl.value = URL.createObjectURL(file)
+  originalSize.value = file.size
+  viewMode.value = 'split'
+  const img = new Image()
+  img.onload = () => {
+    originalWidth.value = img.naturalWidth
+    originalHeight.value = img.naturalHeight
+  }
+  img.src = originalUrl.value
 }
 
 function onDrop(event: DragEvent) {
@@ -511,8 +562,10 @@ function loadFile(path: string) {
   getOriginalDimensions(path)
 }
 
-function getOriginalDimensions(path: string) {
-  const url = convertFileSrc(path)
+async function getOriginalDimensions(path: string) {
+  // 用同一套 URL 解析（Web 端 data URL 也能被 Image 加载）
+  const url = await resolveImageUrl(path)
+  if (!url) {return}
   const img = new Image()
   img.onload = () => {
     originalWidth.value = img.naturalWidth
@@ -532,6 +585,10 @@ async function getFileSize(path: string) {
 }
 
 function clearFile() {
+  // 释放 Web 端的 blob URL，避免内存泄漏
+  if (browserResultUrl.value) {URL.revokeObjectURL(browserResultUrl.value)}
+  browserResultUrl.value = ''
+  browserFile.value = null
   originalPath.value = ''
   processedPath.value = ''
   originalSize.value = 0
@@ -542,6 +599,11 @@ function clearFile() {
 }
 
 async function processImage() {
+  // Web 端选了浏览器文件：走纯前端 Canvas 处理（浏览器本身具备全部所需能力）
+  if (!isTauri() && browserFile.value) {
+    await processInBrowser()
+    return
+  }
   if (!originalPath.value || processing.value) {return}
   processing.value = true
   errorMsg.value = ''
@@ -601,6 +663,100 @@ async function processImage() {
   } catch (e: any) {
     errorMsg.value = e?.message || String(e) || '处理失败'
     console.error('Image processing error:', e)
+  } finally {
+    processing.value = false
+  }
+}
+
+/**
+ * Web 端处理：浏览器 File → Canvas → Blob URL。
+ * 覆盖压缩/尺寸调整/格式转换/裁剪（抠图需模型，Web 端不做）。
+ */
+async function processInBrowser() {
+  const file = browserFile.value
+  if (!file || processing.value) {return}
+  processing.value = true
+  errorMsg.value = ''
+  try {
+    const bmp = await createImageBitmap(file)
+    let sx = 0
+    let sy = 0
+    let sw = bmp.width
+    let sh = bmp.height
+    let outW = bmp.width
+    let outH = bmp.height
+    let mime = 'image/png'
+    let outQuality = 0.92
+
+    switch (activeFunction.value) {
+      case 'compress': {
+        outQuality = Math.min(1, Math.max(0.05, quality.value / 100))
+        const f = (format.value || 'JPEG').toLowerCase()
+        mime = f === 'jpeg' || f === 'jpg' ? 'image/jpeg' : f === 'webp' ? 'image/webp' : 'image/png'
+        break
+      }
+      case 'resize': {
+        const keep = keepAspect.value
+        let w = resizeWidth.value
+        let h = resizeHeight.value
+        if (w > 0 && h > 0 && keep) {
+          const r = Math.min(w / bmp.width, h / bmp.height)
+          outW = Math.max(1, Math.round(bmp.width * r))
+          outH = Math.max(1, Math.round(bmp.height * r))
+        } else if (w > 0 && h > 0) {
+          outW = w; outH = h
+        } else if (w > 0) {
+          outW = w; outH = Math.max(1, Math.round(bmp.height * (w / bmp.width)))
+        } else if (h > 0) {
+          outH = h; outW = Math.max(1, Math.round(bmp.width * (h / bmp.height)))
+        } else if (percent.value > 0) {
+          outW = Math.max(1, Math.round(bmp.width * percent.value / 100))
+          outH = Math.max(1, Math.round(bmp.height * percent.value / 100))
+        }
+        break
+      }
+      case 'convert': {
+        const f = (targetFormat.value || 'PNG').toLowerCase()
+        mime = f === 'jpeg' || f === 'jpg' ? 'image/jpeg' : f === 'webp' ? 'image/webp' : 'image/png'
+        break
+      }
+      case 'crop': {
+        sx = Math.max(0, Math.round(cropX.value))
+        sy = Math.max(0, Math.round(cropY.value))
+        sw = Math.max(1, Math.round(cropW.value))
+        sh = Math.max(1, Math.round(cropH.value))
+        outW = sw; outH = sh
+        break
+      }
+      case 'removeBg':
+        throw new Error('智能抠图需要后端模型支持，请在桌面端使用')
+    }
+
+    const canvas = document.createElement('canvas')
+    canvas.width = outW
+    canvas.height = outH
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {throw new Error('无法创建 Canvas 上下文')}
+    if (mime === 'image/jpeg') {
+      // JPEG 不支持透明：先铺白底，避免透明区域变黑
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, outW, outH)
+    }
+    ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, outW, outH)
+    bmp.close?.()
+
+    const blob: Blob | null = await new Promise(resolve =>
+      canvas.toBlob(resolve, mime, outQuality))
+    if (!blob) {throw new Error('图片编码失败')}
+
+    if (browserResultUrl.value) {URL.revokeObjectURL(browserResultUrl.value)}
+    browserResultUrl.value = URL.createObjectURL(blob)
+    processedUrl.value = browserResultUrl.value
+    processedSize.value = blob.size
+    viewMode.value = 'split'
+    processedKey.value++
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e) || '处理失败'
   } finally {
     processing.value = false
   }
