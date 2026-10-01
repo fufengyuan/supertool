@@ -15,7 +15,7 @@
       <span class="loading loading-spinner loading-sm"></span> 加载中...
     </div>
 
-    <div v-else-if="meta" class="flex-1 overflow-y-auto px-3 py-2.5 text-[11px] leading-relaxed">
+    <div v-else-if="meta" class="ng-scroll flex-1 overflow-y-auto px-3 py-2.5 text-[11px] leading-relaxed">
       <!-- 表级属性 -->
       <section class="mb-4">
         <h4 class="ng-group-title">表属性</h4>
@@ -114,6 +114,19 @@ defineExpose({ reload })
 </script>
 
 <style scoped>
+/* 内容超出视口时，底部留一条渐隐提示，避免用户以为「索引」等内容不存在 */
+.ng-scroll {
+  scrollbar-width: thin;
+}
+.ng-scroll::-webkit-scrollbar { width: 8px; }
+.ng-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in oklab, var(--color-base-content) 20%, transparent);
+  border-radius: 4px;
+}
+.ng-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--color-base-content) 32%, transparent);
+}
+
 .ng-tb-btn {
   display: inline-flex; align-items: center; gap: 4px;
   height: 22px; padding: 0 5px; border: 0; border-radius: 5px;

@@ -1,20 +1,21 @@
 <template>
   <div class="flex flex-col overflow-y-auto flex-1 select-none text-sm">
-    <!-- Search box -->
-    <div class="relative px-3 py-2">
-      <div class="relative flex items-center">
-        <SvgIcon name="search" size="14" class="absolute left-3 text-base-content/40" />
+    <!-- Search box（Navicat 风格：白底细边框，非灰块填充） -->
+    <div class="relative px-2.5 py-2">
+      <div class="tree-search relative flex items-center">
+        <SvgIcon name="search" size="13" class="absolute left-2.5 text-base-content/35 pointer-events-none" />
         <input
           v-model="searchQuery"
-          class="w-full h-8 pl-8 pr-8 text-sm bg-base-200/50 border-0 rounded-lg focus:bg-base-200 focus:outline-none transition-colors"
-          placeholder="搜索..."
+          class="w-full h-[26px] pl-7 pr-7 text-[12px] bg-base-100 border rounded outline-none transition-colors"
+          placeholder="搜索对象..."
           @focus="onSearchFocus"
         />
         <button
           v-if="searchQuery"
-          class="absolute right-2 w-5 h-5 flex items-center justify-center rounded-md text-base-content/40 hover:text-base-content hover:bg-base-300/50 transition-colors"
+          class="absolute right-1.5 w-4 h-4 flex items-center justify-center rounded text-base-content/40 hover:text-base-content hover:bg-base-200 transition-colors"
+          title="清除"
           @click="searchQuery = ''"
-        ><SvgIcon name="x" size="12" /></button>
+        ><SvgIcon name="x" size="11" /></button>
       </div>
     </div>
 
@@ -31,7 +32,7 @@
     <div v-for="conn in sortedConnections" :key="conn.id">
       <!-- Connection node -->
       <div
-        class="flex items-center gap-1.5 px-3 py-2 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+        class="tree-row flex items-center gap-1.5 px-2.5 py-[3px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
         :class="{ 'bg-primary/5 text-primary font-medium': activeConnectionId === conn.id }"
         @click="$emit('toggle', conn.id); $emit('select', conn.id)"
         @contextmenu.prevent="onConnContext($event, conn)"
@@ -60,7 +61,7 @@
         leave-to-class="opacity-0 max-h-0"
         leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
       >
-        <div v-show="isConnectionExpanded(conn.id)" class="ml-4 pl-2 border-l border-base-content/10">
+        <div v-show="isConnectionExpanded(conn.id)" class="tree-indent ml-3 pl-1.5 border-l border-base-content/10">
           <!-- Redis: database -> path-based folder tree -->
           <template v-if="conn.type === 'redis'">
             <div v-if="loadingRedisDatabases[conn.id]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
@@ -73,7 +74,7 @@
               >
                 <!-- Redis DB node -->
                 <div
-                  class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                  class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                   @click.stop="onToggleRedisDatabase(conn.id, redisDb.db)"
                   @contextmenu.prevent="onRedisDatabaseContext($event, conn, redisDb.db)"
                 >
@@ -92,7 +93,7 @@
                   leave-to-class="opacity-0 max-h-0"
                   leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                 >
-                  <div v-show="isRedisDatabaseExpanded(conn.id, redisDb.db)" class="ml-4 pl-2 border-l border-base-content/10">
+                  <div v-show="isRedisDatabaseExpanded(conn.id, redisDb.db)" class="tree-indent ml-3 pl-1.5 border-l border-base-content/10">
                     <div v-if="loadingRedisKeyTrees[redisDbKey(conn.id, redisDb.db)]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
                       <span class="loading loading-spinner loading-xs"></span> 加载中...
                     </div>
@@ -137,7 +138,7 @@
               <div
                 v-for="idx in getFilteredEsIndices(conn.id)"
                 :key="idx.index"
-                class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                 @click.stop="onSelectEsIndex(conn.id, idx.index)"
                 @contextmenu.prevent="onEsIndexContext($event, conn, idx.index)"
                 :title="idx.index"
@@ -164,7 +165,7 @@
               >
                 <!-- Database node -->
                 <div
-                  class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                  class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                   @click.stop="onToggleDatabase(conn.id, dbName)"
                   @contextmenu.prevent="onDatabaseContext($event, conn, dbName)"
                 >
@@ -182,10 +183,10 @@
                   leave-to-class="opacity-0 max-h-0"
                   leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                 >
-                  <div v-show="isDatabaseExpanded(conn.id, dbName)" class="ml-4 pl-2 border-l border-base-content/10">
+                  <div v-show="isDatabaseExpanded(conn.id, dbName)" class="tree-indent ml-3 pl-1.5 border-l border-base-content/10">
                     <!-- Tables folder -->
                     <div
-                      class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                      class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                       @click.stop="onToggleDbTables(conn.id, dbName)"
                       @contextmenu.prevent="onFolderContext($event, conn)"
                     >
@@ -206,7 +207,7 @@
                       leave-to-class="opacity-0 max-h-0"
                       leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                     >
-                      <div v-show="areDbTablesExpanded(conn.id, dbName)" class="ml-3 pl-1">
+                      <div v-show="areDbTablesExpanded(conn.id, dbName)" class="ml-2 pl-1">
                         <div v-if="loadingTables[dbKey(conn.id, dbName)]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
                           <span class="loading loading-spinner loading-xs"></span> 加载中...
                         </div>
@@ -214,7 +215,7 @@
                         <div
                           v-for="table in getFilteredTables(conn.id, dbName)"
                           :key="table"
-                          class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                          class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                           :class="{ 'bg-primary/5': selectedTable === table && activeConnectionId === conn.id }"
                           @dblclick.stop="onSelectTable(conn.id, table, dbName)"
                           @contextmenu.prevent="onTableContext($event, conn, table, dbName)"
@@ -228,7 +229,7 @@
 
                     <!-- Views folder -->
                     <div
-                      class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                      class="tree-row tree-group-gap flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                       @click.stop="onToggleDbViews(conn.id, dbName)"
                       @contextmenu.prevent="onFolderContext($event, conn)"
                     >
@@ -249,7 +250,7 @@
                       leave-to-class="opacity-0 max-h-0"
                       leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                     >
-                      <div v-show="areDbViewsExpanded(conn.id, dbName)" class="ml-3 pl-1">
+                      <div v-show="areDbViewsExpanded(conn.id, dbName)" class="ml-2 pl-1">
                         <div v-if="loadingViews[dbKey(conn.id, dbName)]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
                           <span class="loading loading-spinner loading-xs"></span> 加载中...
                         </div>
@@ -257,7 +258,7 @@
                         <div
                           v-for="view in getFilteredViews(conn.id, dbName)"
                           :key="view"
-                          class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                          class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                           @click.stop="onSelectTable(conn.id, view, dbName)"
                           @contextmenu.prevent="onViewContext($event, conn, view, dbName)"
                         >
@@ -276,7 +277,7 @@
           <template v-else-if="conn.type === 'sqlite'">
             <div>
               <div
-                class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                 @click.stop="onToggleDatabase(conn.id, 'sqlite_main')"
                 @contextmenu.prevent="onDatabaseContext($event, conn, conn.path || 'main')"
               >
@@ -293,10 +294,10 @@
                 leave-to-class="opacity-0 max-h-0"
                 leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
               >
-                <div v-show="isDatabaseExpanded(conn.id, 'sqlite_main')" class="ml-4 pl-2 border-l border-base-content/10">
+                <div v-show="isDatabaseExpanded(conn.id, 'sqlite_main')" class="tree-indent ml-3 pl-1.5 border-l border-base-content/10">
                   <!-- Tables folder -->
                   <div
-                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                    class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                     @click.stop="onToggleDbTables(conn.id, 'sqlite_main')"
                     @contextmenu.prevent="onFolderContext($event, conn)"
                   >
@@ -316,7 +317,7 @@
                     leave-to-class="opacity-0 max-h-0"
                     leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                   >
-                    <div v-show="areDbTablesExpanded(conn.id, 'sqlite_main')" class="ml-3 pl-1">
+                    <div v-show="areDbTablesExpanded(conn.id, 'sqlite_main')" class="ml-2 pl-1">
                       <div v-if="loadingTables[dbKey(conn.id, 'sqlite_main')]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
                       <span class="loading loading-spinner loading-xs"></span> 加载中...
                     </div>
@@ -324,7 +325,7 @@
                       <div
                         v-for="table in getFilteredTables(conn.id, 'sqlite_main')"
                         :key="table"
-                        class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                        class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                         :class="{ 'bg-primary/5': selectedTable === table && activeConnectionId === conn.id }"
                         @dblclick.stop="onSelectTable(conn.id, table, undefined)"
                         @contextmenu.prevent="onTableContext($event, conn, table, undefined)"
@@ -338,7 +339,7 @@
 
                   <!-- Views folder -->
                   <div
-                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                    class="tree-row tree-group-gap flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                     @click.stop="onToggleDbViews(conn.id, 'sqlite_main')"
                     @contextmenu.prevent="onFolderContext($event, conn)"
                   >
@@ -358,7 +359,7 @@
                     leave-to-class="opacity-0 max-h-0"
                     leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                   >
-                    <div v-show="areDbViewsExpanded(conn.id, 'sqlite_main')" class="ml-3 pl-1">
+                    <div v-show="areDbViewsExpanded(conn.id, 'sqlite_main')" class="ml-2 pl-1">
                       <div v-if="loadingViews[dbKey(conn.id, 'sqlite_main')]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
                       <span class="loading loading-spinner loading-xs"></span> 加载中...
                     </div>
@@ -366,7 +367,7 @@
                       <div
                         v-for="view in getFilteredViews(conn.id, 'sqlite_main')"
                         :key="view"
-                        class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                        class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
                         @click.stop="onSelectTable(conn.id, view, undefined)"
                         @contextmenu.prevent="onViewContext($event, conn, view, undefined)"
                       >
@@ -519,3 +520,26 @@ function isDangerItem(label: string): boolean {
   return /删除|清空|DROP|drop/.test(label)
 }
 </script>
+
+<style scoped>
+/* Navicat 树节点密度：统一行高，避免依赖 Tailwind 间距被压缩 */
+.tree-row {
+  min-height: 22px;
+  line-height: 1.35;
+}
+.tree-row .truncate { line-height: 1.35; }
+/* 对象类型分组之间留出间距，避免「表」的长列表与「视图」粘连 */
+.tree-group-gap { margin-top: 5px; }
+
+/* Navicat 风格对象搜索框：白底 + 细边框，聚焦时主色描边 */
+.tree-search input {
+  border-color: color-mix(in oklab, var(--color-base-content) 18%, transparent);
+}
+.tree-search input:hover {
+  border-color: color-mix(in oklab, var(--color-base-content) 28%, transparent);
+}
+.tree-search input:focus {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--color-primary) 15%, transparent);
+}
+</style>

@@ -171,6 +171,12 @@
               <button class="ng-tb-btn" title="取消新增" @click.stop="cancelNewRow"><SvgIcon name="x" size="13" /></button>
             </td>
           </tr>
+          <!-- Navicat 风格：数据不满一屏时补占位行，让网格线延伸到视口底部 -->
+          <tr v-for="n in fillerRowCount" :key="`filler-${n}`" class="ng-tr ng-tr-filler" aria-hidden="true">
+            <td class="ng-td ng-td-rownum sticky-left"></td>
+            <td v-for="col in visibleColumns" :key="`f-${col}`" class="ng-td"></td>
+            <td v-if="editableRows.length" class="ng-td"></td>
+          </tr>
         </tbody>
       </table>
 
@@ -236,7 +242,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, watch } from 'vue'
+import { ref, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useToast } from '../../composables/useToast'
 import FilterBar, { type FilterCondition } from './FilterBar.vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
@@ -540,6 +546,35 @@ function parseCellValue(input: string, originalValue: unknown): unknown {
 
 // ============ 新增行 ============
 const newRowData = ref<Record<string, unknown> | null>(null)
+
+/** 网格滚动容器（模板 ref），用于测视口高度算占位行数 */
+const scrollRef = ref<HTMLElement | null>(null)
+
+/**
+ * Navicat 风格占位行：数据不满一屏时在末尾补空行，
+ * 让网格的横竖分隔线延伸到视口底部，而不是留一片空白。
+ * 声明位置必须在 newRowData 之后，否则撞上 <script setup> 的 TDZ。
+ */
+const ROW_HEIGHT = 22
+const viewportHeight = ref(400)
+const fillerRowCount = computed(() => {
+  const dataRows = visibleRows.value.length + (newRowData.value ? 1 : 0)
+  if (dataRows === 0) {return 0}
+  const remain = Math.floor((viewportHeight.value - 120) / ROW_HEIGHT) - dataRows
+  return Math.max(0, Math.min(60, remain))
+})
+let gridResizeObserver: ResizeObserver | null = null
+onMounted(() => {
+  const el = scrollRef.value
+  if (el && typeof ResizeObserver !== 'undefined') {
+    gridResizeObserver = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height
+      if (h) {viewportHeight.value = h}
+    })
+    gridResizeObserver.observe(el)
+  }
+})
+onBeforeUnmount(() => { gridResizeObserver?.disconnect(); gridResizeObserver = null })
 
 function addNewRow() {
   if (newRowData.value) {
@@ -890,6 +925,15 @@ watch(() => props.rows.length, () => { selectedCell.value = { row: -1, col: '' }
 .ng-td-newrow { background: color-mix(in oklab, var(--color-success) 7%, transparent); }
 
 .ng-tr:nth-child(even) .ng-td { background-color: rgba(0, 0, 0, 0.015); }
+/* 占位行：只画数据区网格线，不参与交互与斑马纹。
+   行号列要做成连续灰条：border-collapse 下相邻格边框会互相补位，
+   仅改 border-color 不够，必须把该格边框整体去掉（border:0）。 */
+.ng-tr-filler .ng-td { background-color: transparent !important; cursor: default; }
+.ng-tr-filler .ng-td:hover { background-color: transparent !important; }
+.ng-tr-filler .ng-td-rownum {
+  background-color: var(--color-base-100) !important;
+  border: 0 !important;
+}
 .ng-tr-new { background: color-mix(in oklab, var(--color-success) 7%, transparent); }
 .ng-tr-modified .ng-td { background: color-mix(in oklab, var(--color-warning) 8%, transparent); }
 .ng-tr-selected .ng-td { background: color-mix(in oklab, var(--color-primary) 10%, transparent); }

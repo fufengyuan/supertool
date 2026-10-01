@@ -2,7 +2,7 @@
   <div class="flex flex-col h-full min-h-0 max-w-full overflow-hidden bg-base-200">
     <!-- ===== Navicat 风格图标工具条（图标在上、文字在下，选中态高亮） ===== -->
     <div class="ng-toolbar shrink-0">
-      <div class="flex items-stretch gap-0.5 px-2 py-1.5 overflow-x-auto">
+      <div class="flex items-stretch gap-0.5 px-2 py-1.5 pr-3 overflow-x-auto">
         <!-- 返回连接列表（移动端） -->
         <button
           v-if="db.activeConnection.value"
@@ -279,13 +279,15 @@
                   </span>
                   <span class="ng-tb-sep"></span>
                   <button class="ng-tb-btn ng-tb-btn-text" title="查看表结构" @click="openStructureFromData">
-                    <SvgIcon name="grid" size="13" /> 结构
+                    <SvgIcon name="grid" size="13" class="ng-tbi ng-tbi-grid" /> 结构
                   </button>
+                  <span class="ng-tb-sep"></span>
                   <button class="ng-tb-btn ng-tb-btn-text" title="在此表上新建查询" @click="openQueryFromData">
-                    <SvgIcon name="pencil" size="13" /> 查询
+                    <SvgIcon name="pencil" size="13" class="ng-tbi ng-tbi-query" /> 查询
                   </button>
+                  <span class="ng-tb-sep"></span>
                   <button class="ng-tb-btn ng-tb-btn-text" title="复制 SELECT 语句" @click="copySelectSql">
-                    <SvgIcon name="copy" size="13" /> 复制 SQL
+                    <SvgIcon name="copy" size="13" class="ng-tbi ng-tbi-copy" /> 复制 SQL
                   </button>
                   <div class="flex-1"></div>
                   <button
@@ -325,10 +327,14 @@
                       @refresh="loadTableData"
                       @sort="handleSort"
                     />
-                    <!-- 底部 SQL 预览栏（Navicat 底部「执行的语句」） -->
-                    <div class="flex items-center gap-2 px-3 h-7 border-t border-base-content/10 bg-base-200/80 shrink-0">
-                      <SvgIcon name="terminal" size="11" class="text-base-content/40 shrink-0" />
-                      <code class="flex-1 min-w-0 text-[10.5px] font-mono text-base-content/50 truncate" :title="builtTableSql">{{ builtTableSql }}</code>
+                    <!-- 底部 SQL 预览栏（Navicat 底部「正在执行的语句」）：
+                         多行可换行 + 最高 3 行，避免长 SQL 被单行截断看不到 WHERE 条件 -->
+                    <div class="ng-sqlbar shrink-0">
+                      <SvgIcon name="terminal" size="11" class="ng-sqlbar-icon" />
+                      <code class="ng-sqlbar-code" :title="builtTableSql">{{ builtTableSql }}</code>
+                      <button class="ng-sqlbar-copy" title="复制 SQL" @click="copySelectSql">
+                        <SvgIcon name="copy" size="11" />
+                      </button>
                     </div>
                   </div>
                   <aside v-if="infoPanelVisible" class="w-64 min-w-[200px] max-w-[320px] border-l border-base-content/10 overflow-hidden max-lg:hidden">
@@ -1387,6 +1393,7 @@ watch(() => db.activeConnection.value, (conn) => {
 .ng-toolbar {
   background: var(--color-base-200);
   border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
+  box-shadow: inset 0 -1px 0 0 color-mix(in oklab, var(--color-base-100) 60%, transparent);
 }
 .ng-tool {
   display: inline-flex;
@@ -1489,6 +1496,59 @@ watch(() => db.activeConnection.value, (conn) => {
 }
 .ng-tabitem:hover .ng-tabclose { opacity: 1; }
 .ng-tabclose:hover { background: color-mix(in oklab, var(--color-error) 14%, transparent); color: var(--color-error); }
+
+/* ===== Navicat 风格小图标（表数据工具栏）：同色系，避免花花绿绿 ===== */
+.ng-tbi-grid { color: #3d8ec9; }
+.ng-tbi-query { color: #3d8ec9; }
+.ng-tbi-copy { color: #3d8ec9; }
+
+/* ===== 底部 SQL 预览栏：最多 3 行可换行，长 SQL 不再被单行截断 ===== */
+.ng-sqlbar {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 10px;
+  border-top: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
+  background: var(--color-base-200);
+  max-height: 58px;
+  overflow: hidden;
+}
+.ng-sqlbar-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+}
+.ng-sqlbar-code {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: color-mix(in oklab, var(--color-base-content) 60%, transparent);
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.ng-sqlbar-copy {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  cursor: pointer;
+}
+.ng-sqlbar-copy:hover {
+  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+}
 
 /* ===== 连接树：Navicat 风格分组数量徽标 ===== */
 :deep(.tree-count) {
