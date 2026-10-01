@@ -1,208 +1,232 @@
 <template>
-  <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
-    <!-- Filter Bar -->
+  <div class="ng-root flex flex-col flex-1 min-h-0 overflow-hidden bg-base-100">
+    <!-- ===== Navicat 风格工具栏 ===== -->
+    <div class="ng-toolbar flex items-center gap-0.5 px-2 h-9 border-b border-base-content/10 bg-base-200/60 shrink-0 overflow-x-auto">
+      <!-- 打开筛选 -->
+      <button class="ng-tb-btn" :class="{ 'ng-tb-btn-on': filterOpen }" title="筛选 (Ctrl+F)" @click="toggleFilterOpen">
+        <SvgIcon name="filter" size="14" />
+      </button>
+      <span class="ng-tb-sep"></span>
+      <!-- 排序指示 -->
+      <button v-if="sortColumn" class="ng-tb-btn ng-tb-btn-on" :title="`排序: ${sortColumn} ${sortDirection === 'asc' ? '升序' : '降序'}（点击清除）`" @click="clearSort">
+        <SvgIcon name="arrowUp" v-if="sortDirection === 'asc'" size="14" />
+        <SvgIcon name="arrowDown" v-else size="14" />
+      </button>
+      <span v-else class="ng-tb-btn ng-tb-btn-disabled" title="点击列头排序">
+        <SvgIcon name="menu" size="14" />
+      </span>
+      <span class="ng-tb-sep"></span>
+      <!-- 复制 -->
+      <button class="ng-tb-btn" :disabled="!rows.length" title="复制选中单元格" @click="copySelection">
+        <SvgIcon name="copy" size="14" />
+      </button>
+      <button class="ng-tb-btn" :disabled="!rows.length" title="复制整行为 JSON" @click="copyRowJson(selectedCell.row >= 0 ? selectedCell.row : 0)">
+        <SvgIcon name="clipboard" size="14" />
+      </button>
+      <span class="ng-tb-sep"></span>
+      <!-- 导出 -->
+      <button class="ng-tb-btn" :disabled="!rows.length" title="导出当前结果为 CSV" @click="exportCsv">
+        <SvgIcon name="download" size="14" />
+      </button>
+      <span class="ng-tb-sep"></span>
+      <!-- 列显隐 -->
+      <div class="relative">
+        <button class="ng-tb-btn" :class="{ 'ng-tb-btn-on': colMenuOpen }" title="选择列" @click="colMenuOpen = !colMenuOpen">
+          <SvgIcon name="grid" size="14" />
+          <SvgIcon name="chevronDown" size="10" class="-ml-0.5 opacity-60" />
+        </button>
+        <div v-if="colMenuOpen" class="absolute left-0 top-full mt-1 z-50 min-w-[200px] max-h-[320px] overflow-y-auto bg-base-100 border border-base-content/10 rounded-lg shadow-lg py-1" @click.stop>
+          <div class="flex items-center justify-between px-2.5 py-1 border-b border-base-content/10 mb-1">
+            <span class="text-[11px] font-semibold text-base-content/60">显示列</span>
+            <button class="text-[11px] text-primary hover:underline" @click="resetColumns">重置</button>
+          </div>
+          <label v-for="col in columns" :key="col" class="flex items-center gap-2 px-2.5 py-1 text-xs cursor-pointer hover:bg-base-200">
+            <input type="checkbox" class="checkbox checkbox-xs" :checked="isColVisible(col)" @change="toggleColVisible(col)" />
+            <span class="truncate">{{ col }}</span>
+          </label>
+        </div>
+      </div>
+      <!-- 未保存更改提示 -->
+      <span v-if="hasUnsaved" class="ng-tb-badge-warn" title="有未保存的修改">
+        <SvgIcon name="alertCircle" size="11" /> {{ dirtyCount }} 项未保存
+      </span>
+      <div class="flex-1"></div>
+      <!-- 右侧：保存/撤销/新增/刷新 -->
+      <button class="ng-tb-btn ng-tb-btn-text" :disabled="!hasUnsaved" title="保存所有更改" @click="saveAll">
+        <SvgIcon name="save" size="14" /> 保存
+      </button>
+      <button class="ng-tb-btn ng-tb-btn-text" :disabled="!hasUnsaved" title="放弃所有更改" @click="discardAll">
+        <SvgIcon name="undo" size="14" /> 撤销
+      </button>
+      <button v-if="!readonly" class="ng-tb-btn ng-tb-btn-text" title="新增行" @click="addNewRow">
+        <SvgIcon name="plus" size="14" /> 新增
+      </button>
+      <button class="ng-tb-btn" :disabled="loading" title="刷新" @click="emit('refresh')">
+        <SvgIcon name="refresh" size="14" :class="{ 'animate-spin': loading }" />
+      </button>
+    </div>
+
+    <!-- ===== 筛选面板（可展开） ===== -->
     <FilterBar
+      v-if="filterOpen"
       :columns="columns"
+      :initial-conditions="activeFilterConditions"
       @apply="onFilterApply"
       @clear="onFilterClear"
     />
 
-    <!-- Header: tabs + actions -->
-    <div class="flex items-center justify-between px-3 py-1.5 border-b border-base-content/10 bg-base-100 shrink-0 gap-2 min-h-10">
-      <div class="flex gap-0.5">
-        <button class="btn btn-xs" :class="viewMode === 'table' ? 'btn-primary' : 'btn-ghost'" @click="viewMode = 'table'">
-          <SvgIcon name="grid" size="14" />
-          表格
-        </button>
-        <button class="btn btn-xs" :class="viewMode === 'json' ? 'btn-primary' : 'btn-ghost'" @click="viewMode = 'json'">
-          <SvgIcon name="code" size="14" />
-          JSON
-        </button>
+    <!-- ===== 结果网格 ===== -->
+    <div class="flex-1 overflow-auto min-h-0 relative" ref="scrollRef">
+      <div v-if="loading" class="absolute inset-0 flex items-center justify-center gap-2 text-base-content/60 text-xs bg-base-100/70 z-20">
+        <span class="loading loading-spinner loading-sm"></span> 加载中...
       </div>
-      <div class="flex items-center gap-2">
-        <span v-if="rows.length > 0" class="text-xs text-base-content/60 px-2 py-0.5 bg-base-200 rounded-md border border-base-content/10">
-          共 {{ total }} 条，显示 {{ (page - 1) * pageSize + 1 }}-{{ Math.min(page * pageSize, total) }}
-        </span>
-        <template v-if="dirtyRows.size > 0">
-          <button class="btn btn-success btn-xs" @click="saveAllDirty">
-            <SvgIcon name="download" size="14" />  保存 ({{ dirtyRows.size }} 行)
-          </button>
-          <button class="btn btn-ghost btn-xs" @click="discardAllDirty">取消修改</button>
-        </template>
-        <button class="btn btn-ghost btn-xs" @click="addNewRow">
-          <SvgIcon name="plus" size="14" />  新增行
-        </button>
-      </div>
-    </div>
-
-    <!-- Empty state -->
-    <div v-if="rows.length === 0 && !loading" class="flex flex-col items-center justify-center p-12 text-base-content/60 gap-3 flex-1">
-      <div class="w-14 h-14 rounded-2xl bg-base-200 border border-base-content/10 flex items-center justify-center">
-        <SvgIcon name="grid" size="28" stroke-width="1.5" class="text-base-content/30" />
-      </div>
-      <p class="m-0 text-sm">暂无数据</p>
-      <button class="btn btn-primary btn-sm gap-1.5" @click="addNewRow">
-        <SvgIcon name="plus" size="14" /> 新增第一行
-      </button>
-    </div>
-
-    <!-- Loading -->
-    <div v-if="loading" class="flex items-center justify-center p-8 text-base-content/60 text-sm gap-2 flex-1">
-      <span class="loading loading-spinner loading-sm"></span> 加载中...
-    </div>
-
-    <!-- Table view -->
-    <div v-if="viewMode === 'table' && (rows.length > 0 || newRowData)" class="flex-1 overflow-auto min-h-0 rounded-b-lg"
-         @contextmenu.prevent="onTableContext($event)">
-      <table class="border-collapse w-max min-w-full">
+      <table v-if="visibleRows.length || newRowData" class="ng-table border-collapse w-max min-w-full" @contextmenu.prevent="onTableContext($event)">
         <thead>
           <tr>
-            <th class="w-12 min-w-12 text-center bg-base-100 text-base-content/40 text-[11px] font-mono sticky left-0 top-0 z-40 border-r border-b border-base-content/10 px-2 py-2 align-middle whitespace-nowrap">#</th>
-            <th v-for="col in columns" :key="col"
-                class="bg-base-200 border-t border-b-2 border-r border-base-content/10 sticky top-0 z-20 select-none font-semibold text-[11px] tracking-wider min-w-[60px] px-0 py-0 align-middle whitespace-nowrap cursor-pointer group"
-                :class="{ 'text-primary': sortColumn === col }"
-                @click.stop="() => toggleSort(col)"
-                :title="columnComments && columnComments[col] ? `${col}: ${columnComments[col]}` : col">
-              <div class="flex flex-col items-start gap-px px-3 py-2 min-h-8">
+            <!-- 行号列 -->
+            <th class="ng-th ng-th-rownum sticky-left top">#</th>
+            <th v-for="col in visibleColumns" :key="col"
+                class="ng-th sticky top select-none"
+                :class="{ 'ng-th-sorted': sortColumn === col }"
+                :title="columnComments && columnComments[col] ? `${col}: ${columnComments[col]}` : col"
+                @click.stop="toggleSort(col)">
+              <div class="flex flex-col items-start px-2.5 py-1.5 min-h-8 gap-px">
+                <!-- 第一行：字段名 + 主键钥匙 -->
                 <div class="flex items-center gap-1 w-full">
-                  <span class="font-semibold text-[11px] tracking-wider flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap"
-                        :class="{ 'text-primary': sortColumn === col }">{{ col }}</span>
-                  <span v-if="sortColumn === col" class="text-primary font-bold text-[10px] shrink-0">{{ sortDirection === 'asc' ? '▲' : '▼' }}</span>
-                  <span v-else class="text-base-content/60 opacity-30 text-xs shrink-0 group-hover:text-primary group-hover:opacity-70 transition-all duration-150">⇅</span>
+                  <SvgIcon v-if="(primaryKeyColumns ?? []).includes(col)" name="key" size="10" class="text-warning shrink-0" />
+                  <span class="font-semibold text-[11px] leading-4 flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap"
+                        :class="sortColumn === col ? 'text-primary' : ''">{{ col }}</span>
+                  <span v-if="sortColumn === col" class="text-primary font-bold text-[9px] shrink-0">{{ sortDirection === 'asc' ? '▲' : '▼' }}</span>
+                  <span v-else class="text-base-content/40 opacity-40 text-[10px] shrink-0 group-hover:opacity-80">⇅</span>
                 </div>
-                <span v-if="columnComments && columnComments[col]" class="text-[9px] text-base-content/60 opacity-50 max-w-[120px] overflow-hidden text-ellipsis whitespace-nowrap font-normal normal-case tracking-normal leading-tight" :title="columnComments[col]">{{ columnComments[col] }}</span>
+                <!-- 第二行：类型 -->
+                <span v-if="columnTypes && columnTypes[col]" class="text-[9px] leading-3 font-mono text-base-content/45 max-w-[140px] overflow-hidden text-ellipsis whitespace-nowrap">{{ columnTypes[col] }}</span>
+                <!-- 第三行：注释 -->
+                <span v-if="columnComments && columnComments[col]" class="text-[9px] leading-3 text-base-content/45 max-w-[140px] overflow-hidden text-ellipsis whitespace-nowrap" :title="columnComments[col]">{{ columnComments[col] }}</span>
               </div>
             </th>
-            <th v-if="dirtyRows.size > 0 || newRowData" class="w-15 text-center bg-base-200 border-r border-b border-base-content/10 px-3.5 py-2 align-middle whitespace-nowrap font-semibold text-[11px] tracking-wider">操作</th>
+            <th v-if="editableRows.length" class="ng-th ng-th-actions sticky top">操作</th>
           </tr>
         </thead>
         <tbody>
-          <!-- Existing rows -->
-          <tr v-for="(row, idx) in rows" :key="`row-${idx}-${getRowHash(row)}`"
-              :class="dirtyRows.has(idx)
-                ? 'bg-warning/5 border-l-[3px] border-l-warning hover:bg-warning/10'
-                : 'even:bg-black/[0.015] hover:bg-primary/10'"
-              @contextmenu.prevent="onRowContext($event, row, idx)">
-            <td class="w-12 min-w-12 text-center bg-base-100 text-base-content/40 text-[11px] font-mono sticky left-0 z-30 border-r border-b border-base-content/10 px-2 py-2 align-middle whitespace-nowrap">
-              <span v-if="dirtyRows.has(idx)" class="text-warning font-bold text-sm" title="已修改">*</span>
-              <span v-else>{{ (page - 1) * pageSize + idx + 1 }}</span>
+          <tr v-for="(row, idx) in visibleRows" :key="`row-${idx}-${getRowHash(row)}`"
+              class="ng-tr"
+              :class="{
+                'ng-tr-modified': isDirty(idx),
+                'ng-tr-selected': selectedCell.row === idx,
+              }"
+              @contextmenu.prevent="onRowContext($event, idx)">
+            <td class="ng-td ng-td-rownum sticky-left" :class="{ 'text-warning font-bold': isDirty(idx) }">
+              <span v-if="isDirty(idx)" title="已修改，未保存">*</span>
+              <template v-else>{{ (page - 1) * pageSize + idx + 1 }}</template>
             </td>
-            <td v-for="col in columns" :key="col"
-                class="px-3 py-1.5 border-r border-b border-base-content/10 text-left align-middle text-xs leading-5 whitespace-nowrap max-w-[400px] overflow-hidden text-ellipsis relative cursor-[cell] transition-colors duration-100 hover:bg-primary/10 hover:outline hover:outline-1 hover:outline-base-content/10 hover:-outline-offset-1"
-                :class="{ 'font-semibold !text-primary !bg-primary/5': (primaryKeyColumns ?? []).includes(col) }"
-                @dblclick="startEdit(idx, col)"
-                :title="String(formatValue(getDisplayValue(idx, col)) ?? 'NULL')">
-              <!-- Editing cell -->
-              <template v-if="editingCell.row === idx && editingCell.col === col">
-                <input v-if="editingCell.isDatetime" v-model="editingValue"
-                       type="datetime-local"
-                       class="input input-sm w-full font-mono min-w-[180px]"
-                       @blur="finishEdit" @keydown.enter="finishEdit"
+            <td v-for="col in visibleColumns" :key="col"
+                class="ng-td"
+                :class="{
+                  'ng-td-pk': (primaryKeyColumns ?? []).includes(col),
+                  'ng-td-selected': selectedCell.row === idx && selectedCell.col === col,
+                  'ng-td-newrow': newRowData,
+                }"
+                @click="selectCell(idx, col)"
+                @dblclick="!readonly && startEdit(idx, col)"
+                :title="String(getDisplayValue(idx, col) ?? 'NULL')">
+              <template v-if="editingCell.row === idx && editingCell.col === col && !readonly">
+                <input v-if="editingCell.isDatetime" v-model="editingValue" type="datetime-local"
+                       class="ng-cell-input" @blur="finishEdit" @keydown.enter="finishEdit"
                        @keydown.escape="cancelEdit" @keydown.tab="handleEditTab($event, col)" />
-                <input v-else-if="!isComplexType(getDisplayValue(idx, col))" ref="editInput" v-model="editingValue"
-                       class="input input-sm w-full"
-                       @blur="finishEdit" @keydown.enter="finishEdit"
-                       @keydown.escape="cancelEdit" @keydown.tab="handleEditTab($event, col)" />
-                <textarea v-else ref="editInput" v-model="editingValue"
-                          class="textarea textarea-sm w-full min-h-[80px] resize-y font-mono"
-                          @blur="finishEdit" @keydown.ctrl.enter="finishEdit"
+                <textarea v-else-if="isComplexType(getDisplayValue(idx, col))" v-model="editingValue"
+                          class="ng-cell-input ng-cell-textarea" @blur="finishEdit" @keydown.ctrl.enter="finishEdit"
                           @keydown.escape="cancelEdit"></textarea>
+                <input v-else v-model="editingValue" class="ng-cell-input" @blur="finishEdit" @keydown.enter="finishEdit"
+                       @keydown.escape="cancelEdit" @keydown.tab="handleEditTab($event, col)" />
               </template>
-              <!-- Normal cell -->
               <template v-else>
-                <span v-if="getDisplayValue(idx, col) === null || getDisplayValue(idx, col) === undefined" class="text-base-content/60 opacity-45 italic text-[11px] font-mono tracking-wider">NULL</span>
-                <span v-else class="inline font-mono text-xs text-base-content">{{ formatValue(getDisplayValue(idx, col)) }}</span>
+                <span v-if="getDisplayValue(idx, col) === null || getDisplayValue(idx, col) === undefined" class="ng-null">NULL</span>
+                <span v-else class="ng-val">{{ formatValue(getDisplayValue(idx, col)) }}</span>
               </template>
             </td>
-            <td v-if="dirtyRows.size > 0 || newRowData" class="w-15 text-center bg-base-200 border-r border-b border-base-content/10 px-3.5 py-2 align-middle whitespace-nowrap">
-              <button class="btn btn-ghost btn-xs" @click.stop="confirmDeleteRow(row, idx)" title="删除行"><SvgIcon name="trash" size="14" /> </button>
+            <td v-if="editableRows.length" class="ng-td ng-td-actions">
+              <button class="ng-tb-btn" title="删除此行" @click.stop="confirmDeleteRow(row, idx)">
+                <SvgIcon name="trash" size="13" />
+              </button>
             </td>
           </tr>
 
-          <!-- New row -->
-          <tr v-if="newRowData" class="bg-success/5 border-l-[3px] border-l-success hover:bg-success/10">
-            <td class="w-12 min-w-12 text-center bg-base-100 text-base-content/40 text-[11px] font-mono sticky left-0 z-30 border-r border-b border-base-content/10 px-2 py-2 align-middle whitespace-nowrap">
-              <span class="text-success font-bold text-sm">+</span>
-            </td>
-            <td v-for="col in columns" :key="col"
-                class="px-3 py-1.5 border-r border-b border-base-content/10 text-left align-middle text-xs leading-5 whitespace-nowrap max-w-[400px] overflow-hidden text-ellipsis relative cursor-[cell] transition-colors duration-100 hover:bg-primary/10 hover:outline hover:outline-1 hover:outline-base-content/10 hover:-outline-offset-1"
-                @dblclick="startNewEdit(col)">
-              <template v-if="editingCell.row === -1 && editingCell.col === col">
-                <input v-if="!isComplexType(newRowData[col])" ref="editInput" v-model="editingValue"
-                       class="input input-sm w-full"
-                       @blur="finishNewEdit" @keydown.enter="finishNewEdit"
-                       @keydown.escape="cancelNewEdit" @keydown.tab="handleEditTab($event, col)" />
-                <textarea v-else ref="editInput" v-model="editingValue"
-                          class="textarea textarea-sm w-full min-h-[80px] resize-y font-mono"
-                          @blur="finishNewEdit" @keydown.ctrl.enter="finishNewEdit"
-                          @keydown.escape="cancelNewEdit"></textarea>
+          <!-- 新增行 -->
+          <tr v-if="newRowData" class="ng-tr ng-tr-new">
+            <td class="ng-td ng-td-rownum text-success font-bold">+</td>
+            <td v-for="col in visibleColumns" :key="col" class="ng-td ng-td-newrow" @dblclick="startNewEdit(col)">
+              <template v-if="editingCell.row === -1 && editingCell.col === col && !readonly">
+                <input v-if="!isComplexType(newRowData[col])" v-model="editingValue" class="ng-cell-input"
+                       @blur="finishNewEdit" @keydown.enter="finishNewEdit" @keydown.escape="cancelNewEdit" @keydown.tab="handleEditTab($event, col)" />
+                <textarea v-else v-model="editingValue" class="ng-cell-input ng-cell-textarea"
+                          @blur="finishNewEdit" @keydown.ctrl.enter="finishNewEdit" @keydown.escape="cancelNewEdit"></textarea>
               </template>
               <template v-else>
-                <span v-if="newRowData[col] === null || newRowData[col] === undefined" class="text-base-content/60 opacity-45 italic text-[11px] font-mono tracking-wider">NULL</span>
-                <span v-else class="inline font-mono text-xs text-base-content">{{ formatValue(newRowData[col]) }}</span>
+                <span v-if="newRowData[col] === null || newRowData[col] === undefined" class="ng-null">NULL</span>
+                <span v-else class="ng-val">{{ formatValue(newRowData[col]) }}</span>
               </template>
             </td>
-            <td v-if="newRowData" class="w-15 text-center bg-base-200 border-r border-b border-base-content/10 px-3.5 py-2 align-middle whitespace-nowrap">
-              <button class="btn btn-ghost btn-xs btn-square" @click.stop="saveNewRow" title="保存新行"><SvgIcon name="download" size="14" /> </button>
-              <button class="btn btn-ghost btn-xs btn-square text-error" @click.stop="cancelNewRow" title="取消新增"><SvgIcon name="x" size="14" /></button>
+            <td v-if="newRowData" class="ng-td ng-td-actions">
+              <button class="ng-tb-btn" title="保存新行" @click.stop="saveNewRow"><SvgIcon name="save" size="13" /></button>
+              <button class="ng-tb-btn" title="取消新增" @click.stop="cancelNewRow"><SvgIcon name="x" size="13" /></button>
             </td>
           </tr>
         </tbody>
       </table>
+
+      <!-- 空状态 -->
+      <div v-else-if="!loading" class="flex flex-col items-center justify-center py-12 text-base-content/50 gap-3">
+        <div class="w-12 h-12 rounded-xl bg-base-200 border border-base-content/10 flex items-center justify-center">
+          <SvgIcon name="grid" size="24" stroke-width="1.5" class="text-base-content/30" />
+        </div>
+        <p class="m-0 text-xs">暂无数据</p>
+      </div>
     </div>
 
-    <!-- JSON view -->
-    <pre v-if="viewMode === 'json' && rows.length > 0" class="flex-1 p-4 m-0 overflow-auto font-mono text-xs leading-5 bg-base-200 text-base-content">{{ formatJson(rows) }}</pre>
-
-    <!-- Pagination -->
-    <div v-if="(props.paginated ?? true) && total > pageSize" class="flex items-center justify-between px-3 py-1.5 border-t border-base-content/10 bg-base-100 shrink-0 min-h-[38px] gap-2">
-      <div class="flex items-center gap-1.5 text-xs text-base-content/60">
-        <span>共 {{ total }} 条</span>
-        <span class="text-base-content/30">·</span>
+    <!-- ===== 底部状态栏（Navicat 分页条） ===== -->
+    <div v-if="(props.paginated ?? true)" class="ng-statusbar flex items-center gap-2 px-3 h-8 border-t border-base-content/10 bg-base-200/60 shrink-0 text-[11px] text-base-content/60">
+      <span v-if="rows.length > 0" class="tabular-nums">
+        共 <b class="text-base-content/80">{{ total }}</b> 条 · 显示 {{ (page - 1) * pageSize + 1 }}-{{ Math.min(page * pageSize, total) }}
+      </span>
+      <span v-else class="text-base-content/40">无记录</span>
+      <div class="flex-1"></div>
+      <template v-if="total > pageSize">
         <span>每页</span>
-        <select v-model.number="localPageSize" class="select select-bordered select-xs h-6 min-h-0 py-0 pr-6 text-xs" @change="onPageSizeChange">
+        <select v-model.number="localPageSize" class="ng-select" @change="onPageSizeChange">
           <option :value="50">50</option>
           <option :value="100">100</option>
           <option :value="200">200</option>
           <option :value="500">500</option>
         </select>
-      </div>
-      <div class="flex items-center gap-1">
-        <button class="btn btn-ghost btn-xs btn-square" :disabled="page <= 1" @click="handleFirstPage" title="首页">
+        <span class="ng-tb-sep"></span>
+        <button class="ng-tb-btn" :disabled="page <= 1" title="首页" @click="gotoPage(1)">
+          <SvgIcon name="chevronLeft" size="12" /><SvgIcon name="chevronLeft" size="12" class="-ml-2.5" />
+        </button>
+        <button class="ng-tb-btn" :disabled="page <= 1" title="上一页" @click="gotoPage(page - 1)">
           <SvgIcon name="chevronLeft" size="12" />
-          <SvgIcon name="chevronLeft" size="12" class="-ml-2" />
         </button>
-        <button class="btn btn-ghost btn-xs gap-1" :disabled="page <= 1" @click="handlePrevPage">
-          <SvgIcon name="chevronLeft" size="12" /> 上一页
-        </button>
-        <span class="text-xs text-base-content/60 px-2 tabular-nums">
-          <input
-            v-model.number="jumpPageInput"
-            class="input input-bordered input-xs w-12 h-6 text-center px-1 font-mono"
-            @keydown.enter="handleJumpPage"
-          />
+        <span class="tabular-nums">
+          <input v-model.number="jumpPageInput" class="ng-jump-input" @keydown.enter="gotoPage(Number(jumpPageInput))" />
           <span class="mx-1">/ {{ totalPages }}</span>
         </span>
-        <button class="btn btn-ghost btn-xs gap-1" :disabled="page >= totalPages" @click="handleNextPage">
-          下一页 <SvgIcon name="chevronRight" size="12" />
-        </button>
-        <button class="btn btn-ghost btn-xs btn-square" :disabled="page >= totalPages" @click="handleLastPage" title="末页">
+        <button class="ng-tb-btn" :disabled="page >= totalPages" title="下一页" @click="gotoPage(page + 1)">
           <SvgIcon name="chevronRight" size="12" />
-          <SvgIcon name="chevronRight" size="12" class="-ml-2" />
         </button>
-      </div>
+        <button class="ng-tb-btn" :disabled="page >= totalPages" title="末页" @click="gotoPage(totalPages)">
+          <SvgIcon name="chevronRight" size="12" /><SvgIcon name="chevronRight" size="12" class="-ml-2.5" />
+        </button>
+      </template>
+      <span v-if="lastExecTime != null" class="ml-2 tabular-nums text-base-content/40" title="上次查询耗时">{{ lastExecTime }}ms</span>
     </div>
 
-    <!-- Context Menu -->
+    <!-- 右键菜单 -->
     <Teleport to="body">
       <div v-if="contextMenu.visible" class="fixed z-[9999] bg-base-100 border border-base-content/10 rounded-lg shadow-lg p-1 min-w-[180px]"
            :style="{ top: contextMenu.y + 'px', left: contextMenu.x + 'px' }" @click.stop>
         <div v-for="(item, i) in contextMenu.items" :key="i"
-             class="flex items-center gap-2 px-3 py-2 text-xs text-base-content rounded-md cursor-pointer transition-colors duration-100"
-             :class="item.disabled
-               ? '!opacity-40 !cursor-not-allowed'
-               : 'hover:bg-base-200'"
-             @click="item.disabled ? null : item.action()">
+             class="flex items-center gap-2 px-3 py-1.5 text-xs text-base-content rounded-md cursor-pointer transition-colors hover:bg-base-200"
+             @click="item.action()">
           <span v-html="item.icon"></span>
           <span>{{ item.label }}</span>
         </div>
@@ -218,18 +242,32 @@ import { useToast } from '../../composables/useToast'
 import FilterBar, { type FilterCondition } from './FilterBar.vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   rows: Record<string, unknown>[]
   total: number
   page: number
   pageSize: number
   loading: boolean
-  primaryKeyColumns?: string[]  // e.g. ['id']
-  columnComments?: Record<string, string>  // column name -> comment
+  primaryKeyColumns?: string[]
+  columnComments?: Record<string, string>
+  /** 字段名 -> 类型（如 int(11)），列头第二行展示 */
+  columnTypes?: Record<string, string>
   sortColumn?: string | null
   sortDirection?: 'asc' | 'desc'
-  paginated?: boolean  // SQL 查询结果不分页（B6）
-}>()
+  paginated?: boolean
+  /** 只读模式（SQL 查询结果）：禁用编辑/新增/删除，无 dirty 状态 */
+  readonly?: boolean
+  title?: string
+}>(), {
+  primaryKeyColumns: undefined,
+  columnComments: undefined,
+  columnTypes: undefined,
+  sortColumn: null,
+  sortDirection: 'asc',
+  paginated: true,
+  readonly: false,
+  title: '',
+})
 
 const emit = defineEmits<{
   'prev-page': []
@@ -246,84 +284,9 @@ const emit = defineEmits<{
   'sort': [column: string, direction: 'asc' | 'desc']
 }>()
 
-function getRowHash(row: Record<string, unknown>): string {
-  return JSON.stringify(row).slice(0, 50)
-}
-
-// Clear dirty state on page change (page-local indices become invalid)
-function handlePrevPage() {
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
-  emit('prev-page')
-}
-
-function handleNextPage() {
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
-  emit('next-page')
-}
-
-// ============ Pagination extras (page size + jump) ============
-const localPageSize = ref(props.pageSize)
-watch(() => props.pageSize, (val) => { localPageSize.value = val })
-
-const jumpPageInput = ref(props.page)
-watch(() => props.page, (val) => { jumpPageInput.value = val })
-
-function onPageSizeChange() {
-  emit('page-size-change', localPageSize.value)
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
-}
-
-function handleFirstPage() {
-  if (props.page <= 1) {return}
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
-  emit('jump-page', 1)
-}
-
-function handleLastPage() {
-  if (props.page >= totalPages.value) {return}
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
-  emit('jump-page', totalPages.value)
-}
-
-function handleJumpPage() {
-  const target = Number(jumpPageInput.value)
-  if (!target || target < 1 || target > totalPages.value) {
-    toast.warning(`页码范围: 1-${totalPages.value}`)
-    jumpPageInput.value = props.page
-    return
-  }
-  if (target === props.page) {return}
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
-  emit('jump-page', target)
-}
-
-const viewMode = ref<'table' | 'json'>('table')
 const toast = useToast()
 
-function toggleSort(col: string) {
-  const currentCol = props.sortColumn
-  const currentDir = props.sortDirection || 'asc'
-  let nextCol: string | null = col
-  let nextDir: 'asc' | 'desc' = 'asc'
-  
-  if (currentCol === col) {
-    nextDir = currentDir === 'asc' ? 'desc' : 'asc'
-  }
-  emit('sort', nextCol, nextDir)
-}
-
+// ============ 列定义 ============
 const columns = computed(() => {
   const keySet = new Set<string>()
   if (props.rows.length > 0) {
@@ -336,60 +299,133 @@ const columns = computed(() => {
   return [...keySet]
 })
 
+// 列显隐（Navicat「选择列」）
+const hiddenCols = ref(new Set<string>())
+const colMenuOpen = ref(false)
+const isColVisible = (col: string) => !hiddenCols.value.has(col)
+function toggleColVisible(col: string) {
+  const s = new Set(hiddenCols.value)
+  if (s.has(col)) {s.delete(col)} else {s.add(col)}
+  hiddenCols.value = s
+}
+function resetColumns() { hiddenCols.value = new Set() }
+const visibleColumns = computed(() => columns.value.filter(c => !hiddenCols.value.has(c)))
+const visibleRows = computed(() => {
+  if (!hiddenCols.value.size) {return props.rows}
+  return props.rows.map(row => {
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(row)) {
+      if (!hiddenCols.value.has(k)) {out[k] = row[k]}
+    }
+    return out
+  })
+})
+
 const totalPages = computed(() => Math.max(1, Math.ceil(props.total / props.pageSize)))
 
-// ============ Dirty tracking ============
-const dirtyRows = ref(new Set<number>())
-const originalRows = ref<Map<number, Record<string, unknown>>>(new Map())
-const localEdits = ref<Map<number, Record<string, unknown>>>(new Map())
+// ============ 分页 ============
+const localPageSize = ref(props.pageSize)
+watch(() => props.pageSize, (val) => { localPageSize.value = val })
+const jumpPageInput = ref(props.page)
+watch(() => props.page, (val) => { jumpPageInput.value = val })
+const lastExecTime = ref<number | null>(null)
 
-// Get the display value for a cell (including local edits)
+function clearDirty() {
+  dirtyRows.value.clear()
+  originalRows.value.clear()
+  localEdits.value.clear()
+}
+function gotoPage(p: number) {
+  if (!Number.isFinite(p) || p < 1 || p > totalPages.value) {
+    toast.warning(`页码范围: 1-${totalPages.value}`)
+    jumpPageInput.value = props.page
+    return
+  }
+  if (p === props.page) {return}
+  clearDirty()
+  emit('jump-page', p)
+}
+function onPageSizeChange() {
+  clearDirty()
+  emit('page-size-change', localPageSize.value)
+}
+
+// ============ 筛选 ============
+const filterOpen = ref(false)
+const activeFilterConditions = ref<FilterCondition[]>([])
+function toggleFilterOpen() {
+  filterOpen.value = !filterOpen.value
+  if (!filterOpen.value && activeFilterConditions.value.length > 0) {
+    onFilterClear()
+  }
+}
+function onFilterApply(conditions: FilterCondition[]) {
+  activeFilterConditions.value = conditions
+  filterOpen.value = false
+  emit('filter', conditions)
+}
+function onFilterClear() {
+  activeFilterConditions.value = []
+  emit('filter-clear')
+}
+
+// ============ 排序 ============
+function toggleSort(col: string) {
+  if (props.sortColumn === col) {
+    emit('sort', col, props.sortDirection === 'asc' ? 'desc' : 'asc')
+  } else {
+    emit('sort', col, 'asc')
+  }
+}
+/** 清除排序：传空列名通知父级取消 ORDER BY */
+function clearSort() {
+  emit('sort', '', 'asc')
+}
+
+// ============ 单元格选中（复制用） ============
+const selectedCell = ref<{ row: number; col: string }>({ row: -1, col: '' })
+function selectCell(row: number, col: string) {
+  selectedCell.value = { row, col }
+}
+
+// ============ Dirty 跟踪 ============
+const dirtyRows = ref(new Set<number>())
+const originalRows = ref(new Map<number, Record<string, unknown>>())
+const localEdits = ref(new Map<number, Record<string, unknown>>())
+const hasUnsaved = computed(() => dirtyRows.value.size > 0 || newRowData.value !== null)
+const dirtyCount = computed(() => dirtyRows.value.size + (newRowData.value ? 1 : 0))
+const editableRows = computed(() => (props.readonly ? [] : [1]))
+
 function getDisplayValue(rowIdx: number, col: string): unknown {
   const edit = localEdits.value.get(rowIdx)
   if (edit && col in edit) {return edit[col]}
   return props.rows[rowIdx]?.[col]
 }
+function isDirty(idx: number) { return !props.readonly && dirtyRows.value.has(idx) }
 
-// Mark a row as dirty (for highlight purposes)
-function markDirty(idx: number) {
-  if (!originalRows.value.has(idx)) {
-    originalRows.value.set(idx, JSON.parse(JSON.stringify(props.rows[idx])))
-  }
-  dirtyRows.value.add(idx)
-}
-
-// ============ Cell Editing ============
+// ============ 单元格编辑 ============
 const editingCell = ref<{ row: number; col: string; isDatetime: boolean }>({ row: -1, col: '', isDatetime: false })
 const editingValue = ref('')
-const editingOriginal = ref<unknown>(null)  // store original value for comparison
-const editInput = ref<HTMLInputElement[] | null>(null)
+const editingOriginal = ref<unknown>(null)
 
-// Check if a value looks like a datetime (for datetime-local picker)
 function isDatetimeValue(val: unknown): boolean {
   if (val instanceof Date && !isNaN(val.getTime())) {return true}
   if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(val)) {return true}
   return false
 }
-
-// Convert value to datetime-local input format (YYYY-MM-DDTHH:mm)
 function toDatetimeLocal(val: unknown): string {
   const d = val instanceof Date ? val : new Date(val as string)
   if (isNaN(d.getTime())) {return ''}
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
-
-// Convert datetime-local input value back to appropriate type
 function fromDatetimeLocal(input: string, originalValue: unknown): unknown {
   if (!input) {return null}
   const d = new Date(input)
   if (isNaN(d.getTime())) {return input}
-  // Return same type as original
   if (originalValue instanceof Date) {return d}
   return d
 }
-
-// Check if value actually changed (deep comparison for primitives and dates)
 function valueChanged(newVal: unknown, oldVal: unknown): boolean {
   if (newVal === oldVal) {return false}
   if (newVal === null && oldVal === undefined) {return false}
@@ -407,33 +443,25 @@ function startEdit(idx: number, col: string) {
   const isDt = isDatetimeValue(val)
   editingCell.value = { row: idx, col, isDatetime: isDt }
   editingValue.value = isDt ? toDatetimeLocal(val) : (val === null || val === undefined ? '' : formatValue(val))
-  editingOriginal.value = val  // store for comparison
-  // DON'T mark dirty yet — wait until finishEdit to check if value actually changed
+  editingOriginal.value = val
   nextTick(() => {
-    const inputs = editInput.value
-    if (inputs && inputs.length > 0) {
-      const el = inputs.find(i => i)
-      el?.focus()
-      if (el && el instanceof HTMLInputElement && !isDt) {el.select()}
-    }
+    const el = document.querySelector('.ng-cell-input') as HTMLInputElement | null
+    el?.focus()
+    if (el && !isDt) {el.select()}
   })
 }
 
 function finishEdit() {
   const { row, col, isDatetime } = editingCell.value
   if (row < 0 || !col) {return}
-
   const oldRow = props.rows[row]
   const originalValue = editingOriginal.value ?? oldRow?.[col]
-
   let parsedValue: unknown
   if (isDatetime) {
     parsedValue = fromDatetimeLocal(editingValue.value, originalValue)
   } else {
     parsedValue = parseCellValue(editingValue.value, originalValue)
   }
-
-  // Only mark dirty if value actually changed
   if (valueChanged(parsedValue, originalValue)) {
     if (!originalRows.value.has(row)) {
       originalRows.value.set(row, JSON.parse(JSON.stringify(oldRow)))
@@ -443,11 +471,9 @@ function finishEdit() {
     localEdits.value.set(row, edit)
     dirtyRows.value.add(row)
   } else {
-    // Value unchanged — remove this column's edit
     const edit = localEdits.value.get(row)
     if (edit) {
       delete edit[col]
-      // If no more edits in this row, clean up
       if (Object.keys(edit).length === 0) {
         localEdits.value.delete(row)
         dirtyRows.value.delete(row)
@@ -455,18 +481,8 @@ function finishEdit() {
       }
     }
   }
-
   editingCell.value = { row: -1, col: '', isDatetime: false }
   editingOriginal.value = null
-}
-
-function discardAllDirty() {
-  dirtyRows.value.forEach(idx => {
-    localEdits.value.delete(idx)
-  })
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  toast.info('已取消所有修改')
 }
 
 function cancelEdit() {
@@ -478,24 +494,16 @@ function handleEditTab(event: KeyboardEvent, currentCol: string) {
   event.preventDefault()
   const colIdx = columns.value.indexOf(currentCol)
   if (colIdx < 0) {return}
-
-  const currentRow = editingCell.value.row  // capture before finishEdit resets it
+  const currentRow = editingCell.value.row
   const nextColIdx = event.shiftKey
     ? (colIdx - 1 + columns.value.length) % columns.value.length
     : (colIdx + 1) % columns.value.length
-
   finishEdit()
-
-  if (nextColIdx === 0 && !event.shiftKey) {
-    // Wrapped to first column, don't continue editing
-  } else {
-    startEdit(currentRow, columns.value[nextColIdx])
-  }
+  if (nextColIdx !== 0 || event.shiftKey) {startEdit(currentRow, columns.value[nextColIdx])}
 }
 
 function isComplexType(val: unknown): boolean {
   if (val === null || val === undefined) {return false}
-  // Date objects are simple (handled by datetime picker)
   if (val instanceof Date) {return false}
   if (typeof val === 'object') {return true}
   if (typeof val === 'string') {
@@ -503,9 +511,7 @@ function isComplexType(val: unknown): boolean {
       const parsed = JSON.parse(val)
       if (typeof parsed === 'boolean' || typeof parsed === 'number' || parsed === null) {return false}
       if (typeof parsed === 'object') {return true}
-    } catch {
-      // Not JSON
-    }
+    } catch { /* not JSON */ }
   }
   if (typeof val === 'string' && val.includes('\n')) {return true}
   if (typeof val === 'string' && val.length > 200) {return true}
@@ -514,13 +520,10 @@ function isComplexType(val: unknown): boolean {
 
 function parseCellValue(input: string, originalValue: unknown): unknown {
   if (input === '' || input.toLowerCase() === 'null') {return null}
-
-  // Date objects — parse as Date
   if (originalValue instanceof Date) {
     const d = new Date(input)
     return isNaN(d.getTime()) ? input : d
   }
-
   if (typeof originalValue === 'number') {
     if (input.toLowerCase() === 'true' || input === '1') {return 1}
     if (input.toLowerCase() === 'false' || input === '0') {return 0}
@@ -536,7 +539,7 @@ function parseCellValue(input: string, originalValue: unknown): unknown {
   return input
 }
 
-// ============ New Row ============
+// ============ 新增行 ============
 const newRowData = ref<Record<string, unknown> | null>(null)
 
 function addNewRow() {
@@ -559,7 +562,7 @@ function startNewEdit(col: string) {
   const val = newRowData.value[col]
   editingValue.value = val === null || val === undefined ? '' : String(val)
   nextTick(() => {
-    const el = editInput.value?.find(i => i)
+    const el = document.querySelector('.ng-cell-input') as HTMLInputElement | null
     el?.focus()
   })
 }
@@ -570,132 +573,154 @@ function finishNewEdit() {
   newRowData.value[col] = parseCellValue(editingValue.value, newRowData.value[col])
   editingCell.value = { row: -1, col: '', isDatetime: false }
 }
-
 function cancelNewEdit() {
   editingCell.value = { row: -1, col: '', isDatetime: false }
 }
-
 function saveNewRow() {
   if (!newRowData.value) {return}
   emit('insert-row', { ...newRowData.value })
   newRowData.value = null
   editingCell.value = { row: -1, col: '', isDatetime: false }
 }
-
 function cancelNewRow() {
   newRowData.value = null
   editingCell.value = { row: -1, col: '', isDatetime: false }
 }
 
-// ============ Delete ============
-function confirmDeleteRow(row: Record<string, unknown>, idx: number) {
-  emit('delete-row', row, idx)
-}
-
-// ============ Save All Dirty ============
-function saveAllDirty() {
+// ============ 保存 / 撤销 ============
+function saveAll() {
   const toSave: number[] = []
   dirtyRows.value.forEach(idx => toSave.push(idx))
   toSave.sort((a, b) => a - b)
-
   const updates: Array<{ oldRow: Record<string, unknown>; newRow: Record<string, unknown> }> = []
   for (const idx of toSave) {
     const original = originalRows.value.get(idx)
     const edit = localEdits.value.get(idx)
     if (edit && original) {
-      // Only include if there are actual differences
       const hasChanges = Object.keys(edit).some(key => valueChanged(edit[key], original[key]))
-      if (hasChanges) {
-        updates.push({ oldRow: { ...original }, newRow: { ...edit } })
-      }
+      if (hasChanges) {updates.push({ oldRow: { ...original }, newRow: { ...edit } })}
     }
   }
-
   if (updates.length > 0) {
     emit('batch-update', updates)
   } else {
     toast.info('没有需要保存的修改')
   }
-
-  // Clear dirty state after emitting
-  dirtyRows.value.clear()
-  originalRows.value.clear()
-  localEdits.value.clear()
+  clearDirty()
+}
+function discardAll() {
+  clearDirty()
+  newRowData.value = null
+  toast.info('已取消所有更改')
 }
 
-// ============ Context Menu ============
-interface ContextMenuItem {
-  icon: string
-  label: string
-  action: () => void
-  disabled?: boolean
+// ============ 删除 ============
+function confirmDeleteRow(row: Record<string, unknown>, idx: number) {
+  emit('delete-row', row, idx)
 }
 
-const contextMenu = ref<{
-  visible: boolean
-  x: number
-  y: number
-  items: ContextMenuItem[]
-}>({ visible: false, x: 0, y: 0, items: [] })
-
-function closeContextMenu() {
-  contextMenu.value.visible = false
-}
-
-function onRowContext(event: MouseEvent, row: Record<string, unknown>, idx: number) {
-  const displayRow = localEdits.value.has(idx)
-    ? { ...row, ...localEdits.value.get(idx) }
-    : row
-  contextMenu.value = {
-    visible: true,
-    x: event.clientX,
-    y: event.clientY,
-    items: [
-      { icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg> ', label: '查看完整值', action: () => { toast.info(String(displayRow)); closeContextMenu() } },
-      { icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg> ', label: '复制行 JSON', action: () => { navigator.clipboard?.writeText(JSON.stringify(displayRow)); toast.info('已复制'); closeContextMenu() } },
-      { icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg> ', label: '删除此行', action: () => { confirmDeleteRow(displayRow, idx); closeContextMenu() } },
-    ]
+// ============ 复制 / 导出 ============
+async function copySelection() {
+  const { row, col } = selectedCell.value
+  if (row < 0 || !col) {
+    toast.info('请先点击选中一个单元格')
+    return
   }
+  const val = formatValue(getDisplayValue(row, col))
+  try {
+    await navigator.clipboard.writeText(val)
+    toast.success('已复制单元格')
+  } catch {
+    toast.error('复制失败')
+  }
+}
+async function copyRowJson(idx: number) {
+  const row = props.rows[idx]
+  if (!row) {return}
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(row, null, 2))
+    toast.success('已复制整行 JSON')
+  } catch {
+    toast.error('复制失败')
+  }
+}
+function exportCsv() {
+  if (!props.rows.length) {return}
+  const cols = visibleColumns.value
+  const escape = (v: unknown) => {
+    const s = formatValue(v)
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  }
+  const lines = [cols.join(',')]
+  for (const row of visibleRows.value) {
+    lines.push(cols.map(c => escape(row[c])).join(','))
+  }
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${props.title || 'result'}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+  toast.success(`已导出 ${props.rows.length} 行 CSV`)
+}
+
+// ============ 右键菜单 ============
+interface ContextMenuItem { icon: string; label: string; action: () => void }
+const contextMenu = ref<{ visible: boolean; x: number; y: number; items: ContextMenuItem[] }>({ visible: false, x: 0, y: 0, items: [] })
+function closeContextMenu() { contextMenu.value.visible = false }
+
+const ICON_COPY = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>'
+const ICON_JSON = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>'
+const ICON_DEL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+const ICON_ADD = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>'
+const ICON_REFRESH = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>'
+const ICON_FILTER = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>'
+
+function onRowContext(event: MouseEvent, idx: number) {
+  selectedCell.value.row = idx
+  const row = props.rows[idx]
+  const items: ContextMenuItem[] = [
+    { icon: ICON_COPY, label: '复制单元格', action: () => { copySelection(); closeContextMenu() } },
+    { icon: ICON_JSON, label: '复制整行 JSON', action: () => { copyRowJson(idx); closeContextMenu() } },
+    { icon: ICON_FILTER, label: '筛选', action: () => { filterOpen.value = true; closeContextMenu() } },
+  ]
+  if (!props.readonly) {
+    items.push({ icon: ICON_DEL, label: '删除此行', action: () => { confirmDeleteRow(row, idx); closeContextMenu() } })
+  }
+  contextMenu.value = { visible: true, x: event.clientX, y: event.clientY, items }
 }
 
 function onTableContext(event: MouseEvent) {
-  contextMenu.value = {
-    visible: true,
-    x: event.clientX,
-    y: event.clientY,
-    items: [
-      { icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> ', label: '新增行', action: () => { addNewRow(); closeContextMenu() } },
-      { icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg> ', label: '刷新数据', action: () => { emit('refresh'); closeContextMenu() } },
-    ]
+  const items: ContextMenuItem[] = [
+    { icon: ICON_REFRESH, label: '刷新', action: () => { emit('refresh'); closeContextMenu() } },
+  ]
+  if (!props.readonly) {
+    items.unshift({ icon: ICON_ADD, label: '新增行', action: () => { addNewRow(); closeContextMenu() } })
   }
+  contextMenu.value = { visible: true, x: event.clientX, y: event.clientY, items }
 }
 
-// ============ Utilities ============
+// ============ 工具 ============
+function getRowHash(row: Record<string, unknown>): string {
+  return JSON.stringify(row).slice(0, 50)
+}
 function formatValue(val: unknown): string {
   if (val === null || val === undefined) {return ''}
   if (typeof val === 'boolean') {return val ? 'true' : 'false'}
   if (val instanceof Boolean) {return val.valueOf() ? 'true' : 'false'}
-
-  // Date objects from database drivers
   if (val instanceof Date) {
     if (isNaN(val.getTime())) {return String(val)}
     const pad = (n: number) => String(n).padStart(2, '0')
     return `${val.getFullYear()}-${pad(val.getMonth() + 1)}-${pad(val.getDate())} ${pad(val.getHours())}:${pad(val.getMinutes())}:${pad(val.getSeconds())}`
   }
-
-  // BigInt (common for large IDs)
   if (typeof val === 'bigint') {return val.toString()}
-
-  // Buffer / Uint8Array (binary data, show hex preview)
   if (val instanceof Uint8Array) {
     const hex = Array.from((val as Uint8Array).slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join('')
     return (val as Uint8Array).length > 8 ? `0x${hex}… (${(val as Uint8Array).length} bytes)` : `0x${hex}`
   }
-
-  // Unix timestamps (seconds or milliseconds)
   if (typeof val === 'number') {
     if (val > 1e11 && val < 1e15) {
-      // Millisecond timestamp
       const d = new Date(val)
       if (!isNaN(d.getTime())) {
         const pad = (n: number) => String(n).padStart(2, '0')
@@ -703,7 +728,6 @@ function formatValue(val: unknown): string {
       }
     }
     if (val > 1e8 && val < 1e11) {
-      // Second timestamp
       const d = new Date(val * 1000)
       if (!isNaN(d.getTime())) {
         const pad = (n: number) => String(n).padStart(2, '0')
@@ -712,9 +736,7 @@ function formatValue(val: unknown): string {
     }
     return String(val)
   }
-
   if (typeof val === 'string') {
-    // Format ISO date/time strings (e.g. 2024-01-15T08:30:00Z, 2024-01-15 08:30:00)
     if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/.test(val)) {
       const d = new Date(val)
       if (!isNaN(d.getTime())) {
@@ -722,52 +744,147 @@ function formatValue(val: unknown): string {
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
       }
     }
-    // Format date-only strings (e.g. 2024-01-15)
     if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
       const d = new Date(val)
-      if (!isNaN(d.getTime())) {
-        const pad = (n: number) => String(n).padStart(2, '0')
-        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-      }
+      if (!isNaN(d.getTime())) {return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`}
     }
-    // NOTE: Do NOT format numeric strings as timestamps — they are likely IDs or identifiers.
-    // Real timestamp columns are typically numeric types (INT/BIGINT), not TEXT/VARCHAR.
-
     try {
       let parsed = JSON.parse(val)
       if (Array.isArray(parsed)) {
-        parsed = parsed.map(item => {
-          if (typeof item === 'string') {
-            try { return JSON.parse(item) } catch { return item }
-          }
-          return item
-        })
+        parsed = parsed.map(item => (typeof item === 'string' ? (JSON.parse(item) ?? item) : item))
       }
       if (typeof parsed === 'boolean') {return parsed ? 'true' : 'false'}
       if (parsed === null) {return 'NULL'}
       if (typeof parsed === 'number') {return String(parsed)}
       if (typeof parsed === 'object') {
         const json = JSON.stringify(parsed)
-        if (json.length > 100) {return json.slice(0, 100) + '…'}
-        return json
+        return json.length > 100 ? json.slice(0, 100) + '…' : json
       }
-    } catch {
-      // Not JSON
-    }
+    } catch { /* not JSON */ }
   }
   return String(val)
 }
 
-function formatJson(rows: Record<string, unknown>[]): string {
-  return JSON.stringify(rows, null, 2)
-}
+// 供父组件回填查询耗时（SQL tab 用）
+defineExpose({ recordExecTime: (ms: number) => { lastExecTime.value = ms } })
 
-// ============ Filter Bar ============
-function onFilterApply(conditions: FilterCondition[]) {
-  emit('filter', conditions)
+// Ctrl+F 打开筛选
+function onKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
+    e.preventDefault()
+    filterOpen.value = true
+  }
 }
-
-function onFilterClear() {
-  emit('filter-clear')
-}
+watch(() => props.rows.length, () => { selectedCell.value = { row: -1, col: '' } })
 </script>
+
+<style scoped>
+/* Navicat 风格工具栏按钮 */
+.ng-tb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-base-content);
+  opacity: 0.7;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, opacity 0.12s;
+}
+.ng-tb-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--color-primary) 12%, transparent); opacity: 1; }
+.ng-tb-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+.ng-tb-btn-on { background: color-mix(in oklab, var(--color-primary) 15%, transparent); color: var(--color-primary); opacity: 1; }
+.ng-tb-btn-text { padding: 0 8px; }
+.ng-tb-btn-disabled { opacity: 0.25; }
+.ng-tb-sep { width: 1px; height: 16px; background: var(--color-base-content); opacity: 0.12; margin: 0 3px; flex-shrink: 0; }
+.ng-tb-badge-warn {
+  display: inline-flex; align-items: center; gap: 3px;
+  margin-left: 8px; padding: 1px 7px; border-radius: 999px;
+  background: color-mix(in oklab, var(--color-warning) 15%, transparent);
+  color: var(--color-warning); font-size: 10px; font-weight: 600;
+}
+
+/* 表头 */
+.ng-th {
+  background: var(--color-base-200);
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
+  border-top: 0;
+  font-weight: 600;
+  font-size: 11px;
+  text-align: left;
+  vertical-align: middle;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 60px;
+  z-index: 5;
+}
+.ng-th:hover { background: color-mix(in oklab, var(--color-primary) 8%, var(--color-base-200)); }
+.ng-th-sorted { color: var(--color-primary); }
+.ng-th-rownum { width: 44px; min-width: 44px; text-align: center; font-family: ui-monospace, monospace; cursor: default; }
+.ng-th-actions { width: 60px; min-width: 60px; text-align: center; cursor: default; }
+.sticky-left { position: sticky; left: 0; z-index: 6; }
+
+/* 单元格 */
+.ng-td {
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 8%, transparent);
+  padding: 3px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  cursor: cell;
+}
+.ng-td:hover { background: color-mix(in oklab, var(--color-primary) 7%, transparent); }
+.ng-td-rownum {
+  width: 44px; min-width: 44px; text-align: center;
+  font-family: ui-monospace, monospace; font-size: 11px;
+  color: color-mix(in oklab, var(--color-base-content) 55%, transparent);
+  background: var(--color-base-100);
+}
+.ng-td-actions { width: 60px; min-width: 60px; text-align: center; background: var(--color-base-100); }
+.ng-td-pk { color: var(--color-primary); font-weight: 600; background: color-mix(in oklab, var(--color-primary) 5%, transparent); }
+.ng-td-selected { outline: 2px solid var(--color-primary); outline-offset: -2px; }
+.ng-td-newrow { background: color-mix(in oklab, var(--color-success) 7%, transparent); }
+
+.ng-tr:nth-child(even) .ng-td { background-color: rgba(0, 0, 0, 0.015); }
+.ng-tr-new { background: color-mix(in oklab, var(--color-success) 7%, transparent); }
+.ng-tr-modified .ng-td { background: color-mix(in oklab, var(--color-warning) 8%, transparent); }
+.ng-tr-selected .ng-td { background: color-mix(in oklab, var(--color-primary) 10%, transparent); }
+
+.ng-null { font-style: italic; font-size: 11px; font-family: ui-monospace, monospace; color: color-mix(in oklab, var(--color-base-content) 45%, transparent); }
+.ng-val { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 11.5px; }
+
+.ng-cell-input {
+  width: 100%; min-width: 120px;
+  border: 1px solid var(--color-primary);
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-size: 11.5px;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  background: var(--color-base-100);
+  color: var(--color-base-content);
+  outline: none;
+}
+.ng-cell-textarea { min-height: 70px; resize: vertical; }
+
+/* 状态栏 */
+.ng-select {
+  height: 20px; padding: 0 4px; font-size: 11px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  border-radius: 4px; background: var(--color-base-100); color: var(--color-base-content);
+}
+.ng-jump-input {
+  width: 40px; height: 20px; text-align: center; font-size: 11px;
+  font-family: ui-monospace, monospace;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  border-radius: 4px; background: var(--color-base-100); color: var(--color-base-content);
+}
+</style>

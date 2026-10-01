@@ -1,88 +1,83 @@
 <template>
-  <div class="border-b border-base-content/10">
-    <!-- Filter toggle & controls -->
-    <div class="flex items-center justify-between py-1.5">
-      <button @click="toggleFilter" :class="[enabled ? 'bg-primary text-white border-primary' : 'bg-transparent text-base-content/60 border-base-content/10']" class="flex items-center gap-1.5 px-3 py-1.25 border rounded-md text-xs cursor-pointer transition-all duration-150 hover:bg-primary/10 hover:text-primary">
-        <SvgIcon name="filter" size="14" />
-        <span>筛选</span>
-        <span v-if="activeCount > 0" :class="enabled ? 'bg-white/30 text-white' : 'bg-primary text-white'" class="px-1.5 py-0.5 rounded-full text-[11px] font-semibold">{{ activeCount }}</span>
+  <div class="ng-filter border-b border-base-content/10 bg-base-100 shrink-0">
+    <!-- 条件行（Navicat：勾选框 + 字段 + 操作符 + 值 [+]） -->
+    <div v-for="(cond, idx) in conditions" :key="cond.id" class="ng-filter-row">
+      <input type="checkbox" class="checkbox checkbox-xs shrink-0" :checked="cond.enabled !== false" @change="cond.enabled = cond.enabled === false" />
+      <span v-if="idx > 0" class="ng-logic">{{ cond.logic }}</span>
+      <select v-else v-model="firstLogic" class="ng-logic-select">
+        <option value="WHERE">WHERE</option>
+        <option value="AND">AND</option>
+        <option value="OR">OR</option>
+      </select>
+      <select v-model="cond.column" class="ng-filter-select ng-filter-col" title="字段">
+        <option value="">选择字段</option>
+        <option v-for="col in columns" :key="col" :value="col">{{ col }}</option>
+      </select>
+      <select v-model="cond.operator" class="ng-filter-select ng-filter-op" title="操作符" @change="onOperatorChange(cond)">
+        <optgroup label="比较">
+          <option value="=">=</option>
+          <option value="!=">!=</option>
+          <option value=">">&gt;</option>
+          <option value="<">&lt;</option>
+          <option value=">=">&gt;=</option>
+          <option value="<=">&lt;=</option>
+        </optgroup>
+        <optgroup label="模糊匹配">
+          <option value="LIKE">包含</option>
+          <option value="NOT LIKE">不包含</option>
+        </optgroup>
+        <optgroup label="范围/集合">
+          <option value="IN">在列表中</option>
+          <option value="NOT IN">不在列表中</option>
+          <option value="BETWEEN">介于</option>
+        </optgroup>
+        <optgroup label="空值">
+          <option value="IS NULL">为空</option>
+          <option value="IS NOT NULL">不为空</option>
+        </optgroup>
+      </select>
+      <template v-if="needsValue(cond.operator)">
+        <template v-if="cond.operator === 'BETWEEN'">
+          <input v-model="cond.value" class="ng-filter-input" placeholder="最小值" @keydown.enter="apply" />
+          <span class="text-[10px] text-base-content/50">至</span>
+          <input v-model="cond.value2" class="ng-filter-input" placeholder="最大值" @keydown.enter="apply" />
+        </template>
+        <input v-else v-model="cond.value" class="ng-filter-input ng-filter-value" :placeholder="placeholderFor(cond.operator)" @keydown.enter="apply" />
+      </template>
+      <span v-else class="flex-1"></span>
+      <button class="ng-icon-btn" title="添加条件" @click="addCondition">
+        <SvgIcon name="plus" size="13" />
       </button>
-      <div v-if="enabled" class="flex gap-1.5 items-center">
-        <button @click="addCondition" class="btn btn-ghost btn-xs gap-1.5"><SvgIcon name="plus" size="14" /> 添加条件</button>
-        <button @click="clearAll" class="btn btn-ghost btn-xs" :disabled="conditions.length === 0">清除全部</button>
-        <button @click="apply" class="btn btn-primary btn-xs gap-1.5" :disabled="conditions.length === 0"><SvgIcon name="search" size="14" /> 应用筛选</button>
-      </div>
+      <button class="ng-icon-btn ng-icon-btn-del" title="删除条件" @click="removeCondition(idx)">
+        <SvgIcon name="x" size="13" />
+      </button>
     </div>
 
-    <!-- Filter conditions -->
-    <div v-if="enabled && conditions.length > 0" class="flex flex-col gap-1 py-1.5">
-      <div v-for="(cond, idx) in conditions" :key="cond.id" class="flex items-center gap-1.5 py-1">
-        <!-- Logic connector -->
-        <div class="w-[60px] shrink-0">
-          <select v-model="cond.logic" class="select select-bordered select-xs w-full" v-if="idx > 0">
-            <option value="AND">AND</option>
-            <option value="OR">OR</option>
-          </select>
-          <span v-else class="text-xs font-bold text-primary px-1">WHERE</span>
-        </div>
+    <!-- 排序方式 -->
+    <div class="ng-sort-row">
+      <span class="ng-label">排序方式</span>
+      <button class="ng-icon-btn" title="添加排序规则" @click="addSort"><SvgIcon name="plus" size="13" /></button>
+      <span class="text-[10.5px] text-base-content/40">点击「+」以添加排序规则</span>
+      <div class="flex-1"></div>
+      <button class="ng-btn ng-btn-primary" :disabled="!validCount" @click="apply">应用筛选 &amp; 排序</button>
+      <button v-if="activeCount > 0" class="ng-btn" @click="clearAll">清除规则</button>
+    </div>
 
-        <!-- Column selector -->
-        <div class="min-w-[120px] shrink-0">
-          <select v-model="cond.column" class="select select-bordered select-xs w-full" @change="onColumnChange(cond)">
-            <option value="">选择列</option>
-            <option v-for="col in columns" :key="col" :value="col">{{ col }}</option>
-          </select>
-        </div>
-
-        <!-- Operator selector -->
-        <div class="min-w-[130px] shrink-0">
-          <select v-model="cond.operator" class="select select-bordered select-xs w-full">
-            <option value="">操作符</option>
-            <optgroup label="比较">
-              <option value="=">= 等于</option>
-              <option value="!=">!= 不等于</option>
-              <option value=">">&gt; 大于</option>
-              <option value="<">&lt; 小于</option>
-              <option value=">=">&gt;= 大于等于</option>
-              <option value="<=">&lt;= 小于等于</option>
-            </optgroup>
-            <optgroup label="模糊匹配">
-              <option value="LIKE">LIKE 包含</option>
-              <option value="NOT LIKE">NOT LIKE 不包含</option>
-            </optgroup>
-            <optgroup label="范围/集合">
-              <option value="IN">IN 在列表中</option>
-              <option value="NOT IN">NOT IN 不在列表中</option>
-              <option value="BETWEEN">BETWEEN 范围</option>
-            </optgroup>
-            <optgroup label="空值">
-              <option value="IS NULL">IS NULL 为空</option>
-              <option value="IS NOT NULL">IS NOT NULL 不为空</option>
-            </optgroup>
-          </select>
-        </div>
-
-        <!-- Value input -->
-        <div class="flex-1 flex items-center gap-1.5" v-if="needsValue(cond.operator)">
-          <input
-            v-if="cond.operator !== 'BETWEEN'"
-            v-model="cond.value"
-            class="input input-bordered input-xs w-full"
-            :placeholder="getValuePlaceholder(cond.operator)"
-            @keydown.enter="apply"
-          />
-          <template v-else>
-            <input v-model="cond.value" class="input input-bordered input-xs w-[100px]" placeholder="最小值" />
-            <span class="text-xs text-base-content/60 whitespace-nowrap">至</span>
-            <input v-model="cond.value2" class="input input-bordered input-xs w-[100px]" placeholder="最大值" />
-          </template>
-        </div>
-
-        <!-- Remove button -->
-        <button @click="removeCondition(idx)" class="flex items-center justify-center w-6 h-6 border-none bg-transparent rounded cursor-pointer text-base-content/60 shrink-0 transition-all duration-100 hover:bg-error/10 hover:text-error" title="删除条件">
-          <SvgIcon name="x" size="14" />
-        </button>
-      </div>
+    <!-- 排序规则明细 -->
+    <div v-for="(s, i) in sorts" :key="s.id" class="ng-sort-detail">
+      <span class="w-4"></span>
+      <select v-model="s.column" class="ng-filter-select ng-filter-col">
+        <option value="">选择字段</option>
+        <option v-for="col in columns" :key="col" :value="col">{{ col }}</option>
+      </select>
+      <select v-model="s.direction" class="ng-filter-select ng-filter-op">
+        <option value="asc">升序</option>
+        <option value="desc">降序</option>
+      </select>
+      <div class="flex-1"></div>
+      <button class="ng-icon-btn ng-icon-btn-del" title="删除" @click="sorts.splice(i, 1)">
+        <SvgIcon name="x" size="13" />
+      </button>
     </div>
   </div>
 </template>
@@ -98,43 +93,48 @@ export interface FilterCondition {
   value: string
   value2?: string
   logic: 'AND' | 'OR'
+  enabled?: boolean
+}
+
+export interface SortRule {
+  id: string
+  column: string
+  direction: 'asc' | 'desc'
 }
 
 const props = defineProps<{
   columns: string[]
+  initialConditions?: FilterCondition[]
 }>()
 
 const emit = defineEmits<{
   apply: [conditions: FilterCondition[]]
   clear: []
+  close: []
 }>()
 
-const enabled = ref(false)
-const conditions = ref<FilterCondition[]>([])
+const firstLogic = ref<'WHERE' | 'AND' | 'OR'>('WHERE')
+const sorts = ref<SortRule[]>([])
 
-const activeCount = computed(() =>
-  conditions.value.filter(c => c.column && c.operator).length
+function generateId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+// 默认带一条空行（Navicat 首次打开筛选面板的行为）
+const conditions = ref<FilterCondition[]>(
+  props.initialConditions?.length
+    ? props.initialConditions.map(c => ({ ...c, enabled: c.enabled !== false }))
+    : [{ id: generateId('fc'), column: '', operator: '', value: '', value2: '', logic: 'AND', enabled: true }]
 )
 
-function generateId(): string {
-  return 'fc_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
-}
-
-function toggleFilter() {
-  enabled.value = !enabled.value
-  if (!enabled.value) {
-    emit('clear')
-  }
-}
+const activeCount = computed(() =>
+  conditions.value.filter(c => c.enabled !== false && c.column && c.operator).length
+)
+const validCount = activeCount
 
 function addCondition() {
   conditions.value.push({
-    id: generateId(),
-    column: '',
-    operator: '',
-    value: '',
-    value2: '',
-    logic: conditions.value.length > 0 ? 'AND' : 'AND'
+    id: generateId('fc'), column: '', operator: '', value: '', value2: '', logic: 'AND', enabled: true,
   })
 }
 
@@ -142,37 +142,103 @@ function removeCondition(idx: number) {
   conditions.value.splice(idx, 1)
 }
 
+function onOperatorChange(cond: FilterCondition) {
+  if (!needsValue(cond.operator)) {cond.value = ''; cond.value2 = ''}
+}
+
+function addSort() {
+  sorts.value.push({ id: generateId('sr'), column: '', direction: 'asc' })
+}
+
 function clearAll() {
-  conditions.value = []
+  conditions.value = [{ id: generateId('fc'), column: '', operator: '', value: '', value2: '', logic: 'AND', enabled: true }]
+  sorts.value = []
   emit('clear')
 }
 
 function apply() {
-  const valid = conditions.value.filter(c => c.column && c.operator)
+  const valid = conditions.value.filter(c => c.enabled !== false && c.column && c.operator)
   emit('apply', valid)
 }
 
 function needsValue(op: string): boolean {
-  return !['IS NULL', 'IS NOT NULL'].includes(op)
+  return !!op && !['IS NULL', 'IS NOT NULL'].includes(op)
 }
 
-function getValuePlaceholder(op: string): string {
+function placeholderFor(op: string): string {
   switch (op) {
     case 'LIKE':
     case 'NOT LIKE':
-      return '输入搜索文本（自动添加 %）'
+      return '输入文本（自动加 %）'
     case 'IN':
     case 'NOT IN':
-      return '值1, 值2, 值3...'
+      return '值1, 值2, 值3'
     default:
       return '输入值'
   }
 }
 
-function onColumnChange(_cond: FilterCondition) {
-  // Could auto-select operator based on column type in future
-}
-
-// Expose for parent component
-defineExpose({ enabled, conditions, activeCount })
+defineExpose({ conditions, activeCount, sorts })
 </script>
+
+<style scoped>
+.ng-filter { padding: 4px 8px 6px; }
+
+.ng-filter-row { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+.ng-logic {
+  width: 44px; font-size: 10px; font-weight: 700;
+  color: var(--color-primary); text-align: center; flex-shrink: 0;
+}
+.ng-logic-select {
+  width: 62px; height: 22px; padding: 0 4px; font-size: 10px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  border-radius: 4px; background: var(--color-base-100); color: var(--color-base-content);
+  flex-shrink: 0;
+}
+.ng-filter-select {
+  height: 22px; padding: 0 4px; font-size: 11px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  border-radius: 4px; background: var(--color-base-100); color: var(--color-base-content);
+}
+.ng-filter-col { width: 150px; flex-shrink: 0; }
+.ng-filter-op { width: 110px; flex-shrink: 0; }
+.ng-filter-input {
+  width: 110px; height: 22px; padding: 0 6px; font-size: 11px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  border-radius: 4px; background: var(--color-base-100); color: var(--color-base-content);
+  outline: none;
+}
+.ng-filter-input:focus { border-color: var(--color-primary); }
+.ng-filter-value { width: 180px; }
+
+.ng-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; padding: 0;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  border-radius: 4px; background: var(--color-base-100); color: var(--color-base-content);
+  cursor: pointer; flex-shrink: 0; opacity: 0.75;
+}
+.ng-icon-btn:hover { background: color-mix(in oklab, var(--color-primary) 12%, transparent); opacity: 1; }
+.ng-icon-btn-del:hover { color: var(--color-error); border-color: var(--color-error); background: color-mix(in oklab, var(--color-error) 10%, transparent); }
+
+.ng-sort-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 0 2px; margin-top: 4px;
+  border-top: 1px dashed color-mix(in oklab, var(--color-base-content) 10%, transparent);
+}
+.ng-sort-detail { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.ng-label { font-size: 11px; font-weight: 600; color: color-mix(in oklab, var(--color-base-content) 60%, transparent); }
+
+.ng-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 24px; padding: 0 10px; border-radius: 5px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  background: var(--color-base-100); color: var(--color-base-content);
+  font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+.ng-btn:hover:not(:disabled) { background: var(--color-base-200); }
+.ng-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.ng-btn-primary {
+  border-color: var(--color-primary); background: var(--color-primary); color: var(--color-primary-content);
+}
+</style>

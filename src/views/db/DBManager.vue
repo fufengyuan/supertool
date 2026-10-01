@@ -243,74 +243,101 @@
                 />
                 <DataGrid
                   v-if="resultRows.length > 0 || executing"
+                  ref="sqlGridRef"
                   :rows="resultRows"
                   :total="resultTotal"
                   :page="currentPage"
                   :page-size="pageSize"
                   :loading="executing"
                   :paginated="false"
+                  readonly
                   :column-comments="columnComments"
+                  :column-types="columnTypes"
                   :sort-column="activeSort?.column || null"
                   :sort-direction="activeSort?.direction || 'asc'"
-                  @prev-page="handlePrevPage"
-                  @next-page="handleNextPage"
-                  @page-size-change="handlePageSizeChange"
-                  @jump-page="handleJumpPage"
+                  title="query-result"
                   @filter="handleFilterApply"
                   @filter-clear="handleFilterClear"
-                  @batch-update="handleBatchUpdate"
-                  @insert-row="handleInsertRow"
-                  @delete-row="handleDeleteRow"
-                  @refresh="loadTableData"
+                  @refresh="() => doExecute(activeTab?.type === 'sql' ? (activeTab.sql || '') : '')"
                   @sort="handleSort"
                 />
               </div>
             </template>
 
-            <!-- Table Data tab -->
+            <!-- Table Data tab（Navicat 风格：工具栏 + 网格 + SQL 预览栏，右侧信息面板） -->
             <template v-else-if="activeTab?.type === 'tableData'">
               <div class="flex flex-col h-full overflow-hidden">
-                <div class="flex items-center justify-between px-3 py-2 border-b border-base-content/10 bg-base-100 shrink-0">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="w-6 h-6 rounded-md bg-primary/10 text-primary flex items-center justify-center shrink-0">
-                      <SvgIcon name="barChart" size="12" />
-                    </span>
-                    <span class="text-sm font-semibold text-base-content truncate">{{ activeTab.tableName }}</span>
-                    <span class="text-xs text-base-content/30">·</span>
-                    <span class="text-xs text-base-content/50 truncate">{{ activeTab.connectionName }}</span>
-                    <span v-if="resultTotal > 0" class="text-[10px] text-base-content/40 px-1.5 py-0.5 rounded bg-base-200">{{ resultTotal }} 行</span>
-                  </div>
+                <!-- Navicat 风格二级工具栏 -->
+                <div class="flex items-center gap-0.5 px-2 h-9 border-b border-base-content/10 bg-base-200/60 shrink-0 overflow-x-auto">
+                  <span class="flex items-center gap-1.5 px-1.5 text-xs font-semibold text-base-content min-w-0">
+                    <SvgIcon name="barChart" size="13" class="text-primary shrink-0" />
+                    <span class="truncate max-w-[220px]" :title="`${activeTab.tableName}${activeTab.dbName ? ' @ ' + activeTab.dbName : ''}`">{{ activeTab.tableName }}</span>
+                    <span v-if="activeTab.dbName" class="text-[10px] font-normal text-base-content/40 truncate max-w-[140px]">@ {{ activeTab.dbName }}</span>
+                  </span>
+                  <span class="ng-tb-sep"></span>
+                  <button class="ng-tb-btn ng-tb-btn-text" title="查看表结构" @click="openStructureFromData">
+                    <SvgIcon name="grid" size="13" /> 结构
+                  </button>
+                  <button class="ng-tb-btn ng-tb-btn-text" title="在此表上新建查询" @click="openQueryFromData">
+                    <SvgIcon name="pencil" size="13" /> 查询
+                  </button>
+                  <button class="ng-tb-btn ng-tb-btn-text" title="复制 SELECT 语句" @click="copySelectSql">
+                    <SvgIcon name="copy" size="13" /> 复制 SQL
+                  </button>
+                  <div class="flex-1"></div>
                   <button
-                    @click="loadTableData"
-                    class="btn btn-ghost btn-sm gap-1.5"
-                    :disabled="tableLoading"
-                  >
-                    <SvgIcon name="refresh" size="13" :class="{ 'animate-spin': tableLoading }" />
-                    刷新
+                    class="ng-tb-btn"
+                    :class="{ 'ng-tb-btn-on': infoPanelVisible }"
+                    title="对象信息面板"
+                    @click="infoPanelVisible = !infoPanelVisible">
+                    <SvgIcon name="info" size="13" />
                   </button>
                 </div>
-                <DataGrid
-                  :rows="resultRows"
-                  :total="resultTotal"
-                  :page="currentPage"
-                  :page-size="pageSize"
-                  :loading="tableLoading"
-                  :primary-key-columns="tablePrimaryKeyColumns"
-                  :column-comments="columnComments"
-                  :sort-column="activeSort?.column || null"
-                  :sort-direction="activeSort?.direction || 'asc'"
-                  @prev-page="handlePrevPage"
-                  @next-page="handleNextPage"
-                  @page-size-change="handlePageSizeChange"
-                  @jump-page="handleJumpPage"
-                  @filter="handleFilterApply"
-                  @filter-clear="handleFilterClear"
-                  @batch-update="handleBatchUpdate"
-                  @insert-row="handleInsertRow"
-                  @delete-row="handleDeleteRow"
-                  @refresh="loadTableData"
-                  @sort="handleSort"
-                />
+
+                <!-- 主区 + 右侧信息面板 -->
+                <div class="flex flex-1 overflow-hidden min-w-0">
+                  <div class="flex flex-col flex-1 overflow-hidden min-w-0">
+                    <DataGrid
+                      ref="tableDataGridRef"
+                      :rows="resultRows"
+                      :total="resultTotal"
+                      :page="currentPage"
+                      :page-size="pageSize"
+                      :loading="tableLoading"
+                      :primary-key-columns="tablePrimaryKeyColumns"
+                      :column-comments="columnComments"
+                      :column-types="columnTypes"
+                      :sort-column="activeSort?.column || null"
+                      :sort-direction="activeSort?.direction || 'asc'"
+                      :title="activeTab.tableName"
+                      @prev-page="handlePrevPage"
+                      @next-page="handleNextPage"
+                      @page-size-change="handlePageSizeChange"
+                      @jump-page="handleJumpPage"
+                      @filter="handleFilterApply"
+                      @filter-clear="handleFilterClear"
+                      @batch-update="handleBatchUpdate"
+                      @insert-row="handleInsertRow"
+                      @delete-row="handleDeleteRow"
+                      @refresh="loadTableData"
+                      @sort="handleSort"
+                    />
+                    <!-- 底部 SQL 预览栏（Navicat 底部「执行的语句」） -->
+                    <div class="flex items-center gap-2 px-3 h-7 border-t border-base-content/10 bg-base-200/80 shrink-0">
+                      <SvgIcon name="terminal" size="11" class="text-base-content/40 shrink-0" />
+                      <code class="flex-1 min-w-0 text-[10.5px] font-mono text-base-content/50 truncate" :title="builtTableSql">{{ builtTableSql }}</code>
+                    </div>
+                  </div>
+                  <aside v-if="infoPanelVisible" class="w-64 min-w-[200px] max-w-[320px] border-l border-base-content/10 overflow-hidden max-lg:hidden">
+                    <TableInfoPanel
+                      :key="`${activeTab.connectionId}|${activeTab.dbName || ''}|${activeTab.tableName}`"
+                      :connection-id="activeTab.connectionId"
+                      :db-name="activeTab.dbName"
+                      :table-name="activeTab.tableName || ''"
+                      :db-type="getTabDbType(activeTab) || 'mysql'"
+                    />
+                  </aside>
+                </div>
               </div>
             </template>
 
@@ -462,6 +489,8 @@ import ConnectionTree from './ConnectionTree.vue'
 import ConnectionForm from './ConnectionForm.vue'
 import SqlEditor from './SqlEditor.vue'
 import DataGrid from './DataGrid.vue'
+import TableInfoPanel from './TableInfoPanel.vue'
+import { useTableMeta } from './composables/useTableMeta'
 import TableStructure from './TableStructure.vue'
 import RedisManager from './RedisManager.vue'
 import RedisQueueManager from './RedisQueueManager.vue'
@@ -505,7 +534,13 @@ function sanitizeForDB(obj: Record<string, unknown> | null): Record<string, unkn
   return result
 }
 const sqlEditorRef = ref<InstanceType<typeof SqlEditor> | null>(null)
+const tableDataGridRef = ref<InstanceType<typeof DataGrid> | null>(null)
+const sqlGridRef = ref<InstanceType<typeof DataGrid> | null>(null)
 const redisOutputRef = ref<HTMLDivElement | null>(null)
+// Navicat 风格右侧对象信息面板（表数据 tab）
+const infoPanelVisible = ref(true)
+// 列名 -> 列类型（列头第二行）
+const columnTypes = ref<Record<string, string>>({})
 
 // UI state
 const executing = ref(false)
@@ -562,6 +597,58 @@ function handleConfirm() {
 }
 
 const activeTab = computed(() => db.activeTab.value)
+
+// 底部 SQL 预览栏（Navicat 底部「正在执行的语句」），跟随筛选/排序/分页实时重算
+const builtTableSql = computed(() => {
+  const tab = activeTab.value
+  if (!tab || tab.type !== 'tableData' || !tab.tableName) {return ''}
+  const conn = db.connections.value.find(c => c.id === tab.connectionId)
+  const isPg = conn?.type === 'postgresql'
+  const isSqlite = conn?.type === 'sqlite'
+  const qi = (n: string) => isSqlite ? `"${n}"` : isPg ? `"${n}"` : `\`${n}\``
+  const ref = tab.dbName ? `${qi(tab.dbName)}.${qi(tab.tableName)}` : qi(tab.tableName)
+  let sql = `SELECT * FROM ${ref}`
+  if (filterApplied.value && activeFilters.value.length > 0) {
+    const parts = activeFilters.value
+      .filter(f => f.column && f.operator)
+      .map((f, i) => {
+        let expr = `${qi(f.column)} ${f.operator}`
+        if (['IS NULL', 'IS NOT NULL'].includes(f.operator)) {expr = `${qi(f.column)} ${f.operator}`}
+        else if (f.operator === 'BETWEEN') {expr = `${qi(f.column)} BETWEEN ? AND ?`}
+        else {expr = `${qi(f.column)} ${f.operator} ?`}
+        return i === 0 ? expr : `${f.logic} ${expr}`
+      })
+    if (parts.length) {sql += ` WHERE ${parts.join(' ')}`}
+  }
+  if (activeSort.value?.column) {
+    sql += ` ORDER BY ${qi(activeSort.value.column)} ${activeSort.value.direction === 'desc' ? 'DESC' : 'ASC'}`
+  }
+  sql += pageSize.value ? ` LIMIT ${pageSize.value} OFFSET ${(currentPage.value - 1) * pageSize.value}` : ''
+  return sql
+})
+
+// 表数据工具栏动作：跳结构 / 新建查询 / 复制 SELECT
+function openStructureFromData() {
+  const tab = activeTab.value
+  if (!tab || tab.type !== 'tableData') {return}
+  const conn = db.connections.value.find(c => c.id === tab.connectionId)
+  if (conn) {db.openTableStructureTab(conn.id, conn.name, tab.tableName || '', tab.dbName)}
+}
+function openQueryFromData() {
+  const tab = activeTab.value
+  if (!tab || tab.type !== 'tableData' || !tab.connectionId) {return}
+  const conn = db.connections.value.find(c => c.id === tab.connectionId)
+  if (conn) {handleOpenSql(conn.id, tab.tableName, tab.dbName)}
+}
+async function copySelectSql() {
+  if (!builtTableSql.value) {return}
+  try {
+    await navigator.clipboard.writeText(builtTableSql.value)
+    toast.success('SQL 已复制')
+  } catch {
+    toast.error('复制失败')
+  }
+}
 
 // Database type → badge/dot color classes (continues tree colors into header)
 const connectionBadgeClass = computed(() => {
@@ -781,6 +868,8 @@ async function doExecute(sqlText: string) {
 
     // Update SqlEditor status bar
     sqlEditorRef.value?.recordExecution(execTime, rows.length)
+    // 结果网格状态栏也显示耗时（DataGrid 暴露 recordExecTime）
+    nextTick(() => sqlGridRef.value?.recordExecTime(execTime))
 
     db.addQueryRecord({
       sql: sqlText,
@@ -941,12 +1030,13 @@ async function fetchColumnComments(connId: string, table: string, dbName?: strin
     if (conn.type === 'mysql') {
       const safeDb = dbName ? dbName.replace(/'/g, "''") : ''
       const dbCond = safeDb ? `TABLE_SCHEMA = '${safeDb}'` : 'TABLE_SCHEMA = DATABASE()'
-      sql = `SELECT COLUMN_NAME, COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS WHERE ${dbCond} AND TABLE_NAME = '${safeTable}' AND COLUMN_COMMENT != ''`
+      // 同时取注释和列类型，列头三行展示用
+      sql = `SELECT COLUMN_NAME, COLUMN_TYPE, COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS WHERE ${dbCond} AND TABLE_NAME = '${safeTable}'`
     } else if (conn.type === 'postgresql') {
-      sql = `SELECT a.attname AS column_name, col_description(a.attrelid, a.attnum) AS column_comment FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'public' AND c.relname = '${safeTable}' AND a.attnum > 0 AND NOT a.attisdropped AND col_description(a.attrelid, a.attnum) IS NOT NULL AND col_description(a.attrelid, a.attnum) != ''`
+      sql = `SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS column_type, col_description(a.attrelid, a.attnum) AS column_comment FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'public' AND c.relname = '${safeTable}' AND a.attnum > 0 AND NOT a.attisdropped`
     } else {
-      // SQLite: no native column comment support
-      return
+      // SQLite: 无原生列注释，只拿类型
+      sql = `SELECT name AS column_name, type AS column_type, '' AS column_comment FROM pragma_table_info('${safeTable.replace(/'/g, "''")}')`
     }
 
     const result = await getTauriAPI().dbQuery(connId, sql)
@@ -958,14 +1048,20 @@ async function fetchColumnComments(connId: string, table: string, dbName?: strin
     }
 
     const comments: Record<string, string> = {}
+    const types: Record<string, string> = {}
     for (const row of rows) {
       const name = row.COLUMN_NAME || row.column_name
-      const comment = row.COLUMN_COMMENT || row.column_comment
-      if (name && comment && comment.trim()) {
-        comments[name] = comment.trim()
+      const type = row.COLUMN_TYPE || row.column_type
+      const comment = row.COLUMN_COMMENT ?? row.column_comment
+      if (name && type && String(type).trim()) {
+        types[name] = String(type).trim()
+      }
+      if (name && comment && String(comment).trim()) {
+        comments[name] = String(comment).trim()
       }
     }
     columnComments.value = comments
+    columnTypes.value = types
   } catch {
     // Silently fail — comments are optional
   }
@@ -1066,7 +1162,7 @@ function handleFilterClear() {
 }
 
 async function handleSort(column: string, direction: 'asc' | 'desc') {
-  activeSort.value = { column, direction }
+  activeSort.value = column ? { column, direction } : null
   currentPage.value = 1
   await loadTableData()
 }
