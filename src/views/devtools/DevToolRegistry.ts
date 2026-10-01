@@ -63,6 +63,7 @@ export const DEV_TOOL_REGISTRY: DevTool[] = [
   { id: 'uuid', name: 'UUID生成', icon: 'plus', category: 'misc', description: '在线生成 UUID v4', offline: true, keywords: 'uuid guid uuidsc' },
   { id: 'html2md', name: 'HTML转Markdown', icon: 'download', category: 'misc', description: '输入网址或粘贴HTML，转换为 Markdown', offline: false, keywords: 'html markdown html2md hzzmd' },
   { id: 'image', name: '图像处理', icon: 'image', category: 'misc', description: '压缩, 转格式, 尺寸调整等', offline: true, keywords: 'image photo compress resize tuxs tuxiangcl' },
+  { id: 'loan', name: '房贷提前还款', icon: 'home', category: 'misc', description: '等额本息/本金，逐年自定义提前还款计划，测算结清日期与省息', offline: true, keywords: 'loan mortgage house fangdai tqhk jieqing lixi mianjian fdjsq fangdaihuan' },
 ]
 
 export function getToolById(id: string): DevTool | undefined {

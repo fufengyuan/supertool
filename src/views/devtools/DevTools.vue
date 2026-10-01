@@ -198,6 +198,7 @@ const toolComponents: Record<string, ReturnType<typeof defineAsyncComponent>> = 
   apidebugger: defineAsyncComponent(() => import('./tools/ApiDebugger.vue')),
   html2md: defineAsyncComponent(() => import('./tools/HtmlToMdTool.vue')),
   image: defineAsyncComponent(() => import('./tools/ImageTool.vue')),
+  loan: defineAsyncComponent(() => import('./tools/LoanCalcTool.vue')),
 }
 
 const currentToolComponent = computed(() => {
