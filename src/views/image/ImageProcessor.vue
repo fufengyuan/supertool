@@ -461,8 +461,9 @@ const originalUrl = ref('')
 const processedUrl = ref('')
 
 watch([originalPath, processedPath, processedKey], async () => {
-  // Web 端纯前端处理：URL 由 processInBrowser 直接写入，不做后端解析
-  if (!isTauri() && browserFile.value) {return}
+  // Web 端纯前端处理：URL 由 processInBrowser 直接写入（blob URL），
+  // 不能被后端的 resolveImageUrl 覆盖（processedPath 只是 UI 标记，不是真实路径）。
+  if (browserFile.value) {return}
   // 原图
   originalUrl.value = originalPath.value ? await resolveImageUrl(originalPath.value) : ''
   // 处理结果（processedKey 变化用于强制刷新同路径缓存）
@@ -537,10 +538,13 @@ function onDrop(event: DragEvent) {
   const files = event.dataTransfer?.files
   if (files && files.length > 0) {
     const file = files[0]
-    // For drag-and-drop in Tauri, we get a File object with a path property
+    // Tauri 里拖拽拿到的 File 带 path；Web 端没有 path，但有 File 本体，
+    // 可直接走浏览器 Canvas 处理（不再报"拖拽不支持"）。
     const path = (file as any).path
     if (path) {
       loadFile(path)
+    } else if (!isTauri() && file.type.startsWith('image/')) {
+      loadBrowserFile(file)
     } else {
       errorMsg.value = '请使用文件选择按钮选择图片（拖拽在 Tauri 中可能不支持路径读取）'
     }
@@ -585,12 +589,17 @@ async function getFileSize(path: string) {
 }
 
 function clearFile() {
-  // 释放 Web 端的 blob URL，避免内存泄漏
+  // 释放 Web 端的 blob URL（原图与结果图各一个），避免内存泄漏
   if (browserResultUrl.value) {URL.revokeObjectURL(browserResultUrl.value)}
+  if (browserFile.value && (originalUrl.value || '').startsWith('blob:')) {
+    URL.revokeObjectURL(originalUrl.value)
+  }
   browserResultUrl.value = ''
   browserFile.value = null
   originalPath.value = ''
   processedPath.value = ''
+  originalUrl.value = ''
+  processedUrl.value = ''
   originalSize.value = 0
   processedSize.value = 0
   originalWidth.value = 0
@@ -668,6 +677,13 @@ async function processImage() {
   }
 }
 
+/** MIME → 扩展名（Web 端生成结果文件名用） */
+function extOfMime(mime: string): string {
+  if (mime === 'image/jpeg') {return 'jpg'}
+  if (mime === 'image/webp') {return 'webp'}
+  return 'png'
+}
+
 /**
  * Web 端处理：浏览器 File → Canvas → Blob URL。
  * 覆盖压缩/尺寸调整/格式转换/裁剪（抠图需模型，Web 端不做）。
@@ -697,8 +713,8 @@ async function processInBrowser() {
       }
       case 'resize': {
         const keep = keepAspect.value
-        let w = resizeWidth.value
-        let h = resizeHeight.value
+        const w = resizeWidth.value
+        const h = resizeHeight.value
         if (w > 0 && h > 0 && keep) {
           const r = Math.min(w / bmp.width, h / bmp.height)
           outW = Math.max(1, Math.round(bmp.width * r))
@@ -753,6 +769,10 @@ async function processInBrowser() {
     browserResultUrl.value = URL.createObjectURL(blob)
     processedUrl.value = browserResultUrl.value
     processedSize.value = blob.size
+    // processedPath 是"已有处理结果"的标记，模板有 7 处 UI 依赖它
+    // （对比/结果切换、下载按钮、分栏视图、底部信息栏）。Web 端没有真实文件路径，
+    // 但必须给它一个非空值，否则所有结果相关 UI 都不渲染。
+    processedPath.value = `${file.name.replace(/\.\w+$/, '')}_processed.${extOfMime(mime)}`
     viewMode.value = 'split'
     processedKey.value++
   } catch (e: any) {
@@ -773,6 +793,17 @@ async function getProcessedFileSize(path: string) {
 
 async function downloadImage() {
   if (!processedPath.value) {return}
+  // Web 端：浏览器直接下载 blob（没有 Tauri save 对话框与文件系统）
+  if (!isTauri()) {
+    if (!browserResultUrl.value) {return}
+    const a = document.createElement('a')
+    a.href = browserResultUrl.value
+    a.download = processedPath.value
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    return
+  }
   try {
     const { save } = await import('@tauri-apps/plugin-dialog')
     // 正确处理文件名：在扩展名前插入 _processed
