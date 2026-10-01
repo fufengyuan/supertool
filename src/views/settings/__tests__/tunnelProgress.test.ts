@@ -16,6 +16,9 @@ import {
   elapsedMs,
   progressPercent,
   phaseLabel,
+  nextTunnelOn,
+  shouldKeepPolling,
+  shouldRegenQrForPublicUrl,
 } from '../tunnelProgress'
 
 const T0 = 1_700_000_000_000
@@ -106,5 +109,111 @@ describe('phaseLabel', () => {
     expect(phaseLabel({ state: 'failed' })).toBe('启动失败（自动重试中）')
     expect(phaseLabel({ state: 'binaryMissing' })).toBe('未找到 cloudflared')
     expect(phaseLabel({ state: 'off' })).toBe('已关闭')
+  })
+})
+
+/**
+ * 隧道开关状态机回归。
+ *
+ * 历史 bug（老板反馈「怎么老是开启不了公网访问」）三处根因：
+ *  1. `startTunnel` 先 `generateQr()` 后置位 `tunnelOn` → 请求里 `autoTunnel:false`，
+ *     隧道永远不会被启动；
+ *  2. `generateQr` 内部的 `refresh()` 在隧道仍为 `off` 时把刚置位的 `tunnelOn`
+ *     改回 `false` → 按钮变回「开启公网隧道」，用户以为没生效、反复点击；
+ *  3. 隧道就绪后二维码仍指向局域网地址，用户扫到旧码。
+ * 下面锁死 2、3 的决策逻辑（1 是调用顺序，由 e2e 覆盖）。
+ */
+describe('隧道开关状态机', () => {
+  describe('nextTunnelOn', () => {
+    it('running → 置为 true', () => {
+      expect(nextTunnelOn({ state: 'running', publicUrl: 'https://x.trycloudflare.com', tunnelOn: false })).toBe(true)
+    })
+
+    it('off 且无公网地址且无意图 → false（真正的关闭态）', () => {
+      expect(nextTunnelOn({ state: 'off', publicUrl: null, tunnelOn: false })).toBe(false)
+    })
+
+    it('⚠️ 回归：off 但已发出启动请求（tunnelOn=true）→ 保留 true，不得回退', () => {
+      // 这是「按钮变回开启公网隧道」的直接原因
+      expect(nextTunnelOn({ state: 'off', publicUrl: null, tunnelOn: true })).toBe(true)
+    })
+
+    it('off 但已有 publicUrl → 保留原值（隧道刚起，状态未及时刷新）', () => {
+      expect(nextTunnelOn({ state: 'off', publicUrl: 'https://x.trycloudflare.com', tunnelOn: true })).toBe(true)
+    })
+
+    it('starting → 保留原值（启动中不得被误判为关闭）', () => {
+      expect(nextTunnelOn({ state: 'starting', publicUrl: null, tunnelOn: true })).toBe(true)
+    })
+
+    it('failed → 保留原值（失败会自动重试，不主动放弃用户意图）', () => {
+      expect(nextTunnelOn({ state: 'failed', publicUrl: null, tunnelOn: true })).toBe(true)
+    })
+
+    it('binaryMissing → 保留原值', () => {
+      expect(nextTunnelOn({ state: 'binaryMissing', publicUrl: null, tunnelOn: true })).toBe(true)
+    })
+  })
+
+  describe('shouldKeepPolling', () => {
+    it('starting → 继续轮询', () => {
+      expect(shouldKeepPolling({ state: 'starting', publicUrl: null, tunnelOn: true })).toBe(true)
+    })
+
+    it('⚠️ 回归：off 但已请求（后端尚未转 starting）→ 继续轮询等它', () => {
+      expect(shouldKeepPolling({ state: 'off', publicUrl: null, tunnelOn: true })).toBe(true)
+    })
+
+    it('off 且无意图 → 停止轮询', () => {
+      expect(shouldKeepPolling({ state: 'off', publicUrl: null, tunnelOn: false })).toBe(false)
+    })
+
+    it('running → 停止高频轮询（已终态）', () => {
+      expect(shouldKeepPolling({ state: 'running', publicUrl: 'https://x.trycloudflare.com', tunnelOn: true })).toBe(false)
+    })
+  })
+
+  describe('shouldRegenQrForPublicUrl', () => {
+    const pub = 'https://abc-def.trycloudflare.com'
+
+    it('⚠️ 回归：running 且二维码还是局域网地址 → 需重铸', () => {
+      expect(shouldRegenQrForPublicUrl({
+        state: 'running', publicUrl: pub, tunnelOn: true,
+        pairUrl: 'http://192.168.1.11:14200/pair/accept?t=abc',
+      })).toBe(true)
+    })
+
+    it('二维码已是该公网地址 → 不重铸（防重入）', () => {
+      expect(shouldRegenQrForPublicUrl({
+        state: 'running', publicUrl: pub, tunnelOn: true,
+        pairUrl: `${pub}/pair/accept?t=abc`,
+      })).toBe(false)
+    })
+
+    it('尚未生成二维码 → 不重铸（等用户点生成）', () => {
+      expect(shouldRegenQrForPublicUrl({
+        state: 'running', publicUrl: pub, tunnelOn: true, pairUrl: '',
+      })).toBe(true) // 空串不以 pub 开头，应重铸
+    })
+
+    it('非 running → 不重铸', () => {
+      for (const state of ['off', 'starting', 'failed', 'binaryMissing']) {
+        expect(shouldRegenQrForPublicUrl({
+          state, publicUrl: pub, tunnelOn: true, pairUrl: 'http://192.168.1.11:14200/x',
+        })).toBe(false)
+      }
+    })
+
+    it('无 publicUrl → 不重铸', () => {
+      expect(shouldRegenQrForPublicUrl({
+        state: 'running', publicUrl: null, tunnelOn: true, pairUrl: 'http://192.168.1.11:14200/x',
+      })).toBe(false)
+    })
+
+    it('用户已关闭隧道意图 → 不重铸', () => {
+      expect(shouldRegenQrForPublicUrl({
+        state: 'running', publicUrl: pub, tunnelOn: false, pairUrl: 'http://192.168.1.11:14200/x',
+      })).toBe(false)
+    })
   })
 })

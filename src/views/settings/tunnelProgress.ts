@@ -109,3 +109,56 @@ export function phaseLabel(input: TunnelProgressInput): string {
       return input.state
   }
 }
+
+/* ============================================================
+   隧道开关的状态机决策（抽成纯函数便于单测，锁死三个历史 bug）
+   ============================================================ */
+
+/** `refresh()` 回写 `tunnelOn` 的输入。 */
+export interface TunnelOnInput {
+  /** 后端 tunnel.state。 */
+  state: string
+  /** 后端 publicUrl。 */
+  publicUrl: string | null | undefined
+  /** 当前前端的 tunnelOn（用户的显式意图）。 */
+  tunnelOn: boolean
+}
+
+/**
+ * `refresh()` 后 `tunnelOn` 应取的值。
+ *
+ * 历史 bug（表现为「怎么老是开启不了公网访问」）：用户点「开启公网隧道」后，
+ * `generateQr()` 内部立即 `refresh()`，而此刻后端仍是 `off`（cloudflared 要 3~15 秒
+ * 才就绪），旧逻辑无条件把 `tunnelOn` 改回 `false` → 按钮变回「开启公网隧道」→
+ * 用户以为没生效、反复点击，每次都重置。
+ *
+ * 正确语义：`off` 时只有「确定没有隧道意图」才归零；已有意图（tunnelOn=true）时保留。
+ */
+export function nextTunnelOn(input: TunnelOnInput): boolean {
+  if (input.state === 'running') {return true}
+  if (input.state === 'off' && !input.publicUrl && !input.tunnelOn) {return false}
+  // starting / failed / binaryMissing，或 off 但已有意图 → 保留原值
+  return input.tunnelOn
+}
+
+/** 是否应保持高频轮询（启动中，或已请求但后端尚未转入 starting）。 */
+export function shouldKeepPolling(input: TunnelOnInput): boolean {
+  if (input.state === 'starting') {return true}
+  if (input.state === 'off' && input.tunnelOn) {return true}
+  return false
+}
+
+/** 是否应把二维码重铸为公网地址。 */
+export function shouldRegenQrForPublicUrl(input: {
+  state: string
+  publicUrl: string | null | undefined
+  tunnelOn: boolean
+  /** 当前二维码 URL（空串表示尚未生成）。 */
+  pairUrl: string
+}): boolean {
+  if (input.state !== 'running') {return false}
+  if (!input.publicUrl) {return false}
+  if (!input.tunnelOn) {return false}
+  // 已是该公网地址 → 无需重铸（天然防重入）
+  return !input.pairUrl.startsWith(input.publicUrl)
+}

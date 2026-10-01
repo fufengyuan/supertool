@@ -148,7 +148,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import qr from 'qrcode-generator'
 import { remoteApi } from '@/utils/tauri-api'
 import { applyMobileAdaptation, isPortraitTouchDevice } from '@/utils/mobile-adapt'
-import { phaseLabel as tunnelPhaseText, progressPercent } from './tunnelProgress'
+import { phaseLabel as tunnelPhaseText, progressPercent, nextTunnelOn, shouldKeepPolling, shouldRegenQrForPublicUrl } from './tunnelProgress'
 
 interface RemoteDevice {
   id: string
@@ -315,11 +315,41 @@ async function refresh() {
   const res = await remoteApi<RemoteStatus>('status')
   if (res.success && res.data) {
     status.value = res.data
-    if (res.data.tunnel?.state === 'running') tunnelOn.value = true
-    if (res.data.tunnel?.state === 'off' && !res.data.publicUrl) tunnelOn.value = false
-    // 状态驱动轮询开关：启动中保持高频刷新，终态即停
-    if (res.data.tunnel?.state === 'starting') startTunnelPolling()
+    const st = res.data.tunnel?.state ?? 'off'
+    const pub = res.data.publicUrl
+    // 状态机决策见 tunnelProgress.ts（纯函数，含历史 bug 的回归说明）
+    tunnelOn.value = nextTunnelOn({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value })
+
+    // 隧道就绪后，若二维码仍指向非公网地址则重铸（否则用户扫到的是局域网旧码）
+    if (shouldRegenQrForPublicUrl({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value, pairUrl: pairUrl.value })) {
+      void regenQrForPublicUrl()
+    }
+
+    // 状态驱动轮询开关：启动中/启动请求已发出 → 保持高频刷新，终态即停
+    if (shouldKeepPolling({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value })) startTunnelPolling()
     else stopTunnelPolling()
+  }
+}
+
+/** 隧道就绪后重铸二维码（复用已有令牌的 base 换成公网地址）。 */
+let regenning = false
+async function regenQrForPublicUrl() {
+  if (regenning) return
+  regenning = true
+  try {
+    const res = await remoteApi<{ url: string; expiresAt: number }>('pair', {
+      method: 'POST',
+      body: { autoTunnel: true },
+    })
+    if (res.success && res.data) {
+      pairUrl.value = res.data.url
+      tokenExpiresAt.value = res.data.expiresAt
+      renderQr(res.data.url)
+      message.value = '公网隧道已就绪，二维码已自动更新为公网地址，可直接扫码配对。'
+      messageType.value = 'success'
+    }
+  } finally {
+    regenning = false
   }
 }
 
@@ -376,9 +406,12 @@ async function startTunnel() {
   busy.value = true
   message.value = ''
   try {
-    // 开启隧道并同时铸造一枚新二维码（隧道 URL 就绪后二维码需刷新）
-    await generateQr()
+    // ⚠️ 必须先置位 tunnelOn，再调 generateQr —— generateQr 内部以
+    // `autoTunnel: tunnelOn.value` 提交，若顺序反了（先请求后置位），
+    // 请求里读到的是 false，隧道永远不会被启动，界面只会生成一张
+    // 指向局域网地址的二维码（历史 bug：表现为「怎么老是开启不了公网访问」）。
     tunnelOn.value = true
+    await generateQr()
     message.value = '公网隧道启动中，进度见下方（通常 3~15 秒）。URL 就绪后请点「刷新二维码」扫码。'
     messageType.value = 'success'
   } finally {
