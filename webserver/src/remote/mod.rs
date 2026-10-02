@@ -8,7 +8,6 @@
 //! - [`gate`]    访问门控中间件（回环放行 / 配对放行 / 其余拦截）
 //! - [`routes`]  配对路由族 `/pair/*` + 管理 API `/api/remote/*`
 //! - [`tunnel`]  cloudflared 子进程管理（RAII 清理）
-//! - [`tunnel_plan`] 隧道模式决策（纯函数）
 //!
 //! 安全模型：**配对是外层门控，JWT 是内层认证**。两者叠加——配对只做"准入"，
 //! 进入后仍需 JWT 登录（沿用现有账号体系）。
@@ -18,7 +17,6 @@ pub mod gate;
 pub mod pairing;
 pub mod routes;
 pub mod tunnel;
-pub mod tunnel_plan;
 
 use std::sync::Arc;
 
@@ -53,7 +51,7 @@ impl RemoteAccess {
         // 局域网基址：由上层在绑定已知后注入（见 `set_lan_bases_from_state`）
         let handle = Arc::new(Self {
             pairing: std::sync::Mutex::new(service),
-            tunnel: Arc::new(tunnel::TunnelManager::new(state.data_dir.clone())),
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
             devices_file,
         });
         Self::spawn_sweeper(&handle);

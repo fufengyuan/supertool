@@ -237,9 +237,6 @@ pub struct TunnelManager {
     child: Arc<Mutex<Option<Child>>>,
     /// 期望的本地目标地址（`http://127.0.0.1:<port>`）。
     target: Arc<Mutex<Option<String>>>,
-    /// 数据目录（日志落盘用）。
-    #[allow(dead_code)]
-    data_dir: PathBuf,
     /// 停机标志：true 时不再重启。
     stopping: Arc<std::sync::atomic::AtomicBool>,
     /// 重启代次：防止过期任务在 stop/start 循环后拉起第二个进程。
@@ -255,12 +252,11 @@ pub struct TunnelManager {
 
 impl TunnelManager {
     /// 构造（不启动）。
-    pub fn new(data_dir: PathBuf) -> Self {
+    pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(TunnelState::Off)),
             child: Arc::new(Mutex::new(None)),
             target: Arc::new(Mutex::new(None)),
-            data_dir,
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -888,7 +884,7 @@ mod tests {
 
     #[test]
     fn manager_starts_off_and_stops_cleanly() {
-        let mgr = TunnelManager::new(std::env::temp_dir());
+        let mgr = TunnelManager::new();
         assert_eq!(mgr.state(), TunnelState::Off);
         mgr.stop();
         assert_eq!(mgr.state(), TunnelState::Off);
@@ -903,7 +899,7 @@ mod tests {
     async fn start_does_not_self_invalidate_generation() {
         // ⚠️ 必须包 `Arc`：`start` 的接收者是 `self: &Arc<Self>`（内部 `tokio::spawn`
         // 需要 `'static` 的所有权句柄），裸 `TunnelManager` 上调不到该方法。
-        let mgr = Arc::new(TunnelManager::new(std::env::temp_dir()));
+        let mgr = Arc::new(TunnelManager::new());
         // 指向必然不存在的二进制，使 attempt_once 走 BinaryMissing 而非真正拉进程；
         // 关键是验证 run_loop **确实进入了循环体**（状态被改写，而不是停在 off）。
         let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
@@ -990,7 +986,7 @@ mod tests {
     /// 用真实 spawn（指向必然不存在的二进制）驱动状态机，验证前两个阶段出现过。
     #[tokio::test]
     async fn attempt_reports_phases_in_order() {
-        let mgr = Arc::new(TunnelManager::new(std::env::temp_dir()));
+        let mgr = Arc::new(TunnelManager::new());
         let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
         // 指向真实存在的可执行脚本：让流程跨过 LocatingBinary → Spawning → 进入 Wait。
         let mut dir = std::env::temp_dir();
@@ -1044,7 +1040,7 @@ mod tests {
     fn child_exited_reports_true_when_no_child_handle() {
         // 句柄为空（未启动 / 已被 destroy 取走）→ 视为已退出，
         // 使监督循环不会在进程消失后继续把状态留在 Running。
-        let mgr = TunnelManager::new(std::env::temp_dir());
+        let mgr = TunnelManager::new();
         assert!(mgr.child_exited());
     }
 

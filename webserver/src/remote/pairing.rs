@@ -400,10 +400,26 @@ impl PairingService {
     /// 返回是否需要持久化（空闲删除或 `last_seen_at` 变更）。
     pub fn sweep(&mut self) -> bool {
         let evicted = self.evict_idle();
+        // 令牌表不落盘（只有 `devices` 持久化），故这里的回收不影响 `need_persist`
+        self.evict_expired_tokens();
         let need_persist = evicted || self.dirty;
         self.dirty = false;
         self.notify();
         need_persist
+    }
+
+    /// 删除已过期 / 已消费的令牌。
+    ///
+    /// 为什么要清理：`tokens` 是内存表，过去只在 `issue()` 里整体 `clear()` 后被
+    /// 新令牌覆盖。若用户生成二维码后**再无任何操作**（没配对、没刷新、没停止），
+    /// 那条过期令牌会一直留在表里直到进程重启 —— 长期挂着的服务会缓慢累积
+    /// （每次 issue 只留 1 条，但正常关闭路径之外的残留无人回收）。
+    /// 这里随 sweep（10s 一轮）顺带回收，并返回是否真的删了（便于单测断言）。
+    fn evict_expired_tokens(&mut self) -> bool {
+        let now = self.clock.now();
+        let before = self.tokens.len();
+        self.tokens.retain(|_, r| now <= r.expires_at);
+        self.tokens.len() != before
     }
 
     /// 当前快照。
@@ -646,6 +662,40 @@ mod tests {
                 .set_public_base_url(Some("https://pair.example.trycloudflare.com".into()));
             f
         }
+    }
+
+    #[test]
+    fn sweep_reclaims_expired_token() {
+        // 过期令牌应被 sweep 回收（此前只 issue 时整体 clear，
+        // 「生成二维码后再无操作」的残留无人回收）
+        let mut f = Fixture::armed(1_000_000);
+        let s = &mut f.service;
+        let issued = s.issue(None).expect("issue");
+        assert!(s.active_token().is_some(), "签发后应存在活跃令牌");
+
+        // 未过期：sweep 不应误删
+        s.sweep();
+        assert!(s.active_token().is_some(), "未过期令牌不得被 sweep 删除");
+
+        // 过期后：sweep 回收
+        f.clock.advance(DEFAULT_TOKEN_TTL_MS + 1);
+        assert!(s.active_token().is_none(), "过期令牌不应再是活跃令牌");
+        s.sweep();
+        assert!(
+            !s.tokens.contains_key(&issued.token),
+            "过期令牌应被 sweep 从表中移除"
+        );
+    }
+
+    #[test]
+    fn sweep_keeps_unexpired_token_and_returns_persist_flag() {
+        // sweep 的返回值语义：仅设备变化/dirty 时需要落盘；令牌回收不触发落盘
+        let mut f = Fixture::armed(1_000_000);
+        let s = &mut f.service;
+        let _ = s.issue(None).expect("issue");
+        // 无设备变化、无 dirty → 不需要落盘
+        assert!(!s.sweep(), "仅令牌回收不应要求持久化");
+        assert!(s.active_token().is_some(), "未过期令牌应保留");
     }
 
     #[test]

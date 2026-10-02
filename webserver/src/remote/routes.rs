@@ -245,8 +245,7 @@ async fn remote_pair(
     Json(req): Json<PairRequest>,
 ) -> Response {
     let Some(remote) = app.remote.clone() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "远程访问未启用" })))
-            .into_response();
+        return not_enabled();
     };
 
     // 可选：本次同时开启隧道（URL 就绪后经 on_url 写回 public base）
@@ -281,15 +280,11 @@ async fn remote_pair(
                 None => return internal_error("配对状态不可用"),
             };
             let Some(base) = base else {
-                return (
+                return error_with_code(
                     StatusCode::CONFLICT,
-                    Json(json!({
-                        "success": false,
-                        "code": "lan-required",
-                        "error": "需要先绑定局域网（--host 0.0.0.0）或开启隧道",
-                    })),
-                )
-                    .into_response();
+                    "lan-required",
+                    "需要先绑定局域网（--host 0.0.0.0）或开启隧道",
+                );
             };
             Json(json!({
                 "success": true,
@@ -303,20 +298,12 @@ async fn remote_pair(
             }))
             .into_response()
         }
-        Err(super::pairing::IssueError::UnknownAddress(addr)) => (
+        Err(super::pairing::IssueError::UnknownAddress(addr)) => error_with_code(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "success": false,
-                "code": "unknown-address",
-                "error": format!("未知的局域网地址: {}", addr),
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "success": false, "code": "lan-required", "error": e.to_string() })),
-        )
-            .into_response(),
+            "unknown-address",
+            format!("未知的局域网地址: {}", addr),
+        ),
+        Err(e) => error_with_code(StatusCode::CONFLICT, "lan-required", e.to_string()),
     }
 }
 
@@ -334,8 +321,7 @@ async fn remote_revoke(
     Json(req): Json<RevokeRequest>,
 ) -> Response {
     let Some(remote) = app.remote.clone() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "远程访问未启用" })))
-            .into_response();
+        return not_enabled();
     };
     let revoked = remote
         .with_pairing(|svc| svc.revoke(&req.device_id))
@@ -344,19 +330,14 @@ async fn remote_revoke(
         remote.persist_devices();
         Json(json!({ "success": true })).into_response()
     } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "success": false, "code": "unknown-device", "error": "设备不存在或已撤销" })),
-        )
-            .into_response()
+        error_with_code(StatusCode::NOT_FOUND, "unknown-device", "设备不存在或已撤销")
     }
 }
 
 /// `POST /api/remote/stop`：撤销全部（令牌 + 所有设备会话），并停止隧道。
 async fn remote_stop(State(app): State<Arc<AppState>>) -> Response {
     let Some(remote) = app.remote.clone() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "远程访问未启用" })))
-            .into_response();
+        return not_enabled();
     };
     let _ = remote.with_pairing(|svc| svc.stop());
     remote.persist_devices();
@@ -395,12 +376,41 @@ fn urlencode(value: &str) -> String {
         .collect()
 }
 
-fn internal_error(message: &str) -> Response {
+/// 统一错误响应：`{ success: false, error }` + 指定状态码。
+///
+/// 抽出来的理由：`{"success":false,"error":...}` 这个形状在文件里重复了十余次，
+/// 手写极易漏掉 `success` 字段或写错状态码（前端按 `success` 判定，漏了就会被
+/// 当成成功响应解析）。集中一处保证全族一致。
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "success": false, "error": message })),
+        status,
+        Json(json!({ "success": false, "error": message.into() })),
     )
         .into_response()
+}
+
+/// 带 `code` 的错误响应：前端按 `code` 做分支（如 `lan-required` 时提示绑定局域网）。
+///
+/// 与 [`error_response`] 分开：`code` 是**机器可读**的契约字段，改动会影响前端逻辑，
+/// 故单独命名以提示调用方「这里的字符串是接口契约，不是给人看的文案」。
+fn error_with_code(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "success": false, "code": code, "error": message.into() })),
+    )
+        .into_response()
+}
+
+/// 500：内部状态不可用（如配对服务未就绪）。
+fn internal_error(message: &str) -> Response {
+    error_response(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+/// 404：远程访问未启用（服务端 `remote` 为 None）。
+///
+/// 单独成函数是因为该文案在三处路由重复；统一后改文案只需动这里。
+fn not_enabled() -> Response {
+    error_response(StatusCode::NOT_FOUND, "远程访问未启用")
 }
 
 /// 面板状态响应（供前端类型对齐）。
