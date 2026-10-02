@@ -78,6 +78,73 @@
         </div>
       </div>
 
+      <!-- 固定地址（命名隧道）配置 -->
+      <div class="flex flex-col gap-2 pt-1 border-t border-base-content/10">
+        <button
+          class="flex items-center gap-1 text-xs font-semibold text-base-content/70 hover:text-base-content"
+          @click="showNamedConfig = !showNamedConfig"
+        >
+          <SvgIcon :name="showNamedConfig ? 'chevronDown' : 'chevronRight'" size="11" />
+          固定公网地址（进阶）
+          <span v-if="namedConfigured" class="badge badge-success badge-xs ml-1">已启用</span>
+        </button>
+
+        <template v-if="showNamedConfig">
+          <p class="text-[11px] text-base-content/50 leading-relaxed">
+            默认的「快速隧道」每次启动都会换一个随机地址，手机书签会失效。
+            配置 Cloudflare 命名隧道后地址固定不变，扫一次码长期可用。
+          </p>
+
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" v-model="namedEnabled" class="checkbox checkbox-xs checkbox-primary" />
+            <span class="text-[11px] text-base-content/70">使用固定地址</span>
+          </label>
+
+          <div v-if="namedEnabled" class="flex flex-col gap-2">
+            <div>
+              <label class="text-[10px] font-medium text-base-content/70 block mb-1">
+                固定公网地址
+              </label>
+              <input
+                v-model="namedPublicUrl"
+                class="input input-bordered input-xs w-full text-[11px] font-mono"
+                placeholder="https://supertool.你的域名.com"
+              />
+            </div>
+            <div>
+              <label class="text-[10px] font-medium text-base-content/70 block mb-1">
+                隧道 Token
+                <span v-if="namedTokenConfigured && !namedToken" class="text-success ml-1">
+                  （已配置，留空则保留）
+                </span>
+              </label>
+              <input
+                v-model="namedToken"
+                type="password"
+                class="input input-bordered input-xs w-full text-[11px] font-mono"
+                :placeholder="namedTokenConfigured ? '已配置（留空不修改）' : '粘贴 Cloudflare 隧道 Token'"
+              />
+            </div>
+            <details class="text-[11px] text-base-content/50">
+              <summary class="cursor-pointer hover:text-base-content/70">怎么获取 Token 和地址？</summary>
+              <ol class="list-decimal ml-4 mt-1.5 space-y-1 leading-relaxed">
+                <li>把域名托管到 Cloudflare（免费）</li>
+                <li>Zero Trust → Networks → Tunnels → 新建隧道</li>
+                <li>添加 Public Hostname，指向 <code class="font-mono">http://127.0.0.1:14200</code></li>
+                <li>复制隧道 Token 与上面的域名，填到此处</li>
+              </ol>
+            </details>
+            <button
+              class="btn btn-outline btn-xs self-start"
+              :disabled="busy"
+              @click="saveNamedConfig"
+            >
+              保存配置
+            </button>
+          </div>
+        </template>
+      </div>
+
       <!-- 隧道状态 -->
       <div v-if="tunnelOn || tunnelState !== 'off'" class="text-xs flex flex-col gap-1.5">
         <!-- 启动中：进度条 + 阶段文案 + 预期时长 -->
@@ -199,6 +266,73 @@ const busy = ref(false)
 const message = ref('')
 const messageType = ref<'success' | 'error'>('success')
 const tunnelOn = ref(false)
+
+/* ---------- 固定地址（命名隧道）配置 ---------- */
+/** 配置面板是否展开。 */
+const showNamedConfig = ref(false)
+/** 是否启用固定地址。 */
+const namedEnabled = ref(false)
+/** 固定公网地址（如 https://supertool.example.com）。 */
+const namedPublicUrl = ref('')
+/** 隧道 token；留空表示「不修改已配置的凭据」。 */
+const namedToken = ref('')
+/** 后端是否已存有 token（**不回传明文**，只回布尔）。 */
+const namedTokenConfigured = ref(false)
+/** 是否已启用固定地址（用于标题上的徽标）。 */
+const namedConfigured = computed(() => namedEnabled.value && namedTokenConfigured.value)
+
+/** 读取隧道配置（token 明文不返回，只告知是否已配置）。 */
+async function loadNamedConfig() {
+  try {
+    const res = await remoteApi<{
+      enabled: boolean
+      publicUrl: string
+      tokenConfigured: boolean
+      mode: string
+    }>('tunnel-config')
+    if (res.success && res.data) {
+      namedEnabled.value = res.data.enabled
+      namedPublicUrl.value = res.data.publicUrl || ''
+      namedTokenConfigured.value = res.data.tokenConfigured
+      namedToken.value = ''
+      // 没显式展开时，若已配置则自动展开，便于用户看到当前设置
+      if (res.data.enabled) { showNamedConfig.value = true }
+    }
+  } catch (e) {
+    console.warn('[远程访问] 读取隧道配置失败:', e)
+  }
+}
+
+/** 保存隧道配置。校验失败由后端返回原因（如地址不合法）。 */
+async function saveNamedConfig() {
+  busy.value = true
+  message.value = ''
+  try {
+    const body: Record<string, unknown> = {
+      enabled: namedEnabled.value,
+      publicUrl: namedPublicUrl.value,
+    }
+    // 只在用户输入了新 token 时才提交该字段：undefined 等价于「保留原值」
+    if (namedToken.value.trim()) { body.token = namedToken.value.trim() }
+    const res = await remoteApi('tunnel-config', { method: 'POST', body })
+    if (res.success) {
+      message.value = namedEnabled.value
+        ? '固定地址配置已保存。点「开启公网隧道」将使用该地址。'
+        : '已关闭固定地址，将回退为随机地址（快速隧道）。'
+      messageType.value = 'success'
+      await loadNamedConfig()
+      await refresh()
+    } else {
+      message.value = res.error || '保存失败'
+      messageType.value = 'error'
+    }
+  } catch (e) {
+    message.value = `保存失败：${e instanceof Error ? e.message : String(e)}`
+    messageType.value = 'error'
+  } finally {
+    busy.value = false
+  }
+}
 /** 长轮询定时器：设备在线状态（10s，页面隐藏时暂停）。 */
 let pollTimer: ReturnType<typeof setInterval> | null = null
 /** 隧道启动期间的高频轮询（1s），终态或卸载时清理。 */
@@ -560,6 +694,8 @@ onMounted(async () => {
     console.warn('[远程访问] 移动端适配失败:', e)
   }
   await refresh()
+  // 载入固定地址配置（token 明文不回传，只回「是否已配置」）
+  void loadNamedConfig()
   // 轻量轮询：设备在线状态与隧道状态变化（10s，页面隐藏时暂停）
   pollTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return
