@@ -73,14 +73,16 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { setToken, isTauri } from '@/utils/tauri-api'
 import { useToast } from '../../composables/useToast'
+import { resetSessionProbe } from '@/router'
 
 const toast = useToast()
 
 const router = useRouter()
+const route = useRoute()
 const loading = ref(false)
 const error = ref('')
 const showPassword = ref(false)
@@ -90,13 +92,25 @@ const form = ref({
   password: '',
 })
 
-onMounted(() => {
+onMounted(async () => {
   if (isTauri()) {
     router.replace('/')
     return
   }
   if (localStorage.getItem('supertool_token')) {
     router.replace('/')
+    return
+  }
+  // Cookie 模式下 JS 读不到凭据，只能问后端是否已登录；
+  // 否则已登录用户仍会停在登录页（点进去才发现本来就登录着）。
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' })
+    if (res.ok) {
+      router.replace('/')
+      return
+    }
+  } catch {
+    // 网络异常不阻断：让用户手动登录，失败时上方会给出提示
   }
 })
 
@@ -113,6 +127,8 @@ async function handleSubmit() {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      // 认证 Cookie 由响应下发，浏览器自动存储（JS 读不到 → 防 XSS 窃取）
+      credentials: 'same-origin',
       body: JSON.stringify({
         username: form.value.username,
         password: form.value.password,
@@ -132,9 +148,22 @@ async function handleSubmit() {
       throw new Error(data?.error || `请求失败（HTTP ${res.status}）`)
     }
 
-    if (data.success && data.data?.token) {
-      setToken(data.data.token)
-      router.replace('/')
+    if (data.success) {
+      // 认证已由后端写入 httpOnly Cookie（浏览器自动保管，JS 无法读取）。
+      // **绝不把响应体里的 token 写进 localStorage** —— 那是 XSS 的主要窃取目标，
+      // 存进去等于让本次改造白做（Cookie 防住的，localStorage 又漏出来）。
+      setToken(null)
+      resetSessionProbe()
+      // 版本错配兜底：若连的是**未升级的旧后端**（不下发 Cookie），此时没有任何
+      // 可用凭据，界面会立刻 401。探测一次，实在没有才退回 localStorage 方案
+      // （旧后端下这是唯一能用的认证方式，安全收益让位于可用性）。
+      const cookieWorks = await fetch('/api/auth/me', { credentials: 'same-origin' })
+        .then((r) => r.ok)
+        .catch(() => false)
+      if (!cookieWorks && data.data?.token) {
+        setToken(data.data.token)
+      }
+      router.replace(typeof route.query.redirect === 'string' ? route.query.redirect : '/')
     } else {
       const msg = data.error || '登录失败'
       error.value = msg

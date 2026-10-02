@@ -361,6 +361,8 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
+  // 认证走 httpOnly Cookie（浏览器自动携带，JS 读不到 → 防 XSS 窃取）。
+  // 仅在 Cookie 不可用的兜底场景（如 token 由外部注入）才回退 Authorization 头。
   if (token) {
     headers['Authorization'] = `Bearer ${token}`
   }
@@ -368,6 +370,8 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
   const res = await fetch(`${API_BASE}/api/invoke`, {
     method: 'POST',
     headers,
+    // 同源请求也显式带上 Cookie（部分浏览器/嵌入式 webview 的默认策略不统一）
+    credentials: 'same-origin',
     body: JSON.stringify({ cmd: command, args }),
   })
 

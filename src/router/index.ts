@@ -169,8 +169,8 @@ const router = createRouter({
   routes,
 });
 
-// Web 模式下的鉴权守卫
-router.beforeEach((to, _from, next) => {
+// Web 模式下的鉴权守卫（async：需探测 httpOnly Cookie 会话，JS 无法同步读取）
+router.beforeEach(async (to, _from, next) => {
   // Tauri 模式不需要鉴权
   if (isTauri()) {
     next()
@@ -189,14 +189,41 @@ router.beforeEach((to, _from, next) => {
     return
   }
 
-  // 检查 token
+  // 登录态判定：优先本地 token（兼容旧后端 / 桌面 IM），否则**探测 Cookie**。
+  //
+  // 为什么不能只看本地 token：认证已改走 httpOnly Cookie，JS 读不到它 ——
+  // 只看 `getToken()` 会把已登录用户反复弹回登录页（死循环）。
   const token = getToken()
-  if (!token) {
-    next({ path: '/login', query: { redirect: to.fullPath } })
+  if (token) {
+    next()
     return
   }
-
-  next()
+  if (await hasSessionCookie()) {
+    next()
+    return
+  }
+  next({ path: '/login', query: { redirect: to.fullPath } })
 })
+
+/**
+ * 探测服务端是否认可当前会话（httpOnly Cookie 对 JS 不可见，只能问后端）。
+ *
+ * 用 `/api/auth/me`：它挂在 auth 中间件后，401 即未登录。
+ * 结果**缓存到本次页面生命周期**，避免每次路由跳转都打一次请求。
+ */
+let sessionProbe: Promise<boolean> | null = null
+function hasSessionCookie(): Promise<boolean> {
+  if (!sessionProbe) {
+    sessionProbe = fetch('/api/auth/me', { credentials: 'same-origin' })
+      .then((r) => r.ok)
+      .catch(() => false)
+  }
+  return sessionProbe
+}
+
+/** 登录/登出后需重置探测缓存（否则状态会停留在旧结论）。 */
+export function resetSessionProbe() {
+  sessionProbe = null
+}
 
 export default router;
