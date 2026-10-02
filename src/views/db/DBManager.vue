@@ -259,6 +259,7 @@
                   :sort-column="activeSort?.column || null"
                   :sort-direction="activeSort?.direction || 'asc'"
                   title="query-result"
+                      :storage-key="`sql-${activeTab.connectionId}`"
                   @filter="handleFilterApply"
                   @filter-clear="handleFilterClear"
                   @refresh="() => doExecute(activeTab?.type === 'sql' ? (activeTab.sql || '') : '')"
@@ -315,6 +316,7 @@
                       :sort-column="activeSort?.column || null"
                       :sort-direction="activeSort?.direction || 'asc'"
                       :title="activeTab.tableName"
+                      :storage-key="`${activeTab.connectionId}|${activeTab.dbName || ''}|${activeTab.tableName}`"
                       @prev-page="handlePrevPage"
                       @next-page="handleNextPage"
                       @page-size-change="handlePageSizeChange"
@@ -324,6 +326,7 @@
                       @batch-update="handleBatchUpdate"
                       @insert-row="handleInsertRow"
                       @delete-row="handleDeleteRow"
+                      @delete-rows="handleDeleteRows"
                       @refresh="loadTableData"
                       @sort="handleSort"
                     />
@@ -1275,19 +1278,67 @@ async function handleInsertRow(row: Record<string, unknown>) {
 
 async function handleDeleteRow(row: Record<string, unknown>, _index: number) {
   if (!activeTab.value || activeTab.value.type !== 'tableData') {return}
+  // 删除不可逆，先确认再执行
+  const pk = tablePrimaryKeyColumns.value.length
+    ? tablePrimaryKeyColumns.value.map(k => `${k}=${formatCellForConfirm(row[k])}`).join(', ')
+    : JSON.stringify(row).slice(0, 80)
+  showConfirm(
+    '删除确认',
+    `确定要删除这行数据吗？此操作不可撤销。\n\n定位条件：${pk}`,
+    () => doDeleteRow(row),
+    true
+  )
+}
+
+function formatCellForConfirm(v: unknown): string {
+  if (v === null || v === undefined) {return 'NULL'}
+  const s = typeof v === 'object' ? JSON.stringify(v) : String(v)
+  return s.length > 40 ? s.slice(0, 40) + '…' : s
+}
+
+/** 批量删除：一次确认后逐行执行，汇总结果 */
+function handleDeleteRows(rows: Record<string, unknown>[]) {
+  if (!rows.length) {return}
+  showConfirm(
+    '批量删除确认',
+    `确定要删除选中的 ${rows.length} 行数据吗？此操作不可撤销。\n\n删除将逐行执行，失败的行会单独报告。`,
+    async () => {
+      let ok = 0
+      const errors: string[] = []
+      for (const row of rows) {
+        const success = await doDeleteRow(row, true)
+        if (success) {ok++} else {errors.push(JSON.stringify(row).slice(0, 60))}
+      }
+      if (errors.length) {
+        toast.error(`成功 ${ok} 行，失败 ${errors.length} 行`)
+      } else {
+        toast.success(`已删除 ${ok} 行`)
+      }
+      await loadTableData()
+    },
+    true
+  )
+}
+
+/** 实际执行单行删除；quiet=true 时不弹 toast、不刷新（由调用方汇总处理） */
+async function doDeleteRow(row: Record<string, unknown>, quiet = false): Promise<boolean> {
+  if (!activeTab.value || activeTab.value.type !== 'tableData') {return false}
   const tab = activeTab.value
   try {
     const plainRow = sanitizeForDB(row)
     const res = await getTauriAPI().dbDeleteTableRow(tab.connectionId, tab.tableName || '', plainRow!, tab.dbName)
     if (res?.success) {
-      toast.success('行已删除')
-      // Reload data to remove deleted row
-      await loadTableData()
-    } else {
-      toast.error('删除失败: ' + (res?.error || '未知错误'))
+      if (!quiet) {
+        toast.success('行已删除')
+        await loadTableData()
+      }
+      return true
     }
+    if (!quiet) {toast.error('删除失败: ' + (res?.error || '未知错误'))}
+    return false
   } catch (e: any) {
-    toast.error('删除失败: ' + (e?.message || '未知错误'))
+    if (!quiet) {toast.error('删除失败: ' + (e?.message || '未知错误'))}
+    return false
   }
 }
 
