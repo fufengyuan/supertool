@@ -18,6 +18,12 @@
       配对面板仅限本机使用。请在运行 SuperTool 的这台电脑上打开本页面。
     </div>
 
+    <!-- 后端不可达：明确提示，避免用户对着「加载中...」干等 -->
+    <div v-if="!backendReachable" class="px-3 py-2 rounded-md text-xs border bg-error/10 text-error border-error/30 leading-relaxed">
+      无法连接后端服务，状态未知。请确认 SuperTool 服务正在运行（本机 Web 服务端口
+      <code class="font-mono">14200</code>），稍后会自动重试。
+    </div>
+
     <template v-else>
       <!-- 状态区 -->
       <div class="flex items-center justify-between text-xs">
@@ -126,19 +132,22 @@
           </button>
         </div>
       </div>
-
-      <!-- 反馈 -->
-      <div
-        v-if="message"
-        class="px-3 py-1.5 rounded-md text-xs border"
-        :class="{
-          'bg-success/10 text-success border-success/30': messageType === 'success',
-          'bg-error/10 text-error border-error/30': messageType === 'error',
-        }"
-      >
-        {{ message }}
-      </div>
     </template>
+
+    <!-- 反馈气泡：必须放在 v-if/v-else 之外。
+         历史 bug：它原本在 `v-else`（后端可达分支）内部，而 `refresh` 失败会把
+         `backendReachable` 置 false → 整个 v-else 不渲染 → generateQr/stopTunnel
+         等操作刚设置的错误文案被一并隐藏，用户点了按钮「毫无反应」。 -->
+    <div
+      v-if="message"
+      class="px-3 py-1.5 rounded-md text-xs border"
+      :class="{
+        'bg-success/10 text-success border-success/30': messageType === 'success',
+        'bg-error/10 text-error border-error/30': messageType === 'error',
+      }"
+    >
+      {{ message }}
+    </div>
   </div>
 </template>
 
@@ -311,24 +320,50 @@ function renderQr(text: string) {
   qrDataUrl.value = canvas.toDataURL('image/png')
 }
 
+/** 状态接口连续失败次数（用于「连接失败」提示与退避）。 */
+const statusFailStreak = ref(0)
+/** 后端是否可达；false 时界面给出明确提示而非静默「加载中」。 */
+const backendReachable = ref(true)
+
 async function refresh() {
-  const res = await remoteApi<RemoteStatus>('status')
-  if (res.success && res.data) {
-    status.value = res.data
-    const st = res.data.tunnel?.state ?? 'off'
-    const pub = res.data.publicUrl
-    // 状态机决策见 tunnelProgress.ts（纯函数，含历史 bug 的回归说明）
-    tunnelOn.value = nextTunnelOn({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value })
-
-    // 隧道就绪后，若二维码仍指向非公网地址则重铸（否则用户扫到的是局域网旧码）
-    if (shouldRegenQrForPublicUrl({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value, pairUrl: pairUrl.value })) {
-      void regenQrForPublicUrl()
-    }
-
-    // 状态驱动轮询开关：启动中/启动请求已发出 → 保持高频刷新，终态即停
-    if (shouldKeepPolling({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value })) startTunnelPolling()
-    else stopTunnelPolling()
+  let res: { success: boolean; data?: RemoteStatus; error?: string }
+  try {
+    res = await remoteApi<RemoteStatus>('status')
+  } catch (e) {
+    // remoteApi 内部已兜底，走到这里说明是意外异常：不要让 busy 卡死
+    res = { success: false, error: e instanceof Error ? e.message : '请求异常' }
   }
+  if (!res.success || !res.data) {
+    statusFailStreak.value += 1
+    // 首次失败就提示（不必等阈值），避免用户对着「加载中...」干等
+    if (statusFailStreak.value === 1) {
+      backendReachable.value = false
+      message.value = `无法连接后端服务：${res.error || '未知错误'}`
+      messageType.value = 'error'
+    }
+    return
+  }
+  if (!backendReachable.value) {
+    // 恢复可达：清掉错误提示（仅当当前提示就是连接错误时）
+    backendReachable.value = true
+    if (/无法连接后端服务/.test(message.value)) { message.value = '' }
+  }
+  statusFailStreak.value = 0
+
+  status.value = res.data
+  const st = res.data.tunnel?.state ?? 'off'
+  const pub = res.data.publicUrl
+  // 状态机决策见 tunnelProgress.ts（纯函数，含历史 bug 的回归说明）
+  tunnelOn.value = nextTunnelOn({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value })
+
+  // 隧道就绪后，若二维码仍指向非公网地址则重铸（否则用户扫到的是局域网旧码）
+  if (shouldRegenQrForPublicUrl({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value, pairUrl: pairUrl.value })) {
+    void regenQrForPublicUrl()
+  }
+
+  // 状态驱动轮询开关：启动中/启动请求已发出 → 保持高频刷新，终态即停
+  if (shouldKeepPolling({ state: st, publicUrl: pub, tunnelOn: tunnelOn.value })) startTunnelPolling()
+  else stopTunnelPolling()
 }
 
 /** 隧道就绪后重铸二维码（复用已有令牌的 base 换成公网地址）。 */
@@ -348,6 +383,9 @@ async function regenQrForPublicUrl() {
       message.value = '公网隧道已就绪，二维码已自动更新为公网地址，可直接扫码配对。'
       messageType.value = 'success'
     }
+    // 失败不打断流程：隧道仍可用，用户可手动点「刷新二维码」重试
+  } catch (e) {
+    console.warn('[远程访问] 自动重铸二维码失败:', e)
   } finally {
     regenning = false
   }
@@ -397,6 +435,9 @@ async function generateQr() {
     message.value = '二维码已生成。用手机扫码即可配对（令牌有效期 10 分钟）。'
     messageType.value = 'success'
     await refresh()
+  } catch (e) {
+    message.value = `生成二维码失败：${e instanceof Error ? e.message : String(e)}`
+    messageType.value = 'error'
   } finally {
     busy.value = false
   }
@@ -412,8 +453,11 @@ async function startTunnel() {
     // 指向局域网地址的二维码（历史 bug：表现为「怎么老是开启不了公网访问」）。
     tunnelOn.value = true
     await generateQr()
-    message.value = '公网隧道启动中，进度见下方（通常 3~15 秒）。URL 就绪后请点「刷新二维码」扫码。'
+    message.value = '公网隧道启动中，进度见下方（通常 3~15 秒）。URL 就绪后二维码会自动更新。'
     messageType.value = 'success'
+  } catch (e) {
+    message.value = `启动隧道失败：${e instanceof Error ? e.message : String(e)}`
+    messageType.value = 'error'
   } finally {
     busy.value = false
   }
@@ -431,7 +475,13 @@ async function stopTunnel() {
       message.value = '已停止远程访问并关闭隧道。'
       messageType.value = 'success'
       await refresh()
+    } else {
+      message.value = res.error || '停止失败'
+      messageType.value = 'error'
     }
+  } catch (e) {
+    message.value = `停止失败：${e instanceof Error ? e.message : String(e)}`
+    messageType.value = 'error'
   } finally {
     busy.value = false
   }
@@ -449,7 +499,13 @@ async function stopAll() {
       message.value = '已停止远程访问：全部设备已撤销，隧道已关闭。'
       messageType.value = 'success'
       await refresh()
+    } else {
+      message.value = res.error || '停止失败'
+      messageType.value = 'error'
     }
+  } catch (e) {
+    message.value = `停止失败：${e instanceof Error ? e.message : String(e)}`
+    messageType.value = 'error'
   } finally {
     busy.value = false
   }
@@ -462,6 +518,9 @@ async function revoke(deviceId: string) {
     message.value = res.success ? '设备已撤销（其下一次请求即被切断）。' : res.error || '撤销失败'
     messageType.value = res.success ? 'success' : 'error'
     await refresh()
+  } catch (e) {
+    message.value = `撤销失败：${e instanceof Error ? e.message : String(e)}`
+    messageType.value = 'error'
   } finally {
     busy.value = false
   }
@@ -480,8 +539,13 @@ async function copyPairUrl() {
 }
 
 onMounted(async () => {
-  // 移动端竖屏访问设置页时启用触控适配（与桌面端同一份界面）
-  if (isPortraitTouchDevice()) applyMobileAdaptation()
+  // 移动端竖屏访问设置页时启用触控适配（与桌面端同一份界面）。
+  // 包 try：适配失败不应阻断状态加载（只是视觉调整）。
+  try {
+    if (isPortraitTouchDevice()) applyMobileAdaptation()
+  } catch (e) {
+    console.warn('[远程访问] 移动端适配失败:', e)
+  }
   await refresh()
   // 轻量轮询：设备在线状态与隧道状态变化（10s，页面隐藏时暂停）
   pollTimer = setInterval(() => {

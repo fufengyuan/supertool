@@ -66,7 +66,8 @@ function startingPhasePercent(phase: string | undefined, elapsed: number): numbe
       return PHASE_LOCATING_PERCENT
     case 'spawning':
       return PHASE_SPAWNING_PERCENT
-    case 'waitingForUrl': {
+    case 'waitingForUrl':
+    case 'waitingForReady': {
       // 按已用时长线性爬升：base + elapsed / URL_TIMEOUT * (max - base)，到 max 封顶
       const ratio = Math.min(elapsed / (URL_TIMEOUT_SEC * 1000), 1)
       const span = PHASE_WAIT_MAX_PERCENT - PHASE_WAIT_BASE_PERCENT
@@ -92,6 +93,10 @@ export function phaseLabel(input: TunnelProgressInput): string {
         case 'waitingForUrl': {
           const waited = Math.floor(elapsedMs(input.startedAtMs, now) / 1000)
           return `等待公网地址分配…（已等待 ${waited} 秒）${retry}`
+        }
+        case 'waitingForReady': {
+          const waited = Math.floor(elapsedMs(input.startedAtMs, now) / 1000)
+          return `地址已分配，正在注册到边缘节点…（已等待 ${waited} 秒）${retry}`
         }
         default:
           return `启动中…${retry}`
