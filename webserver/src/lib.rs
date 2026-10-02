@@ -11,6 +11,7 @@ pub mod dispatch_verbatim;
 pub mod error;
 pub mod im_download;
 pub mod ownership;
+pub mod msg_crypto;
 pub mod ratelimit;
 pub mod remote;
 pub mod security;
@@ -50,6 +51,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(auth::login_handler))
         .route("/api/auth/has-users", get(auth::has_users_handler))
         .route("/api/health", get(health_handler))
+        // 报文加密握手（无需鉴权：握手本身不含敏感数据，且登录前就要能加密）
+        .route("/api/crypto/handshake", post(crypto_handshake_handler))
+        // 加密能力探测：前端据此决定是否走加密通道（旧后端无此路由 → 404 → 降级明文）
+        .route("/api/crypto/info", get(crypto_info_handler))
         .route("/ws", get(ws::ws_handler));
 
     // 静态资源（嵌入编译期）
@@ -68,7 +73,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::http::HeaderValue::from_static("http://127.0.0.1:1420"),
         ])
         .allow_methods([axum::http::Method::GET, axum::http::Method::POST, axum::http::Method::OPTIONS])
-        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION]);
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+            // 报文加密标记（桌面端 webview 跨域携带时需放行，否则预检失败）
+            axum::http::header::HeaderName::from_static("x-supertool-encrypted"),
+        ])
+        // 让前端能读到「响应已加密」标记（默认跨域不暴露自定义响应头）
+        .expose_headers([axum::http::header::HeaderName::from_static("x-supertool-encrypted")]);
 
     Router::new()
         .nest("/api", api_routes)
@@ -80,6 +92,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             remote::gate::gate_middleware,
+        ))
+        // 报文加密：解密请求体 / 加密响应体（仅当客户端声明 X-SuperTool-Encrypted: 1）。
+        // 位置在门控**之内**、业务路由**之外**：门控需要读请求头判来源（明文头不受影响），
+        // 而业务 handler 必须拿到明文 body。CSP 等安全头在其外层照常生效。
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security::msg_crypto_middleware,
         ))
         // 全局安全响应头（含静态资源、健康检查，统一加，不影响可用性；不加 HSTS）
         .layer(axum::middleware::from_fn(
@@ -104,4 +123,41 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// 健康检查
 async fn health_handler() -> &'static str {
     "ok"
+}
+
+/// 加密能力探测。
+///
+/// 前端在启动时探一次：返回 200 即支持应用层加密；旧后端会因路由不存在返回 404，
+/// 前端据此降级为明文（保证前后端版本错配时仍可用）。
+async fn crypto_info_handler(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "success": true,
+        "data": {
+            "enabled": state.msg_crypto.is_enabled(),
+            "alg": "X25519+HKDF-SHA256+AES-256-GCM",
+            "serverPublicKey": state.msg_crypto.server_public_key_b64(),
+        }
+    }))
+}
+
+/// 报文加密握手：客户端提交临时公钥，服务端返回会话 id。
+///
+/// 服务端公钥**同时**在响应体与 `/api/crypto/info` 里返回：前端可对比两处取值，
+/// 检测是否存在只在中间替换了某一处的中间人（不是一个完整的公钥指纹机制，
+/// 但能挡住「只改一处」的粗糙攻击）。
+async fn crypto_handshake_handler(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::Json(req): axum::Json<crate::msg_crypto::HandshakeRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match state.msg_crypto.handshake(&req) {
+        Ok(resp) => axum::Json(serde_json::json!({ "success": true, "data": resp })).into_response(),
+        Err(why) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "success": false, "error": why })),
+        )
+            .into_response(),
+    }
 }

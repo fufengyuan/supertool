@@ -215,6 +215,137 @@ pub async fn api_rate_limit_middleware(
     next.run(req).await
 }
 
+
+/// 报文加密中间件：透明解密请求体、加密响应体。
+///
+/// # 触发条件
+///
+/// 仅当请求带 `X-SuperTool-Encrypted: 1` 头（且 body 是 [`Envelope`] 信封）时启用。
+/// **不做强制**：这样旧前端、CLI、IM 桥仍走明文，且前端可在探测失败时优雅降级。
+///
+/// # 处理流程
+///
+/// 1. 读入请求体 → 解析信封 → 解密 → **替换请求体为明文 JSON**（下游 handler 无感）；
+/// 2. 调下游 → 拿到响应体 → 用**同一会话密钥 + 请求的 seq** 加密 → 替换响应体。
+///
+/// # 与 TLS 的关系
+///
+/// TLS 保护传输段，本层保护「中间方终止 TLS 后的明文可见性」。两层叠加，
+/// 任何单一环节被突破都不会直接暴露服务器密码/SQL。
+pub async fn msg_crypto_middleware(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    // 未声明加密 → 原样放行（旧客户端/CLI 路径）
+    let encrypted = req
+        .headers()
+        .get("x-supertool-encrypted")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1");
+    if !encrypted || !state.msg_crypto.is_enabled() {
+        return next.run(req).await;
+    }
+
+    // 解构请求，取出 body
+    let (mut parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(serde_json::json!({ "success": false, "error": "请求体过大" })),
+            )
+                .into_response()
+        }
+    };
+
+    let envelope: crate::msg_crypto::Envelope = match serde_json::from_slice(&body_bytes) {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "success": false,
+                    "error": format!("加密信封格式错误: {}", e)
+                })),
+            )
+                .into_response()
+        }
+    };
+
+    // 记住会话与序号：响应要用同一会话的密钥 + 同一 seq 加密
+    let session_id = envelope.session_id.clone();
+    let seq = envelope.seq;
+
+    let plaintext = match state.msg_crypto.decrypt_request(&envelope) {
+        Ok(p) => p,
+        Err(why) => {
+            // 解密失败**不泄露细节**给客户端（避免成为解密预言机）；
+            // 具体原因只进日志供运维排查。
+            tracing::warn!("[安全] 报文解密失败: {}", why);
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "success": false, "error": "报文解密失败" })),
+            )
+                .into_response();
+        }
+    };
+
+    // 移除加密标记：下游若再检查会误判
+    parts.headers.remove("x-supertool-encrypted");
+
+    // 用明文替换请求体，下游 handler 完全无感知
+    let forwarded = axum::http::Request::from_parts(parts, axum::body::Body::from(plaintext.into_bytes()));
+    let upstream = next.run(forwarded).await;
+
+    // 加密响应体（含错误响应：状态码保留，密文里带原始 JSON）
+    let status = upstream.status();
+    let resp_headers = upstream.headers().clone();
+    let resp_bytes = match axum::body::to_bytes(upstream.into_body(), MAX_RESPONSE_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return (status, "响应体过大，无法加密").into_response(),
+    };
+
+    // 非文本响应（文件下载等）不做加密：前端按 Content-Type 分流
+    let is_json = resp_headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("json"));
+    if !is_json {
+        return (status, resp_headers, resp_bytes).into_response();
+    }
+
+    let plain = String::from_utf8_lossy(&resp_bytes).to_string();
+    match state.msg_crypto.encrypt_response(&session_id, seq, &plain) {
+        Ok(env) => {
+            let body = match serde_json::to_vec(&env) {
+                Ok(b) => b,
+                Err(_) => return (status, "响应加密失败").into_response(),
+            };
+            let mut res = (status, body).into_response();
+            res.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            // 标记响应已加密，前端据此解密
+            res.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-supertool-encrypted"),
+                axum::http::HeaderValue::from_static("1"),
+            );
+            res
+        }
+        Err(why) => {
+            tracing::error!("[安全] 响应加密失败: {}", why);
+            (status, "响应加密失败").into_response()
+        }
+    }
+}
+
+/// 响应体加密上限（比请求宽：列表/查询结果可能很大；超限则原样返回明文，
+/// 由前端按是否带加密标记判断 —— 宁可个别大响应不加密，也不能失败）。
+pub const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;

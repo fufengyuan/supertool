@@ -16,6 +16,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 jsonwebtoken = "9"
 sha2 = "0.11"
+# 应用层报文加密：X25519 密钥协商 + AES-256-GCM 对称加密
+aes-gcm = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.13"
 scrypt = "0.11"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }

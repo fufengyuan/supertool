@@ -19,6 +19,8 @@ pub struct AppState {
     pub wg: WireGuardManager,
     /// 登录失败限流（按 IP 与 IP+用户名 双 key，5 分钟窗口）
     pub login_limiter: RateLimiter,
+    /// 应用层报文加密（X25519 + AES-GCM，公网链路上的第二道锁）。
+    pub msg_crypto: std::sync::Arc<crate::msg_crypto::MessageCrypto>,
     /// 通用 API 限流（按「来源 IP」计数，1 分钟窗口）。
     ///
     /// **为什么需要**：`/api/invoke` 是万能命令入口，单次请求可能触发 SSH 连接、
@@ -68,6 +70,7 @@ impl AppState {
             // 600/min = 10/s 足够宽裕，又能挡住脚本级轰炸。**只对公网来源生效**
             // （见 lib.rs 的接入点），本机桌面/CLI 不受影响。
             // 环境变量可覆盖：便于压测/验证，也让部署方能按自己流量调整。
+            msg_crypto: std::sync::Arc::new(crate::msg_crypto::MessageCrypto::new()),
             api_limiter: RateLimiter::new(
                 Duration::from_secs(60),
                 std::env::var("SUPERTOOL_API_RATE_LIMIT")

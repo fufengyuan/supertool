@@ -19,6 +19,14 @@ export function isTauri(): boolean {
   return typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
 }
 
+import {
+  ENCRYPTED_HEADER,
+  encryptRequest,
+  decryptResponse,
+  resetCryptoSession,
+  type Envelope,
+} from './msg-crypto'
+
 /** Web 模式下的 JWT token（存在 localStorage） */
 const TOKEN_KEY = 'supertool_token'
 
@@ -355,6 +363,41 @@ async function invokeTauri(command: string, args: Record<string, unknown>): Prom
   return invoke(command, args)
 }
 
+/**
+ * 读取响应 JSON，必要时解密。
+ *
+ * 判定依据是**响应头 `x-supertool-encrypted: 1`**（不是「我们发了加密请求」）——
+ * 服务端可能因响应体过大、非 JSON 内容而不加密，前端必须按实际标记分流，
+ * 否则会把明文当信封解析。
+ */
+async function readMaybeEncryptedJson(
+  res: Response,
+  sentSeq: number | null,
+): Promise<any> {
+  const isEncrypted = res.headers.get(ENCRYPTED_HEADER) === '1'
+  if (!isEncrypted) {
+    return res.json().catch(() => null)
+  }
+  let envelope: Envelope
+  try {
+    envelope = await res.json()
+  } catch {
+    return { success: false, error: '加密响应格式错误' }
+  }
+  const r = await decryptResponse(envelope)
+  if (!r.ok) {
+    // 解密失败（多为服务端重启导致会话失效）→ 重建会话并提示重试，
+    // 不静默返回空数据（那会让上层以为"操作成功但没数据"）。
+    resetCryptoSession()
+    return { success: false, error: '加密会话已失效，请重试' }
+  }
+  try {
+    return JSON.parse(r.plaintext)
+  } catch {
+    return { success: false, error: '解密后内容不是合法 JSON' }
+  }
+}
+
 /** Web 模式下的 HTTP invoke */
 async function invokeWeb(command: string, args: Record<string, unknown>): Promise<unknown> {
   const token = getToken()
@@ -367,12 +410,24 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
     headers['Authorization'] = `Bearer ${token}`
   }
 
+  // 应用层报文加密（在 TLS 之上再加一层，见 msg-crypto.ts 的能力边界说明）。
+  // 服务端不可用/浏览器不支持时**自动降级为明文**，绝不因加密失败而让功能不可用。
+  const plainBody = JSON.stringify({ cmd: command, args })
+  let body = plainBody
+  let sentSeq: number | null = null
+  const enc = await encryptRequest(plainBody)
+  if (enc) {
+    body = enc.body
+    sentSeq = enc.seq
+    headers[ENCRYPTED_HEADER] = '1'
+  }
+
   const res = await fetch(`${API_BASE}/api/invoke`, {
     method: 'POST',
     headers,
     // 同源请求也显式带上 Cookie（部分浏览器/嵌入式 webview 的默认策略不统一）
     credentials: 'same-origin',
-    body: JSON.stringify({ cmd: command, args }),
+    body,
   })
 
   // 凭证失效自愈：服务端密钥轮换/数据目录切换后，旧 token 会 InvalidSignature。
@@ -386,7 +441,7 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
     return { success: false, error: '登录已过期，请重新登录' }
   }
 
-  const data = await res.json()
+  const data = await readMaybeEncryptedJson(res, sentSeq)
   // 业务层 token 失效（HTTP 200 但 error 含签名/无效字样）同样自愈
   if (!isStandardResponse(data) && typeof data?.error === 'string'
       && /token|InvalidSignature|无效/i.test(data.error) && /token|签名/i.test(data.error)) {
