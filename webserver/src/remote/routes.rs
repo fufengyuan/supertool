@@ -47,6 +47,7 @@ pub fn remote_router() -> Router<Arc<AppState>> {
         .route("/api/remote/pair", post(remote_pair))
         .route("/api/remote/revoke", post(remote_revoke))
         .route("/api/remote/stop", post(remote_stop))
+        .route("/api/remote/tunnel-config", get(remote_tunnel_config_get).post(remote_tunnel_config_set))
 }
 
 // ==================== 配对链路 ====================
@@ -251,13 +252,21 @@ async fn remote_pair(
     // 可选：本次同时开启隧道（URL 就绪后经 on_url 写回 public base）
     if req.auto_tunnel == Some(true) {
         let port = app.remote_port();
-        let target = format!("http://127.0.0.1:{}", port);
-        tracing::info!("[远程访问] 收到开启隧道请求，转发目标={} (remote_port={})", target, port);
         if port == 0 {
-            tracing::error!("[远程访问] remote_port 仍为 0（端口未回填），隧道无法启动");
+            tracing::error!("[远程访问] remote_port 仍为 0（端口未回填），快速隧道无法启动");
         }
-        remote.tunnel.start(&target);
-        tracing::info!("[远程访问] tunnel.start 已调用，当前状态={:?}", remote.tunnel.state());
+        // 目标由配置决定：配置了命名隧道则用固定地址，否则退回快速隧道
+        match remote.resolve_tunnel_target(port, true) {
+            Some(target) => {
+                tracing::info!("[远程访问] 收到开启隧道请求，目标={:?}", target);
+                remote.tunnel.start(&target);
+                tracing::info!(
+                    "[远程访问] tunnel.start 已调用，当前状态={:?}",
+                    remote.tunnel.state()
+                );
+            }
+            None => tracing::warn!("[远程访问] 无可用隧道目标（配置为关闭且未请求快速隧道）"),
+        }
     }
 
     let issued = remote.with_pairing(|svc| svc.issue(req.address.as_deref()));
@@ -342,6 +351,75 @@ async fn remote_stop(State(app): State<Arc<AppState>>) -> Response {
     let _ = remote.with_pairing(|svc| svc.stop());
     remote.persist_devices();
     // 停止隧道：撤销后公网入口无意义，且避免子进程残留
+    remote.tunnel.stop();
+    remote.set_public_base_url(None);
+    Json(json!({ "success": true })).into_response()
+}
+
+// ==================== 命名隧道配置 ====================
+
+/// `GET /api/remote/tunnel-config`：读取隧道配置。
+///
+/// **不回传 token 明文** —— 只回 `tokenConfigured: bool`。凭据出网后可能残留在
+/// 浏览器缓存/日志/截图里，且前端本来也不需要它（只需知道"填没填"）。
+async fn remote_tunnel_config_get(State(app): State<Arc<AppState>>) -> Response {
+    let Some(remote) = app.remote.clone() else {
+        return not_enabled();
+    };
+    let cfg = remote.tunnel_config();
+    Json(json!({
+        "success": true,
+        "data": {
+            "enabled": cfg.enabled,
+            "publicUrl": cfg.public_url,
+            "tokenConfigured": !cfg.token.trim().is_empty(),
+            // 当前实际生效的模式（含「配了但缺字段」的提示）
+            "mode": match super::tunnel_config::resolve_mode(&cfg) {
+                Ok(super::tunnel_config::TunnelMode::Named) => "named",
+                Ok(_) => "off",
+                Err(why) => why,
+            },
+        }
+    }))
+    .into_response()
+}
+
+/// 请求体：`POST /api/remote/tunnel-config`。
+///
+/// `token` 三态（与项目既有约定一致）：`Some("")` = 显式清空、`Some(v)` = 新值、
+/// `None` = 保留原值 —— 前端只改地址时不需重新粘贴凭据。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TunnelConfigRequest {
+    enabled: bool,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    public_url: String,
+}
+
+/// `POST /api/remote/tunnel-config`：保存命名隧道配置。
+///
+/// 校验失败返回 400（而非静默存下），避免出现「看着配好了但跑不起来」的状态。
+async fn remote_tunnel_config_set(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<TunnelConfigRequest>,
+) -> Response {
+    let Some(remote) = app.remote.clone() else {
+        return not_enabled();
+    };
+    let prev = remote.tunnel_config();
+    let cfg = super::tunnel_config::RemoteTunnelConfig {
+        enabled: req.enabled,
+        // None = 保留原值（只改地址时不必重传凭据）
+        token: req.token.unwrap_or(prev.token),
+        public_url: req.public_url.trim().to_string(),
+    };
+    if let Err(why) = remote.save_tunnel_config(cfg) {
+        return error_response(StatusCode::BAD_REQUEST, why);
+    }
+    // 配置变更后停止当前隧道：下次开启会按新配置重新 spawn。
+    // 若让旧进程继续跑，用户会看到「已切到命名隧道但地址还是随机的」的错位状态。
     remote.tunnel.stop();
     remote.set_public_base_url(None);
     Json(json!({ "success": true })).into_response()

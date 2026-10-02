@@ -79,7 +79,8 @@ fn temp_path(file: &Path) -> PathBuf {
 }
 
 /// 以 0600 权限写入（POSIX 下生效；Windows 忽略 mode 位，与参考实现一致）。
-fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+/// 以 0600 权限写文件（含凭据的文件共用此函数，避免各处重复设权限逻辑）。
+pub(crate) fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);

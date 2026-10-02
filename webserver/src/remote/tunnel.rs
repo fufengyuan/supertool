@@ -44,6 +44,68 @@ pub enum TunnelPhase {
     WaitingForReady,
 }
 
+/// 隧道运行目标（决定 spawn 时用哪条命令行）。
+///
+/// 对照 dsh 原版 `tunnel.ts` 的 `TunnelTarget`：
+/// - `Quick`：`cloudflared tunnel --url <本地地址> ...` —— 免账号，
+///   但 **每次启动分配随机域名**（`trycloudflare.com`），手机书签会失效。
+/// - `Named`：`cloudflared tunnel run --token <token>` —— 地址由 CF 账号侧的
+///   隧道配置固定，**每次启动同一地址**，书签长期有效。
+#[derive(Clone, PartialEq, Eq)]
+pub enum TunnelTarget {
+    /// 快速隧道：转发到指定本地地址。
+    Quick {
+        /// 本地转发目标（`http://127.0.0.1:<port>`）。
+        target_url: String,
+    },
+    /// 命名隧道：用账号 token 运行，公网地址固定。
+    Named {
+        /// Cloudflare 隧道 token。
+        token: String,
+        /// 固定公网地址（用于写回 public_base；命名隧道不从 stderr 解析地址）。
+        public_url: String,
+    },
+}
+
+impl std::fmt::Debug for TunnelTarget {
+    /// 手写 `Debug`：**脱敏 token**。
+    ///
+    /// 该类型会被 `tracing::info!("目标={:?}", target)` 打印，派生实现会把
+    /// Cloudflare 隧道凭据明文写进日志文件（实测已发生过）。token 等同密钥，
+    /// 一旦落进日志就意味着长期泄露面。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TunnelTarget::Quick { target_url } => f
+                .debug_struct("Quick")
+                .field("target_url", target_url)
+                .finish(),
+            TunnelTarget::Named { token, public_url } => f
+                .debug_struct("Named")
+                .field(
+                    "token",
+                    &if token.is_empty() { "(empty)" } else { "(redacted)" },
+                )
+                .field("public_url", public_url)
+                .finish(),
+        }
+    }
+}
+
+impl TunnelTarget {
+    /// 去重键：模式 + 目标。切换模式或换 token 都必须重启进程。
+    fn dedup_key(&self) -> String {
+        match self {
+            TunnelTarget::Quick { target_url } => format!("quick:{}", target_url),
+            // token 只取前 8 位做键：键会存进 `target` 字段，避免长期持有完整凭据副本；
+            // 8 位足以区分不同隧道。
+            TunnelTarget::Named { token, public_url } => {
+                let short: String = token.chars().take(8).collect();
+                format!("named:{}:{}", public_url, short)
+            }
+        }
+    }
+}
+
 /// 隧道可观测状态。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -296,11 +358,14 @@ impl TunnelManager {
     /// 启动隧道并返回异步任务（在后台完成 URL 解析与退避重启）。
     ///
     /// 幂等：已在运行同一目标时不重复启动。目标变化时先销毁旧进程。
-    pub fn start(self: &Arc<Self>, target_url: &str) {
+    pub fn start(self: &Arc<Self>, target: &TunnelTarget) {
+        // 去重键包含模式：quick 与 named 的目标形态不同，
+        // 仅比较「本地转发地址」会把两者误判为同一个（切换模式时不重启）。
+        let key = target.dedup_key();
         let same_running = {
             let t = self.target.lock().ok();
             let s = self.state.lock().ok();
-            let target_matches = t.as_ref().and_then(|g| g.as_ref()).is_some_and(|e| e == target_url);
+            let target_matches = t.as_ref().and_then(|g| g.as_ref()).is_some_and(|e| *e == key);
             let live = s.as_ref().is_some_and(|state| matches!(&**state, TunnelState::Starting { .. } | TunnelState::Running { .. }));
             target_matches && live
         };
@@ -309,7 +374,7 @@ impl TunnelManager {
         }
         self.destroy();
         self.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
-        *self.lock_target() = Some(target_url.to_string());
+        *self.lock_target() = Some(key);
         // ⚠️ 代次必须在 destroy() **之后**取：
         // `destroy()` 内部会 fetch_add(generation)，若先取号再 destroy，本任务拿到的
         // generation 会立刻落后于当前值 → `run_loop` 一进循环 `is_stale` 即为真 →
@@ -320,7 +385,7 @@ impl TunnelManager {
             + 1;
 
         let me = Arc::clone(self);
-        let target = target_url.to_string();
+        let target = target.clone();
         tokio::spawn(async move { me.run_loop(target, generation).await });
     }
 
@@ -344,7 +409,7 @@ impl TunnelManager {
     }
 
     /// 单次尝试 + 退避重启循环。
-    async fn run_loop(self: Arc<Self>, target: String, generation: u64) {
+    async fn run_loop(self: Arc<Self>, target: TunnelTarget, generation: u64) {
         let mut attempts: u32 = 0;
         // 「曾就绪后崩溃」的独立计数。与 `attempts` 分开是因为语义不同：
         // 启动失败可快速重试，而已证明可用的隧道崩溃应更宽容地重启。
@@ -481,7 +546,7 @@ impl TunnelManager {
     /// `Ok(DiedAfterReady)` = 曾就绪但进程随后退出（调用方立即重启）。
     async fn attempt_once(
         &self,
-        target: &str,
+        target: &TunnelTarget,
         generation: u64,
         attempts: u32,
     ) -> Result<AttemptOutcome, String> {
@@ -524,6 +589,9 @@ impl TunnelManager {
             }
         };
 
+        // 阶段推进：named 模式地址已知（无需等 stderr 解析），但**同样要等注册信号** ——
+        // 未注册时公网依旧 CF 1033/530。故两种模式都从 WaitingForUrl 起步，
+        // 区别只是 named 的 URL 直接取自配置。
         self.set_phase(TunnelPhase::WaitingForUrl, started_at_ms, attempts);
         // 拿到 URL 时把面板阶段推进到 WaitingForReady（此时公网仍不可达，需等注册）
         let (url, ready, last_error) =
@@ -531,6 +599,13 @@ impl TunnelManager {
                 self.set_phase(TunnelPhase::WaitingForReady, started_at_ms, attempts);
             })
             .await;
+
+        // named 模式：token 不含主机名，地址只能取自配置；stderr 里**不会有**
+        // trycloudflare URL，故不能依赖 `url` 的解析结果。
+        let url = match target {
+            TunnelTarget::Named { public_url, .. } => Some(public_url.clone()),
+            TunnelTarget::Quick { .. } => url,
+        };
 
         let Some(url) = url else {
             // 超时或进程提前退出：清理后交回重试（附上 stderr 里的 ERR 便于诊断）
@@ -601,17 +676,37 @@ pub fn backoff_delay(attempts: u32) -> Duration {
     Duration::from_millis(millis.min(RESTART_MAX.as_millis() as u64))
 }
 
-/// 启动 cloudflared 快速隧道子进程。
-fn spawn_cloudflared(binary: &Path, target: &str) -> std::io::Result<Child> {
+/// 启动 cloudflared 子进程（按目标类型选择命令行）。
+///
+/// 两条命令行的差异（对照 dsh `tunnel.ts` 的 `quickTunnelArgs` / `namedTunnelArgs`）：
+/// ```text
+/// quick: cloudflared tunnel --url http://127.0.0.1:<port> --no-autoupdate --protocol http2
+/// named: cloudflared tunnel --no-autoupdate --protocol http2 run --token <TOKEN>
+/// ```
+/// 注意 `run` 在 named 模式下位于公共参数**之后**（与 cloudflared CLI 的子命令位置一致）。
+fn spawn_cloudflared(binary: &Path, target: &TunnelTarget) -> std::io::Result<Child> {
     let mut cmd = Command::new(binary);
-    cmd.arg("tunnel")
-        .arg("--url")
-        .arg(target)
-        .arg("--no-autoupdate")
-        // 见模块头部：http2 走 TCP，避开 QUIC 卡死
-        .arg("--protocol")
-        .arg("http2")
-        .stdin(Stdio::null())
+    match target {
+        TunnelTarget::Quick { target_url } => {
+            cmd.arg("tunnel")
+                .arg("--url")
+                .arg(target_url)
+                .arg("--no-autoupdate")
+                // 见模块头部：http2 走 TCP，避开 QUIC 卡死
+                .arg("--protocol")
+                .arg("http2");
+        }
+        TunnelTarget::Named { token, .. } => {
+            cmd.arg("tunnel")
+                .arg("--no-autoupdate")
+                .arg("--protocol")
+                .arg("http2")
+                .arg("run")
+                .arg("--token")
+                .arg(token);
+        }
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     // Unix：新进程组，便于整组 kill（防 cloudflared 派生的子进程成为孤儿）
@@ -744,6 +839,78 @@ fn kill_process_group_with(child: &mut Child, grace: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_target_debug_redacts_token() {
+        // 关键回归：routes 会用 `{:?}` 打印目标。派生 Debug 会把 token 明文写进
+        // 日志文件（实测已发生），token 等同密钥，泄漏面长期存在。
+        let t = TunnelTarget::Named {
+            token: "eyJhIjoiU1VQRVJfU0VDUkVUIn0".into(),
+            public_url: "https://x.example.com".into(),
+        };
+        let rendered = format!("{:?}", t);
+        assert!(!rendered.contains("SUPER_SECRET"), "token 不得出现在 Debug 输出: {}", rendered);
+        assert!(rendered.contains("redacted"), "应标明已脱敏");
+        assert!(rendered.contains("https://x.example.com"), "地址可保留（便于排查）");
+        // 空 token 单独标注，便于区分「没填」与「已配置」
+        let empty = TunnelTarget::Named { token: String::new(), public_url: "https://y.example.com".into() };
+        assert!(format!("{:?}", empty).contains("(empty)"));
+    }
+
+    #[test]
+    fn quick_target_debug_shows_local_url() {
+        // quick 无凭据，应完整展示便于排查
+        let t = TunnelTarget::Quick { target_url: "http://127.0.0.1:14200".into() };
+        assert!(format!("{:?}", t).contains("http://127.0.0.1:14200"));
+    }
+
+    #[test]
+    fn quick_and_named_have_distinct_dedup_keys() {
+        // 关键回归：仅比较本地转发地址会把 quick/named 误判为同一目标，
+        // 切换模式时不重启进程 → 用户配了命名隧道却仍拿随机地址。
+        let quick = TunnelTarget::Quick { target_url: "http://127.0.0.1:14200".into() };
+        let named = TunnelTarget::Named {
+            token: "abcdef1234567890".into(),
+            public_url: "https://x.example.com".into(),
+        };
+        assert_ne!(quick.dedup_key(), named.dedup_key(), "两种模式必须视为不同目标");
+    }
+
+    #[test]
+    fn named_dedup_key_does_not_leak_full_token() {
+        let t = TunnelTarget::Named {
+            token: "SUPER_SECRET_TOKEN_VALUE".into(),
+            public_url: "https://x.example.com".into(),
+        };
+        let key = t.dedup_key();
+        assert!(!key.contains("SUPER_SECRET_TOKEN_VALUE"), "键不应含完整凭据: {}", key);
+        assert!(key.contains("SUPER_"), "应保留前缀以便区分不同隧道");
+    }
+
+    #[test]
+    fn same_named_config_dedups_but_different_token_does_not() {
+        let mk = |tok: &str| TunnelTarget::Named {
+            token: tok.into(),
+            public_url: "https://x.example.com".into(),
+        };
+        assert_eq!(mk("tokenAAAA1").dedup_key(), mk("tokenAAAA1").dedup_key());
+        assert_ne!(mk("tokenAAAA1").dedup_key(), mk("tokenBBBB2").dedup_key(), "换 token 应重启");
+    }
+
+    #[test]
+    fn named_target_carries_fixed_public_url() {
+        // named 模式的地址必须来自配置（token 不含主机名，stderr 也没有 trycloudflare URL）
+        let t = TunnelTarget::Named {
+            token: "t".into(),
+            public_url: "https://supertool.example.com".into(),
+        };
+        match t {
+            TunnelTarget::Named { public_url, .. } => {
+                assert_eq!(public_url, "https://supertool.example.com")
+            }
+            _ => panic!("应为 Named"),
+        }
+    }
 
     #[test]
     fn detects_ready_signal_from_real_cloudflared_output() {
@@ -905,7 +1072,7 @@ mod tests {
         let original = std::env::var_os("SUPERTOOL_CLOUDFLARED");
         std::env::set_var("SUPERTOOL_CLOUDFLARED", "/definitely/not/here/cloudflared-diagnostic");
 
-        mgr.start("http://127.0.0.1:14200");
+        mgr.start(&TunnelTarget::Quick { target_url: "http://127.0.0.1:14200".into() });
         // 若代次自失效，状态会一直是 Off；进入循环后至少会被改写成 Starting/BinaryMissing。
         let mut observed = TunnelState::Off;
         for _ in 0..100 {
@@ -1002,7 +1169,7 @@ mod tests {
         std::env::set_var("SUPERTOOL_CLOUDFLARED", &fake);
 
         let mut seen_phases: Vec<TunnelPhase> = Vec::new();
-        mgr.start("http://127.0.0.1:14200");
+        mgr.start(&TunnelTarget::Quick { target_url: "http://127.0.0.1:14200".into() });
         for _ in 0..100 {
             if let TunnelState::Starting { phase, .. } = mgr.state() {
                 if seen_phases.last() != Some(&phase) {
