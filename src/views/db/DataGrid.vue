@@ -374,6 +374,12 @@ const emit = defineEmits<{
 
 const toast = useToast()
 
+// ============ 新增行数据（必须在 columns computed 之前声明） ============
+// columns 在 rows 为空时会读 newRowData 推导列名；watch(columns, ...) 会立即求值它，
+// 若声明在后面就会撞 <script setup> 的 TDZ：
+// "Cannot access 'newRowData' before initialization"
+const newRowData = ref<Record<string, unknown> | null>(null)
+
 // ============ 列定义 ============
 const columns = computed(() => {
   const keySet = new Set<string>()
@@ -779,7 +785,6 @@ function parseCellValue(input: string, originalValue: unknown): unknown {
 }
 
 // ============ 新增行 ============
-const newRowData = ref<Record<string, unknown> | null>(null)
 
 /** 网格滚动容器（模板 ref），用于测视口高度算占位行数 */
 const scrollRef = ref<HTMLElement | null>(null)
