@@ -191,6 +191,14 @@ async fn remote_status(State(app): State<Arc<AppState>>) -> Response {
         None => return internal_error("配对状态不可用"),
     };
     let tunnel = remote.tunnel.state();
+    // 兜底：隧道已 running 时，`publicUrl` 以隧道自身 URL 为准。
+    // 二者分属不同子系统（pairing.public_base 由 wire_tunnel_url 同步），
+    // 存在极短不一致窗口；此处保证「state=running ⇒ publicUrl 非空」这一不变量，
+    // 避免前端读到「运行中但没有公网地址」的中间态。
+    let public_url = match &tunnel {
+        super::tunnel::TunnelState::Running { url } => Some(url.clone()),
+        _ => base,
+    };
     let binary = super::tunnel::find_cloudflared_binary()
         .map(|p| p.to_string_lossy().to_string());
     Json(json!({
@@ -200,7 +208,7 @@ async fn remote_status(State(app): State<Arc<AppState>>) -> Response {
             "phase": view.phase,
             "lanAvailable": view.lan_available,
             "lanAddresses": view.lan_addresses,
-            "publicUrl": base,
+            "publicUrl": public_url,
             "tokenId": view.token_id,
             "tokenExpiresAt": view.token_expires_at,
             "deviceCount": view.device_count,

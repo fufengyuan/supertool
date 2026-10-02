@@ -306,15 +306,12 @@ impl PairingService {
         let device_id = self.clock.random_token();
         let now = self.clock.now();
         if self.devices.len() >= self.config.max_devices {
-            // FIFO：先淘汰创建时间最早的会话，再绑定新设备。
-            if let Some(oldest) = self
-                .devices
-                .iter()
-                .min_by_key(|(_, s)| s.created_at)
-                .map(|(id, _)| id.clone())
-            {
-                self.devices.remove(&oldest);
-            }
+            // 淘汰策略：**优先踢离线设备**，同等条件下踢最久未活跃的。
+            //
+            // 为什么不是纯 FIFO：`created_at` 最早的设备往往正是用户天天在用的
+            // 主力机（最早配对的那台），纯 FIFO 会先把主力机踢掉，导致「手机突然
+            // 掉线要重扫」——体感极差且难排查。在线设备应受保护。
+            self.evict_one_for_new_device(now);
         }
         self.devices.insert(
             device_id.clone(),
@@ -326,6 +323,24 @@ impl PairingService {
         );
         self.notify();
         AcceptResult::Ok { device_id }
+    }
+
+    /// 为新设备腾位：优先淘汰离线设备，其次最久未活跃；全部在线时踢最久未活跃。
+    fn evict_one_for_new_device(&mut self, now: i64) {
+        let offline_after = self.config.offline_after_ms;
+        let victim = self
+            .devices
+            .iter()
+            .min_by_key(|(_, s)| {
+                let offline = now - s.last_seen_at > offline_after;
+                // 排序键：(是否在线, 最后活跃时间)。在线的排后面（值 1 > 0），
+                // 故优先选到离线设备；同为离线/在线时选 last_seen_at 最小的。
+                (if offline { 0 } else { 1 }, s.last_seen_at)
+            })
+            .map(|(id, _)| id.clone());
+        if let Some(id) = victim {
+            self.devices.remove(&id);
+        }
     }
 
     /// 停止远程控制：撤销全部设备会话并清空令牌。设备的下一门控请求即被拒。
@@ -460,19 +475,25 @@ impl PairingService {
             .map(|(t, r)| (t.clone(), r.clone()))
     }
 
-    /// FIFO 裁剪到 `max_devices`（持久化文件可能超出后来调低的上限）。
+    /// 裁剪到 `max_devices`（持久化文件可能超出后来调低的上限）。
+    ///
+    /// 与 `evict_one_for_new_device` 同一策略：**优先保留在线设备**，先裁离线、
+    /// 同条件下裁最久未活跃的（纯按 `created_at` 会先踢掉最早配对的主力机）。
     fn clamp_to_max_devices(&mut self) {
         if self.devices.len() <= self.config.max_devices {
             return;
         }
         let overflow = self.devices.len() - self.config.max_devices;
-        let mut ordered: Vec<(String, i64)> = self
+        let now = self.clock.now();
+        let offline_after = self.config.offline_after_ms;
+        let mut ordered: Vec<(String, bool, i64)> = self
             .devices
             .iter()
-            .map(|(id, s)| (id.clone(), s.created_at))
+            .map(|(id, s)| (id.clone(), now - s.last_seen_at > offline_after, s.last_seen_at))
             .collect();
-        ordered.sort_by_key(|(_, created)| *created);
-        for (id, _) in ordered.into_iter().take(overflow) {
+        // 离线优先被裁（false 排前），同组内最久未活跃优先
+        ordered.sort_by_key(|(_, online, last_seen)| (*online, *last_seen));
+        for (id, _, _) in ordered.into_iter().take(overflow) {
             self.devices.remove(&id);
         }
     }
@@ -832,37 +853,98 @@ mod tests {
         s.config.idle_expire_ms = 1_000;
         let devices = HashMap::from([
             ("old".into(), DeviceSession { created_at: 1, last_seen_at: 10_000_000, user_agent: None }),
-            ("mid".into(), DeviceSession { created_at: 2, last_seen_at: 10_000_000, user_agent: None }),
+            ("mid".into(), DeviceSession { created_at: 2, last_seen_at: 9_999_999, user_agent: None }),
             ("new".into(), DeviceSession { created_at: 3, last_seen_at: 10_000_000, user_agent: None }),
             ("stale".into(), DeviceSession { created_at: 4, last_seen_at: 1, user_agent: None }),
         ]);
         s.load_devices(devices);
-        // 载入顺序：先空闲清理（删 stale）→ 再 FIFO 裁剪到 max_devices=2。
-        // stale 的 last_seen_at=1 已超 idle_expire_ms=1000，先被删（4 台 → 3 台）；
-        // 随后按 created_at 升序裁剪 1 台最旧的 → 剩 mid(2) 与 new(3)。
+        // 载入顺序：先空闲清理（删 stale）→ 再裁剪到 max_devices=2。
+        // 裁剪策略是「优先保留在线设备，同组内裁最久未活跃」：
+        // stale(last_seen=1) 先被空闲清理删掉（4→3）；
+        // 剩 old(1e7)/mid(9999999)/new(1e7) 均在线，裁 last_seen 最小的 mid → 剩 old 与 new。
         assert!(!s.has_device(&"stale"), "空闲会话应被删除");
-        assert!(!s.has_device(&"old"), "最旧会话应被 FIFO 裁剪");
-        assert!(s.has_device(&"mid"));
+        assert!(!s.has_device(&"mid"), "最久未活跃的会话应被裁剪");
+        assert!(s.has_device(&"old"));
         assert!(s.has_device(&"new"));
         assert_eq!(s.snapshot().device_count, 2);
     }
 
     #[test]
     fn load_devices_clamps_without_idle_eviction() {
-        // 只验证 FIFO 裁剪：所有会话都新鲜，超上限时删最旧的
+        // 验证裁剪：所有会话都新鲜（在线），超上限时裁最久未活跃的
         let mut f = Fixture::new(10_000_000);
         let s = &mut f.service;
         s.config.max_devices = 2;
         let devices = HashMap::from([
             ("old".into(), DeviceSession { created_at: 1, last_seen_at: 10_000_000, user_agent: None }),
-            ("mid".into(), DeviceSession { created_at: 2, last_seen_at: 10_000_000, user_agent: None }),
+            ("mid".into(), DeviceSession { created_at: 2, last_seen_at: 9_990_000, user_agent: None }),
             ("new".into(), DeviceSession { created_at: 3, last_seen_at: 10_000_000, user_agent: None }),
         ]);
         s.load_devices(devices);
-        assert!(!s.has_device(&"old"));
-        assert!(s.has_device(&"mid"));
+        assert!(!s.has_device(&"mid"), "最久未活跃的会话应被裁剪");
+        assert!(s.has_device(&"old"));
         assert!(s.has_device(&"new"));
         assert_eq!(s.snapshot().device_count, 2);
+    }
+
+    #[test]
+    fn device_cap_prefers_evicting_offline_over_online() {
+        // 核心回归：容量满时**优先踢离线设备**，绝不动在线设备。
+        // 历史问题：纯 FIFO 按 created_at 淘汰，会把「最早配对但天天在用」的
+        // 主力机先踢掉，用户手机莫名掉线需重扫。
+        let mut f = Fixture::armed(1_000_000);
+        let s = &mut f.service;
+        s.config.max_devices = 2;
+        s.config.offline_after_ms = 60_000;
+
+        // 预置两台：online（刚活跃）与 offline（很久没动）
+        s.devices.insert(
+            "online".into(),
+            DeviceSession { created_at: 1, last_seen_at: f.clock.now(), user_agent: None },
+        );
+        s.devices.insert(
+            "offline".into(),
+            DeviceSession { created_at: 2, last_seen_at: f.clock.now() - 999_999, user_agent: None },
+        );
+
+        let issued = s.issue(None).expect("issue");
+        let new_device = match s.accept(&issued.token, None) {
+            AcceptResult::Ok { device_id } => device_id,
+            _ => panic!("accept"),
+        };
+
+        assert!(s.has_device(&"online"), "在线设备必须保留（即便它配对更早）");
+        assert!(!s.has_device(&"offline"), "应优先淘汰离线设备");
+        assert!(s.has_device(&new_device));
+        assert_eq!(s.snapshot().device_count, 2);
+    }
+
+    #[test]
+    fn device_cap_evicts_least_recently_seen_when_all_online() {
+        // 全部在线时：踢最久未活跃的（而非最早创建的）
+        let mut f = Fixture::armed(1_000_000);
+        let s = &mut f.service;
+        s.config.max_devices = 2;
+        s.config.offline_after_ms = 60_000;
+
+        // 两台都在线，但 "older-created" 反而更活跃
+        s.devices.insert(
+            "older-created-but-active".into(),
+            DeviceSession { created_at: 1, last_seen_at: f.clock.now(), user_agent: None },
+        );
+        s.devices.insert(
+            "newer-created-but-idle".into(),
+            DeviceSession { created_at: 2, last_seen_at: f.clock.now() - 30_000, user_agent: None },
+        );
+
+        let issued = s.issue(None).expect("issue");
+        let _new = match s.accept(&issued.token, None) {
+            AcceptResult::Ok { device_id } => device_id,
+            _ => panic!("accept"),
+        };
+
+        assert!(s.has_device(&"older-created-but-active"), "更活跃的设备应保留");
+        assert!(!s.has_device(&"newer-created-but-idle"), "最久未活跃的应被淘汰");
     }
 
     #[test]

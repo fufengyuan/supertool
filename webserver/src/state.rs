@@ -89,14 +89,16 @@ impl AppState {
 }
 
 /// 隧道 URL 就绪后回写配对服务的公网基址（二维码与门控信任随之刷新）。
+///
+/// **事件驱动而非轮询**：`TunnelManager::set_state` 在状态真正变化时 notify，
+/// 本任务立即同步 `public_base`。旧实现是 2 秒轮询，`state=running` 与
+/// `publicUrl` 之间存在最多 2 秒不一致窗口（前端会读到「运行中但无公网地址」）。
+/// 首次进入循环时无条件同步一次，覆盖「订阅前状态已就绪」的场景。
 fn wire_tunnel_url(remote: &Arc<RemoteAccess>) {
-    // 由后台任务轮询隧道状态：URL 就绪即写回 public base，URL 消失即清空。
     let weak = Arc::downgrade(remote);
     tokio::spawn(async move {
         let mut last: Option<String> = None;
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
         loop {
-            ticker.tick().await;
             let Some(remote) = weak.upgrade() else { break };
             let current = match remote.tunnel.state() {
                 crate::remote::tunnel::TunnelState::Running { url } => Some(url),
@@ -106,6 +108,13 @@ fn wire_tunnel_url(remote: &Arc<RemoteAccess>) {
                 remote.set_public_base_url(current.clone());
                 last = current;
             }
+            // 先取 Notify 句柄，再释放 Arc，最后 await。
+            // `TunnelManager::set_state` 用 `notify_one`（会留 permit），因此
+            // 「读完状态到 await 之间发生的变更」不会丢失：下一次 `notified()`
+            // 立即返回，循环再同步一次。
+            let notify = remote.tunnel.change_notify();
+            drop(remote);
+            notify.notified().await;
         }
     });
 }

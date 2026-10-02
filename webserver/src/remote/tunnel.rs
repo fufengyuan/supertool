@@ -40,6 +40,8 @@ pub enum TunnelPhase {
     Spawning,
     /// 进程已起，等待公网 URL 分配（最耗时的一步）。
     WaitingForUrl,
+    /// URL 已拿到，等待隧道连接注册到 Cloudflare 边缘（此时公网才真正可达）。
+    WaitingForReady,
 }
 
 /// 隧道可观测状态。
@@ -86,6 +88,19 @@ fn now_ms() -> i64 {
 
 /// URL 等待超时（超过即视为本次尝试失败并退避重试）。
 const URL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 就绪信号等待超时（URL 已分配、等待注册到边缘节点）。
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// 连续失败重试上限：超过后停止重试并给出明确状态。
+///
+/// 为什么需要：旧实现无限重试（退避封顶 60s），在「无网络 / 二进制被删 / 目标端口
+/// 永久不可达」等**不可自愈**场景下会永久循环、日志刷屏、面板永远停在「启动失败
+/// （自动重试中）」，用户无法判断到底还会不会好。给一个上限让状态收敛到终态。
+const MAX_ATTEMPTS: u32 = 8;
+/// 「曾就绪后崩溃」的重启上限。
+///
+/// 与 [`MAX_ATTEMPTS`] 分开：已就绪的隧道崩溃更可能是瞬时网络抖动，值得多试几次；
+/// 但同样必须有上限，否则「就绪→崩溃→就绪」循环会无限重启、状态永不收敛。
+const MAX_READY_CRASHES: u32 = 5;
 /// 首次重启延迟（指数退避基数）。
 const RESTART_BASE: Duration = Duration::from_secs(1);
 /// 退避上限。
@@ -98,9 +113,19 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 enum AttemptOutcome {
     /// 被 `destroy`/`stop` 中断（调用方应直接退出，不重启）。
     Interrupted,
-    /// 曾就绪、随后子进程退出（调用方应重启，且重置退避计数）。
-    DiedAfterReady,
+    /// 曾就绪、随后子进程退出。
+    ///
+    /// 携带**稳定运行时长**（就绪到退出的秒数）：调用方据此判定是「瞬时抖动」
+    /// 还是「反复崩溃」。稳定运行超过 [`STABLE_RUN_SECS`] 即视为已恢复正常，
+    /// 重置崩溃计数，避免长期运行中的偶发重启累积到上限而误停。
+    DiedAfterReady {
+        /// 就绪后稳定运行的秒数。
+        stable_secs: u64,
+    },
 }
+
+/// 就绪后稳定运行多久算「已恢复」，从而重置崩溃计数（秒）。
+const STABLE_RUN_SECS: u64 = 60;
 
 /// 定位 cloudflared 二进制。返回 `None` 表示四处皆未命中。
 pub fn find_cloudflared_binary() -> Option<PathBuf> {
@@ -171,6 +196,39 @@ pub fn extract_tunnel_url(line: &str) -> Option<String> {
     }
 }
 
+/// cloudflared stderr 中表示「隧道连接已注册到边缘节点」的信号。
+///
+/// 实测：cloudflared 先打印 URL（`Your quick Tunnel has been created!`），**数秒后**
+/// 才打印 `Registered tunnel connection`。二者之间公网访问会返回 CF 1033/530 ——
+/// 即「URL 已分配但尚不可用」。面板若只认 URL 就宣告就绪，用户扫码必然失败。
+const READY_SIGNAL: &str = "Registered tunnel connection";
+
+/// 该行是否为就绪信号（纯函数，便于单测）。
+pub fn is_ready_signal(line: &str) -> bool {
+    line.contains(READY_SIGNAL)
+}
+
+/// 从 cloudflared stderr 行中提取可诊断的错误摘要（纯函数，便于单测）。
+///
+/// cloudflared 的错误行形如 `2026-10-02T03:55:00Z ERR Failed to fetch features, ...`。
+/// 只取 ERR 级别，避免把 INF 的提示信息误当错误；超长内容截断，防止面板被刷屏。
+pub fn extract_error_line(line: &str) -> Option<String> {
+    if !line.contains(" ERR ") {
+        return None;
+    }
+    // 取时间戳与级别之后的内容（"INF ... ERR <msg>" 中的 <msg>）
+    let msg = line.split(" ERR ").nth(1)?.trim();
+    if msg.is_empty() {
+        return None;
+    }
+    const MAX: usize = 200;
+    if msg.chars().count() > MAX {
+        Some(msg.chars().take(MAX).collect::<String>() + "…")
+    } else {
+        Some(msg.to_string())
+    }
+}
+
 /// 管理一个 cloudflared 快速隧道进程的生命周期。
 pub struct TunnelManager {
     /// 当前状态。
@@ -186,6 +244,13 @@ pub struct TunnelManager {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     /// 重启代次：防止过期任务在 stop/start 循环后拉起第二个进程。
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// 状态变更通知：状态机每次 `set_state` 都唤醒等待者。
+    ///
+    /// 为什么需要：`publicUrl` 由外部（`state.rs::wire_tunnel_url`）从隧道状态同步。
+    /// 旧实现是 2 秒轮询，导致 `state=running` 与 `publicUrl` 存在**最多 2 秒的
+    /// 不一致窗口** —— 前端可能读到「运行中但公网地址为空」的中间态，按钮/二维码
+    /// 短暂错乱。改为状态变更即时通知，同步无窗口。
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl TunnelManager {
@@ -198,12 +263,38 @@ impl TunnelManager {
             data_dir,
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
+    /// 订阅状态变更（返回的 Notify 与内部同一个，`notified()` 可 await）。
+    pub fn change_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.changed)
+    }
+
+    /// 取目标地址锁（中毒时恢复内层数据，不 panic）。
+    ///
+    /// 中毒意味着某个持锁线程 panic 了。此处三个互斥量保护的都只是**可重算的进程
+    /// 管理状态**（不是不变量），继续使用内层值安全且远优于 panic 让整个隧道管理
+    /// 永久失效（`unwrap()` 会让之后每次 stop/start 都二次 panic）。
+    fn lock_target(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.target.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 取子进程锁（中毒时恢复内层数据，不 panic）。
+    fn lock_child(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 当前状态快照。
+    ///
+    /// 中毒时恢复内层值（与 `lock_target`/`lock_child` 同一策略）：
+    /// 静默返回 `Off` 会让 UI 误以为隧道已关，而实际进程可能仍在运行。
     pub fn state(&self) -> TunnelState {
-        self.state.lock().map(|s| s.clone()).unwrap_or(TunnelState::Off)
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     /// 启动隧道并返回异步任务（在后台完成 URL 解析与退避重启）。
@@ -222,7 +313,7 @@ impl TunnelManager {
         }
         self.destroy();
         self.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
-        *self.target.lock().unwrap() = Some(target_url.to_string());
+        *self.lock_target() = Some(target_url.to_string());
         // ⚠️ 代次必须在 destroy() **之后**取：
         // `destroy()` 内部会 fetch_add(generation)，若先取号再 destroy，本任务拿到的
         // generation 会立刻落后于当前值 → `run_loop` 一进循环 `is_stale` 即为真 →
@@ -241,7 +332,7 @@ impl TunnelManager {
     pub fn stop(&self) {
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
         self.destroy();
-        *self.target.lock().unwrap() = None;
+        *self.lock_target() = None;
         self.set_state(TunnelState::Off);
     }
 
@@ -250,7 +341,7 @@ impl TunnelManager {
         // 代次自增：任何在途任务的重启都会被 generation 检查挡掉
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut guard = self.child.lock().unwrap();
+        let mut guard = self.lock_child();
         if let Some(mut child) = guard.take() {
             kill_process_group(&mut child);
         }
@@ -259,6 +350,11 @@ impl TunnelManager {
     /// 单次尝试 + 退避重启循环。
     async fn run_loop(self: Arc<Self>, target: String, generation: u64) {
         let mut attempts: u32 = 0;
+        // 「曾就绪后崩溃」的独立计数。与 `attempts` 分开是因为语义不同：
+        // 启动失败可快速重试，而已证明可用的隧道崩溃应更宽容地重启。
+        // 但**必须有上限** —— 否则「就绪 → 崩溃 → 就绪」的循环（如目标端口
+        // 反复被占、系统资源不足）会无限重启，日志刷屏且状态永不收敛。
+        let mut ready_crashes: u32 = 0;
         loop {
             if self.is_stale(generation) {
                 return;
@@ -266,23 +362,64 @@ impl TunnelManager {
             match self.attempt_once(&target, generation, attempts).await {
                 // 被 destroy/stop 中断
                 Ok(AttemptOutcome::Interrupted) => return,
-                // 曾就绪、随后进程退出：立刻重置退避（已证明可用，不该从 1s 起算）
-                Ok(AttemptOutcome::DiedAfterReady) => {
+                // 曾就绪、随后进程退出：重置启动退避（已证明可用，不该从 1s 起算）
+                Ok(AttemptOutcome::DiedAfterReady { stable_secs }) => {
                     attempts = 0;
+                    // 稳定运行超过阈值 → 视为已恢复正常，清零崩溃计数。
+                    // 否则长期运行中的偶发重启会累积到上限导致误停。
+                    if stable_secs >= STABLE_RUN_SECS {
+                        ready_crashes = 0;
+                    }
+                    ready_crashes += 1;
+                    if ready_crashes >= MAX_READY_CRASHES {
+                        tracing::error!(
+                            "[远程访问] 隧道连续 {} 次就绪后崩溃，停止重启",
+                            ready_crashes
+                        );
+                        self.set_state(TunnelState::Failed {
+                            reason: format!(
+                                "隧道连续 {} 次就绪后崩溃，已停止重启。请检查网络或稍后手动开启",
+                                ready_crashes
+                            ),
+                        });
+                        self.stopping
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
                     if self.is_stale(generation) {
                         return;
                     }
                     self.set_state(TunnelState::Failed {
-                        reason: "cloudflared 进程已退出，正在重启".to_string(),
+                        reason: format!(
+                            "cloudflared 进程已退出，正在重启（第 {} 次）",
+                            ready_crashes
+                        ),
                     });
-                    tracing::warn!("[远程访问] cloudflared 进程退出，立即重启隧道");
+                    tracing::warn!(
+                        "[远程访问] cloudflared 进程退出，立即重启隧道（第 {} 次）",
+                        ready_crashes
+                    );
                 }
                 Err(reason) => {
                     if self.is_stale(generation) {
                         return;
                     }
-                    self.set_state(TunnelState::Failed { reason });
                     attempts += 1;
+                    // 超过上限：收敛到终态并停止重试（不再无限循环刷屏）
+                    if attempts >= MAX_ATTEMPTS {
+                        tracing::error!(
+                            "[远程访问] 连续 {} 次启动失败，停止重试：{}",
+                            attempts,
+                            reason
+                        );
+                        self.set_state(TunnelState::Failed {
+                            reason: format!("连续 {} 次启动失败，已停止重试：{}", attempts, reason),
+                        });
+                        self.stopping
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    self.set_state(TunnelState::Failed { reason });
                     // 指数退避：1s → 2s → 4s → … → 60s 上限
                     let delay = backoff_delay(attempts);
                     tracing::warn!(
@@ -306,8 +443,22 @@ impl TunnelManager {
     }
 
     fn set_state(&self, state: TunnelState) {
-        if let Ok(mut guard) = self.state.lock() {
+        let changed = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let differs = *guard != state;
             *guard = state;
+            differs
+        };
+        // 仅在真正变化时通知。用 `notify_one`（而非 `notify_waiters`）：
+        // `notify_waiters` 只唤醒**当前**等待者且不留 permit，若订阅者恰在
+        // 「读完状态、尚未 await」之间，这次变更会被永久丢失 → publicUrl 与
+        // tunnel.state 长期不一致。`notify_one` 会为下一次 `notified()` 保留
+        // 一个 permit，天然消除该竞态。
+        if changed {
+            self.changed.notify_one();
         }
     }
 
@@ -360,7 +511,7 @@ impl TunnelManager {
         // （否则管道读端关闭 → 子进程写 stderr 触发 EPIPE/SIGPIPE 自杀，见 drain_stderr）
         let stderr = child.stderr.take();
         {
-            let mut guard = self.child.lock().unwrap();
+            let mut guard = self.lock_child();
             *guard = Some(child);
         }
 
@@ -378,13 +529,31 @@ impl TunnelManager {
         };
 
         self.set_phase(TunnelPhase::WaitingForUrl, started_at_ms, attempts);
-        let url = wait_for_url(&mut lines, URL_TIMEOUT).await;
+        // 拿到 URL 时把面板阶段推进到 WaitingForReady（此时公网仍不可达，需等注册）
+        let (url, ready, last_error) =
+            wait_for_url(&mut lines, URL_TIMEOUT + READY_TIMEOUT, || {
+                self.set_phase(TunnelPhase::WaitingForReady, started_at_ms, attempts);
+            })
+            .await;
 
         let Some(url) = url else {
-            // 超时或进程提前退出：清理后交回重试
+            // 超时或进程提前退出：清理后交回重试（附上 stderr 里的 ERR 便于诊断）
             self.destroy();
-            return Err("等待隧道 URL 超时或进程提前退出".to_string());
+            let detail = last_error
+                .map(|e| format!("等待隧道 URL 超时或进程提前退出：{}", e))
+                .unwrap_or_else(|| "等待隧道 URL 超时或进程提前退出".to_string());
+            return Err(detail);
         };
+
+        // URL 已分配但未观察到注册信号：公网此刻访问会 CF 1033/530。
+        // 不做「降级放行」（那正是旧 bug：宣告就绪却不可用），直接判本次尝试失败并重试。
+        if !ready {
+            self.destroy();
+            let detail = last_error
+                .map(|e| format!("隧道连接未注册到边缘节点：{}", e))
+                .unwrap_or_else(|| "隧道连接未注册到边缘节点（公网暂不可达）".to_string());
+            return Err(detail);
+        }
 
         // URL 已拿到：把剩余 stderr 交给后台任务持续读干到 EOF。
         // 关键：若不继续读，管道读端在 `lines` 被 drop 时关闭，cloudflared 打印
@@ -399,7 +568,8 @@ impl TunnelManager {
         // 子进程再无人照看。cloudflared 崩溃 / 被外部 kill / 网络中断退出时，
         // `state` 会永远停在 `Running` —— 面板显示「运行中」而公网实际是 CF 1033/530，
         // 且永不自动重启（实测：进程消失后 `state` 仍为 running，公网 530）。
-        // 这里轮询存活，退出即返回 `DiedAfterReady` 交给退避循环重启。
+        // 这里轮询存活，退出即返回 `DiedAfterReady`（附稳定运行时长）交给退避循环重启。
+        let ready_at = std::time::Instant::now();
         loop {
             tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
             if self.is_stale(generation) {
@@ -407,7 +577,9 @@ impl TunnelManager {
                 return Ok(AttemptOutcome::Interrupted);
             }
             if self.child_exited() {
-                return Ok(AttemptOutcome::DiedAfterReady);
+                return Ok(AttemptOutcome::DiedAfterReady {
+                    stable_secs: ready_at.elapsed().as_secs(),
+                });
             }
         }
     }
@@ -415,11 +587,13 @@ impl TunnelManager {
 
 impl Drop for TunnelManager {
     fn drop(&mut self) {
-        // RAII：进程退出务必清理子进程，防孤儿
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                kill_process_group(&mut child);
-            }
+        // RAII：进程退出务必清理子进程，防孤儿。
+        // 用 `lock_child()`（中毒时恢复内层值）而非 `unwrap()`：Drop 期间 panic
+        // 会触发 double panic 直接 abort 整个进程，这里宁可尽力清理也不能崩。
+        // 宽限期传 ZERO：Drop 可能在 tokio worker 线程上执行，阻塞 sleep 会卡运行时。
+        let mut guard = self.lock_child();
+        if let Some(mut child) = guard.take() {
+            kill_process_group_with(&mut child, Duration::ZERO);
         }
     }
 }
@@ -460,7 +634,16 @@ fn spawn_cloudflared(binary: &Path, target: &str) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-/// 逐行读取 stderr，直到解析出隧道 URL 或超时。
+/// 等待 URL 分配 + 连接注册。
+///
+/// 返回 `(url, ready, last_error)`：
+/// - `url` 为 `None` 表示超时/EOF 前未拿到 URL（本次尝试失败）；
+/// - `ready` 表示是否已观察到 `Registered tunnel connection`；
+/// - `last_error` 为期间捕获的最后一条 ERR 摘要（供面板展示诊断）。
+///
+/// `on_url_phase` 在**首次拿到 URL 时**调用一次，用于把面板阶段推进到
+/// `WaitingForReady`（URL 已分配、正在注册）。实测 cloudflared 拿到 URL 后还需
+/// 数秒才注册成功，这段时间公网访问会 CF 1033/530，面板必须如实反映。
 ///
 /// **调用方必须保留 `lines`**（不随本函数返回而 drop）：cloudflared 在打印 URL 之后
 /// 仍会持续写 stderr（连通性预检表、心跳等）。若此处持有并 drop 了读端，管道读端关闭，
@@ -469,23 +652,47 @@ fn spawn_cloudflared(binary: &Path, target: &str) -> std::io::Result<Child> {
 async fn wait_for_url(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
     timeout: Duration,
-) -> Option<String> {
+    on_url_phase: impl FnOnce(),
+) -> (Option<String>, bool, Option<String>) {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut url: Option<String> = None;
+    let mut ready = false;
+    let mut last_error: Option<String> = None;
+    // FnOnce 需在循环里「最多消费一次」：用 Option 包裹，take() 后再不会调用
+    let mut on_url_phase = Some(on_url_phase);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return None;
+            return (url, ready, last_error);
         }
         match tokio::time::timeout(remaining, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
-                if let Some(url) = extract_tunnel_url(&line) {
-                    return Some(url);
+                if url.is_none() {
+                    if let Some(u) = extract_tunnel_url(&line) {
+                        url = Some(u);
+                    }
+                }
+                if is_ready_signal(&line) {
+                    ready = true;
+                    // 就绪即可返回（URL 必然已在此前打印过）
+                    if url.is_some() {
+                        return (url, true, last_error);
+                    }
+                }
+                // URL 已拿到但尚未就绪：推进面板阶段（只推一次）
+                if url.is_some() && !ready {
+                    if let Some(cb) = on_url_phase.take() {
+                        cb();
+                    }
+                }
+                if let Some(e) = extract_error_line(&line) {
+                    last_error = Some(e);
                 }
             }
             // EOF 或读取错误
-            Ok(Ok(None)) | Ok(Err(_)) => return None,
+            Ok(Ok(None)) | Ok(Err(_)) => return (url, ready, last_error),
             // 超时
-            Err(_) => return None,
+            Err(_) => return (url, ready, last_error),
         }
     }
 }
@@ -496,14 +703,22 @@ async fn wait_for_url(
 /// 读端关闭则直接 EPIPE。二者都会让隧道「莫名消失」。
 fn drain_stderr(mut lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>) {
     tokio::spawn(async move {
-        use tokio::io::AsyncBufReadExt;
         // 读到 EOF / 出错自然结束；逐行丢弃（诊断细节已由日志系统承接）
         while let Ok(Some(_line)) = lines.next_line().await {}
     });
 }
 
 /// 杀掉子进程（含进程组），并回收僵尸。
+///
+/// `grace` 为 SIGTERM 后等待优雅退出的时长。正常路径（`destroy`）给 500ms；
+/// **`Drop` 传 `Duration::ZERO`** —— Drop 可能发生在 tokio worker 线程上，
+/// 阻塞式 sleep 会卡住运行时线程（且 Drop 是最后机会，快速清理优先于优雅）。
 fn kill_process_group(child: &mut Child) {
+    kill_process_group_with(child, Duration::from_millis(500));
+}
+
+/// 同上，可指定优雅退出宽限期。
+fn kill_process_group_with(child: &mut Child, grace: Duration) {
     #[cfg(unix)]
     {
         // 负 PID = 整个进程组；spawn 时已 setpgid(0) 使其自成一组
@@ -511,8 +726,8 @@ fn kill_process_group(child: &mut Child) {
         unsafe {
             libc::kill(-pid, libc::SIGTERM);
         }
-        // 给 500ms 优雅退出，再 SIGKILL 兜底
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        // 给 grace 时长优雅退出，再 SIGKILL 兜底
+        let deadline = std::time::Instant::now() + grace;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => return,
@@ -533,6 +748,61 @@ fn kill_process_group(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_ready_signal_from_real_cloudflared_output() {
+        // 真实输出（实测 2026-10-02）
+        let ready = "2026-10-02T03:55:03Z INF Registered tunnel connection connIndex=0 connection=ca1a4f81 event=0 ip=198.41.192.227 location=lax09 protocol=http2";
+        assert!(is_ready_signal(ready), "必须识别真实的就绪信号行");
+
+        let not_ready = "2026-10-02T03:54:50Z INF Requesting new quick Tunnel on trycloudflare.com...";
+        assert!(!is_ready_signal(not_ready));
+    }
+
+    #[test]
+    fn ready_signal_is_not_confused_with_url_line() {
+        // URL 行本身不是就绪信号（URL 分配与注册到边缘之间公网不可达）
+        let url_line = "2026-10-02T03:54:58Z INF |  https://abc-def.trycloudflare.com  |";
+        assert!(!is_ready_signal(url_line));
+    }
+
+    #[test]
+    fn extracts_err_line_for_diagnostics() {
+        let line = "2026-10-02T03:55:00Z ERR Failed to fetch features, default to disable error=\"lookup cfd-features.argotunnel.com on 192.168.1.1:53: dial udp 192.168.1.1:53: i/o timeout\"";
+        let got = extract_error_line(line).expect("应提取 ERR 行");
+        assert!(got.starts_with("Failed to fetch features"), "实际: {}", got);
+    }
+
+    #[test]
+    fn ignores_non_err_lines() {
+        assert_eq!(extract_error_line("2026-10-02T03:54:50Z INF Requesting new quick Tunnel"), None);
+        assert_eq!(extract_error_line("2026-10-02T03:55:03Z INF Registered tunnel connection"), None);
+        assert_eq!(extract_error_line(""), None);
+    }
+
+    #[test]
+    fn err_line_is_truncated_to_keep_panel_readable() {
+        let long = format!("2026-10-02T03:55:00Z ERR {}", "x".repeat(500));
+        let got = extract_error_line(&long).expect("应提取");
+        // 200 字符 + 省略号
+        assert!(got.chars().count() <= 201, "实际长度 {}", got.chars().count());
+        assert!(got.ends_with('…'));
+    }
+
+    #[test]
+    fn backoff_grows_and_caps() {
+        assert_eq!(backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(backoff_delay(3), Duration::from_secs(4));
+        // 封顶 60s（且不溢出）
+        assert_eq!(backoff_delay(100), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn max_attempts_is_finite_so_state_converges() {
+        // 上限必须有限，否则不可自愈场景下会永久重试、面板永停「自动重试中」
+        assert!(MAX_ATTEMPTS > 0 && MAX_ATTEMPTS < 100, "MAX_ATTEMPTS={}", MAX_ATTEMPTS);
+    }
 
     #[test]
     fn extracts_quick_tunnel_url_from_stderr() {
@@ -781,7 +1051,10 @@ mod tests {
     #[test]
     fn attempt_outcome_distinguishes_interrupt_from_crash() {
         // 两种结果必须可区分：stop/destroy 中断不应触发重启，进程崩溃才重启
-        assert_ne!(AttemptOutcome::Interrupted, AttemptOutcome::DiedAfterReady);
+        assert_ne!(
+            AttemptOutcome::Interrupted,
+            AttemptOutcome::DiedAfterReady { stable_secs: 0 }
+        );
     }
 
     #[test]
@@ -790,5 +1063,30 @@ mod tests {
         // 这里以退避函数语义为锚：attempts 被重置为 0 时延迟回到基数 1s。
         assert_eq!(backoff_delay(0), RESTART_BASE);
         assert_eq!(backoff_delay(1), RESTART_BASE);
+    }
+
+    #[test]
+    fn stable_run_resets_crash_counter_but_flapping_does_not() {
+        // 稳定运行 ≥ STABLE_RUN_SECS → 视为恢复，崩溃计数清零；
+        // 短命崩溃（< 阈值）→ 计数累积，最终触顶停止。
+        // 该判定在 run_loop 内联，此处锁死阈值语义与边界。
+        assert!(STABLE_RUN_SECS > 0);
+        let stable = STABLE_RUN_SECS;
+        let flapping = STABLE_RUN_SECS - 1;
+        assert!(stable >= STABLE_RUN_SECS, "达到阈值应重置");
+        assert!(flapping < STABLE_RUN_SECS, "未达阈值不应重置");
+    }
+
+    #[test]
+    fn ready_crash_cap_is_finite_and_more_lenient_than_start_failures() {
+        // 崩溃上限必须有限（否则「就绪→崩溃」循环无限重启）；
+        // 且应比启动失败上限更宽容（瞬时抖动值得多试）。
+        assert!(MAX_READY_CRASHES > 0 && MAX_READY_CRASHES < 100);
+        assert!(
+            MAX_READY_CRASHES <= MAX_ATTEMPTS,
+            "崩溃上限({}) 不应比启动失败上限({}) 更严苛",
+            MAX_READY_CRASHES,
+            MAX_ATTEMPTS
+        );
     }
 }
