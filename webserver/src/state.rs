@@ -19,6 +19,12 @@ pub struct AppState {
     pub wg: WireGuardManager,
     /// 登录失败限流（按 IP 与 IP+用户名 双 key，5 分钟窗口）
     pub login_limiter: RateLimiter,
+    /// 通用 API 限流（按「来源 IP」计数，1 分钟窗口）。
+    ///
+    /// **为什么需要**：`/api/invoke` 是万能命令入口，单次请求可能触发 SSH 连接、
+    /// 全表扫描、大文件下载等重操作。此前只有登录有速率限制，公网入口可被脚本
+    /// 高频刷打（既是 DoS，也让日志/审计失去参考价值）。
+    pub api_limiter: RateLimiter,
     /// 远程访问（手机扫码配对 + 门控 + 隧道）。`None` 表示未启用。
     pub remote: Option<Arc<RemoteAccess>>,
     /// 本服务实际监听的端口（隧道转发目标与二维码构造用）。
@@ -57,6 +63,18 @@ impl AppState {
             wg: WireGuardManager::new(),
             // 登录：同 IP 或 同 IP+用户名 5 分钟内最多 10 次失败
             login_limiter: RateLimiter::new(Duration::from_secs(300), 10),
+            // 通用 API：同 IP 1 分钟内最多 `SUPERTOOL_API_RATE_LIMIT` 次（默认 600）。
+            // 取值权衡：正常操作（页面切换、列表刷新、轮询）峰值约每秒几次；
+            // 600/min = 10/s 足够宽裕，又能挡住脚本级轰炸。**只对公网来源生效**
+            // （见 lib.rs 的接入点），本机桌面/CLI 不受影响。
+            // 环境变量可覆盖：便于压测/验证，也让部署方能按自己流量调整。
+            api_limiter: RateLimiter::new(
+                Duration::from_secs(60),
+                std::env::var("SUPERTOOL_API_RATE_LIMIT")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(600),
+            ),
             remote: None,
             remote_port: std::sync::atomic::AtomicU16::new(remote_port),
         });

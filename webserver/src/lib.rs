@@ -85,6 +85,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn(
             security::security_headers_middleware,
         ))
+        // 请求体上限：在读入前按 Content-Length 拒绝超大请求。
+        // 放在最外层（越靠外越先执行），保证恶意大包在进入门控/鉴权前就被挡掉。
+        .layer(axum::middleware::from_fn(
+            security::body_limit_middleware,
+        ))
+        // 公网来源 API 限流（本机来源直接放行，见该中间件说明）。
+        // 位置在门控**之上一层**（更靠外）：先限流再判配对，避免未配对者
+        // 用海量请求刷穿门控本身。
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security::api_rate_limit_middleware,
+        ))
         .layer(cors)
         .with_state(state)
 }
