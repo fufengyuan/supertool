@@ -392,18 +392,31 @@ async function regenQrForPublicUrl() {
 }
 
 /**
- * 启动期间的高频轮询（1s）：既拉取后端状态变化，也驱动进度条与「已等待 N 秒」前进。
+ * 启动期间的进度驱动 + 状态轮询。
  *
- * 为什么需要：状态接口此前只在手动操作/事件时刷新，启动期间界面完全静止，
- * 用户既看不到进度也感知不到「还在动」。
+ * 拆成两个节拍（此前是「1s 定时器里既走时钟又发请求」，启动 15 秒要打 15 次
+ * `/api/remote/status`，而状态实际只变 1~2 次）：
+ * - **1s**：仅推进本地时钟 `nowMs`（进度条与「已等待 N 秒」靠它，纯前端计算，零请求）
+ * - **`TUNNEL_POLL_MS`(3s)**：拉取后端状态，请求量降到 1/3
+ *
+ * 状态真正变化时由 `refresh` 内部立即调整轮询开关，不必依赖这里的高频。
  */
+const TUNNEL_TICK_MS = 1000
+const TUNNEL_POLL_MS = 3000
+
 function startTunnelPolling() {
   if (tunnelTimer) return
   nowMs.value = Date.now()
+  let sinceLastPoll = 0
   tunnelTimer = setInterval(() => {
+    // 时钟每拍都走：进度条平滑、文案的秒数连续增长
     nowMs.value = Date.now()
-    void refresh()
-  }, 1000)
+    sinceLastPoll += TUNNEL_TICK_MS
+    if (sinceLastPoll >= TUNNEL_POLL_MS) {
+      sinceLastPoll = 0
+      void refresh()
+    }
+  }, TUNNEL_TICK_MS)
 }
 
 /** 停止高频轮询（终态或组件卸载时调用，避免定时器泄漏）。 */
