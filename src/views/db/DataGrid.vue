@@ -23,13 +23,36 @@
         <SvgIcon name="clipboard" size="14" />
       </button>
       <span class="ng-tb-sep"></span>
-      <!-- 导出 -->
-      <button class="ng-tb-btn" :disabled="!rows.length" title="导出当前结果为 CSV" @click="exportCsv">
-        <SvgIcon name="download" size="14" />
-      </button>
+      <!-- 导出（多格式） -->
+      <div class="ng-exportmenu-wrap relative">
+        <button class="ng-tb-btn" :class="{ 'ng-tb-btn-on': exportMenuOpen }" :disabled="!rows.length" title="导出结果" @click="exportMenuOpen = !exportMenuOpen">
+          <SvgIcon name="download" size="14" />
+          <SvgIcon name="chevronDown" size="10" class="-ml-0.5 opacity-60" />
+        </button>
+        <div v-if="exportMenuOpen" class="absolute left-0 top-full mt-1 z-50 min-w-[190px] bg-base-100 border border-base-content/10 rounded-lg shadow-lg py-1" @click.stop>
+          <div class="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-base-content/40 border-b border-base-content/10 mb-1">
+            导出 {{ exportScopeLabel }}
+          </div>
+          <button class="ng-menu-item" @click="doExport('csv')">
+            <SvgIcon name="file" size="13" class="text-green-600" /> CSV <span class="ng-menu-hint">.csv</span>
+          </button>
+          <button class="ng-menu-item" @click="doExport('json')">
+            <SvgIcon name="file" size="13" class="text-blue-600" /> JSON <span class="ng-menu-hint">.json</span>
+          </button>
+          <button class="ng-menu-item" @click="doExport('sql')">
+            <SvgIcon name="file" size="13" class="text-purple-600" /> SQL INSERT <span class="ng-menu-hint">.sql</span>
+          </button>
+          <div class="border-t border-base-content/10 mt-1 pt-1">
+            <label class="ng-menu-item cursor-pointer">
+              <input type="checkbox" class="checkbox checkbox-xs" v-model="exportOnlyChecked" :disabled="checkedRows.size === 0" />
+              <span :class="{ 'opacity-40': checkedRows.size === 0 }">仅导出勾选行 ({{ checkedRows.size }})</span>
+            </label>
+          </div>
+        </div>
+      </div>
       <span class="ng-tb-sep"></span>
       <!-- 列显隐 -->
-      <div class="relative">
+      <div class="ng-colmenu-wrap relative">
         <button class="ng-tb-btn" :class="{ 'ng-tb-btn-on': colMenuOpen }" title="选择列" @click="colMenuOpen = !colMenuOpen">
           <SvgIcon name="grid" size="14" />
           <SvgIcon name="chevronDown" size="10" class="-ml-0.5 opacity-60" />
@@ -49,6 +72,20 @@
       <span v-if="hasUnsaved" class="ng-tb-badge-warn" title="有未保存的修改">
         <SvgIcon name="alertCircle" size="11" /> {{ dirtyCount }} 项未保存
       </span>
+      <!-- 批量选中操作 -->
+      <template v-if="checkedRows.size > 0">
+        <span class="ng-tb-sep"></span>
+        <span class="ng-tb-badge-info">已选 {{ checkedRows.size }} 行</span>
+        <button class="ng-tb-btn ng-tb-btn-text" title="复制选中行为 JSON" @click="copyCheckedJson">
+          <SvgIcon name="clipboard" size="14" /> 复制
+        </button>
+        <button v-if="!readonly" class="ng-tb-btn ng-tb-btn-text ng-tb-btn-danger" title="删除选中的行" @click="deleteCheckedRows">
+          <SvgIcon name="trash" size="14" /> 删除选中
+        </button>
+        <button class="ng-tb-btn ng-tb-btn-text" title="取消选择" @click="clearChecked">
+          <SvgIcon name="x" size="14" /> 取消
+        </button>
+      </template>
       <div class="flex-1"></div>
       <!-- 右侧：保存/撤销/新增/刷新 -->
       <button class="ng-tb-btn ng-tb-btn-text" :disabled="!hasUnsaved" title="保存所有更改" @click="saveAll">
@@ -82,11 +119,16 @@
       <table v-if="visibleRows.length || newRowData" class="ng-table border-collapse w-max min-w-full" @contextmenu.prevent="onTableContext($event)">
         <thead>
           <tr>
+            <!-- 批量勾选列（只读模式不显示） -->
+            <th v-if="!readonly" class="ng-th ng-th-check sticky-left top">
+              <input type="checkbox" class="checkbox checkbox-xs" :checked="allRowsChecked" :indeterminate="someRowsChecked" @click.stop @change="toggleCheckAll" title="全选本页" />
+            </th>
             <!-- 行号列 -->
             <th class="ng-th ng-th-rownum sticky-left top">#</th>
             <th v-for="col in visibleColumns" :key="col"
                 class="ng-th sticky top select-none"
                 :class="{ 'ng-th-sorted': sortColumn === col }"
+                :style="colWidthStyle(col)"
                 :title="columnComments && columnComments[col] ? `${col}: ${columnComments[col]}` : col"
                 @click.stop="toggleSort(col)">
               <div class="ng-th-inner">
@@ -102,6 +144,8 @@
                 <span v-if="columnTypes && columnTypes[col]" class="ng-th-type">{{ columnTypes[col] }}</span>
                 <!-- 第三行：注释 -->
                 <span v-if="columnComments && columnComments[col]" class="ng-th-comment" :title="columnComments[col]">{{ columnComments[col] }}</span>
+                <!-- 列宽拖拽手柄 -->
+                <span class="ng-col-resizer" :class="{ 'ng-col-resizing': resizingCol === col }" @click.stop @dblclick.stop="autoFitColumn(col)" @mousedown.stop.prevent="startResize($event, col)" title="拖拽调整列宽，双击自适应"></span>
               </div>
             </th>
             <th v-if="editableRows.length" class="ng-th ng-th-actions sticky top">操作</th>
@@ -113,22 +157,28 @@
               :class="{
                 'ng-tr-modified': isDirty(idx),
                 'ng-tr-selected': selectedCell.row === idx,
+                'ng-tr-checked': checkedRows.has(idx),
               }"
               @contextmenu.prevent="onRowContext($event, idx)">
+            <td v-if="!readonly" class="ng-td ng-td-check">
+              <input type="checkbox" class="checkbox checkbox-xs" :checked="checkedRows.has(idx)" @click.stop @change="toggleRowCheck(idx)" />
+            </td>
             <td class="ng-td ng-td-rownum sticky-left" :class="{ 'text-warning font-bold': isDirty(idx) }">
               <span v-if="isDirty(idx)" title="已修改，未保存">*</span>
               <template v-else>{{ (page - 1) * pageSize + idx + 1 }}</template>
             </td>
             <td v-for="col in visibleColumns" :key="col"
                 class="ng-td"
+                :style="colWidthStyle(col)"
                 :class="{
                   'ng-td-pk': (primaryKeyColumns ?? []).includes(col),
                   'ng-td-selected': selectedCell.row === idx && selectedCell.col === col,
                   'ng-td-newrow': newRowData,
+                  'ng-td-invalid': editingCell.row === idx && editingCell.col === col && !!editingError,
                 }"
                 @click="selectCell(idx, col)"
-                @dblclick="!readonly && startEdit(idx, col)"
-                :title="String(getDisplayValue(idx, col) ?? 'NULL')">
+                @dblclick="onCellDblClick(idx, col)"
+                :title="editingCell.row === idx && editingCell.col === col && editingError ? editingError : String(getDisplayValue(idx, col) ?? 'NULL')">
               <template v-if="editingCell.row === idx && editingCell.col === col && !readonly">
                 <input v-if="editingCell.isDatetime" v-model="editingValue" type="datetime-local"
                        class="ng-cell-input" @blur="finishEdit" @keydown.enter="finishEdit"
@@ -153,8 +203,9 @@
 
           <!-- 新增行 -->
           <tr v-if="newRowData" class="ng-tr ng-tr-new">
+            <td v-if="!readonly" class="ng-td ng-td-check"></td>
             <td class="ng-td ng-td-rownum text-success font-bold">+</td>
-            <td v-for="col in visibleColumns" :key="col" class="ng-td ng-td-newrow" @dblclick="startNewEdit(col)">
+            <td v-for="col in visibleColumns" :key="col" class="ng-td ng-td-newrow" :style="colWidthStyle(col)" @dblclick="startNewEdit(col)">
               <template v-if="editingCell.row === -1 && editingCell.col === col && !readonly">
                 <input v-if="!isComplexType(newRowData[col])" v-model="editingValue" class="ng-cell-input"
                        @blur="finishNewEdit" @keydown.enter="finishNewEdit" @keydown.escape="cancelNewEdit" @keydown.tab="handleEditTab($event, col)" />
@@ -173,6 +224,7 @@
           </tr>
           <!-- Navicat 风格：数据不满一屏时补占位行，让网格线延伸到视口底部 -->
           <tr v-for="n in fillerRowCount" :key="`filler-${n}`" class="ng-tr ng-tr-filler" aria-hidden="true">
+            <td v-if="!readonly" class="ng-td ng-td-check"></td>
             <td class="ng-td ng-td-rownum sticky-left"></td>
             <td v-for="col in visibleColumns" :key="`f-${col}`" class="ng-td"></td>
             <td v-if="editableRows.length" class="ng-td"></td>
@@ -225,6 +277,32 @@
       <span v-if="lastExecTime != null" class="ml-2 tabular-nums text-base-content/40" title="上次查询耗时">{{ lastExecTime }}ms</span>
     </div>
 
+    <!-- 单元格查看器：长文本/JSON 的全文明读与编辑 -->
+    <Teleport to="body">
+      <div v-if="viewer.show" class="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 p-6" @click.self="closeViewer">
+        <div class="ng-viewer flex flex-col bg-base-100 rounded-lg shadow-2xl w-[720px] max-w-[92vw] max-h-[80vh]">
+          <div class="flex items-center gap-2 px-4 h-10 border-b border-base-content/10 shrink-0">
+            <SvgIcon name="file" size="14" class="text-primary" />
+            <span class="text-[13px] font-semibold truncate">{{ viewer.col }}</span>
+            <span class="text-[11px] text-base-content/45">{{ viewer.value.length }} 字符</span>
+            <div class="flex-1"></div>
+            <button class="ng-tb-btn" title="复制全文" @click="copyViewerValue"><SvgIcon name="copy" size="14" /></button>
+            <button class="ng-tb-btn" title="关闭 (Esc)" @click="closeViewer"><SvgIcon name="x" size="14" /></button>
+          </div>
+          <textarea
+            v-model="viewer.value"
+            class="ng-viewer-body flex-1 min-h-0 w-full p-3 font-mono text-[12px] leading-relaxed bg-base-100 border-0 outline-none resize-none"
+            :readonly="readonly"
+            spellcheck="false"></textarea>
+          <div v-if="!readonly" class="flex items-center justify-end gap-2 px-4 h-11 border-t border-base-content/10 shrink-0">
+            <span class="flex-1 text-[11px] text-base-content/45">双击短内容单元格可直接行内编辑；此处适合改长文本</span>
+            <button class="ng-btn-plain" @click="closeViewer">取消</button>
+            <button class="ng-btn-primary-sm" @click="applyViewerValue">应用</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- 右键菜单 -->
     <Teleport to="body">
       <div v-if="contextMenu.visible" class="fixed z-[9999] bg-base-100 border border-base-content/10 rounded-lg shadow-lg p-1 min-w-[180px]"
@@ -263,6 +341,8 @@ const props = withDefaults(defineProps<{
   /** 只读模式（SQL 查询结果）：禁用编辑/新增/删除，无 dirty 状态 */
   readonly?: boolean
   title?: string
+  /** 列宽持久化的唯一标识（建议传 连接|库|表）；缺省回退到 title */
+  storageKey?: string
 }>(), {
   primaryKeyColumns: undefined,
   columnComments: undefined,
@@ -272,6 +352,7 @@ const props = withDefaults(defineProps<{
   paginated: true,
   readonly: false,
   title: '',
+  storageKey: '',
 })
 
 const emit = defineEmits<{
@@ -284,6 +365,8 @@ const emit = defineEmits<{
   'update-row': [index: number, oldRow: Record<string, unknown>, newRow: Record<string, unknown>]
   'insert-row': [row: Record<string, unknown>]
   'delete-row': [row: Record<string, unknown>, index: number]
+  /** 批量删除：父级需弹一次确认后逐行执行 */
+  'delete-rows': [rows: Record<string, unknown>[]]
   'refresh': []
   'batch-update': [updates: Array<{ oldRow: Record<string, unknown>; newRow: Record<string, unknown> }>]
   'sort': [column: string, direction: 'asc' | 'desc']
@@ -393,6 +476,151 @@ function selectCell(row: number, col: string) {
   selectedCell.value = { row, col }
 }
 
+// ============ 行勾选（批量操作） ============
+const checkedRows = ref(new Set<number>())
+const allRowsChecked = computed(() =>
+  visibleRows.value.length > 0 && checkedRows.value.size === visibleRows.value.length
+)
+const someRowsChecked = computed(() =>
+  checkedRows.value.size > 0 && checkedRows.value.size < visibleRows.value.length
+)
+function toggleRowCheck(idx: number) {
+  const next = new Set(checkedRows.value)
+  if (next.has(idx)) {next.delete(idx)} else {next.add(idx)}
+  checkedRows.value = next
+}
+function toggleCheckAll() {
+  checkedRows.value = allRowsChecked.value
+    ? new Set()
+    : new Set(visibleRows.value.map((_, i) => i))
+}
+function clearChecked() { checkedRows.value = new Set() }
+const exportMenuOpen = ref(false)
+const exportOnlyChecked = ref(false)
+
+/** 勾选行的原始数据（按当前页顺序） */
+const checkedRowData = computed(() =>
+  [...checkedRows.value].sort((a, b) => a - b).map(i => visibleRows.value[i]).filter(Boolean)
+)
+async function copyCheckedJson() {
+  const data = checkedRowData.value
+  if (!data.length) {return}
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2))
+    toast.success(`已复制 ${data.length} 行 JSON`)
+  } catch { toast.error('复制失败') }
+}
+function deleteCheckedRows() {
+  const data = checkedRowData.value
+  if (!data.length) {return}
+  emit('delete-rows', data)
+}
+
+/** 行数据变化（翻页/刷新）后勾选会串位，必须清空 */
+watch(() => props.rows, () => { checkedRows.value = new Set() })
+// 翻页同理
+watch(() => props.page, () => { checkedRows.value = new Set() })
+
+// ============ 列宽拖拽 / 双击自适应 ============
+const MIN_COL_WIDTH = 60
+const colWidths = ref<Record<string, number>>({})
+const resizingCol = ref<string | null>(null)
+
+/** 列宽优先取用户设置，其次由内容自适应（CSS 默认） */
+function colWidthStyle(col: string): Record<string, string> {
+  const w = colWidths.value[col]
+  return w ? { width: `${w}px`, minWidth: `${w}px`, maxWidth: `${w}px` } : {}
+}
+
+const colWidthKey = computed(() => props.storageKey || props.title || '')
+function persistColWidths() {
+  if (props.readonly || !colWidthKey.value) {return}
+  try {
+    localStorage.setItem(`db.grid.colWidths.${colWidthKey.value}`, JSON.stringify(colWidths.value))
+  } catch { /* 隐私模式下 localStorage 不可用，忽略 */ }
+}
+function restoreColWidths() {
+  colWidths.value = {}
+  if (props.readonly || !colWidthKey.value) {return}
+  try {
+    const raw = localStorage.getItem(`db.grid.colWidths.${colWidthKey.value}`)
+    colWidths.value = raw ? JSON.parse(raw) : {}
+  } catch { colWidths.value = {} }
+}
+// 换表/换连接要重新读取各自的列宽（不能用 title，会跨连接冲突）
+watch(colWidthKey, restoreColWidths, { immediate: true })
+// 列集合变化（换表/隐藏列）时丢弃不再存在的列宽
+watch(columns, (cols) => {
+  const next: Record<string, number> = {}
+  for (const [k, v] of Object.entries(colWidths.value)) {
+    if (cols.includes(k)) {next[k] = v}
+  }
+  colWidths.value = next
+})
+
+let resizeStartX = 0
+let resizeStartW = 0
+function startResize(e: MouseEvent, col: string) {
+  const th = (e.target as HTMLElement).closest('th')
+  if (!th) {return}
+  resizingCol.value = col
+  resizeStartX = e.clientX
+  resizeStartW = th.getBoundingClientRect().width
+  // 拖动时用 rAF 节流：mousemove 频率可达 100+/秒，逐次写响应式会重渲整表
+  let raf = 0
+  let pendingW = resizeStartW
+  const onMove = (ev: MouseEvent) => {
+    pendingW = Math.max(MIN_COL_WIDTH, Math.round(resizeStartW + ev.clientX - resizeStartX))
+    if (raf) {return}
+    raf = requestAnimationFrame(() => {
+      raf = 0
+      colWidths.value = { ...colWidths.value, [col]: pendingW }
+    })
+  }
+  const onUp = () => {
+    if (raf) { cancelAnimationFrame(raf); raf = 0 }
+    colWidths.value = { ...colWidths.value, [col]: pendingW }
+    resizingCol.value = null
+    persistColWidths()
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+}
+
+/** 双击手柄：按列内容（表头/类型/注释/单元格）实测最大宽度自适应 */
+function autoFitColumn(col: string) {
+  const th = [...document.querySelectorAll('.ng-th')].find(el => el.textContent?.includes(col))
+  if (!th) {return}
+  const colIdx = visibleColumns.value.indexOf(col)
+  if (colIdx < 0) {return}
+  // 用 canvas 量文本宽度，避免逐格插入 DOM
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {return}
+  const measure = (text: string, font: string) => {
+    ctx.font = font
+    return ctx.measureText(text).width
+  }
+  let max = Math.max(
+    measure(col, '600 11px ui-monospace, monospace'),
+    measure(props.columnTypes?.[col] || '', '9px ui-monospace, monospace'),
+    measure(props.columnComments?.[col] || '', '9px system-ui, sans-serif'),
+  )
+  // 只量前 200 行，避免大结果集卡顿
+  for (const row of visibleRows.value.slice(0, 200)) {
+    max = Math.max(max, measure(formatValue(row[col]), '12px ui-monospace, monospace'))
+  }
+  const w = Math.max(MIN_COL_WIDTH, Math.min(520, Math.ceil(max) + 22))
+  colWidths.value = { ...colWidths.value, [col]: w }
+  persistColWidths()
+}
+
 // ============ Dirty 跟踪 ============
 const dirtyRows = ref(new Set<number>())
 const originalRows = ref(new Map<number, Record<string, unknown>>())
@@ -412,6 +640,8 @@ function isDirty(idx: number) { return !props.readonly && dirtyRows.value.has(id
 const editingCell = ref<{ row: number; col: string; isDatetime: boolean }>({ row: -1, col: '', isDatetime: false })
 const editingValue = ref('')
 const editingOriginal = ref<unknown>(null)
+/** 编辑过程中的校验提示（按字段类型校验，非法时阻止提交） */
+const editingError = ref('')
 
 function isDatetimeValue(val: unknown): boolean {
   if (val instanceof Date && !isNaN(val.getTime())) {return true}
@@ -449,6 +679,7 @@ function startEdit(idx: number, col: string) {
   editingCell.value = { row: idx, col, isDatetime: isDt }
   editingValue.value = isDt ? toDatetimeLocal(val) : (val === null || val === undefined ? '' : formatValue(val))
   editingOriginal.value = val
+  editingError.value = ''
   nextTick(() => {
     const el = document.querySelector('.ng-cell-input') as HTMLInputElement | null
     el?.focus()
@@ -459,6 +690,8 @@ function startEdit(idx: number, col: string) {
 function finishEdit() {
   const { row, col, isDatetime } = editingCell.value
   if (row < 0 || !col) {return}
+  // 类型校验不通过则不提交（保留编辑态，用户可继续改或按 Esc 放弃）
+  if (!isDatetime && !validateEditing()) {return}
   const oldRow = props.rows[row]
   const originalValue = editingOriginal.value ?? oldRow?.[col]
   let parsedValue: unknown
@@ -493,6 +726,7 @@ function finishEdit() {
 function cancelEdit() {
   editingCell.value = { row: -1, col: '', isDatetime: false }
   editingOriginal.value = null
+  editingError.value = ''
 }
 
 function handleEditTab(event: KeyboardEvent, currentCol: string) {
@@ -653,6 +887,90 @@ function confirmDeleteRow(row: Record<string, unknown>, idx: number) {
   emit('delete-row', row, idx)
 }
 
+// ============ 单元格查看器（长文本） ============
+const viewer = ref<{ show: boolean; col: string; row: number; value: string }>({ show: false, col: '', row: -1, value: '' })
+function openViewer(rowIdx: number, col: string) {
+  viewer.value = { show: true, col, row: rowIdx, value: formatValue(getDisplayValue(rowIdx, col)) }
+}
+function closeViewer() { viewer.value.show = false }
+
+/**
+ * 双击单元格的分流：
+ * - 内容较长（>60 字符）或含换行、JSON 等复杂类型 → 打开查看器（格子里编辑体验差）
+ * - 普通短值 → 直接进入行内编辑
+ * - 只读模式 → 一律打开查看器（便于复制全文）
+ */
+function onCellDblClick(idx: number, col: string) {
+  const raw = getDisplayValue(idx, col)
+  const text = raw === null || raw === undefined ? '' : formatValue(raw)
+  const isLong = text.length > 60 || text.includes('\n') || isComplexType(raw)
+  if (props.readonly || isLong) {
+    openViewer(idx, col)
+    return
+  }
+  startEdit(idx, col)
+}
+async function copyViewerValue() {
+  try {
+    await navigator.clipboard.writeText(viewer.value.value)
+    toast.success('已复制全文')
+  } catch { toast.error('复制失败') }
+}
+/** 查看器内编辑后写回（只读模式不允许）；同样要过类型校验，避免绕过行内校验 */
+function applyViewerValue() {
+  const { row, col, value } = viewer.value
+  if (row < 0 || !col) {return}
+  const oldRow = props.rows[row]
+  if (!oldRow) {return}
+  const err = validateCell(col, value)
+  if (err) { toast.error(err); return }
+  const parsed = parseCellValue(value, oldRow[col])
+  if (!valueChanged(parsed, oldRow[col])) {closeViewer(); return}
+  const edit = { ...(localEdits.value.get(row) || { ...oldRow }), [col]: parsed }
+  localEdits.value.set(row, edit)
+  dirtyRows.value.add(row)
+  if (!originalRows.value.has(row)) {originalRows.value.set(row, { ...oldRow })}
+  closeViewer()
+  toast.success('已修改，点击「保存」提交')
+}
+
+// ============ 单元格类型校验 ============
+/** 从列类型推断校验规则 */
+function validateCell(col: string, raw: string): string | null {
+  const t = (props.columnTypes?.[col] || '').toLowerCase()
+  const isPk = (props.primaryKeyColumns ?? []).includes(col)
+  // 主键不允许改成空（必须在空值早退之前判断，否则这条永远不生效）
+  if (isPk && raw.trim() === '') {return `${col} 是主键，不能为空`}
+  if (raw === '') {return null}
+  // 数值类
+  if (/(int|decimal|numeric|float|double|real|serial)/.test(t)) {
+    if (!/^-?\d+(\.\d+)?$/.test(raw.trim())) {
+      return `${col} 需要数值类型（${props.columnTypes?.[col]}）`
+    }
+  }
+  // 日期类（datetime-local 输入已由浏览器约束，这里兜底 text 输入）
+  if (/^(date|datetime|timestamp)/.test(t) && !/^\d{4}-\d{2}-\d{2}/.test(raw.trim())) {
+    return `${col} 需要日期格式（${props.columnTypes?.[col]}）`
+  }
+  // 长度限制：varchar(N) / char(N)
+  const m = t.match(/^(?:var)?char\((\d+)\)/)
+  if (m) {
+    const max = Number(m[1])
+    if (raw.length > max) {return `${col} 超出长度限制（最多 ${max} 字符，当前 ${raw.length}）`}
+  }
+  return null
+}
+
+/** 编辑提交前的校验，返回是否允许通过 */
+function validateEditing(): boolean {
+  const { row, col } = editingCell.value
+  if (!col || row < 0) {return true}
+  const err = validateCell(col, editingValue.value ?? '')
+  if (err) {editingError.value = err; return false}
+  editingError.value = ''
+  return true
+}
+
 // ============ 复制 / 导出 ============
 async function copySelection() {
   const { row, col } = selectedCell.value
@@ -678,26 +996,184 @@ async function copyRowJson(idx: number) {
     toast.error('复制失败')
   }
 }
-function exportCsv() {
-  if (!props.rows.length) {return}
+// ============ 导出（CSV / JSON / SQL INSERT） ============
+function downloadBlob(content: string, filename: string, mime: string, bom = false) {
+  const blob = new Blob([bom ? '\uFEFF' + content : content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+/** 导出目标行：勾选「仅导出勾选行」且有勾选时用勾选行，否则用当前页全部 */
+const exportRows = computed(() => {
+  if (exportOnlyChecked.value && checkedRows.value.size > 0) {return checkedRowData.value}
+  return visibleRows.value
+})
+const exportScopeLabel = computed(() =>
+  exportOnlyChecked.value && checkedRows.value.size > 0
+    ? `勾选 ${exportRows.value.length} 行`
+    : `当前页 ${exportRows.value.length} 行`
+)
+
+function toCsv(): string {
   const cols = visibleColumns.value
   const escape = (v: unknown) => {
     const s = formatValue(v)
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
   }
   const lines = [cols.join(',')]
-  for (const row of visibleRows.value) {
+  for (const row of exportRows.value) {
     lines.push(cols.map(c => escape(row[c])).join(','))
   }
-  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `${props.title || 'result'}.csv`
-  a.click()
-  URL.revokeObjectURL(url)
-  toast.success(`已导出 ${props.rows.length} 行 CSV`)
+  return lines.join('\r\n')
 }
+
+function toJson(): string {
+  const data = exportRows.value.map(row => {
+    const out: Record<string, unknown> = {}
+    for (const c of visibleColumns.value) {out[c] = row[c] ?? null}
+    return out
+  })
+  return JSON.stringify(data, null, 2)
+}
+
+/** SQL 标识符转义：反引号需翻倍，否则含反引号的库名/表名/列名会破坏语句 */
+function quoteIdent(name: string): string {
+  return '`' + name.replace(/`/g, '``') + '`'
+}
+
+/** 生成可执行的 INSERT 语句；NULL 用 NULL 关键字，字符串转义单引号 */
+function toSqlInsert(): string {
+  const table = props.title || 'table_name'
+  const cols = visibleColumns.value
+  const colList = cols.map(quoteIdent).join(', ')
+  const lit = (v: unknown): string => {
+    if (v === null || v === undefined) {return 'NULL'}
+    if (typeof v === 'number') {return String(v)}
+    if (typeof v === 'boolean') {return v ? '1' : '0'}
+    if (typeof v === 'object') {return `'${JSON.stringify(v).replace(/'/g, "''")}'`}
+    return `'${String(v).replace(/'/g, "''")}'`
+  }
+  const lines = [
+    `-- 由 SuperTool 导出，共 ${exportRows.value.length} 行`,
+    `-- 表：${table}    时间：${new Date().toLocaleString()}`,
+    '',
+  ]
+  for (const row of exportRows.value) {
+    const vals = cols.map(c => lit(row[c])).join(', ')
+    lines.push(`INSERT INTO ${quoteIdent(table)} (${colList}) VALUES (${vals});`)
+  }
+  return lines.join('\n')
+}
+
+function doExport(format: 'csv' | 'json' | 'sql') {
+  const rowsCount = exportRows.value.length
+  if (!rowsCount) { toast.warning('没有可导出的数据'); return }
+  const base = props.title || 'result'
+  try {
+    if (format === 'csv') {
+      downloadBlob(toCsv(), `${base}.csv`, 'text/csv;charset=utf-8', true)
+    } else if (format === 'json') {
+      downloadBlob(toJson(), `${base}.json`, 'application/json;charset=utf-8')
+    } else {
+      downloadBlob(toSqlInsert(), `${base}.sql`, 'text/plain;charset=utf-8')
+    }
+    toast.success(`已导出 ${rowsCount} 行 ${format.toUpperCase()}`)
+  } catch (e: unknown) {
+    toast.error('导出失败: ' + (e instanceof Error ? e.message : String(e)))
+  }
+  exportMenuOpen.value = false
+}
+
+/** 点击下拉菜单外部时关闭（列显隐菜单 / 导出菜单），避免菜单常驻 */
+function onDocMousedown(e: MouseEvent) {
+  const el = e.target as HTMLElement | null
+  // target 可能是 document 本身（无 closest），此时视为「点在菜单外」直接关闭
+  const closest = (sel: string) => (el && typeof el.closest === 'function' ? !!el.closest(sel) : false)
+  if (colMenuOpen.value && !closest('.ng-colmenu-wrap')) {colMenuOpen.value = false}
+  if (exportMenuOpen.value && !closest('.ng-exportmenu-wrap')) {exportMenuOpen.value = false}
+}
+
+// ============ 键盘快捷键（Navicat 习惯） ============
+/**
+ * Ctrl/Cmd+S 保存 · Ctrl/Cmd+Z 撤销 · Ctrl/Cmd+N 新增行
+ * Esc 取消编辑/关闭弹层 · 方向键移动选中单元格 · Ctrl/Cmd+C 复制单元格
+ * 输入框内只放行「保存/撤销/取消」，避免抢走输入
+ */
+function onKeydown(e: KeyboardEvent) {
+  const mod = e.metaKey || e.ctrlKey
+  const target = e.target as HTMLElement | null
+  const inInput = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+
+  // 查看器打开时只处理 Esc
+  if (viewer.value.show) {
+    if (e.key === 'Escape') { e.preventDefault(); closeViewer() }
+    return
+  }
+
+  if (mod && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    if (hasUnsaved.value) { saveAll() }
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'f') {
+    e.preventDefault()
+    filterOpen.value = true
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'z') {
+    if (inInput) {return}
+    if (hasUnsaved.value) { e.preventDefault(); discardAll() }
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'n') {
+    if (inInput || props.readonly) {return}
+    e.preventDefault(); addNewRow(); return
+  }
+  if (e.key === 'Escape') {
+    if (editingCell.value.row >= 0) { e.preventDefault(); cancelEdit() }
+    else if (contextMenu.value.visible) { closeContextMenu() }
+    else if (viewer.value.show) { closeViewer() }
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'c') {
+    if (inInput) {return}
+    if (selectedCell.value.row >= 0) { e.preventDefault(); copySelection() }
+    return
+  }
+  // 方向键移动选中单元格（不在编辑态且不在输入框内）
+  if (!inInput && editingCell.value.row < 0 && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    const { row, col } = selectedCell.value
+    const cols = visibleColumns.value
+    const colIdx = cols.indexOf(col)
+    let nextRow = row
+    let nextCol = colIdx
+    if (e.key === 'ArrowUp') { nextRow = Math.max(0, row - 1) }
+    else if (e.key === 'ArrowDown') { nextRow = Math.min(visibleRows.value.length - 1, row + 1) }
+    else if (e.key === 'ArrowLeft') { nextCol = Math.max(0, colIdx - 1) }
+    else { nextCol = Math.min(cols.length - 1, colIdx + 1) }
+    if (nextRow !== row || nextCol !== colIdx) {
+      e.preventDefault()
+      selectedCell.value = { row: nextRow < 0 ? 0 : nextRow, col: cols[nextCol < 0 ? 0 : nextCol] ?? cols[0] }
+      // 把选中格滚动进视野
+      nextTick(() => {
+        document.querySelector('.ng-td-selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      })
+    }
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('keydown', onKeydown)
+  document.addEventListener('mousedown', onDocMousedown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('mousedown', onDocMousedown)
+})
 
 // ============ 右键菜单 ============
 interface ContextMenuItem { icon: string; label: string; action: () => void }
@@ -710,6 +1186,7 @@ const ICON_DEL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" st
 const ICON_ADD = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>'
 const ICON_REFRESH = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>'
 const ICON_FILTER = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>'
+const ICON_VIEW = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>'
 
 function onRowContext(event: MouseEvent, idx: number) {
   selectedCell.value.row = idx
@@ -720,7 +1197,12 @@ function onRowContext(event: MouseEvent, idx: number) {
     { icon: ICON_FILTER, label: '筛选', action: () => { filterOpen.value = true; closeContextMenu() } },
   ]
   if (!props.readonly) {
+    items.push({ icon: ICON_VIEW, label: '查看/编辑全文', action: () => { openViewer(idx, selectedCell.value.col || visibleColumns.value[0]); closeContextMenu() } })
+    items.push({ icon: ICON_JSON, label: '复制整行为 JSON', action: () => { copyRowJson(idx); closeContextMenu() } })
     items.push({ icon: ICON_DEL, label: '删除此行', action: () => { confirmDeleteRow(row, idx); closeContextMenu() } })
+  } else {
+    items.push({ icon: ICON_VIEW, label: '查看全文', action: () => { openViewer(idx, selectedCell.value.col || visibleColumns.value[0]); closeContextMenu() } })
+    items.push({ icon: ICON_JSON, label: '复制整行为 JSON', action: () => { copyRowJson(idx); closeContextMenu() } })
   }
   contextMenu.value = { visible: true, x: event.clientX, y: event.clientY, items }
 }
@@ -802,13 +1284,6 @@ function formatValue(val: unknown): string {
 // 供父组件回填查询耗时（SQL tab 用）
 defineExpose({ recordExecTime: (ms: number) => { lastExecTime.value = ms } })
 
-// Ctrl+F 打开筛选
-function onKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
-    e.preventDefault()
-    filterOpen.value = true
-  }
-}
 watch(() => props.rows.length, () => { selectedCell.value = { row: -1, col: '' } })
 </script>
 
@@ -861,9 +1336,100 @@ watch(() => props.rows.length, () => { selectedCell.value = { row: -1, col: '' }
   cursor: pointer;
   min-width: 60px;
   z-index: 5;
+  position: relative;   /* 列宽拖拽手柄的定位基准 */
 }
 .ng-th:hover { background: color-mix(in oklab, var(--color-primary) 8%, var(--color-base-200)); }
 .ng-th-sorted { color: var(--color-primary); }
+
+/* ===== 列宽拖拽手柄 ===== */
+.ng-col-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 3;
+  border-radius: 2px;
+  transition: background 0.1s;
+}
+.ng-col-resizer:hover, .ng-col-resizing {
+  background: color-mix(in oklab, var(--color-primary) 45%, transparent);
+}
+
+/* ===== 行勾选列 ===== */
+.ng-th-check, .ng-td-check {
+  width: 30px;
+  min-width: 30px;
+  max-width: 30px;
+  padding: 0 !important;
+  text-align: center;
+  background: var(--color-base-100);
+}
+.ng-td-check { cursor: default; }
+.ng-td-check:hover { background: var(--color-base-100) !important; }
+.ng-tr-checked .ng-td {
+  background: color-mix(in oklab, var(--color-primary) 9%, transparent);
+}
+.ng-tr-checked .ng-td-rownum, .ng-tr-checked .ng-td-check {
+  background: color-mix(in oklab, var(--color-primary) 13%, transparent) !important;
+}
+
+/* ===== 批量操作提示胶囊 ===== */
+.ng-tb-badge-info {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in oklab, var(--color-primary) 14%, transparent);
+  color: var(--color-primary);
+  white-space: nowrap;
+}
+.ng-tb-btn-danger { color: var(--color-error); }
+.ng-tb-btn-danger:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-error) 12%, transparent);
+}
+
+/* ===== 编辑校验失败 ===== */
+.ng-td-invalid { outline: 2px solid var(--color-error); outline-offset: -2px; }
+
+/* ===== 导出下拉菜单项 ===== */
+.ng-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--color-base-content);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.ng-menu-item:hover { background: var(--color-base-200); }
+.ng-menu-hint { margin-left: auto; font-size: 10px; color: color-mix(in oklab, var(--color-base-content) 40%, transparent); }
+
+/* ===== 单元格查看器 ===== */
+.ng-viewer { overflow: hidden; }
+.ng-viewer-body { border: 0; }
+.ng-viewer-body:focus { outline: none; }
+.ng-btn-plain {
+  height: 26px; padding: 0 12px; border-radius: 5px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 18%, transparent);
+  background: var(--color-base-100); color: var(--color-base-content);
+  font-size: 12px; cursor: pointer;
+}
+.ng-btn-plain:hover { background: var(--color-base-200); }
+.ng-btn-primary-sm {
+  height: 26px; padding: 0 14px; border-radius: 5px; border: 1px solid var(--color-primary);
+  background: var(--color-primary); color: var(--color-primary-content);
+  font-size: 12px; cursor: pointer;
+}
+.ng-btn-primary-sm:hover { background: color-mix(in oklab, var(--color-primary) 85%, black); }
 
 /* 列头三行：字段名 / 类型 / 注释，各自独占一行。
    用 scoped 样式而非 Tailwind 任意值类，避免间距被压缩或类名未生成。 */
