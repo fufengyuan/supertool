@@ -125,21 +125,21 @@ export function useDeployPreflight() {
       }
 
       const firstRef = serverRefs[0];
+      // 只取展示信息（host/port 用于提示文案），**不取凭据**。
+      // 后端 `get_server_by_id` 已不返回密码；连接所需的凭据由后端按 serverId
+      // 自行取用 —— 明文密码全程不出后端进程。
       const server = await getTauriAPI().getServerById(firstRef.serverId!);
       if (!server) {
         return { name: 'SSH 连接', passed: false, message: `服务器 ${firstRef.serverId} 不存在` };
       }
 
-      // 传标准 server 字段：host/port/username/password/sshKeyPath/serverId
-      const serverConfig = {
+      // 只传 serverId：后端用 resolve_ssh_config 自行取凭据并连接。
+      // 传 host/port 仅供错误信息定位（后端以 id 为准，不采信这些字段）。
+      const result = await getTauriAPI().testSsh({
+        serverId: server.id,
         host: server.host,
         port: server.port,
-        username: server.username,
-        password: server.password || undefined,
-        sshKeyPath: server.sshKeyPath || server.privateKey || undefined,
-        serverId: server.id,
-      };
-      const result = await getTauriAPI().testSsh(serverConfig);
+      });
       if (result.success) {
         return { name: 'SSH 连接', passed: true, message: `SSH 连接成功 (${server.host}:${server.port})` };
       }

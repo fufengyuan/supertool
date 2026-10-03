@@ -304,26 +304,6 @@ pub async fn dispatch_generated(
     });
             serde_json::to_value(state.core.update_server_group(&group_id, params).await?).map_err(|e| e.to_string())
         },
-        // ===== servers :: test_connection =====
-        "test_connection" => {
-            let host = arg_str(&args, "host")?;
-            let port = arg_i64(&args, "port");
-            let username = arg_str(&args, "username")?;
-            let password = arg_str_opt(&args, "password");
-            let ssh_key_path = arg_str_opt(&args, "sshKeyPath");
-            let server_id = arg_str_opt(&args, "serverId");
-            let auth_type = arg_str_opt(&args, "authType");
-            let params = serde_json::json!({
-        "id": server_id.unwrap_or_default(),
-        "host": host,
-        "port": port,
-        "username": username,
-        "password": password,
-        "sshKeyPath": ssh_key_path,
-        "authType": auth_type,
-    });
-            serde_json::to_value(state.core.ssh_test_connection(params).await?).map_err(|e| e.to_string())
-        },
         // ===== settings :: get_db_connections =====
         "get_db_connections" => {
             serde_json::to_value(state.core.get_db_connections().await?).map_err(|e| e.to_string())

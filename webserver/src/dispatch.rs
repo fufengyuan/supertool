@@ -1337,6 +1337,26 @@ mod account_isolation_tests {
         }
     }
 
+    /// `test_connection` 必须被某个分发层收录 —— 否则 Web 端会 unknown command。
+    ///
+    /// 回归背景（2026-10-03）：为支持「只传 serverId、后端自取凭据」，
+    /// tauri 命令签名把 host/username 改为 `Option`，生成器因此判定它无法直通而
+    /// **从 generated 层移除**。当时没有补到 verbatim 层，导致 Web 端"测试连接"
+    /// 直接不可用。这个测试守住"三层里至少有一层收录它"。
+    #[test]
+    fn test_connection_is_dispatched_somewhere() {
+        let generated = include_str!("dispatch_generated.rs");
+        let verbatim = include_str!("dispatch_verbatim.rs");
+        let handwritten = include_str!("dispatch.rs");
+        let total = generated.matches("\"test_connection\"").count()
+            + verbatim.matches("\"test_connection\"").count()
+            + handwritten.matches("\"test_connection\"").count();
+        assert!(
+            total >= 1,
+            "test_connection 未被任何分发层收录，Web 端会报 unknown command"
+        );
+    }
+
     /// 生成的直通表与逐字移植表同样不得收录账号命令。
     #[test]
     fn generated_and_verbatim_tables_never_include_account_commands() {

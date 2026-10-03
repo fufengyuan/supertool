@@ -881,6 +881,40 @@ pub async fn dispatch_verbatim(
         Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 
         },
+        // ===== servers :: test_connection =====
+        //
+        // 这里**必须在 verbatim 层手写**：`test_connection` 的签名是"全部参数可选"
+        // （只传 serverId 时由后端从库里取凭据），生成器把它判为无法直通而跳过，
+        // generated 层不再收录它。若不在此实现，Web 端会直接报 unknown command。
+        //
+        // 参数全部可选，两种用法：
+        //   1. `{ serverId }` —— 后端自取凭据（**推荐**，明文密码不经过前端）
+        //   2. `{ host, port, username, password | sshKeyPath }` —— 未保存的表单测试
+        "test_connection" => {
+            let host = arg_str_opt(&args, "host").unwrap_or_default();
+            let port = args.get("port").and_then(|v| v.as_i64()).unwrap_or(22);
+            let username = arg_str_opt(&args, "username").unwrap_or_default();
+            let password = arg_str_opt(&args, "password");
+            let ssh_key_path = arg_str_opt(&args, "sshKeyPath");
+            let server_id = arg_str_opt(&args, "serverId")
+                .or_else(|| arg_str_opt(&args, "server_id"))
+                .or_else(|| arg_str_opt(&args, "id"))
+                .unwrap_or_default();
+            let auth_type = arg_str_opt(&args, "authType");
+
+            let params = serde_json::json!({
+                // 两个键都给：core 侧兼容读取（历史上只读 id，而 Web 层传 serverId）
+                "serverId": server_id,
+                "id": server_id,
+                "host": host,
+                "port": port,
+                "username": username,
+                "password": password,
+                "sshKeyPath": ssh_key_path,
+                "authType": auth_type,
+            });
+            state.core.ssh_test_connection(params).await
+        },
         // ===== servers :: sftp_upload_file =====
         "sftp_upload_file" => {
             let server_id = arg_str(&args, "serverId")?;

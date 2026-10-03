@@ -616,7 +616,22 @@ export function useServersAPI() {
       return res.data!
     },
     updateServer: async (server: Partial<Server>): Promise<Server> => {
-      const res = await tauriInvoke<Server>('update_server', { server })
+      // ⚠️ 密码字段必须**区分 undefined 与 null/''**（后端三态语义）：
+      //   undefined / 缺省 → 保留库中原密码（编辑时用户没改密码）
+      //   ''              → 显式清空（切换到密钥认证时由 normalize_server_auth 设置）
+      //   '明文'           → 设为新密码
+      //
+      // 危险点：`JSON.stringify` 会**丢弃值为 undefined 的键**，所以只要不显式
+      // 塞 undefined，键就会缺席 → 后端收到 None → 保留原值（正确）。
+      // 但若某处把 undefined 写成 null，后端会把它当「有值」处理并写入 NULL，
+      // 密码就被静默清空了。故这里显式剔除 null（除非调用方明确要清空）。
+      const payload: Record<string, unknown> = { ...server }
+      if (payload.password === null) {
+        // null 的语义不明确（既可能是"没带"也可能是"清空"），
+        // 一律按"没带"处理更安全：真要清空必须显式传空字符串。
+        delete payload.password
+      }
+      const res = await tauriInvoke<Server>('update_server', { server: payload })
       if (!res.success) {throw new Error(res.error)}
       return res.data!
     },

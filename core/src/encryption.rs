@@ -233,6 +233,23 @@ pub async fn decrypt_password(encoded: &str) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|e| format!("UTF8 error: {}", e))
 }
 
+/// 同步版加密（供不便引入 async 的调用方使用，如测试与同步内部逻辑）。
+///
+/// 与 [`encrypt_password`] 同实现：内部无 await，直接调用即可。
+pub fn encrypt_password_sync(plaintext: &str) -> Result<String, String> {
+    let cipher =
+        Aes256Gcm::new_from_slice(&active_key()).map_err(|e| format!("Key error: {}", e))?;
+    let nonce_bytes = rand_nonce();
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|e| format!("Encrypt error: {}", e))?;
+    let mut combined = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ciphertext);
+    Ok(BASE64.encode(&combined))
+}
+
 /// **严格**解密：任何异常都返回 `Err`，不做"原文兜底"。
 ///
 /// 与 [`decrypt_password`] 的区别（后者为兼容历史明文数据，解码失败时会把

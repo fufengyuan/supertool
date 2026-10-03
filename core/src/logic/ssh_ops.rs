@@ -81,8 +81,34 @@ impl super::CoreService {
         self.ssh_connect(config).await?;
         Ok(())
     }
+    /// 测试 SSH 连通性。
+    ///
+    /// # 凭据来源（两种）
+    ///
+    /// 1. **只给 `serverId`（推荐）**：后端按 id 从库里取凭据。
+    ///    **明文密码完全不经过前端** —— 前端只需传一个 id，
+    ///    生产服务器的 root 密码不会出现在浏览器内存里。
+    /// 2. 显式字段（`host`/`username`/`password`/`sshKeyPath`）：用于
+    ///    **尚未保存**的表单（新建服务器时"测试连接"按钮要能用），
+    ///    此时凭据是用户刚输入的，本来就在前端内存里，不构成额外暴露。
+    ///
+    /// # 修复的两个 bug（2026-10-03）
+    ///
+    /// - **参数名不匹配**：原来只读 `params["id"]`，而 Web 层传的是 `serverId`，
+    ///   导致"只传 id 让后端取凭据"这条路径**从未生效**，前端只能传明文密码。
+    /// - **取到的是密文**：从库里读出的 `server.password` 是**加密后的密文**，
+    ///   原来直接当密码去认证 —— 必然失败（且失败信息会误导为"密码错误"）。
+    ///   现在经 `decrypt_password_strict` 解密，失败则明确报错。
     pub async fn ssh_test_connection(&self, params: Value) -> Result<Value, String> {
-        let server_id = params["id"].as_str().unwrap_or("").to_string();
+        // 兼容两种命名：Web/前端用 serverId，部分内部调用用 id
+        let server_id = params
+            .get("serverId")
+            .or_else(|| params.get("server_id"))
+            .or_else(|| params.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
         let param_pw = params
             .get("password")
             .and_then(|v| v.as_str())
@@ -97,29 +123,27 @@ impl super::CoreService {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string()),
         };
-        // 如果 params 没传密码也没传密钥，从 DB 查询凭据
-        let (password, ssh_key_path) =
-            if param_pw.is_none() && param_key.is_none() && !server_id.is_empty() {
-                let sid = server_id.clone();
-                let result: Result<(Option<String>, Option<String>), String> = self.with_db(|db| {
-                    let resp = servers::get_server_by_id(db, sid);
-                    match resp.data.flatten() {
-                        Some(server) => Ok((server.password, server.ssh_key_path)),
-                        None => Err("服务器不存在".to_string()),
-                    }
-                });
-                result?
-            } else {
-                (param_pw, param_key)
-            };
+
+        // 有 serverId 且前端未提供凭据 → 后端自行取（**这是推荐路径**）
+        let use_db_credentials = !server_id.is_empty() && param_pw.is_none() && param_key.is_none();
+
+        if use_db_credentials {
+            // 复用统一的凭据解析入口（含解密 + 空值过滤 + 缺凭据报错），
+            // 不在两处各写一套 —— 那种重复正是上面两个 bug 的温床。
+            let cfg = self.resolve_ssh_config(&server_id)?;
+            // 连接参数（host/port/username）以库中为准；前端若传了 name 仅用于日志
+            self.ssh.test_connection(&cfg)?;
+            return Ok(json!({"success": true}));
+        }
+
         let config = ssh::SshServerConfig {
             id: server_id,
             name: params["name"].as_str().unwrap_or("").to_string(),
             host: params["host"].as_str().unwrap_or("").to_string(),
             port: params["port"].as_u64().unwrap_or(22) as u32,
             username: params["username"].as_str().unwrap_or("").to_string(),
-            password,
-            ssh_key_path,
+            password: param_pw,
+            ssh_key_path: param_key,
         };
         self.ssh.test_connection(&config)?;
         Ok(json!({"success": true}))

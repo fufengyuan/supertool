@@ -75,7 +75,12 @@
                 <SvgIcon :name="showPassword ? 'eyeOff' : 'eye'" :size="16" />
               </button>
             </div>
-            <small class="block mt-1 text-xs text-base-content/40">选用密码认证后，密钥路径会被清空</small>
+            <small class="block mt-1 text-xs text-base-content/40">
+              选用密码认证后，密钥路径会被清空
+              <span v-if="isEditing" class="block mt-0.5 text-base-content/30">
+                出于安全考虑，原密码不会回显到界面；留空即保持原密码不变。
+              </span>
+            </small>
           </div>
         </div>
 

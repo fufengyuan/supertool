@@ -448,25 +448,17 @@ function onTerminalOpenSftp(server: Server, path: string) {
 
 async function editServer(server: any) {
   editingServer.value = server;
-  // 列表接口不返回密码（get_all_servers 会移除 password），编辑时单独按 id 获取解密后的密码回填
-  let password = '';
-  try {
-    const full = await getTauriAPI().getServerById(server.id);
-    // 竞态保护：等待期间用户可能已切换编辑其他服务器，旧响应不得覆盖新表单
-    if (editingServer.value !== server) { return; }
-    const p = full?.password || '';
-    // 解密失败时后端会原样返回密文（Electron 格式 salt:iv:authTag:data 含冒号），
-    // 不回填以免保存时被当作明文二次加密、破坏原密码
-    if (p && !p.includes(':')) {
-      password = p;
-    }
-  } catch (e) {
-    // 获取密码失败时静默留空，保存时仍会保留原密码
-  }
+  // ⚠️ **不再向后端索取密码**（2026-10-03 起）。
+  //
+  // 后端 `get_server_by_id` 已不返回密码 —— 生产服务器的 root 密码不该进入
+  // 浏览器内存（DevTools / 内存 dump / 前端异常上报都可能带出去）。
+  //
+  // 编辑体验靠后端的三态语义保证：**表单留空 = 保留库中原密码**。
+  // 表单上会显示"已配置密码，留空则保持不变"的提示，用户无需看到原文。
   const { password: _pw, ...serverWithoutPassword } = server;
   serverForm.value = {
     ...serverWithoutPassword,
-    password,
+    password: '',
     // 有密钥路径即视为密钥认证，否则按密码认证
     // （与后端 normalize_server_auth 的推导规则保持一致）
     authType: server.sshKeyPath && server.sshKeyPath.trim() ? 'key' : 'password',

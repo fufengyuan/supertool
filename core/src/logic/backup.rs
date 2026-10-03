@@ -853,13 +853,12 @@ mod tests {
         })
         .unwrap();
 
-        // 轮换前可解密
-        let before = core.get_server_by_id("s1").await.unwrap();
-        assert_eq!(
-            before.get("password").and_then(|v| v.as_str()),
-            Some(pw),
-            "轮换前解密失败"
-        );
+        // 轮换前可解密。
+        // 注意：用 `resolve_ssh_config` 而非 `get_server_by_id` —— 后者自 2026-10-03
+        // 起**不再返回密码**（凭据不出后端）。要验证"密文能否正确解密"必须走
+        // 真正取凭据的入口，否则测的是"密码没返回"而不是"解密是否成功"。
+        let before = core.resolve_ssh_config("s1").unwrap();
+        assert_eq!(before.password.as_deref(), Some(pw), "轮换前解密失败");
 
         // 轮换：prepare（旧密钥解密）→ commit(新密钥重加密，active key 仍旧）→ 再切换 key
         let (total, failed) = core.rotate_encryption_key_prepare().await.unwrap();
@@ -876,12 +875,8 @@ mod tests {
         // ⚠️ 必须用 _for_test 版本（只切内存缓存）：生产 set_custom_key 会写真实数据目录的
         // .encryption_key，曾把测试密钥 [7u8;32] 写进开发者本机导致全部真实密文解不开（2026-09-01）
         crate::encryption::set_custom_key_for_test(&nk).await;
-        let after = core.get_server_by_id("s1").await.unwrap();
-        assert_eq!(
-            after.get("password").and_then(|v| v.as_str()),
-            Some(pw),
-            "轮换后解密失败——密码丢失"
-        );
+        let after = core.resolve_ssh_config("s1").unwrap();
+        assert_eq!(after.password.as_deref(), Some(pw), "轮换后解密失败——密码丢失");
 
         // 还原全局密钥为「未设置」，避免污染其他测试（默认密钥假设）
         crate::encryption::clear_custom_key_for_test().await;

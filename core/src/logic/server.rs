@@ -45,6 +45,67 @@ fn normalize_server_auth(params: &mut Value) {
 }
 
 impl super::CoreService {
+    /// **按 id 取出带明文凭据的 SSH 配置**，供后端内部连接使用。
+    ///
+    /// # 为什么必须存在这个方法
+    ///
+    /// 前端要连服务器（部署预检、AI 助手诊断等）时，原本的做法是：
+    /// `get_server_by_id`（**解密并返回明文密码**）→ 前端把它塞进
+    /// `test_connection` 的 config 里传回来。
+    ///
+    /// 那条链路让**明文密码进入浏览器内存**（DevTools / 内存 dump / 前端日志
+    /// 都可能看到），对一个存着生产服务器 root 凭据的运维工具是不必要的暴露。
+    ///
+    /// 改为：前端只传 `serverId`，后端用本方法自行取凭据。
+    /// 明文**全程不出后端进程**。
+    ///
+    /// # 安全约束
+    ///
+    /// - **绝不可经 IPC/HTTP 暴露**（不要注册成命令）。它返回的是明文凭据。
+    /// - 解密失败返回 `Err` 而非空串：宁可让连接失败，也不能用"空密码"
+    ///   去尝试登录（那会消耗服务器的失败计数，甚至触发封禁）。
+    pub fn resolve_ssh_config(&self, server_id: &str) -> Result<crate::logic::ssh::SshServerConfig, String> {
+        use crate::logic::ssh::SshServerConfig;
+
+        // ApiResponse<Option<Server>> 的 data 是 Option<Option<Server>>：外层 None 表示
+        // 查询本身失败，内层 None 表示记录不存在 —— 两者都按"取不到"处理。
+        let server_opt: Option<crate::db::Server> = self.with_db(|db| {
+            crate::db::servers::get_server_by_id(db, server_id.to_string()).data.flatten()
+        });
+        let server = server_opt.ok_or_else(|| format!("服务器 {} 不存在", server_id))?;
+
+        // 密码：库里是密文，取出后解密。空/None 都视为「无密码」。
+        let password = server
+            .password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(crate::encryption::try_decrypt_password)
+            .filter(|p| !p.is_empty());
+
+        // 密钥路径：空串视为未配置（见 row_to_server 的说明）
+        let ssh_key_path = server
+            .ssh_key_path
+            .clone()
+            .filter(|p| !p.is_empty());
+
+        if password.is_none() && ssh_key_path.is_none() {
+            return Err(format!(
+                "服务器 {} 未配置密码或密钥，无法建立连接",
+                server.name
+            ));
+        }
+
+        Ok(SshServerConfig {
+            id: server.id,
+            name: server.name,
+            host: server.host,
+            port: server.port as u32,
+            username: server.username,
+            password,
+            ssh_key_path,
+        })
+    }
+
     pub async fn get_all_servers(&self) -> Result<Value, String> {
         let result = self.with_db(|db| {
             let resp = servers::get_all_servers(db);
@@ -66,20 +127,36 @@ impl super::CoreService {
         });
         result
     }
+    /// 按 id 取服务器详情。
+    ///
+    /// # ⚠️ 不返回密码（2026-10-03 起）
+    ///
+    /// 此前这里会**解密密码并返回明文**，供前端编辑表单回填。那条链路让生产
+    /// 服务器的 root 密码进入浏览器内存（DevTools / 内存 dump / 前端异常上报
+    /// 都可能带出去），对运维工具是不必要的暴露。
+    ///
+    /// 现在改为：**密码永不出后端**。
+    /// - 编辑场景：`update_server` 的密码是三态，`None` = 保留库中旧值，
+    ///   所以表单留空即可，根本不需要拿到原密码。
+    /// - 需要凭据连接服务器的场景（部署预检等）：前端只传 `serverId`，
+    ///   后端用 `resolve_ssh_config` 自行取凭据。
+    ///
+    /// 前端可据 `hasPassword` 布尔值判断"是否已配置密码"（用于显示提示），
+    /// 这个信息不构成泄露。
     pub async fn get_server_by_id(&self, id: &str) -> Result<Value, String> {
         let sid = id.to_string();
         let result: Result<Value, String> = self.with_db(|db| {
             let resp = servers::get_server_by_id(db, sid);
-            if let Some(server) = resp.data {
+            if let Some(server) = resp.data.flatten() {
+                // 在序列化前就记下"是否配置了密码"，然后丢弃密码本身
+                let has_password = server
+                    .password
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty());
                 let mut map = serde_json::to_value(&server).unwrap_or_default();
                 if let Some(obj) = map.as_object_mut() {
-                    // 解密密码返回，与 Electron 版行为一致（server-handlers.ts 解密后返回）
-                    if let Some(enc_pw) = obj.get("password").and_then(|v| v.as_str()) {
-                        if !enc_pw.is_empty() {
-                            let dec_pw = crate::encryption::try_decrypt_password(enc_pw);
-                            obj.insert("password".to_string(), json!(dec_pw));
-                        }
-                    }
+                    obj.remove("password");
+                    obj.insert("hasPassword".to_string(), json!(has_password));
                 }
                 Ok(map)
             } else {
@@ -159,6 +236,11 @@ impl super::CoreService {
             Err(result.error.unwrap_or_default())
         }
     }
+    /// 测试服务器连通性（**已废弃的旧入口**，实际用的是 `ssh_ops::ssh_test_connection`）。
+    ///
+    /// 保留它是因为 `test_server_connection` 这个命令名仍被 CLI 使用。
+    /// Web 端的 `test_connection` 命令走的是 `ssh_ops.rs`（那里有完整的
+    /// "按 id 从库取凭据"逻辑），不要在两处各写一套。
     pub async fn test_server_connection(&self, params: Value) -> Result<Value, String> {
         let config = ssh::SshServerConfig {
             id: params["id"].as_str().unwrap_or("").to_string(),
@@ -280,5 +362,108 @@ mod tests {
         normalize_server_auth(&mut p);
         assert_eq!(p["sshKeyPath"].as_str(), Some("/root/.ssh/id_rsa"));
         assert_eq!(p["password"].as_str(), Some(""));
+    }
+    // ── 凭据不外泄（2026-10-03 加固） ──
+
+    /// 造一个带加密密码的临时 CoreService + 一条服务器记录。
+    fn core_with_server(tag: &str, password: Option<&str>) -> super::super::CoreService {
+        let dir = std::env::temp_dir().join(format!("st_srv_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = super::super::CoreService::new(
+            crate::db::Database::new(&dir.join("t.db")).unwrap(),
+            dir,
+        );
+        let enc = password.map(|p| crate::encryption::encrypt_password_sync(p).unwrap());
+        let srv = crate::db::Server {
+            id: "srv-1".into(),
+            name: "测试机".into(),
+            host: "10.0.0.9".into(),
+            port: 22,
+            username: "root".into(),
+            ssh_key_path: None,
+            password: enc,
+            description: String::new(),
+            tags: vec![],
+            group_id: None,
+            requires_approval: false,
+            created_at: "2026-10-03 10:00:00".into(),
+            updated_at: "2026-10-03 10:00:00".into(),
+        };
+        core.with_db(|db| crate::db::servers::add_server(db, srv));
+        core
+    }
+
+    /// **核心保证**：`get_server_by_id` 绝不返回密码明文（也不返回密文）。
+    #[test]
+    fn get_server_by_id_never_exposes_password() {
+        let core = core_with_server("nopw", Some("SuperSecretP@ss"));
+        let v = tokio_test_block(core.get_server_by_id("srv-1")).expect("查询应成功");
+        let obj = v.as_object().expect("应返回对象");
+
+        assert!(!obj.contains_key("password"), "绝不能返回 password 字段");
+        assert_eq!(obj.get("hasPassword").and_then(|x| x.as_bool()), Some(true),
+            "应以布尔值告知是否配置了密码");
+        // 兜底：整个 JSON 串里不得出现明文
+        let rendered = v.to_string();
+        assert!(!rendered.contains("SuperSecretP@ss"), "明文密码不得出现在返回体中: {}", rendered);
+    }
+
+    /// 未配置密码时 `hasPassword` 为 false。
+    #[test]
+    fn has_password_false_when_unset() {
+        let core = core_with_server("nopw2", None);
+        let v = tokio_test_block(core.get_server_by_id("srv-1")).expect("查询应成功");
+        assert_eq!(v.get("hasPassword").and_then(|x| x.as_bool()), Some(false));
+    }
+
+    /// 后端内部取凭据可用（连接服务器要用），且能正确解密。
+    #[test]
+    fn resolve_ssh_config_returns_decrypted_credentials() {
+        let core = core_with_server("resolve", Some("P@ss123"));
+        let cfg = core.resolve_ssh_config("srv-1").expect("应能取到配置");
+        assert_eq!(cfg.host, "10.0.0.9");
+        assert_eq!(cfg.username, "root");
+        assert_eq!(cfg.port, 22);
+        assert_eq!(cfg.password.as_deref(), Some("P@ss123"), "密码应被正确解密");
+    }
+
+    /// 既无密码也无密钥时应明确报错，而不是返回空凭据去尝试连接。
+    #[test]
+    fn resolve_ssh_config_errors_when_no_credentials() {
+        let core = core_with_server("nocred", None);
+        let err = core.resolve_ssh_config("srv-1").unwrap_err();
+        assert!(err.contains("未配置"), "应提示未配置凭据，实际: {}", err);
+    }
+
+    /// 服务器不存在时明确报错。
+    #[test]
+    fn resolve_ssh_config_errors_for_missing_server() {
+        let core = core_with_server("missing", Some("x"));
+        assert!(core.resolve_ssh_config("nope").is_err());
+    }
+
+    /// 空字符串密码视为「未配置」（历史上 `''` 被当有效值的坑）。
+    #[test]
+    fn resolve_ssh_config_treats_empty_password_as_unset() {
+        let core = core_with_server("empty", Some(""));
+        let err = core.resolve_ssh_config("srv-1").unwrap_err();
+        assert!(err.contains("未配置"), "空密码应视为未配置，实际: {}", err);
+    }
+}
+
+/// 极简 block_on（这些方法内部无真正 await，用于同步测试）。
+fn tokio_test_block<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Noop;
+    impl Wake for Noop {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    let waker = Waker::from(std::sync::Arc::new(Noop));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("测试用 block_on 遇到真正的 await 点"),
     }
 }

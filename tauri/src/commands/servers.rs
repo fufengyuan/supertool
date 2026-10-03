@@ -88,12 +88,24 @@ pub async fn delete_server_group(
     core.delete_server_group(&group_id).await
 }
 
+/// 测试 SSH 连通性。
+///
+/// # 两种调用方式（2026-10-03 起支持）
+///
+/// 1. **只传 `serverId`**（推荐）：后端按 id 从库里取凭据，
+///    **明文密码不经过前端** —— 生产服务器 root 密码不会出现在浏览器内存里。
+/// 2. 传显式字段（`host`/`username`/`password`/`sshKeyPath`）：用于**尚未保存**
+///    的表单（新建服务器时"测试连接"按钮要能用）。
+///
+/// 因此 `host`/`username` 是 `Option`：只传 serverId 时它们缺省，
+/// 由 core 从库里补齐。**不要改回必填 String** —— 那样"只传 id"会在
+/// 参数校验阶段就被拒（报 `missing param: host`），前端被迫回退到传明文密码。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn test_connection(
     core: State<'_, CoreService>,
-    host: String,
-    port: i64,
-    username: String,
+    host: Option<String>,
+    port: Option<i64>,
+    username: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
     server_id: Option<String>,
@@ -101,10 +113,13 @@ pub async fn test_connection(
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] test_connection() called");
     let params = serde_json::json!({
+        // 同时给 serverId 与 id 两个键：core 侧兼容读取（历史上只读 id，
+        // 而 Web 层传的是 serverId，导致按 id 取凭据的路径从未生效）
+        "serverId": server_id.clone().unwrap_or_default(),
         "id": server_id.unwrap_or_default(),
-        "host": host,
-        "port": port,
-        "username": username,
+        "host": host.unwrap_or_default(),
+        "port": port.unwrap_or(22),
+        "username": username.unwrap_or_default(),
         "password": password,
         "sshKeyPath": ssh_key_path,
         "authType": auth_type,
