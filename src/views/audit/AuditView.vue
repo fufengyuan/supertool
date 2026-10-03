@@ -20,9 +20,17 @@
             <option value="failed">失败</option>
             <option value="blocked">被拦截</option>
           </select>
+          <!-- 来源筛选：运维最关心「有没有人从公网操作」 -->
+          <select v-model="sourceFilter" class="select select-sm select-bordered h-8 min-h-0 text-xs" @change="load">
+            <option value="">全部来源</option>
+            <option value="local">本机</option>
+            <option value="lan">局域网</option>
+            <option value="tunnel">公网隧道</option>
+            <option value="self">系统自动</option>
+          </select>
           <button class="btn btn-ghost btn-sm" @click="load" title="刷新"><SvgIcon name="refresh" size="14" /></button>
         </div>
-        <span class="ml-auto text-xs text-base-content/50">{{ entries.length }} 条记录</span>
+        <span class="ml-auto text-xs text-base-content/50">{{ visibleEntries.length }} 条记录</span>
       </div>
 
       <!-- 列表 -->
@@ -33,7 +41,7 @@
         </div>
         <div v-else class="divide-y divide-base-content/5">
           <div
-            v-for="e in entries"
+            v-for="e in visibleEntries"
             :key="e.id"
             class="px-4 py-2.5 hover:bg-base-200/50 transition-colors"
           >
@@ -43,6 +51,14 @@
               </span>
               <span class="shrink-0 font-mono text-base-content/50">{{ e.createdAt }}</span>
               <span class="shrink-0 badge badge-xs" :class="actorBadgeClass(e.actorType)">{{ e.actorType }}</span>
+              <!-- 来源徽标：公网来源高亮，便于一眼扫出可疑操作 -->
+              <span
+                v-if="e.sourceKind"
+                class="shrink-0 badge badge-xs"
+                :class="sourceBadgeClass(e.sourceKind)"
+                :title="e.sourceIp ? `来源 IP: ${e.sourceIp}` : ''"
+              >{{ sourceLabel(e.sourceKind) }}</span>
+              <span v-if="e.sourceIp && e.sourceKind === 'tunnel'" class="shrink-0 font-mono text-[10px] text-warning/80">{{ e.sourceIp }}</span>
               <span class="shrink-0 text-base-content/40 font-mono">{{ e.durationMs }}ms</span>
             </div>
             <div class="mt-1 ml-6 font-mono text-[11px] text-base-content/80 break-all leading-relaxed" :title="e.command">
@@ -61,7 +77,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 
@@ -75,11 +91,50 @@ interface AuditEntry {
   result: string
   durationMs: number
   createdAt: string
+  /** 来源 IP（隧道场景为真实客户端 IP）。老记录可能为空。 */
+  sourceIp?: string
+  /** 来源类别：local / lan / tunnel / self。 */
+  sourceKind?: string
 }
 
 const entries = ref<AuditEntry[]>([])
 const actorFilter = ref('')
 const resultFilter = ref('')
+/**
+ * 来源筛选（local / lan / tunnel / self）。
+ *
+ * **前端本地筛选**而非再打一次后端：审计列表一次就加载 200 条，
+ * 本地过滤既即时又省一次往返；后端 `source_kind` 索引化留待数据量真变大再说。
+ */
+const sourceFilter = ref('')
+
+/** 应用来源筛选后的列表（其他筛选仍由后端处理）。 */
+const visibleEntries = computed(() =>
+  sourceFilter.value
+    ? entries.value.filter((e) => e.sourceKind === sourceFilter.value)
+    : entries.value,
+)
+
+/** 来源中文名。 */
+function sourceLabel(kind: string): string {
+  switch (kind) {
+    case 'local': return '本机'
+    case 'lan': return '局域网'
+    case 'tunnel': return '公网'
+    case 'self': return '系统'
+    default: return kind
+  }
+}
+
+/** 来源徽标样式：公网来源用警示色，便于一眼扫出可疑操作。 */
+function sourceBadgeClass(kind: string): string {
+  switch (kind) {
+    case 'tunnel': return 'badge-warning'
+    case 'lan': return 'badge-info'
+    case 'local': return 'badge-ghost'
+    default: return 'badge-ghost'
+  }
+}
 const loading = ref(false)
 const loadingMore = ref(false)
 const PAGE_SIZE = 200

@@ -147,6 +147,8 @@
     <!-- ==================== 远程访问 Tab ==================== -->
     <div v-if="tab === 'remote'" class="space-y-4">
       <RemoteAccessCard />
+      <!-- 登录二次验证：与远程访问同属「公网暴露面」的安全加固，放同页便于一起配置 -->
+      <TotpCard />
     </div>
 
     <!-- ==================== 账号管理 Tab（桌面端独占；Web 端不渲染） ==================== -->
@@ -200,6 +202,7 @@ import AiModelSettings from './AiModelSettings.vue'
 import DataBackup from '@/views/backup/DataBackup.vue'
 import EncryptionKeyCard from './EncryptionKeyCard.vue'
 import RemoteAccessCard from './RemoteAccessCard.vue'
+import TotpCard from './TotpCard.vue'
 import AccountManagementCard from './AccountManagementCard.vue'
 import DiskCleaner from '@/components/DiskCleaner.vue'
 import AuditView from '@/views/audit/AuditView.vue'

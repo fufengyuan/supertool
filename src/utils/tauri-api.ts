@@ -364,6 +364,36 @@ async function invokeTauri(command: string, args: Record<string, unknown>): Prom
 }
 
 /**
+ * 调用 `/api/auth/*` 系列接口（Cookie 认证 + 统一 JSON 处理）。
+ *
+ * 与 `invokeWeb` 的区别：这些是**独立路由**而非 `/api/invoke` 命令，
+ * 且走 Cookie 认证（浏览器自动携带，前端不碰凭据）。
+ *
+ * 失败一律返回 `{ success: false, error }` 形状，**不抛异常** —— 调用方
+ * （设置页卡片）只需判断 `success` 即可，不必处处 try/catch。
+ */
+async function authFetch(
+  path: string,
+  opts: { method?: string; body?: unknown } = {},
+): Promise<any> {
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      method: opts.method || 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    })
+    const data = await res.json().catch(() => null)
+    if (!res.ok) {
+      return { success: false, error: data?.error || `请求失败（HTTP ${res.status}）`, code: data?.code }
+    }
+    return data ?? { success: false, error: '响应格式异常' }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/**
  * 读取响应 JSON，必要时解密。
  *
  * 判定依据是**响应头 `x-supertool-encrypted: 1`**（不是「我们发了加密请求」）——
@@ -2474,6 +2504,16 @@ export interface TauriAPI {
   exportWordReport: (params: any) => Promise<any>
   // 操作审计
   auditList: (actor?: string, result?: string, limit?: number, offset?: number) => Promise<any>
+  /** 登录二次验证（TOTP）状态查询。 */
+  totpStatus: () => Promise<any>
+  /** 生成待绑定的 TOTP 密钥与 otpauth 链接（此时尚未启用）。 */
+  totpSetup: () => Promise<any>
+  /** 用一次动态码确认绑定，返回恢复码。 */
+  totpEnable: (code: string) => Promise<any>
+  /** 关闭二次验证（需密码 + 动态码/恢复码）。 */
+  totpDisable: (password: string, code: string) => Promise<any>
+  /** 重新生成恢复码（需密码 + 动态码）。 */
+  totpRegenRecovery: (password: string, code: string) => Promise<any>
   // CLI 安装器
   checkCliVersion: () => Promise<any>
   installCli: () => Promise<any>
@@ -3407,6 +3447,16 @@ export function getTauriAPI(): TauriAPI {
     saveFileContent: async (repoPath: string, filePath: string, content: string) => tauriCall<void>('save_file_content', { repoPath, filePath, content }),
 
     // ============ 操作审计 ============
+    // ===== 登录二次验证（TOTP）=====
+    // 走 authApi 直连（这些是 /api/auth/* 路由，不是 /api/invoke 命令）
+    totpStatus: () => authFetch('/api/auth/totp/status'),
+    totpSetup: () => authFetch('/api/auth/totp/setup', { method: 'POST' }),
+    totpEnable: (code: string) =>
+      authFetch('/api/auth/totp/enable', { method: 'POST', body: { code } }),
+    totpDisable: (password: string, code: string) =>
+      authFetch('/api/auth/totp/disable', { method: 'POST', body: { password, code } }),
+    totpRegenRecovery: (password: string, code: string) =>
+      authFetch('/api/auth/totp/recovery-codes', { method: 'POST', body: { password, code } }),
     auditList: async (actor?: string, result?: string, limit = 100, offset = 0): Promise<any> =>
       tauriCall('audit_list', { actor: actor ?? null, result: result ?? null, limit, offset }),
 

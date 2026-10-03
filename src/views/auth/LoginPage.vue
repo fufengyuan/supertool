@@ -53,6 +53,31 @@
           </label>
         </div>
 
+        <!-- 二次验证码：仅当服务端回复 totp-required 时出现，
+             避免给未启用 TOTP 的用户增加视觉负担 -->
+        <div v-if="totpRequired">
+          <label class="block text-[12.5px] font-medium opacity-75 mb-1.5">
+            二次验证码
+            <span class="opacity-60 font-normal">（认证器 App 中的 6 位数字）</span>
+          </label>
+          <label class="auth-field">
+            <SvgIcon name="lock" :size="16" class="shrink-0 opacity-45" />
+            <input
+              v-model="form.totpCode"
+              type="text"
+              inputmode="numeric"
+              maxlength="12"
+              placeholder="6 位动态码，或恢复码"
+              autocomplete="one-time-code"
+              class="auth-input font-mono tracking-[0.15em]"
+              @keyup.enter="handleSubmit"
+            />
+          </label>
+          <p class="text-[11px] opacity-55 mt-1.5">
+            手机丢失？直接输入之前保存的恢复码（8 位字母数字）即可登录。
+          </p>
+        </div>
+
         <div v-if="error" class="alert alert-error text-[13px] py-2.5 rounded-lg">
           <SvgIcon name="x" :size="15" class="shrink-0" />
           <span>{{ error }}</span>
@@ -72,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { nextTick, ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { setToken, isTauri } from '@/utils/tauri-api'
@@ -90,7 +115,12 @@ const showPassword = ref(false)
 const form = ref({
   username: '',
   password: '',
+  /** 二次验证码（仅在服务端要求时使用）。 */
+  totpCode: '',
 })
+
+/** 服务端是否要求二次验证（由登录响应里的 `code: "totp-required"` 决定）。 */
+const totpRequired = ref(false)
 
 onMounted(async () => {
   if (isTauri()) {
@@ -115,6 +145,23 @@ onMounted(async () => {
 })
 
 /** 登录（**没有注册**：HTTP 注册端点已删除，账号由管理员在设置页维护） */
+/**
+ * 组装二次验证字段。
+ *
+ * **自动区分动态码与恢复码**：两者都是让用户直接粘贴的短串，不该让用户先选类型。
+ * 判定规则：**纯 6 位数字 → 动态码；否则 → 恢复码**。
+ * （恢复码是 8 位 Base32 字母数字，含字母，天然与 6 位数字区分开。）
+ *
+ * 之前只发 `totpCode`：用户输恢复码会被当成动态码校验而必然失败 ——
+ * 那等于把"手机丢失时的救命通道"做成了死路。
+ */
+function totpPayload(): Record<string, string> {
+  if (!totpRequired.value) { return {} }
+  const raw = form.value.totpCode.trim()
+  if (!raw) { return {} }
+  return /^\d{6}$/.test(raw) ? { totpCode: raw } : { recoveryCode: raw }
+}
+
 async function handleSubmit() {
   error.value = ''
   if (!form.value.username || !form.value.password) {
@@ -132,6 +179,8 @@ async function handleSubmit() {
       body: JSON.stringify({
         username: form.value.username,
         password: form.value.password,
+        // 未要求二次验证时不发送该字段（保持与旧后端兼容）
+        ...totpPayload(),
       }),
     })
     // 非 JSON 响应（网关 502/HTML 错误页等）不吞异常，给出明确提示
@@ -145,6 +194,17 @@ async function handleSubmit() {
     // 且**必须带真实状态码** —— 后端返回 JSON 时 res.json() 是成功的，
     // 只靠 try/catch 兜底会把非 2xx 静默当作成功解析继续往下走，文案变得不可信。
     if (!res.ok) {
+      // 服务端要求二次验证：切换到验证码输入态而不是抛错 ——
+      // 这不是"失败"，是登录流程的第二阶段。同时把密码框里已输入的密码保留，
+      // 用户只需补验证码再提交。
+      if (data?.code === 'totp-required') {
+        totpRequired.value = true
+        error.value = data?.error || '请输入二次验证码'
+        // 聚焦到刚出现的输入框（下一个 tick 等 DOM 渲染完）
+        await nextTick()
+        ;(document.querySelector('input[autocomplete="one-time-code"]') as HTMLInputElement | null)?.focus()
+        return
+      }
       throw new Error(data?.error || `请求失败（HTTP ${res.status}）`)
     }
 
