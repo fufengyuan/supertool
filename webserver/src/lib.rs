@@ -11,6 +11,7 @@ pub mod dispatch_verbatim;
 pub mod error;
 pub mod im_download;
 pub mod ownership;
+pub mod core_bridge;
 pub mod msg_crypto;
 pub mod ratelimit;
 pub mod remote;
@@ -38,6 +39,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/invoke", post(dispatch::invoke_handler))
         .route("/auth/me", get(auth::me_handler))
         .route("/auth/logout", post(auth::logout_handler))
+        // 用户登录二次验证（TOTP）管理：均需已登录
+        .route("/auth/totp/status", get(auth::totp_status_handler))
+        .route("/auth/totp/setup", post(auth::totp_setup_handler))
+        .route("/auth/totp/enable", post(auth::totp_enable_handler))
+        .route("/auth/totp/disable", post(auth::totp_disable_handler))
+        .route("/auth/totp/recovery-codes", post(auth::totp_regen_recovery_handler))
         .route("/im/file/:fileId", get(im_download::im_download_handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

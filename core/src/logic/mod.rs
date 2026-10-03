@@ -30,6 +30,7 @@ pub mod file_ops;
 pub mod lan;
 pub mod log_presets;
 pub mod mfa;
+pub mod user_totp;
 pub mod notes;
 pub mod project;
 pub mod server;

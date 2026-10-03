@@ -233,6 +233,42 @@ pub async fn decrypt_password(encoded: &str) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|e| format!("UTF8 error: {}", e))
 }
 
+/// **严格**解密：任何异常都返回 `Err`，不做"原文兜底"。
+///
+/// 与 [`decrypt_password`] 的区别（后者为兼容历史明文数据，解码失败时会把
+/// 输入原样返回）：
+/// - `decrypt_password`：`Ok("")` 空串、`Ok(原文)` 解码失败 → 适合"尽力解密"场景
+/// - `decrypt_password_strict`：一律 `Err` → 适合 **密文必须可信** 的场景
+///
+/// 为什么需要严格版：TOTP 密钥这类数据若"解密失败却拿到原串当密钥"，
+/// 校验逻辑会拿垃圾输入去比对，既可能误判通过，也让故障难以发现。
+/// 安全相关的密文读取**一律用本函数**。
+pub fn decrypt_password_strict(encoded: &str) -> Result<String, String> {
+    if encoded.is_empty() {
+        return Err("密文为空".to_string());
+    }
+    let combined = BASE64
+        .decode(encoded)
+        .map_err(|e| format!("密文不是合法 base64: {}", e))?;
+    if combined.len() < 13 {
+        // 12 字节 nonce + 至少 1 字节密文（含 GCM tag）
+        return Err(format!("密文长度不足（{} 字节）", combined.len()));
+    }
+    let (nonce_bytes, ciphertext) = combined.split_at(12);
+    let cipher =
+        Aes256Gcm::new_from_slice(&active_key()).map_err(|e| format!("Key error: {}", e))?;
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| "解密失败（密钥不匹配或密文被篡改）".to_string())?;
+    String::from_utf8(plaintext).map_err(|e| format!("明文不是合法 UTF-8: {}", e))
+}
+
+/// 同步版严格解密（供不便引入 async 的调用方使用）。
+pub fn decrypt_password_strict_sync(encoded: &str) -> Result<String, String> {
+    decrypt_password_strict(encoded)
+}
+
 fn rand_nonce() -> [u8; 12] {
     use std::time::{SystemTime, UNIX_EPOCH};
     let dur = SystemTime::now()

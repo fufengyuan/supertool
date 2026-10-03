@@ -17,6 +17,10 @@ pub struct AuditEntry {
     pub result: String,
     pub duration_ms: i64,
     pub created_at: String,
+    /// 来源 IP（隧道场景为真实客户端 IP，非 127.0.0.1）。
+    pub source_ip: String,
+    /// 来源类别：`local` / `lan` / `tunnel` / `self`。
+    pub source_kind: String,
 }
 
 impl CoreService {
@@ -56,7 +60,135 @@ impl CoreService {
         })
     }
 
-    /// 查询审计记录（按时间倒序），支持按 actor_type / result 过滤
+    /// 写入审计记录（**带来源信息**）。
+    ///
+    /// 与 [`Self::record_audit`] 分开而不是加参数：后者已被 CLI/MCP 调用，
+    /// 改签名会波及无关模块；来源信息是 Web 侧的诉求，单独入口更清晰。
+    ///
+    /// `source_kind` 约定取值：`local`（本机）/ `lan`（局域网）/ `tunnel`（公网隧道）。
+    /// 这样审计查询可以一眼筛出「哪些操作来自公网」—— 这是运维审计最关心的问题。
+    pub fn record_audit_with_source(
+        &self,
+        actor_type: &str,
+        actor_name: &str,
+        command: &str,
+        args_json: &str,
+        target: &str,
+        result: &str,
+        duration_ms: i64,
+        source_ip: &str,
+        source_kind: &str,
+    ) -> Result<(), String> {
+        let created_at = chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        self.with_db(|db| {
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO audit_logs
+                 (actor_type, actor_name, command, args_json, target, result, duration_ms, created_at, source_ip, source_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    actor_type,
+                    actor_name,
+                    command,
+                    args_json,
+                    target,
+                    result,
+                    duration_ms,
+                    created_at,
+                    source_ip,
+                    source_kind,
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    /// 查询审计记录（**含来源信息**），支持按 actor_type / result / 来源类别过滤。
+    ///
+    /// 与 [`Self::list_audit`] 并存：后者是 CLI/MCP 的既有入口，改签名会波及
+    /// 无关模块；本入口供 Web 审计界面使用（需要 source_ip / source_kind）。
+    pub fn list_audit_with_source(
+        &self,
+        actor_type: Option<&str>,
+        result: Option<&str>,
+        source_kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, String> {
+        let limit = limit.clamp(1, 1000);
+        self.with_db(|db| {
+            let conn = db.conn();
+            let mut sql = String::from(
+                "SELECT id, actor_type, actor_name, command, args_json, target, result, duration_ms, created_at, source_ip, source_kind
+                 FROM audit_logs WHERE 1=1",
+            );
+            let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+            if let Some(a) = actor_type.filter(|s| !s.is_empty()) {
+                sql.push_str(" AND actor_type = ?");
+                params_vec.push(Box::new(a.to_string()));
+            }
+            if let Some(r) = result.filter(|s| !s.is_empty()) {
+                sql.push_str(" AND result = ?");
+                params_vec.push(Box::new(r.to_string()));
+            }
+            if let Some(k) = source_kind.filter(|s| !s.is_empty()) {
+                sql.push_str(" AND source_kind = ?");
+                params_vec.push(Box::new(k.to_string()));
+            }
+            sql.push_str(" ORDER BY id DESC LIMIT ? OFFSET ?");
+            params_vec.push(Box::new(limit as i64));
+            params_vec.push(Box::new(offset as i64));
+
+            let mut stmt = conn.prepare(&sql).map_err(|e| format!("审计查询失败: {}", e))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params_vec.iter().map(|b| b.as_ref())),
+                    |row| {
+                        // source_ip/source_kind 用 COALESCE 语义读取：老库该列为 NULL
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, String>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                            row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                        ))
+                    },
+                )
+                .map_err(|e| format!("审计查询失败: {}", e))?;
+
+            let mut entries: Vec<Value> = Vec::new();
+            for r in rows.flatten() {
+                entries.push(json!({
+                    "id": r.0,
+                    "actorType": r.1,
+                    "actorName": r.2,
+                    "command": r.3,
+                    "argsJson": r.4,
+                    "target": r.5,
+                    "result": r.6,
+                    "durationMs": r.7,
+                    "createdAt": r.8,
+                    "sourceIp": r.9,
+                    "sourceKind": r.10,
+                }));
+            }
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM audit_logs", [], |row| row.get(0))
+                .unwrap_or(entries.len() as i64);
+            Ok(json!({ "entries": entries, "total": total }))
+        })
+    }
+
+    /// 查询审计记录（按时间倒序），支持按 actor_type / result / 来源过滤
     pub fn list_audit(
         &self,
         actor_type: Option<&str>,
@@ -99,6 +231,9 @@ impl CoreService {
                         result: row.get(6)?,
                         duration_ms: row.get(7)?,
                         created_at: row.get(8)?,
+                        // 原 list_audit 不查这两列（CLI 不需要），填默认值保持结构完整
+                        source_ip: String::new(),
+                        source_kind: String::new(),
                     })
                 })
                 .map_err(|e| format!("审计查询失败: {}", e))?;

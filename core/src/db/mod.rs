@@ -15,6 +15,7 @@ pub mod nginx;
 pub mod projects;
 pub mod servers;
 pub mod db_connections;
+pub mod user_totp;
 pub mod web_users;
 pub mod wireguard;
 pub use cicd::*;
@@ -724,6 +725,10 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         "ALTER TABLE mfa_secrets ADD COLUMN updatedAt TEXT DEFAULT (datetime('now'))",
         [],
     );
+    // Migration: 审计来源信息（登录审计要记来源 IP 与是否公网）。
+    // 幂等：列已存在时 execute 报错被忽略。
+    let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN source_ip TEXT DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN source_kind TEXT DEFAULT ''", []);
     // Migration: add smtp_encryption column for databases created before v4.1
     let _ = conn.execute(
         "ALTER TABLE alert_email_config ADD COLUMN smtp_encryption TEXT NOT NULL DEFAULT 'starttls'",
@@ -845,6 +850,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     // 做「弱耦合 SELECT」并声明「表由 webserver 建」）。任何构造 Database 的入口
     // （GUI / stool CLI / Web）都由这里自动建好，三个入口不再各自重复建表。
     web_users::init_users_table(conn)?;
+    // 用户登录二次验证（TOTP）——与 mfa_secrets（第三方服务器凭据）语义不同，分表存
+    user_totp::init_user_totp_table(conn)?;
     // AI 助手技能库：建表 + 内置技能 seed（缺 id 才插，不覆盖用户改动）
     assistant_skills::init_assistant_skills_table(conn)?;
     assistant_skills::seed_builtin_skills(conn)?;
