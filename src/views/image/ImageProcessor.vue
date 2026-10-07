@@ -135,15 +135,22 @@
           <!-- 依赖未就绪时的引导（比让用户点了才失败友好得多） -->
           <div v-if="rembgAvailable === false" class="bg-warning/10 border border-warning/30 rounded-lg p-2.5">
             <p class="text-[10px] text-warning font-medium mb-1">抠图依赖未安装</p>
-            <p class="text-[10px] text-base-content/60 leading-relaxed whitespace-pre-line">{{ rembgHint }}</p>
+            <!-- 引导文案含路径等长串：限高可滚动 + 允许任意位置断行，
+                 否则会把侧栏撑破 -->
+            <p class="text-[10px] text-base-content/60 leading-relaxed whitespace-pre-line break-all max-h-40 overflow-y-auto">{{ rembgHint }}</p>
             <button
               class="btn btn-warning btn-xs mt-2 w-full"
               :disabled="installingRembg"
               @click="installRembg"
             >
               <span v-if="installingRembg" class="loading loading-spinner loading-xs"></span>
-              {{ installingRembg ? '安装中（可能较久）…' : '一键安装' }}
+              {{ installingRembg ? '正在安装依赖…' : '一键安装' }}
             </button>
+            <p v-if="installingRembg" class="text-[10px] text-base-content/50 mt-1.5 leading-relaxed">
+              会先建独立虚拟环境再下载依赖（约 650MB），可能需要几分钟，请保持网络畅通。
+            </p>
+            <!-- 安装结果：让用户知道装到了哪里（便于排查与清理） -->
+            <p v-if="rembgInstallResult" class="text-[10px] text-success/80 mt-1.5 leading-relaxed whitespace-pre-line break-all max-h-32 overflow-y-auto">{{ rembgInstallResult }}</p>
           </div>
 
           <!-- 模型选择 -->
@@ -511,6 +518,8 @@ const bgImagePath = ref('')
 const rembgAvailable = ref<boolean | null>(null)
 const rembgHint = ref('')
 const installingRembg = ref(false)
+/** 安装成功后的结果（含安装位置），供用户确认与排查。 */
+const rembgInstallResult = ref('')
 
 /** 可选模型（label 用于展示，value 传给后端；size 用于提示下载量）。 */
 const BG_MODELS = [
@@ -557,9 +566,15 @@ async function installRembg() {
   if (installingRembg.value) { return }
   installingRembg.value = true
   errorMsg.value = ''
+  rembgInstallResult.value = ''
   try {
-    await getTauriAPI().rembgInstall()
+    const detail = await getTauriAPI().rembgInstall()
+    rembgInstallResult.value = detail || ''
     await checkRembg()
+    // 装完若仍不可用，说明安装有问题 —— 把详情留在引导区里，别让用户一脸茫然
+    if (rembgAvailable.value === false && detail) {
+      errorMsg.value = '依赖已下载但未通过校验，详情见上方提示。'
+    }
   } catch (e: any) {
     errorMsg.value = e?.message || String(e)
   } finally {

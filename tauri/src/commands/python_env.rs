@@ -13,12 +13,24 @@
 //!
 //! 按**优先级**依次尝试，第一个能 `import rembg` 的即为可用解释器：
 //! 1. 环境变量 `SUPERTOOL_PYTHON`（用户显式指定，最高优先级）
-//! 2. 当前进程所在的 venv（`VIRTUAL_ENV/bin/python`）—— 用户已激活环境时最合理
-//! 3. `python3` / `python`（裸命令，走 PATH）
-//! 4. 常见系统路径（macOS 的 `/opt/homebrew/bin`、`/usr/local/bin`；
+//! 2. **托管虚拟环境**（`<数据目录>/python-env`，本程序创建并维护）
+//! 3. 当前进程所在的 venv（`VIRTUAL_ENV/bin/python`）—— 用户已激活环境时最合理
+//! 4. `python3` / `python`（裸命令，走 PATH）
+//! 5. 常见系统路径（macOS 的 `/opt/homebrew/bin`、`/usr/local/bin`；
 //!    Linux 的 `/usr/bin/python3`）
 //!
 //! 先查缓存（同一次会话内解释器不会变，避免每次处理都跑 5 次 subprocess）。
+//!
+//! # 为什么需要"托管虚拟环境"
+//!
+//! 直接往系统/Homebrew 的 Python 里 `pip install` 在现代发行版上**会被拒绝**：
+//! PEP 668 给这类解释器打了 `EXTERNALLY-MANAGED` 标记，pip 报
+//! `error: externally-managed-environment`。绕过它要么加
+//! `--break-system-packages`（可能弄坏 Homebrew，官方明确不建议），
+//! 要么用虚拟环境。
+//!
+//! 后者才是正解，且额外有两个好处：不污染用户环境；rembg 依赖很重
+//! （onnxruntime/opencv/numpy，实测约 650MB），单独关在 venv 里更好管理。
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -58,7 +70,16 @@ fn candidates() -> Vec<PathBuf> {
         }
     }
 
-    // 2) 当前激活的虚拟环境（用户已 source activate 时最合理的选择）
+    // 2) **托管虚拟环境**（本程序创建并维护）。
+    //    放在用户显式指定之后、用户自己的环境之前：它由本程序建立，
+    //    内容可预期（一定装了我们要求的 rembg[cpu,cli]），
+    //    且装在这里不触碰用户的系统/Homebrew Python（PEP 668 保护）。
+    let managed = managed_venv_python();
+    if managed.is_file() {
+        out.push(managed);
+    }
+
+    // 3) 当前激活的虚拟环境（用户已 source activate 时最合理的选择）
     if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
         if !venv.trim().is_empty() {
             let dir = PathBuf::from(venv.trim());
@@ -68,7 +89,7 @@ fn candidates() -> Vec<PathBuf> {
         }
     }
 
-    // 3) 裸命令（走 PATH）—— 覆盖绝大多数"装在全局"的情况。
+    // 4) 裸命令（走 PATH）—— 覆盖绝大多数"装在全局"的情况。
     //    Windows 上是 python / py，不是 python3。
     if cfg!(windows) {
         out.push(PathBuf::from("python"));
@@ -79,7 +100,7 @@ fn candidates() -> Vec<PathBuf> {
         out.push(PathBuf::from("python"));
     }
 
-    // 4) 常见安装路径（PATH 未覆盖时兜底，如 GUI 应用启动时 PATH 往往很贫瘠）
+    // 5) 常见安装路径（PATH 未覆盖时兜底，如 GUI 应用启动时 PATH 往往很贫瘠）
     #[cfg(target_os = "macos")]
     {
         out.push(PathBuf::from("/opt/homebrew/bin/python3")); // Apple Silicon Homebrew
@@ -144,6 +165,164 @@ pub fn candidates_for_display() -> Vec<String> {
         .collect()
 }
 
+// ==================== 托管虚拟环境 ====================
+//
+// 见模块文档「为什么需要托管虚拟环境」。这里是它的路径解析与创建逻辑。
+
+/// 托管 venv 在数据目录下的目录名。
+const MANAGED_VENV_DIRNAME: &str = "python-env";
+
+/// rembg 2.x 要求的最低 Python 版本。
+pub const MIN_BASE_VERSION: (u32, u32) = (3, 10);
+
+/// 托管 venv 的目录（位于数据目录下，随用户的数据一起迁移/备份）。
+pub fn managed_venv_dir() -> PathBuf {
+    supertool_core::logic::data_dir::resolve_data_dir().join(MANAGED_VENV_DIRNAME)
+}
+
+/// 托管 venv 的 Python 解释器路径（跨平台）。
+pub fn managed_venv_python() -> PathBuf {
+    let dir = managed_venv_dir();
+    if cfg!(windows) {
+        dir.join("Scripts").join("python.exe")
+    } else {
+        dir.join("bin").join("python")
+    }
+}
+
+/// 托管 venv 是否已就绪（解释器文件存在）。
+pub fn has_managed_venv() -> bool {
+    managed_venv_python().is_file()
+}
+
+/// 适合用来**创建 venv** 的解释器候选（按推荐顺序）。
+///
+/// # ⚠️ 为什么版本化命令排在裸 `python3` 之前
+///
+/// rembg 依赖 `onnxruntime`，而 onnxruntime 的轮子发布**滞后于 CPython 最新版**。
+/// 实测：Homebrew 的 **Python 3.14** 上 `pip install rembg` 直接报
+/// `No matching distribution found for rembg` —— 不是网络问题（pypi 可达、
+/// 索引正常），而是**根本没有 cp314 的轮子**。
+///
+/// 所以这里显式优先 `python3.13 / 3.12 / 3.11 / 3.10`，最后才回退到版本未知的
+/// 裸 `python3`（可能恰好指向 3.14 而必然失败）。
+pub fn base_python_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+
+    if cfg!(windows) {
+        // Windows 上版本化命令不常见（`py -3.13` 需带参数，不适合这里的用法），
+        // 用裸命令 + 版本检查过滤。
+        out.push(PathBuf::from("python"));
+        out.push(PathBuf::from("python3"));
+    } else {
+        for v in ["3.13", "3.12", "3.11", "3.10"] {
+            out.push(PathBuf::from(format!("python{v}")));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // GUI 应用启动时 PATH 往往贫瘠，补上常见绝对路径
+            for v in ["3.13", "3.12", "3.11", "3.10"] {
+                out.push(PathBuf::from(format!("/opt/homebrew/bin/python{v}")));
+                out.push(PathBuf::from(format!("/usr/local/bin/python{v}")));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            for v in ["3.13", "3.12", "3.11", "3.10"] {
+                out.push(PathBuf::from(format!("/usr/bin/python{v}")));
+            }
+        }
+        out.push(PathBuf::from("python3"));
+        out.push(PathBuf::from("python"));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
+/// 读取解释器的 `主.次` 版本号（拿不到返回 `None`）。
+fn python_version(p: &PathBuf) -> Option<String> {
+    let out = Command::new(p)
+        .args([
+            "-c",
+            "import sys;print('%d.%d'%(sys.version_info[0],sys.version_info[1]))",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+/// `version`（形如 `3.13`）是否不低于 `major.minor`。
+fn version_at_least(version: &str, major: u32, minor: u32) -> bool {
+    let mut it = version.split('.');
+    let a = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+    let b = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+    (a, b) >= (major, minor)
+}
+
+/// 找一个**可用来创建 venv** 的解释器，返回 `(路径, 版本)`。
+pub fn find_usable_base_python() -> Option<(PathBuf, String)> {
+    for c in base_python_candidates() {
+        if let Some(v) = python_version(&c) {
+            if version_at_least(&v, MIN_BASE_VERSION.0, MIN_BASE_VERSION.1) {
+                return Some((c, v));
+            }
+        }
+    }
+    None
+}
+
+/// 创建托管 venv（已存在则直接返回其解释器路径）。
+///
+/// 返回 `Err` 时给出**可操作**的原因（如系统缺少 `python3-venv` 包）。
+pub fn ensure_managed_venv(base: &PathBuf) -> Result<PathBuf, String> {
+    let py = managed_venv_python();
+    if py.is_file() {
+        return Ok(py);
+    }
+
+    let dir = managed_venv_dir();
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建数据目录 {}：{}", parent.display(), e))?;
+    }
+
+    let out = Command::new(base)
+        .args(["-m", "venv", &dir.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("无法启动 {} 创建虚拟环境：{}", base.to_string_lossy(), e))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = supertool_core::logic::log_sanitizer::sanitize_string(err.trim());
+        // 常见坑：Debian/Ubuntu 上 venv 是独立包，没装会报 No module named venv
+        let extra = if err.contains("No module named venv") || err.contains("ensurepip") {
+            "\n\n提示：该系统缺少 venv 组件。Debian/Ubuntu 可执行：sudo apt install python3-venv"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "创建虚拟环境失败（{} -m venv）：\n{}{}",
+            base.to_string_lossy(),
+            err,
+            extra
+        ));
+    }
+
+    if !py.is_file() {
+        return Err(format!(
+            "虚拟环境已创建但未找到解释器：{}",
+            py.to_string_lossy()
+        ));
+    }
+    Ok(py)
+}
+
 /// 判断某个解释器是否**真的能跑 rembg**（不只是 import 成功）。
 ///
 /// 见 [`PROBE_SCRIPT`] 的说明：必须验证 onnxruntime 后端存在，
@@ -184,27 +363,53 @@ pub fn invalidate_cache() {
 
 /// 生成"未安装"时的引导文案。
 ///
-/// 关键改进：**告知用户往哪个解释器装**。原来只说"请运行 pip3 install rembg"，
-/// 用户装完却可能装到了另一个 Python，于是仍然报同样的错（很挫败）。
+/// # 为什么不直接教用户 `pip install`
+///
+/// 那在现在的系统上**大概率会失败**（实测踩到）：Homebrew / 系统 Python 带
+/// PEP 668 的 `EXTERNALLY-MANAGED` 标记，pip 会拒绝安装并提示
+/// `--break-system-packages` —— 而那个开关官方明确警告"可能弄坏 Homebrew"。
+///
+/// 所以引导改为**指向界面上的「一键安装」**：它会在数据目录下建一个托管
+/// 虚拟环境再装，既不触碰系统 Python，也无需用户理解 PEP 668。
+/// 同时保留手动路径，供喜欢自己掌控环境的用户使用。
 pub fn install_hint() -> String {
-    let target = std::env::var("SUPERTOOL_PYTHON")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            // 优先推荐用户显式指定的；否则推荐当前 PATH 里的 python3
-            candidates()
-                .into_iter()
-                .find(|c| c.components().count() == 1)
-                .map(|c| c.to_string_lossy().to_string())
-        })
-        .unwrap_or_else(|| "python3".to_string());
+    let venv_dir = managed_venv_dir();
+    let base = find_usable_base_python();
 
-    format!(
-        "未安装 rembg（AI 去背景依赖）。\n\
-         安装方法：{target} -m pip install rembg\n\
-         首次处理时会自动下载 AI 模型（默认约 1GB，慢网可能十几分钟）。\n\
-         若已装在别处，可设置环境变量 SUPERTOOL_PYTHON 指向该 Python。"
-    )
+    let mut msg = String::from(
+        "未安装 rembg（AI 去背景依赖）。\n\n         推荐：直接点下方的「一键安装」。\n         它会在数据目录下创建独立的虚拟环境后安装，不修改系统 Python。\n",
+    );
+
+    match base {
+        Some((path, ver)) => {
+            msg.push_str(&format!(
+                "\n将使用 Python {}（{}）。",
+                ver,
+                path.to_string_lossy()
+            ));
+        }
+        None => {
+            // 没找到合适的 base：明确告知需要装什么，而不是让用户去猜
+            msg.push_str(&format!(
+                "\n⚠️ 未找到 Python {}.{} 及以上的解释器，无法自动安装。\n                 请先安装：macOS 执行 `brew install python@3.13`，\n                 Debian/Ubuntu 执行 `sudo apt install python3 python3-venv`。",
+                MIN_BASE_VERSION.0, MIN_BASE_VERSION.1
+            ));
+        }
+    }
+
+    msg.push_str(&format!(
+        "\n\n手动安装（可选）：\n  \
+         <某解释器> -m venv \"{}\"\n  \
+         \"{}\" -m pip install \"rembg[cpu,cli]\"\n\n         首次处理时会自动下载 AI 模型（默认约 1GB，慢网可能十几分钟）。\n         若已装在别处，可设置环境变量 SUPERTOOL_PYTHON 指向该 Python。",
+        venv_dir.to_string_lossy(),
+        if cfg!(windows) {
+            venv_dir.join("Scripts").join("python.exe").to_string_lossy().to_string()
+        } else {
+            venv_dir.join("bin").join("python").to_string_lossy().to_string()
+        }
+    ));
+
+    msg
 }
 
 #[cfg(test)]
@@ -219,20 +424,44 @@ mod tests {
         assert_eq!(unique.len(), c.len(), "候选必须去重");
     }
 
-    /// 候选列表的构造**必须**把显式指定的解释器排在最前。
+    /// 候选列表的**兜底部分**里，裸命令（走 PATH）应排在硬编码系统路径之前。
+    ///
+    /// 注意这里要**排除**两个"绝对路径但不属于兜底"的候选：
+    /// - `SUPERTOOL_PYTHON`（用户显式指定，本就该第一）
+    /// - 托管 venv（`<数据目录>/python-env`，由本程序维护，故意排在兜底之前）
     ///
     /// 不通过 `std::env::set_var` 测（Rust 2024 起它是 unsafe，且并发测试里
-    /// 改全局环境不可靠）；改为直接验证 `candidates()` 的前缀约定：
-    /// 当环境变量存在时它必须排第一 —— 用真实子进程验证见
-    /// `explicit_env_var_wins_in_subprocess`。
+    /// 改全局环境不可靠）；环境变量优先级由
+    /// `explicit_env_var_wins_in_subprocess` 用真实子进程验证。
     #[test]
-    fn candidates_put_bare_commands_after_explicit_ones() {
-        let c = candidates();
-        // 裸命令（不含路径分隔符）应当出现在列表里，且在系统绝对路径之前
-        let first_bare = c.iter().position(|p| !p.to_string_lossy().contains('/'));
-        let first_abs = c.iter().position(|p| p.to_string_lossy().starts_with('/'));
+    fn fallback_bare_commands_rank_before_hardcoded_paths() {
+        let managed = managed_venv_python();
+        let explicit = std::env::var("SUPERTOOL_PYTHON")
+            .ok()
+            .map(PathBuf::from);
+
+        // 只看兜底候选：剔除用户显式指定与托管 venv
+        let fallbacks: Vec<PathBuf> = candidates()
+            .into_iter()
+            .filter(|p| Some(p) != explicit.as_ref() && *p != managed)
+            .collect();
+
+        let first_bare = fallbacks
+            .iter()
+            .position(|p| !p.to_string_lossy().contains('/'));
+        let first_abs = fallbacks
+            .iter()
+            .position(|p| p.to_string_lossy().starts_with('/'));
+
         if let (Some(bare), Some(abs)) = (first_bare, first_abs) {
-            assert!(bare < abs, "裸命令（走 PATH）应优先于硬编码的系统路径");
+            assert!(
+                bare < abs,
+                "兜底候选里裸命令（走 PATH）应优先于硬编码系统路径: {:?}",
+                fallbacks
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -288,8 +517,26 @@ mod tests {
     #[test]
     fn install_hint_mentions_module_install() {
         let hint = install_hint();
-        assert!(hint.contains("pip install rembg"), "应给出安装命令: {}", hint);
+        // 必须给出**正确的** extra：只装 `rembg` 会缺 onnxruntime 后端与 CLI
+        assert!(
+            hint.contains("rembg[cpu,cli]"),
+            "应给出正确的安装目标: {}",
+            hint
+        );
         assert!(hint.contains("SUPERTOOL_PYTHON"), "应告知可显式指定解释器");
+        // 必须引导到一键安装，而不是让用户去踩 PEP 668
+        assert!(hint.contains("一键安装"), "应引导使用一键安装: {}", hint);
+    }
+
+    #[test]
+    fn install_hint_does_not_recommend_break_system_packages() {
+        // 绝不能教用户加 --break-system-packages（官方警告可能弄坏 Homebrew）
+        let hint = install_hint();
+        assert!(
+            !hint.contains("break-system-packages"),
+            "不应推荐破坏系统环境的开关: {}",
+            hint
+        );
     }
 
     #[test]
@@ -359,5 +606,156 @@ mod executable_tests {
         let err = rembg_executable_for(&py).unwrap_err();
         assert!(err.contains("pip install"), "错误信息应给出修复命令: {}", err);
         assert!(err.contains("rembg[cpu,cli]"), "应指出正确 extra: {}", err);
+    }
+}
+
+#[cfg(test)]
+mod managed_venv_tests {
+    use super::*;
+
+    /// 托管 venv 必须落在**数据目录**下（随数据一起迁移/备份），
+    /// 而不是某个 IDE/临时目录 —— 后者会被重装清掉。
+    #[test]
+    fn managed_venv_lives_under_data_dir() {
+        let dir = managed_venv_dir();
+        let data = supertool_core::logic::data_dir::resolve_data_dir();
+        assert!(
+            dir.starts_with(&data),
+            "托管 venv 应在数据目录内：{} 不在 {} 下",
+            dir.display(),
+            data.display()
+        );
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("python-env"),
+            "目录名应为 python-env"
+        );
+    }
+
+    /// venv 解释器路径要跨平台正确（POSIX 在 bin/，Windows 在 Scripts/）。
+    #[test]
+    fn managed_venv_python_path_is_platform_correct() {
+        let py = managed_venv_python();
+        let name = py.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if cfg!(windows) {
+            assert_eq!(name, "python.exe");
+            assert!(py.to_string_lossy().contains("Scripts"));
+        } else {
+            assert_eq!(name, "python");
+            assert!(py.to_string_lossy().contains("/bin/"));
+        }
+    }
+
+    /// ⚠️ 关键回归：创建 venv 的候选里，**版本化命令必须排在裸 `python3` 之前**。
+    ///
+    /// rembg 依赖 onnxruntime，其轮子滞后于 CPython 最新版。实测 Homebrew 的
+    /// Python 3.14 上装 rembg 直接报 `No matching distribution found`
+    /// （没有 cp314 轮子）。裸 `python3` 在 macOS 上常恰好指向 3.14，
+    /// 若排在前面就会选中一个必然失败的 base。
+    #[test]
+    fn versioned_interpreters_rank_before_bare_python3() {
+        if cfg!(windows) {
+            return; // Windows 无版本化命令，该约定不适用
+        }
+        let c = base_python_candidates();
+        let names: Vec<String> = c.iter().map(|p| p.to_string_lossy().to_string()).collect();
+
+        let bare3 = names
+            .iter()
+            .position(|n| n == "python3")
+            .expect("候选里应有裸 python3");
+        let versioned = names
+            .iter()
+            .position(|n| n.ends_with("python3.13") || n.ends_with("python3.12"))
+            .expect("候选里应有版本化命令");
+
+        assert!(
+            versioned < bare3,
+            "版本化命令应排在裸 python3 之前（避免选中 3.14 导致必然失败）: {:?}",
+            names
+        );
+    }
+
+    /// 版本比较：主次版本号解析正确，且拒绝过旧/畸形输入。
+    #[test]
+    fn version_at_least_parses_correctly() {
+        assert!(version_at_least("3.13", 3, 10));
+        assert!(version_at_least("3.10", 3, 10));
+        assert!(version_at_least("4.0", 3, 10));
+        assert!(!version_at_least("3.9", 3, 10));
+        assert!(!version_at_least("2.7", 3, 10));
+        // 畸形输入不能 panic，按 0.0 处理（视为不满足）
+        assert!(!version_at_least("garbage", 3, 10));
+        assert!(!version_at_least("", 3, 10));
+    }
+
+    /// 本机应当能找到可用的 base（macOS 有 Homebrew python3.13 / 系统 python3.9）。
+    /// 找不到也不算失败（CI 环境可能没有），只验证不 panic 且返回值自洽。
+    #[test]
+    fn find_usable_base_python_is_self_consistent() {
+        match find_usable_base_python() {
+            Some((path, ver)) => {
+                assert!(
+                    version_at_least(&ver, MIN_BASE_VERSION.0, MIN_BASE_VERSION.1),
+                    "返回的版本 {} 不应低于最低要求",
+                    ver
+                );
+                assert!(!path.as_os_str().is_empty());
+            }
+            None => {
+                // 没找到时，候选列表必须非空（否则是逻辑错误而非环境问题）
+                assert!(!base_python_candidates().is_empty());
+            }
+        }
+    }
+    /// ⚠️ 端到端回归：**托管 venv 一旦就绪，探测必须能找到它**。
+    ///
+    /// 这是整个方案的闭环 —— 建好 venv、装好 rembg，却因为候选列表没收录
+    /// 或优先级不对而探测不到，功能照样是坏的。
+    ///
+    /// 本机没有托管 venv 时跳过（CI 上不会预装 650MB 依赖）。
+    #[test]
+    fn detection_finds_managed_venv_when_present() {
+        if !has_managed_venv() {
+            eprintln!("跳过：本机未创建托管 venv");
+            return;
+        }
+        invalidate_cache();
+        let found = find_python_with_module();
+        assert!(found.is_some(), "托管 venv 已就绪，探测却报告不可用");
+
+        let found = found.unwrap();
+        assert_eq!(
+            found,
+            managed_venv_python(),
+            "应优先命中托管 venv（它排在用户环境之前）"
+        );
+    }
+
+    /// 托管 venv 必须排在其他候选（裸命令、系统路径）之前。
+    #[test]
+    fn managed_venv_ranks_above_fallbacks() {
+        // 无法在不建 venv 的情况下验证顺序，故直接验证候选构造约定：
+        // 一旦 venv 存在，它必须是列表首个"绝对路径"候选
+        if !has_managed_venv() {
+            eprintln!("跳过：本机未创建托管 venv");
+            return;
+        }
+        let c = candidates();
+        let managed = managed_venv_python();
+        let idx = c.iter().position(|p| *p == managed);
+        assert!(idx.is_some(), "托管 venv 应在候选列表中");
+
+        // 排在它前面的只允许是用户显式指定的（SUPERTOOL_PYTHON）
+        let explicit = std::env::var("SUPERTOOL_PYTHON").ok();
+        let allowed_before = if explicit.is_some() { 1 } else { 0 };
+        assert_eq!(
+            idx.unwrap(),
+            allowed_before,
+            "托管 venv 应排在第 {} 位，实际第 {:?} 位: {:?}",
+            allowed_before,
+            idx,
+            c.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>()
+        );
     }
 }

@@ -642,10 +642,60 @@ pub fn rembg_status() -> RembgStatus {
 /// 且会成倍占用带宽。这里用 TryLock 语义：正在装就直接告知"正在进行中"。
 static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 一键安装 rembg。
+/// 识别 pip 的 PEP 668 拒绝，给出**可操作**的解释。
 ///
-/// 装到**探测优先级最高的那个 Python**（裸 `python3`/`python`，即用户 PATH 里的），
-/// 因为那是最可能被后续探测命中的；装到其他解释器会导致"装完仍报未安装"。
+/// 这个错误信息本身很长且夹带官方文档链接，直接甩给用户会让人不知所措。
+/// 这里翻译成"为什么失败 + 我们怎么绕开"。
+fn explain_pip_failure(raw: &str) -> String {
+    if raw.contains("externally-managed-environment") || raw.contains("EXTERNALLY-MANAGED") {
+        "该 Python 受系统保护（PEP 668），pip 拒绝直接安装。\n\
+         这通常出现在 Homebrew 或系统自带的 Python 上 —— 强行加 \
+         --break-system-packages 可能弄坏它们，因此本程序不使用该开关。\n\
+         正常情况下一键安装会自动改用独立虚拟环境，不应走到这里；\n\
+         若你手动执行过安装命令，请改用虚拟环境后重试。"
+            .to_string()
+    } else if raw.contains("No matching distribution found") {
+        "找不到适配该 Python 版本的安装包。\n\
+         常见原因是 Python 版本过新（如 3.14）—— onnxruntime 等依赖的轮子\
+         尚未发布。请改用 Python 3.10~3.13 重试。"
+            .to_string()
+    } else if raw.contains("No module named venv") || raw.contains("ensurepip") {
+        "该系统缺少 venv 组件。Debian/Ubuntu 可执行：sudo apt install python3-venv"
+            .to_string()
+    } else if raw.contains("Could not find a version")
+        || raw.contains("ConnectionError")
+        || raw.contains("timed out")
+        || raw.contains("Temporary failure")
+    {
+        "无法连接软件源。请检查网络或代理设置后重试。".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 一键安装 rembg（**装进托管虚拟环境**）。
+///
+/// # 为什么是虚拟环境而不是直接 pip install
+///
+/// 实测：GUI 应用从 Finder 启动时 PATH 解析到的 `python3` 是 **Homebrew 的
+/// Python**，它带 PEP 668 的 `EXTERNALLY-MANAGED` 标记 —— 直接
+/// `pip install rembg` 必然失败：
+///
+/// ```text
+/// error: externally-managed-environment
+/// ... you can override ... by passing --break-system-packages
+/// ... Failure to do this can result in a broken Homebrew installation.
+/// ```
+///
+/// 那个开关官方明确警告可能弄坏 Homebrew，不能用。正解是虚拟环境：
+/// 不触碰用户环境，rembg 的 650MB 依赖也更好管理。
+///
+/// 于是流程改为：
+/// 1. 找一个 **Python ≥ 3.10** 的解释器作 base
+///    （3.14 太新，onnxruntime 还没有对应轮子 —— 实测会失败）
+/// 2. 在**数据目录**下建 venv（随数据一起迁移/备份）
+/// 3. 往 venv 里装 `rembg[cpu,cli]`（两个 extra 都必需：
+///    缺 cpu → 没有 onnxruntime 后端；缺 cli → 没有 rembg 可执行文件）
 ///
 /// 返回安装日志尾部（成功/失败都有），失败时给出可读原因。
 #[tauri::command(rename_all = "camelCase")]
@@ -664,63 +714,83 @@ pub async fn rembg_install() -> Result<String, String> {
     }
     let _guard = InstallGuard;
 
-    // 安装目标：优先用户显式指定的，其次 PATH 里的裸命令
-    let target = std::env::var("SUPERTOOL_PYTHON")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            crate::commands::python_env::candidates_for_display()
-                .into_iter()
-                .find(|c| !c.contains('/')) // 裸命令 = 走 PATH 的那个
-        })
-        .unwrap_or_else(|| if cfg!(windows) { "python".into() } else { "python3".into() });
+    use crate::commands::python_env as py;
 
-    // 安装耗时长（rembg 依赖 onnxruntime/opencv/numpy，约 700MB+），
-    // 给足超时；kill_on_drop 防止用户取消后残留进程。
+    // ── 1. 找 base 解释器（版本必须够新，又不能太新）──
+    let (base, base_ver) = py::find_usable_base_python().ok_or_else(|| {
+        format!(
+            "未找到 Python {}.{} 及以上的解释器，无法创建安装环境。\n\n             请先安装 Python：\n             · macOS：brew install python@3.13\n             · Debian/Ubuntu：sudo apt install python3 python3-venv\n             · Windows：从 python.org 安装 3.11~3.13",
+            py::MIN_BASE_VERSION.0,
+            py::MIN_BASE_VERSION.1
+        )
+    })?;
+
+    // ── 2. 准备托管 venv（已存在则复用）──
+    let venv_python = py::ensure_managed_venv(&base)?;
+
+    // ── 3. 往 venv 里装 ──
+    // 先升级 pip：老 pip 解析 extra 与轮子标签时容易出错
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        tokio::process::Command::new(&venv_python)
+            .args(["-m", "pip", "install", "--upgrade", "pip"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    // 安装耗时长（onnxruntime/opencv/numpy，实测约 650MB），给足超时；
+    // kill_on_drop 防止用户取消后残留进程。
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30 * 60),
-        tokio::process::Command::new(&target)
-            .args(["-m", "pip", "install", "rembg"])
+        tokio::process::Command::new(&venv_python)
+            .args(["-m", "pip", "install", "rembg[cpu,cli]"])
             .kill_on_drop(true)
             .output(),
     )
     .await
     .map_err(|_| "安装超时（30 分钟）。请检查网络后重试。".to_string())?
-    .map_err(|e| format!("无法启动 {}：{}。请确认已安装 Python 并加入 PATH。", target, e))?;
+    .map_err(|e| format!("无法启动虚拟环境中的 Python：{}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // 只回显尾部：pip 输出很长，全量返回会让前端日志爆掉
+    let combined = format!("{}
+{}", stdout, stderr);
     let tail: String = {
-        let combined = format!("{}\n{}", stdout, stderr);
         let lines: Vec<&str> = combined.lines().collect();
         let start = lines.len().saturating_sub(12);
-        lines[start..].join("\n")
+        lines[start..].join("
+")
     };
     let sanitized = supertool_core::logic::log_sanitizer::sanitize_string(&tail);
 
     if !output.status.success() {
+        let why = explain_pip_failure(&combined);
         return Err(format!(
-            "安装失败（命令：{target} -m pip install rembg）：\n{sanitized}\n\n\
-             常见原因：网络不通、pip 版本过旧、或该 Python 受系统保护（如 macOS 系统自带 \
-             Python 不允许写入）。可改用虚拟环境后重试。"
+            "安装失败（Python {base_ver}，虚拟环境 {venv_dir}）：\n{sanitized}\n\n{why}",
+            base_ver = base_ver,
+            venv_dir = py::managed_venv_dir().to_string_lossy(),
         ));
     }
 
     // ⚠️ 必须清缓存：探测模块有负缓存，不清的话刚装好仍会报"未安装"
-    crate::commands::python_env::invalidate_cache();
+    py::invalidate_cache();
 
-    // 装完立刻验证，避免"pip 说成功但其实装到了别处/装坏了"
-    match crate::commands::python_env::find_python_with_module() {
+    // 装完立刻验证，避免"pip 说成功但其实装坏了"。
+    // 注意：验证必须确认 onnxruntime 后端存在（见 PROBE_SCRIPT），
+    // 只看"pip 成功"不够 —— 缺 extra 时 pip 一样会成功。
+    match py::find_python_with_module() {
         Some(p) => Ok(format!(
-            "安装成功，已启用解释器：{}\n\n{}",
+            "安装成功。\n已启用解释器：{}\n安装位置：{}\n\n{}",
             p.to_string_lossy(),
+            py::managed_venv_dir().to_string_lossy(),
             sanitized
         )),
         None => Err(format!(
-            "pip 执行成功，但探测不到可用的 rembg。\n\
-             可能装到了另一个 Python 解释器。请设置环境变量 SUPERTOOL_PYTHON \
-             指向该解释器后重试。\n\n{}",
+            "pip 报告成功，但验证时仍不可用（缺少 onnxruntime 后端或 rembg 命令）。\n\
+             请尝试删除目录后重装：{}\n\n{}",
+            py::managed_venv_dir().to_string_lossy(),
             sanitized
         )),
     }
