@@ -1143,6 +1143,9 @@ fn main() {
             commands::image::image_convert,
             commands::image::image_crop,
             commands::image::image_remove_bg,
+            // rembg 环境状态与一键安装（去背景功能的依赖引导）
+            commands::image::rembg_status,
+            commands::image::rembg_install,
             commands::image::clean_temp_dir,
         ])
         .run(tauri::generate_context!())

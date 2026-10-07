@@ -17,6 +17,7 @@ pub mod image;
 pub mod lan;
 pub mod logs;
 pub mod mfa;
+pub mod python_env;
 pub mod nginx;
 pub mod notes;
 pub mod projects;
