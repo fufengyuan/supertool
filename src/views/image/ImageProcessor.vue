@@ -152,7 +152,7 @@
               模型
               <span v-if="currentModelSize" class="text-base-content/40">（首次使用需下载 {{ currentModelSize }}）</span>
             </label>
-            <select v-model="bgModel" class="select select-xs select-bordered w-full text-[10px]">
+            <select v-model="bgModel" class="select select-xs select-bordered w-full text-base-content bg-picker-select">
               <option v-for="m in BG_MODELS" :key="m.value" :value="m.value">
                 {{ m.label }} — {{ m.size }}
               </option>
@@ -164,7 +164,7 @@
 
           <!-- 边缘质量 -->
           <label class="flex items-start gap-2 cursor-pointer">
-            <input v-model="bgAlphaMatting" type="checkbox" class="checkbox checkbox-xs mt-0.5" />
+            <input v-model="bgAlphaMatting" type="checkbox" class="checkbox checkbox-xs checkbox-primary mt-0.5" />
             <span class="text-[10px] leading-relaxed">
               <span class="font-medium">精细边缘</span>
               <span class="text-base-content/50 block">发丝、半透明物体边缘更自然，但明显更慢</span>
@@ -172,7 +172,7 @@
           </label>
 
           <label class="flex items-start gap-2 cursor-pointer">
-            <input v-model="bgOnlyMask" type="checkbox" class="checkbox checkbox-xs mt-0.5" />
+            <input v-model="bgOnlyMask" type="checkbox" class="checkbox checkbox-xs checkbox-primary mt-0.5" />
             <span class="text-[10px] leading-relaxed">
               <span class="font-medium">只输出遮罩</span>
               <span class="text-base-content/50 block">得到灰度蒙版，便于后续自己合成</span>
@@ -182,7 +182,7 @@
           <!-- 背景替换（只输出遮罩时无意义，故隐藏） -->
           <div v-if="!bgOnlyMask" class="border-t border-base-300 pt-2.5 space-y-2">
             <label class="flex items-center gap-2 cursor-pointer">
-              <input v-model="bgUseColor" type="checkbox" class="checkbox checkbox-xs" />
+              <input v-model="bgUseColor" type="checkbox" class="checkbox checkbox-xs checkbox-primary" />
               <span class="text-[10px] font-medium">把背景替换为纯色</span>
             </label>
             <div v-if="bgUseColor" class="flex items-center gap-2 pl-6">
@@ -1112,3 +1112,18 @@ onUnmounted(() => {
   resizeObserver?.disconnect()
 })
 </script>
+
+<style scoped>
+/* 模型下拉：显式继承主题文字色。
+   项目里 select 默认靠继承父级 color，父级配色异常时会变得不可读；
+   这里显式声明主题变量，保证任何主题下文字都清晰。
+   字号用具名 class 而非 Tailwind 任意值类（`text-[10px]` 曾出现被压缩失效）。 */
+.bg-picker-select {
+  font-size: 10px;
+  color: var(--color-base-content, #1f2937);
+}
+.bg-picker-select option {
+  color: var(--color-base-content, #1f2937);
+  background: var(--color-base-100, #ffffff);
+}
+</style>
