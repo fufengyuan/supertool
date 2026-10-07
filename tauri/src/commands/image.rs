@@ -297,62 +297,278 @@ pub fn image_crop(
     Ok(output_path)
 }
 
-/// 移除图片背景（调用 python3 -m rembg）
+/// 抠图参数（全部可选，缺省用下面的默认值）。
+///
+/// 抽成结构体而不是一串参数：前端传的是 JSON，字段多且都可选，
+/// 用结构体 + serde 默认值比手工逐个 `args.get()` 更清晰、也更好加字段。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoveBgOptions {
+    /// 模型名（rembg 的 `-m`）。
+    ///
+    /// 默认 `bria-rmbg`：质量最好，但**模型文件约 1GB**，首次下载可能十几分钟。
+    /// 想要"立刻能用"可换 `u2netp`（约 5MB）/ `u2net`（约 176MB）。
+    pub model: String,
+    /// 开启 alpha matting（发丝/半透明边缘更精细，但明显更慢）。
+    pub alpha_matting: bool,
+    /// 只输出遮罩（灰度图），不输出抠好的图。
+    pub only_mask: bool,
+    /// 背景替换：`[r, g, b, a]`。与 `bg_image` 互斥（后者优先）。
+    pub bg_color: Option<Vec<u8>>,
+    /// 背景替换为图片（路径）。
+    pub bg_image: Option<String>,
+}
+
+impl Default for RemoveBgOptions {
+    fn default() -> Self {
+        Self {
+            model: DEFAULT_MODEL.to_string(),
+            alpha_matting: false,
+            only_mask: false,
+            bg_color: None,
+            bg_image: None,
+        }
+    }
+}
+
+/// 默认模型。
+///
+/// **保持 `bria-rmbg`**：实测质量确实最好（对复杂边缘/半透明物体效果明显优于
+/// u2net 系）。代价是模型 1GB、首次下载慢 —— 这一点必须靠**界面上的明确提示
+/// 与进度反馈**来消化，而不是偷偷降级成小模型。
+const DEFAULT_MODEL: &str = "bria-rmbg";
+
+/// 处理超时。
+///
+/// 20 分钟看着夸张，但**首次要下 1GB 模型**（实测 10 分 11 秒）。
+/// 给太短会让"首次使用"变成必然失败；给太长又会让真的卡死时用户白等。
+/// 折中：20 分钟，并在超时提示里引导用户先手动预热模型。
+const REMOVE_BG_TIMEOUT_SECS: u64 = 20 * 60;
+
+/// 把选项翻译成 rembg 的命令行参数。
+///
+/// 单独抽出来是为了**可测**：参数拼错（比如漏了 `-m`）会表现为"用了错的模型"
+/// 或"参数被当成文件名"，很难从报错看出来。
+fn build_rembg_args(opts: &RemoveBgOptions, input: &str, output: &str) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = vec!["i".into()];
+
+    let model = opts.model.trim();
+    if !model.is_empty() {
+        // 只允许安全字符：模型名会被拼进命令行，虽然不经 shell，
+        // 但带空格/换行的名字会让 rembg 报出难以理解的错误
+        if !model.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("模型名含非法字符: {}", model));
+        }
+        args.push("-m".into());
+        args.push(model.to_string());
+    }
+
+    if opts.alpha_matting {
+        args.push("-a".into());
+    }
+    if opts.only_mask {
+        args.push("-om".into());
+    }
+
+    // 背景替换：图片优先于纯色（同时给了以图片为准，与 rembg 行为一致）
+    if let Some(bg) = opts.bg_image.as_deref().filter(|s| !s.is_empty()) {
+        args.push("-b".into());
+        args.push(bg.to_string());
+    } else if let Some(color) = opts.bg_color.as_ref() {
+        if color.len() != 4 {
+            return Err(format!(
+                "背景色需要 4 个分量 [r,g,b,a]，实际收到 {} 个",
+                color.len()
+            ));
+        }
+        args.push("-bgc".into());
+        for c in color {
+            args.push(c.to_string());
+        }
+    }
+
+    // `--` 之后一律按位置参数解析：防止以 `-` 开头的路径被 argparse 当选项
+    args.push("--".into());
+    args.push(input.to_string());
+    args.push(output.to_string());
+    Ok(args)
+}
+
+/// 解析 rembg 的 stderr，尽力识别当前阶段（用于给用户进度反馈）。
+///
+/// rembg 没有结构化的进度输出，只能从文本里推断。识别不出就返回"处理中" ——
+/// **不要为了好看而编造进度百分比**，那会让用户误以为有精确进展。
+fn detect_phase(line: &str) -> Option<&'static str> {
+    let l = line.to_lowercase();
+    if l.contains("downloading") || l.contains("download") {
+        Some("downloading-model")
+    } else if l.contains("loading") {
+        Some("loading-model")
+    } else if l.contains("error") || l.contains("traceback") {
+        Some("error")
+    } else {
+        None
+    }
+}
+
+use tauri::Emitter as _;
+
+/// 移除图片背景（智能抠图）。
+///
+/// # 为什么改进度反馈
+///
+/// 首次使用要下 **1GB 模型**（实测 10 分钟），原来界面只有一个转圈 ——
+/// 用户完全无法区分"正在下载"和"卡死了"，很容易中途强杀。
+/// 现在通过 `remove-bg-progress` 事件把阶段推给前端（可显示"正在下载模型"）。
+///
+/// # 为什么支持取消
+///
+/// 同样因为耗时长：用户点了之后想换参数/换图，却只能干等。
+/// 用 `remove-bg-cancel` 命令置取消位，主循环检测后 `kill_on_drop` 终止子进程。
 #[tauri::command(rename_all = "camelCase")]
-pub async fn image_remove_bg(path: String) -> Result<String, String> {
+pub async fn image_remove_bg(
+    app: tauri::AppHandle,
+    path: String,
+    options: Option<RemoveBgOptions>,
+) -> Result<String, String> {
     ensure_output_dir()?;
-
-    // 找一个装了 rembg 的 Python。
-    //
-    // 不再硬编码 `python3`：用户常把 rembg 装在 venv/conda 里（它依赖重），
-    // 写死全局 python3 会导致"明明装了却报未安装"；Windows 上更是必失败
-    // （那边叫 python 而非 python3）。探测逻辑见 `python_env` 模块。
-    let python = crate::commands::python_env::find_python_with_module()
-        .ok_or_else(crate::commands::python_env::install_hint)?;
-
-    let output_path = output_path("remove_bg", "png")?;
+    let opts = options.unwrap_or_default();
 
     // 校验输入文件存在（以 - 开头的路径经 -- 分隔符避免被 argparse 当选项）
     if !std::path::Path::new(&path).is_file() {
         return Err("输入图片不存在或不可读".to_string());
     }
 
-    // ⚠️ 用 `rembg` 可执行文件而非 `python -m rembg`（实测踩到）：
-    // rembg 没有暴露 `__main__`，`python3 -m rembg` 直接报
-    // "No module named rembg.__main__" —— 这条路径**从未成功过**。
-    // 可执行文件与解释器同目录（venv 的 bin/ 或系统 bin/）。
+    // 备份图也要存在，否则 rembg 会在最后一步才失败（浪费前面的处理时间）
+    if let Some(bg) = opts.bg_image.as_deref().filter(|s| !s.is_empty()) {
+        if !std::path::Path::new(bg).is_file() {
+            return Err(format!("背景图片不存在: {}", bg));
+        }
+    }
+
+    let python = crate::commands::python_env::find_python_with_module()
+        .ok_or_else(crate::commands::python_env::install_hint)?;
     let rembg_bin = crate::commands::python_env::rembg_executable_for(&python)?;
 
-    // 超时给足：**首次使用要下载模型（默认 bria-rmbg 约 1GB，慢网可能要十几分钟）**，
-    // 原来只给 60 秒，必然超时 —— 那是"看起来像 bug 的必然失败"。
-    // 这里给 20 分钟，并在超时提示里说清楚"可能正在下载模型"。
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(20 * 60),
-        tokio::process::Command::new(&rembg_bin)
-            .args(["i", "--", &path, &output_path])
-            .kill_on_drop(true)
-            .output(),
+    // 只输出遮罩时用 png（灰度），否则也用 png（保留 alpha 通道）
+    let output_path = output_path("remove_bg", "png")?;
+    let args = build_rembg_args(&opts, &path, &output_path)?;
+
+    // 注册取消令牌（前端调 remove_bg_cancel 置位）
+    let cancel = crate::commands::remove_bg_state::register();
+    let _guard = crate::commands::remove_bg_state::Guard; // Drop 时自动注销
+
+    let emit = |phase: &str, message: &str| {
+        let _ = app.emit(
+            "remove-bg-progress",
+            serde_json::json!({ "phase": phase, "message": message }),
+        );
+    };
+
+    emit("starting", "正在启动 rembg…");
+
+    let mut child = tokio::process::Command::new(&rembg_bin)
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("无法启动 rembg（{}）：{}", rembg_bin.to_string_lossy(), e))?;
+
+    // 读 stderr 推断阶段并推送进度；同时支持取消。
+    //
+    // 不用 `child.wait_with_output()`：那会等到进程结束才拿到输出，
+    // 期间无法推送任何进度 —— 正是我们要修的问题。
+    let stderr = child.stderr.take();
+    let mut stderr_tail: Vec<String> = Vec::new();
+    if let Some(stderr) = stderr {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last_phase = String::new();
+        loop {
+            if cancel.is_cancelled() {
+                let _ = child.kill().await;
+                return Err("已取消".to_string());
+            }
+            // 带超时的单行读取：既保证能周期检查取消位，又不会漏掉进度
+            match tokio::time::timeout(std::time::Duration::from_millis(300), lines.next_line()).await
+            {
+                Ok(Ok(Some(line))) => {
+                    if let Some(phase) = detect_phase(&line) {
+                        if phase != last_phase {
+                            last_phase = phase.to_string();
+                            emit(phase, line.trim());
+                        }
+                    }
+                    // 只留尾部若干行用于失败时展示
+                    stderr_tail.push(line);
+                    if stderr_tail.len() > 20 {
+                        stderr_tail.remove(0);
+                    }
+                }
+                Ok(Ok(None)) => break, // EOF：进程结束
+                Ok(Err(_)) => break,
+                Err(_) => continue, // 超时：回到循环顶部检查取消位
+            }
+        }
+    }
+
+    // stderr 读完后等进程收尾（模型加载/推理阶段不会有输出，这里会阻塞到结束）
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(REMOVE_BG_TIMEOUT_SECS),
+        child.wait(),
     )
     .await
     .map_err(|_| {
-        "rembg 处理超时（20 分钟）。\n\
-         首次使用需下载 AI 模型（默认约 1GB），网络慢时可能很久。\n\
-         可先手动运行一次以完成下载：rembg i 任意图片.png 输出.png"
-            .to_string()
+        format!(
+            "抠图超时（{} 分钟）。\n\
+             首次使用需下载 AI 模型（{} 约 1GB），网络慢时可能很久。\n\
+             建议先手动预热：rembg i 任意图片.png 输出.png",
+            REMOVE_BG_TIMEOUT_SECS / 60,
+            if opts.model.is_empty() { DEFAULT_MODEL } else { &opts.model }
+        )
     })?
-    .map_err(|e| format!("执行rembg失败: {}", e))?;
+    .map_err(|e| format!("等待 rembg 结束失败: {}", e))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // 取更多行：rembg 的失败原因常在末尾（如 "No onnxruntime backend found"）
-        let detail = stderr.lines().take(8).collect::<Vec<_>>().join("\n");
-        // 错误信息尽量脱敏（密码/密钥/IP 等格式类敏感信息）；本地路径无法通用遮蔽，
-        // 但错误仅回显本机用户、不上报远端，威胁可控
+    if !status.success() {
+        let detail = stderr_tail
+            .iter()
+            .rev()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
         let sanitized = supertool_core::logic::log_sanitizer::sanitize_string(&detail);
-        return Err(format!("rembg处理失败: {}", sanitized));
+        // 常见失败给一句人话解释，避免用户对着 Python traceback 发懵
+        let extra = if sanitized.contains("onnxruntime") || sanitized.contains("No onnxruntime") {
+            "\n\n提示：缺少推理后端。请执行 \"rembg[cpu,cli]\" 的完整安装。"
+        } else if sanitized.contains("No such file") || sanitized.contains("not found") {
+            "\n\n提示：模型文件可能未下载完整，请检查网络后重试。"
+        } else {
+            ""
+        };
+        return Err(format!("抠图失败：{}{}", sanitized, extra));
     }
 
+    // 结果文件校验：进程返回 0 但没产出文件是可能的（如 -om 参数与输出扩展名不匹配）
+    if !std::path::Path::new(&output_path).is_file() {
+        return Err("rembg 执行成功但未生成输出文件，请尝试更换模型".to_string());
+    }
+
+    emit("done", "完成");
     Ok(output_path)
+}
+
+/// 取消正在进行的抠图。
+///
+/// 前端在用户点"取消"时调用。取消是**尽力而为**的：若任务刚好已完成，
+/// 本次调用无副作用（返回 false 表示"没有正在进行的任务"）。
+#[tauri::command(rename_all = "camelCase")]
+pub fn remove_bg_cancel() -> bool {
+    crate::commands::remove_bg_state::cancel_current()
 }
 
 /// 清理图片处理产物目录（tmp/image/）中超过 max_age_hours 的旧文件，返回删除数量。
@@ -507,5 +723,107 @@ pub async fn rembg_install() -> Result<String, String> {
              指向该解释器后重试。\n\n{}",
             sanitized
         )),
+    }
+}
+
+#[cfg(test)]
+mod remove_bg_args_tests {
+    use super::*;
+
+    fn opts() -> RemoveBgOptions {
+        RemoveBgOptions::default()
+    }
+
+    #[test]
+    fn default_args_use_default_model_and_positional_separator() {
+        let a = build_rembg_args(&opts(), "in.png", "out.png").unwrap();
+        assert_eq!(a[0], "i", "首参必须是子命令 i");
+        assert!(a.windows(2).any(|w| w == ["-m", DEFAULT_MODEL]), "应带默认模型: {:?}", a);
+        // `--` 必须存在且在所有位置参数之前：否则 - 开头的路径会被当选项
+        let sep = a.iter().position(|x| x == "--").expect("必须有 -- 分隔符");
+        assert_eq!(a[sep + 1], "in.png");
+        assert_eq!(a[sep + 2], "out.png");
+    }
+
+    #[test]
+    fn alpha_matting_and_only_mask_flags() {
+        let mut o = opts();
+        o.alpha_matting = true;
+        o.only_mask = true;
+        let a = build_rembg_args(&o, "i.png", "o.png").unwrap();
+        assert!(a.contains(&"-a".to_string()), "alpha matting 标志缺失");
+        assert!(a.contains(&"-om".to_string()), "only mask 标志缺失");
+    }
+
+    #[test]
+    fn bg_image_takes_priority_over_color() {
+        let mut o = opts();
+        o.bg_color = Some(vec![255, 0, 0, 255]);
+        o.bg_image = Some("/tmp/bg.png".into());
+        let a = build_rembg_args(&o, "i.png", "o.png").unwrap();
+        assert!(a.contains(&"-b".to_string()), "应使用背景图片");
+        assert!(!a.contains(&"-bgc".to_string()), "同时给两者时图片优先，不应再传纯色");
+    }
+
+    #[test]
+    fn bg_color_expands_to_four_components() {
+        let mut o = opts();
+        o.bg_color = Some(vec![10, 20, 30, 255]);
+        let a = build_rembg_args(&o, "i.png", "o.png").unwrap();
+        let i = a.iter().position(|x| x == "-bgc").expect("应有 -bgc");
+        assert_eq!(&a[i + 1..i + 5], ["10", "20", "30", "255"]);
+    }
+
+    #[test]
+    fn rejects_malformed_bg_color() {
+        let mut o = opts();
+        o.bg_color = Some(vec![1, 2, 3]); // 少一个分量
+        let err = build_rembg_args(&o, "i.png", "o.png").unwrap_err();
+        assert!(err.contains("4 个分量"), "应明确说明需要 4 个分量: {}", err);
+    }
+
+    #[test]
+    fn rejects_model_name_with_illegal_chars() {
+        let mut o = opts();
+        o.model = "evil; rm -rf /".into();
+        let err = build_rembg_args(&o, "i.png", "o.png").unwrap_err();
+        assert!(err.contains("非法字符"), "应拒绝含非法字符的模型名: {}", err);
+    }
+
+    #[test]
+    fn accepts_real_model_names() {
+        // 覆盖 rembg 实际提供的几类命名风格，确保校验规则不过严
+        for m in ["bria-rmbg", "u2net", "u2netp", "isnet-general-use", "silueta", "u2net_human_seg"] {
+            let mut o = opts();
+            o.model = m.into();
+            assert!(build_rembg_args(&o, "i.png", "o.png").is_ok(), "{} 应被接受", m);
+        }
+    }
+
+    #[test]
+    fn empty_model_omits_flag() {
+        // 空模型名应"不传 -m"（让 rembg 用它自己的默认），而不是传一个空的
+        let mut o = opts();
+        o.model = String::new();
+        let a = build_rembg_args(&o, "i.png", "o.png").unwrap();
+        assert!(!a.contains(&"-m".to_string()), "空模型名不应传 -m");
+    }
+
+    #[test]
+    fn detect_phase_recognizes_known_messages() {
+        assert_eq!(detect_phase("Downloading data from ..."), Some("downloading-model"));
+        assert_eq!(detect_phase("loading model"), Some("loading-model"));
+        assert_eq!(detect_phase("Traceback (most recent call last):"), Some("error"));
+        // 不认识的行返回 None（不编造进度）
+        assert_eq!(detect_phase("some random output"), None);
+    }
+
+    #[test]
+    fn dash_prefixed_paths_are_safe_after_separator() {
+        // - 开头的路径必须落在 -- 之后，否则会被 argparse 当选项
+        let a = build_rembg_args(&opts(), "-weird-name.png", "o.png").unwrap();
+        let sep = a.iter().position(|x| x == "--").unwrap();
+        let in_pos = a.iter().position(|x| x == "-weird-name.png").unwrap();
+        assert!(in_pos > sep, "- 开头的路径必须在 -- 之后");
     }
 }

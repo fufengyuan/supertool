@@ -18,6 +18,7 @@ pub mod lan;
 pub mod logs;
 pub mod mfa;
 pub mod python_env;
+pub mod remove_bg_state;
 pub mod nginx;
 pub mod notes;
 pub mod projects;

@@ -2044,6 +2044,27 @@ export function useWireGuardAPI() {
 
 // ============ 统一 API ============
 
+/** 抠图参数（与后端 `RemoveBgOptions` 字段一致）。 */
+export interface RemoveBgOptions {
+  /** 模型名。默认 `bria-rmbg`（质量最好，模型约 1GB）；`u2netp` 约 5MB 可秒用。 */
+  model?: string
+  /** alpha matting：发丝/半透明边缘更精细，但明显更慢。 */
+  alphaMatting?: boolean
+  /** 只输出遮罩（灰度图）。 */
+  onlyMask?: boolean
+  /** 背景替换为纯色 [r,g,b,a]。 */
+  bgColor?: [number, number, number, number]
+  /** 背景替换为图片（本地路径）。与 bgColor 同时给时以图片为准。 */
+  bgImage?: string
+}
+
+/** 抠图进度事件（`remove-bg-progress`）。 */
+export interface RemoveBgProgress {
+  /** `starting` | `downloading-model` | `loading-model` | `error` | `done` */
+  phase: string
+  message: string
+}
+
 export interface TauriAPI {
   // Projects
   getProjects: (onlyActive?: boolean) => Promise<Project[]>
@@ -2131,6 +2152,28 @@ export interface TauriAPI {
   scanProject: (localPath: string) => Promise<any>
   scanProjectModules: (projectPath: string) => Promise<any>
   testSsh: (config: Record<string, unknown>) => Promise<any>
+  // ===== 图片处理 =====
+  /** 压缩图片，返回输出路径。 */
+  imageCompress: (path: string, quality: number, format: string) => Promise<string>
+  /** 缩放图片。 */
+  imageResize: (path: string, width: number | null, height: number | null, keepAspect: boolean, percent?: number) => Promise<string>
+  /** 格式转换。 */
+  imageConvert: (path: string, targetFormat: string) => Promise<string>
+  /** 裁剪。 */
+  imageCrop: (path: string, x: number, y: number, width: number, height: number) => Promise<string>
+  /** 智能抠图（可能很慢：首次要下模型）。 */
+  imageRemoveBg: (path: string, options?: RemoveBgOptions) => Promise<string>
+  /** 取消正在进行的抠图；返回是否有任务被取消。 */
+  removeBgCancel: () => Promise<boolean>
+  /** rembg 环境状态（未安装时给出引导）。 */
+  rembgStatus: () => Promise<{
+    available: boolean
+    python: string | null
+    hint: string | null
+    candidates: string[]
+  }>
+  /** 一键安装 rembg（耗时可能很久）。 */
+  rembgInstall: () => Promise<string>
   checkNetworkPermission: (host: string, port: number) => Promise<{ success: boolean; error?: string }>
   // Todos
   getAllTodos: () => Promise<Todo[]>
@@ -2698,8 +2741,10 @@ export function getTauriAPI(): TauriAPI {
   const alert = useAlertAPI()
   const lan = useLanAPI()
   const im = useImAPI()
+  const image = useImageAPI()
 
   cachedAPI = {
+    ...image,
     // Projects
     getProjects: projects.getProjects,
     addProject: projects.addProject,
@@ -3559,4 +3604,76 @@ export const adminApi = {
     const res = await tauriInvoke<unknown>('account_delete_user', { id })
     if (!res.success) {throw new Error(res.error || '删除账号失败')}
   },
+}
+
+/** 图片处理 API（桌面端专属：依赖本机 Python 与图像库）。 */
+export function useImageAPI() {
+  return {
+    //
+    // 这几个命令**桌面端专属**（依赖本机 Python/图像库；Web 端没有对应实现）。
+    // 走统一层而非裸 invoke 的价值：Web 模式下能给出**可读的降级提示**，
+    // 而不是让 `invoke is not a function` 之类的底层错误冒到界面上。
+    imageCompress: async (path: string, quality: number, format: string) => {
+      const res = await tauriInvoke<string>('image_compress', { path, quality, format })
+      if (!res.success) {throw new Error(res.error || '压缩失败')}
+      return res.data as string
+    },
+    imageResize: async (
+      path: string,
+      width: number | null,
+      height: number | null,
+      keepAspect: boolean,
+      percent?: number,
+    ) => {
+      const res = await tauriInvoke<string>('image_resize', {
+        path,
+        width,
+        height,
+        keepAspect,
+        // 百分比缩放：仅在未给宽高时才有意义（后端也是这个优先级）
+        percent: percent ?? null,
+      })
+      if (!res.success) {throw new Error(res.error || '缩放失败')}
+      return res.data as string
+    },
+    imageConvert: async (path: string, targetFormat: string) => {
+      const res = await tauriInvoke<string>('image_convert', { path, targetFormat })
+      if (!res.success) {throw new Error(res.error || '格式转换失败')}
+      return res.data as string
+    },
+    imageCrop: async (path: string, x: number, y: number, width: number, height: number) => {
+      const res = await tauriInvoke<string>('image_crop', { path, x, y, width, height })
+      if (!res.success) {throw new Error(res.error || '裁剪失败')}
+      return res.data as string
+    },
+    imageRemoveBg: async (path: string, options?: RemoveBgOptions) => {
+      const res = await tauriInvoke<string>('image_remove_bg', {
+        path,
+        // 传 undefined 会让 serde 用默认值（后端 options 是 Option<RemoveBgOptions>）
+        options: options ?? null,
+      })
+      if (!res.success) {throw new Error(res.error || '抠图失败')}
+      return res.data as string
+    },
+    removeBgCancel: async () => {
+      const res = await tauriInvoke<boolean>('remove_bg_cancel', {})
+      // 取消是尽力而为：失败不抛错（前端只想安静地停止等待）
+      return !!res.success && res.data === true
+    },
+    rembgStatus: async () => {
+      const res = await tauriInvoke<{
+        available: boolean
+        python: string | null
+        hint: string | null
+        candidates: string[]
+      }>('rembg_status', {})
+      if (!res.success) {throw new Error(res.error || '无法查询抠图环境')}
+      return res.data as any
+    },
+    rembgInstall: async () => {
+      const res = await tauriInvoke<string>('rembg_install', {})
+      if (!res.success) {throw new Error(res.error || '安装失败')}
+      return res.data as string
+    },
+  }
 }

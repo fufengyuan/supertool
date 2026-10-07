@@ -130,18 +130,119 @@
           </div>
         </div>
 
+        <!-- ============ 智能抠图参数 ============ -->
         <div v-if="activeFunction === 'removeBg'" class="space-y-2.5">
-          <div class="bg-base-200 rounded-lg p-3 text-center">
-            <SvgIcon name="sparkles" size="18" class="text-base-content/30 mb-1" />
-            <p class="text-[10px] text-base-content/60">使用 AI 自动识别并移除图片背景</p>
-            <p class="text-[10px] text-base-content/40 mt-0.5">支持人物、物品等常见主体</p>
+          <!-- 依赖未就绪时的引导（比让用户点了才失败友好得多） -->
+          <div v-if="rembgAvailable === false" class="bg-warning/10 border border-warning/30 rounded-lg p-2.5">
+            <p class="text-[10px] text-warning font-medium mb-1">抠图依赖未安装</p>
+            <p class="text-[10px] text-base-content/60 leading-relaxed whitespace-pre-line">{{ rembgHint }}</p>
+            <button
+              class="btn btn-warning btn-xs mt-2 w-full"
+              :disabled="installingRembg"
+              @click="installRembg"
+            >
+              <span v-if="installingRembg" class="loading loading-spinner loading-xs"></span>
+              {{ installingRembg ? '安装中（可能较久）…' : '一键安装' }}
+            </button>
+          </div>
+
+          <!-- 模型选择 -->
+          <div>
+            <label class="block text-[10px] font-medium text-base-content/60 mb-1">
+              模型
+              <span v-if="currentModelSize" class="text-base-content/40">（首次使用需下载 {{ currentModelSize }}）</span>
+            </label>
+            <select v-model="bgModel" class="select select-xs select-bordered w-full text-[10px]">
+              <option v-for="m in BG_MODELS" :key="m.value" :value="m.value">
+                {{ m.label }} — {{ m.size }}
+              </option>
+            </select>
+            <p class="text-[10px] text-base-content/40 mt-1 leading-relaxed">
+              模型越大效果越好但首次下载越久；只想快速试一下可选 u2netp。
+            </p>
+          </div>
+
+          <!-- 边缘质量 -->
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input v-model="bgAlphaMatting" type="checkbox" class="checkbox checkbox-xs mt-0.5" />
+            <span class="text-[10px] leading-relaxed">
+              <span class="font-medium">精细边缘</span>
+              <span class="text-base-content/50 block">发丝、半透明物体边缘更自然，但明显更慢</span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input v-model="bgOnlyMask" type="checkbox" class="checkbox checkbox-xs mt-0.5" />
+            <span class="text-[10px] leading-relaxed">
+              <span class="font-medium">只输出遮罩</span>
+              <span class="text-base-content/50 block">得到灰度蒙版，便于后续自己合成</span>
+            </span>
+          </label>
+
+          <!-- 背景替换（只输出遮罩时无意义，故隐藏） -->
+          <div v-if="!bgOnlyMask" class="border-t border-base-300 pt-2.5 space-y-2">
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input v-model="bgUseColor" type="checkbox" class="checkbox checkbox-xs" />
+              <span class="text-[10px] font-medium">把背景替换为纯色</span>
+            </label>
+            <div v-if="bgUseColor" class="flex items-center gap-2 pl-6">
+              <input v-model.number="bgColorR" type="range" min="0" max="255" class="range range-xs flex-1" />
+              <input v-model.number="bgColorG" type="range" min="0" max="255" class="range range-xs flex-1" />
+              <input v-model.number="bgColorB" type="range" min="0" max="255" class="range range-xs flex-1" />
+              <span
+                class="w-6 h-6 rounded border border-base-content/20 shrink-0"
+                :style="{ background: `rgb(${bgColorR}, ${bgColorG}, ${bgColorB})` }"
+              ></span>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button class="btn btn-ghost btn-xs flex-1" @click="pickBgImage">
+                {{ bgImagePath ? '更换背景图…' : '用图片做背景…' }}
+              </button>
+              <button v-if="bgImagePath" class="btn btn-ghost btn-xs" title="清除" @click="bgImagePath = ''">
+                <SvgIcon name="x" size="10" />
+              </button>
+            </div>
+            <p v-if="bgImagePath" class="text-[10px] text-base-content/40 truncate" :title="bgImagePath">
+              背景图优先于纯色：{{ bgImagePath }}
+            </p>
           </div>
         </div>
       </div>
 
       <!-- Execute Button -->
       <div class="px-3 pb-3 pt-1 border-t border-base-300">
+        <!-- 处理中的进度反馈：首次抠图要下 1GB 模型（可能十几分钟），
+             只有一个转圈会让用户以为卡死。这里明确显示当前阶段。 -->
+        <div v-if="processing" class="mb-2 bg-base-200 rounded-lg px-2.5 py-2">
+          <div class="flex items-center gap-1.5 text-[10px] text-base-content/70">
+            <span class="loading loading-spinner loading-xs"></span>
+            <span class="font-medium">{{ progressPhase ? phaseLabel(progressPhase) : '处理中…' }}</span>
+          </div>
+          <p
+            v-if="progressMessage"
+            class="text-[10px] text-base-content/40 mt-0.5 truncate"
+            :title="progressMessage"
+          >{{ progressMessage }}</p>
+          <p
+            v-if="activeFunction === 'removeBg' && progressPhase === 'downloading-model'"
+            class="text-[10px] text-warning/80 mt-1 leading-relaxed"
+          >
+            模型较大（{{ currentModelSize }}），下载期间请保持网络畅通。仅需一次，之后会缓存复用。
+          </p>
+        </div>
+
+        <!-- 主操作 / 取消：处理中时变成"取消"，避免用户只能干等 -->
         <button
+          v-if="processing && activeFunction === 'removeBg'"
+          class="btn btn-error btn-sm w-full gap-1.5 text-[11px]"
+          @click="cancelRemoveBg"
+        >
+          <SvgIcon name="x" size="12" />
+          取消
+        </button>
+        <button
+          v-else
           class="btn btn-primary btn-sm w-full gap-1.5 text-[11px]"
           :disabled="!originalPath || processing"
           @click="processImage"
@@ -150,9 +251,9 @@
           <SvgIcon v-else name="zap" size="12" />
           {{ processing ? '处理中...' : (processedPath ? '重新处理' : '执行') }}
         </button>
-        <p v-if="errorMsg" class="text-[10px] text-error mt-1 flex items-center gap-1">
-          <SvgIcon name="alertTriangle" size="10" />
-          {{ errorMsg }}
+        <p v-if="errorMsg" class="text-[10px] text-error mt-1 flex items-start gap-1 whitespace-pre-line">
+          <SvgIcon name="alertTriangle" size="10" class="mt-0.5 shrink-0" />
+          <span>{{ errorMsg }}</span>
         </p>
       </div>
     </aside>
@@ -308,6 +409,9 @@ import SvgIcon from '@/components/ui/SvgIcon.vue'
 import CropOverlay from '@/components/CropOverlay.vue'
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+// 统一层：桌面端走 invoke、Web 端走 HTTP，并统一错误形态。
+// 图片处理是桌面端专属功能，走统一层可获得一致的错误处理与降级提示。
+import { getTauriAPI } from '@/utils/tauri-api'
 import { open } from '@tauri-apps/plugin-dialog'
 // 注意：不再直接用 convertFileSrc —— 它在 Web 端不存在，会抛异常。
 // 统一走 resolveImageUrl（桌面端 asset 协议 / Web 端 data URL）。
@@ -319,6 +423,9 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 // ============ Tauri 原生拖拽监听（v2 中 DOM drop 拿不到文件路径） ============
 
 let unlistenDragDrop: (() => void) | undefined
+/** 抠图进度事件的取消监听句柄。 */
+let unlistenRemoveBgProgress: (() => void) | undefined
+
 onMounted(async () => {
   try {
     const win = getCurrentWebviewWindow()
@@ -328,12 +435,25 @@ onMounted(async () => {
       }
     })
   } catch { /* 非 Tauri 环境（浏览器调试） */ }
+
+  // 订阅抠图进度：后端在下载/加载模型等阶段推送，避免长任务期间只有一个转圈
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    unlistenRemoveBgProgress = await listen('remove-bg-progress', (e: any) => {
+      progressPhase.value = e?.payload?.phase || ''
+      progressMessage.value = e?.payload?.message || ''
+    })
+  } catch { /* 非 Tauri 环境 */ }
+
+  // 抠图依赖检查（未安装时界面给出引导，而不是等用户点了才报错）
+  checkRembg()
 })
 
 // ============ Cleanup ============
 
 onUnmounted(() => {
   unlistenDragDrop?.()
+  unlistenRemoveBgProgress?.()
   invoke('clean_temp_dir', { maxAgeHours: 24 }).catch(() => {})
 })
 
@@ -365,6 +485,103 @@ const imgOffsetX = ref(0)
 const imgOffsetY = ref(0)
 
 const activeFunction = ref('compress')
+
+// ============ 智能抠图（去背景）状态 ============
+
+/** 服务端推送的处理阶段（`remove-bg-progress` 事件）。 */
+const progressPhase = ref('')
+/** 阶段附带的可读消息。 */
+const progressMessage = ref('')
+
+/** 模型选择。默认 bria-rmbg（质量最好，但模型约 1GB，首次下载慢）。 */
+const bgModel = ref('bria-rmbg')
+/** alpha matting：发丝/半透明边缘更精细，但明显更慢。 */
+const bgAlphaMatting = ref(false)
+/** 只输出遮罩（灰度图）。 */
+const bgOnlyMask = ref(false)
+/** 是否把背景替换成纯色。 */
+const bgUseColor = ref(false)
+const bgColorR = ref(255)
+const bgColorG = ref(255)
+const bgColorB = ref(255)
+/** 背景替换为图片的路径（优先级高于纯色）。 */
+const bgImagePath = ref('')
+
+/** rembg 环境状态：未安装时界面给出引导与一键安装。 */
+const rembgAvailable = ref<boolean | null>(null)
+const rembgHint = ref('')
+const installingRembg = ref(false)
+
+/** 可选模型（label 用于展示，value 传给后端；size 用于提示下载量）。 */
+const BG_MODELS = [
+  { value: 'bria-rmbg', label: 'bria-rmbg（质量最好）', size: '约 1GB' },
+  { value: 'u2net', label: 'u2net（均衡）', size: '约 176MB' },
+  { value: 'u2netp', label: 'u2netp（最快，体积最小）', size: '约 5MB' },
+  { value: 'isnet-general-use', label: 'isnet（通用场景）', size: '约 176MB' },
+  { value: 'u2net_human_seg', label: 'u2net（人像专用）', size: '约 176MB' },
+  { value: 'isnet-anime', label: 'isnet（动漫专用）', size: '约 176MB' },
+]
+
+/** 进度阶段的中文描述。 */
+function phaseLabel(phase: string): string {
+  switch (phase) {
+    case 'starting': return '正在启动…'
+    case 'downloading-model': return '正在下载 AI 模型'
+    case 'loading-model': return '正在加载模型'
+    case 'error': return '出错了'
+    case 'done': return '完成'
+    default: return '处理中…'
+  }
+}
+
+/** 当前模型提示（首用需下载，量级较大）。 */
+const currentModelSize = computed(() => {
+  const m = BG_MODELS.find((x) => x.value === bgModel.value)
+  return m ? m.size : ''
+})
+
+/** 查询 rembg 环境是否可用（不可用时给出安装引导）。 */
+async function checkRembg() {
+  try {
+    const st = await getTauriAPI().rembgStatus()
+    rembgAvailable.value = st.available
+    rembgHint.value = st.hint || ''
+  } catch (e) {
+    // 查询失败视为"未知"，不阻塞用户（真正处理时后端还会再报一次）
+    rembgAvailable.value = null
+  }
+}
+
+/** 一键安装 rembg（耗时可能很久）。 */
+async function installRembg() {
+  if (installingRembg.value) { return }
+  installingRembg.value = true
+  errorMsg.value = ''
+  try {
+    await getTauriAPI().rembgInstall()
+    await checkRembg()
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e)
+  } finally {
+    installingRembg.value = false
+  }
+}
+
+/** 取消正在进行的抠图。 */
+async function cancelRemoveBg() {
+  await getTauriAPI().removeBgCancel()
+}
+
+/** 选背景图（桌面端走文件选择器）。 */
+async function pickBgImage() {
+  if (!isTauri()) { return }
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }],
+  })
+  if (selected) { bgImagePath.value = selected as string }
+}
 
 // Compress params
 const quality = ref(80)
@@ -617,50 +834,54 @@ async function processImage() {
   processing.value = true
   errorMsg.value = ''
   processedPath.value = ''
+  // 清理上一次的进度提示（否则会残留"正在下载模型"误导用户）
+  progressPhase.value = ''
+  progressMessage.value = ''
 
   try {
+    const api = getTauriAPI()
     let result: string = ''
 
     switch (activeFunction.value) {
       case 'compress':
-        result = await invoke<string>('image_compress', {
-          path: originalPath.value,
-          quality: quality.value,
-          format: format.value,
-        })
+        result = await api.imageCompress(originalPath.value, quality.value, format.value)
         break
 
       case 'resize':
-        result = await invoke<string>('image_resize', {
-          path: originalPath.value,
-          width: resizeWidth.value > 0 ? resizeWidth.value : null,
-          height: resizeHeight.value > 0 ? resizeHeight.value : null,
-          // 只在用户明确使用了百分比（且没有填宽高）时才传 percent
-          percent: (resizeWidth.value <= 0 && resizeHeight.value <= 0) ? percent.value : null,
-          keepAspect: keepAspect.value,
-        })
+        result = await api.imageResize(
+          originalPath.value,
+          // null 而非 0：0 是无效尺寸，null 才是"未设置"
+          resizeWidth.value > 0 ? resizeWidth.value : null,
+          resizeHeight.value > 0 ? resizeHeight.value : null,
+          keepAspect.value,
+          // 只在用户明确使用百分比（且没填宽高）时才传，与原有语义一致
+          (resizeWidth.value <= 0 && resizeHeight.value <= 0) ? percent.value : undefined,
+        )
         break
 
       case 'convert':
-        result = await invoke<string>('image_convert', {
-          path: originalPath.value,
-          targetFormat: targetFormat.value,
-        })
+        result = await api.imageConvert(originalPath.value, targetFormat.value)
         break
 
       case 'crop':
-        result = await invoke<string>('image_crop', {
-          path: originalPath.value,
-          x: cropX.value,
-          y: cropY.value,
-          width: cropW.value,
-          height: cropH.value,
-        })
+        result = await api.imageCrop(
+          originalPath.value,
+          cropX.value,
+          cropY.value,
+          cropW.value,
+          cropH.value,
+        )
         break
 
       case 'removeBg':
-        result = await invoke<string>('image_remove_bg', {
-          path: originalPath.value,
+        result = await api.imageRemoveBg(originalPath.value, {
+          model: bgModel.value || undefined,
+          alphaMatting: bgAlphaMatting.value || undefined,
+          onlyMask: bgOnlyMask.value || undefined,
+          bgColor: bgUseColor.value
+            ? [bgColorR.value, bgColorG.value, bgColorB.value, 255]
+            : undefined,
+          bgImage: bgImagePath.value || undefined,
         })
         break
     }

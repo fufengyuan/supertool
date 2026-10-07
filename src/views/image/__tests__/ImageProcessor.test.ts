@@ -14,8 +14,49 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: vi.fn(),
 }))
 
+// 统一层 mock：组件已从「裸 invoke」迁移到 `getTauriAPI()`（Web 端才能拿到
+// 可读的降级提示）。这里把统一层的方法**映射回底层 invoke**，
+// 这样"断言传了哪些参数"的老测试继续有效，不必重写断言。
+vi.mock('@/utils/tauri-api', async () => {
+  const actual = await vi.importActual<typeof import('@/utils/tauri-api')>('@/utils/tauri-api')
+  return {
+    ...actual,
+    getTauriAPI: () => ({
+      imageCompress: (path: string, quality: number, format: string) =>
+        callInvoke('image_compress', { path, quality, format }),
+      imageResize: (path: string, width: number, height: number, keepAspect: boolean, percent?: number) =>
+        callInvoke('image_resize', { path, width, height, keepAspect, percent: percent ?? null }),
+      imageConvert: (path: string, targetFormat: string) =>
+        callInvoke('image_convert', { path, targetFormat }),
+      imageCrop: (path: string, x: number, y: number, width: number, height: number) =>
+        callInvoke('image_crop', { path, x, y, width, height }),
+      imageRemoveBg: (path: string, options?: unknown) =>
+        callInvoke('image_remove_bg', { path, options: options ?? null }),
+      removeBgCancel: () => callInvoke('remove_bg_cancel', {}),
+      rembgStatus: () => Promise.resolve({ available: true, python: '/usr/bin/python3', hint: null, candidates: [] }),
+      rembgInstall: () => callInvoke('rembg_install', {}),
+    }),
+  }
+})
+
 import { invoke } from '@tauri-apps/api/core'
 const mockedInvoke = vi.mocked(invoke)
+
+/**
+ * 把统一层方法转成对底层 `invoke` 的调用（返回已解包的数据）。
+ *
+ * 统一层在真实实现里会校验 `res.success` 并抛错；这里复刻该语义，
+ * 否则"失败时显示错误"的测试会失效。
+ */
+async function callInvoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+  const res: any = await (mockedInvoke as any)(cmd, args)
+  // 测试里 mock 常返回 undefined（表示成功但无数据）；真实后端返回 {success,data}
+  if (res && typeof res === 'object' && 'success' in res) {
+    if (!res.success) {throw new Error(res.error || '处理失败')}
+    return res.data as T
+  }
+  return res as T
+}
 
 // Stub SvgIcon
 vi.mock('@/components/ui/SvgIcon.vue', () => ({

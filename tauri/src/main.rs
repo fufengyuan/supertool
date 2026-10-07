@@ -1146,6 +1146,8 @@ fn main() {
             // rembg 环境状态与一键安装（去背景功能的依赖引导）
             commands::image::rembg_status,
             commands::image::rembg_install,
+            // 抠图取消（长任务必备：首次要下 1GB 模型）
+            commands::image::remove_bg_cancel,
             commands::image::clean_temp_dir,
         ])
         .run(tauri::generate_context!())
