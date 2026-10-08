@@ -766,6 +766,306 @@ export function roundedRectPath(
   ctx.closePath()
 }
 
+// ==================== 水印 ====================
+
+/** 水印位置（九宫格 + 平铺）。 */
+export type WatermarkPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'middle-left'
+  | 'center'
+  | 'middle-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+  | 'tile'
+
+/** 水印配置。 */
+export interface WatermarkConfig {
+  enabled: boolean
+  /** 文字内容（图片水印时不用）。 */
+  text: string
+  /** 水印类型。 */
+  kind: 'text' | 'image'
+  /** 图片水印的资源 id。 */
+  imageAssetId: AssetId | null
+  /** 位置。 */
+  position: WatermarkPosition
+  /**
+   * 不透明度 0..1。
+   *
+   * 默认 0.6 而非 1：水印的用途是"声明来源"而不是"遮挡内容"，
+   * 全不透明会盖住画面信息。
+   */
+  opacity: number
+  /**
+   * 相对尺寸。
+   *
+   * 对文字是**字号占短边的比例**，对图片是**宽度占短边的比例**。
+   * 用比例而非绝对像素：同一套配置在预览（缩小）与导出（全分辨率）
+   * 才能得到视觉一致的大小。
+   */
+  scale: number
+  /** 文字颜色。 */
+  color: string
+  /** 旋转角度（度，0 = 水平）。平铺时通常设为 30 左右更自然。 */
+  rotation: number
+  /** 描边（提升浅色/复杂背景上的可读性）。 */
+  stroke: boolean
+  /** 描边颜色。 */
+  strokeColor: string
+}
+
+export const DEFAULT_WATERMARK: WatermarkConfig = {
+  enabled: false,
+  text: 'SuperTool',
+  kind: 'text',
+  imageAssetId: null,
+  position: 'bottom-right',
+  opacity: 0.6,
+  scale: 0.06,
+  color: '#ffffff',
+  rotation: 0,
+  stroke: true,
+  strokeColor: '#000000',
+}
+
+/**
+ * 计算水印的锚点坐标（水印块的**左上角**）。
+ *
+ * `w`/`h` 是水印块尺寸，`cw`/`ch` 是画布尺寸，`margin` 是边距。
+ *
+ * 单独抽出来是因为九宫格定位的 offset 计算很容易写错
+ * （尤其 `center` 与 `middle-*` 的区分），而它是纯数学、可精确验证。
+ *
+ * `tile` 位置返回 `null` —— 平铺不走单点定位，由调用方循环处理。
+ */
+export function watermarkAnchor(
+  position: WatermarkPosition,
+  w: number,
+  h: number,
+  cw: number,
+  ch: number,
+  margin: number,
+): { x: number; y: number } | null {
+  if (position === 'tile') {
+    return null
+  }
+
+  // 三档水平位置
+  const left = margin
+  const centerX = (cw - w) / 2
+  const right = cw - w - margin
+  // 三档垂直位置
+  const top = margin
+  const centerY = (ch - h) / 2
+  const bottom = ch - h - margin
+
+  switch (position) {
+    case 'top-left':
+      return { x: left, y: top }
+    case 'top-center':
+      return { x: centerX, y: top }
+    case 'top-right':
+      return { x: right, y: top }
+    case 'middle-left':
+      return { x: left, y: centerY }
+    case 'center':
+      return { x: centerX, y: centerY }
+    case 'middle-right':
+      return { x: right, y: centerY }
+    case 'bottom-left':
+      return { x: left, y: bottom }
+    case 'bottom-center':
+      return { x: centerX, y: bottom }
+    case 'bottom-right':
+      return { x: right, y: bottom }
+  }
+}
+
+/**
+ * 平铺时每个水印块的锚点。
+ *
+ * # 为什么用"错行"布局
+ *
+ * 整齐的网格平铺容易被裁剪工具**整块避开**（只要沿网格线裁掉一行就行）。
+ * 相邻行错开半个间距后，任何裁剪都会切到部分水印 —— 这是水印平铺的通用做法。
+ *
+ * # 为什么直接算而不是"铺满后裁剪"
+ *
+ * 计算锚点能保证**导出时按目标分辨率重算**，而不是把预览的平铺图放大 ——
+ * 后者会让水印文字变模糊。
+ */
+export function watermarkTileAnchors(
+  w: number,
+  h: number,
+  cw: number,
+  ch: number,
+  spacing: number,
+): { x: number; y: number }[] {
+  if (w <= 0 || h <= 0 || cw <= 0 || ch <= 0 || spacing <= 0) {
+    return []
+  }
+  const out: { x: number; y: number }[] = []
+  // 步长 = 水印尺寸 + 间距，保证块之间不重叠
+  const stepX = w + spacing
+  const stepY = h + spacing
+  const cols = Math.ceil(cw / stepX) + 1
+  const rows = Math.ceil(ch / stepY) + 1
+
+  for (let r = 0; r < rows; r++) {
+    // 奇数行右移半个步长 → 错行
+    const offset = r % 2 === 1 ? stepX / 2 : 0
+    for (let c = -1; c < cols; c++) {
+      const x = c * stepX + offset
+      const y = r * stepY
+      // 完全在画布外的跳过（避免绘制无谓的内容）
+      if (x + w < 0 || y + h < 0 || x > cw || y > ch) {
+        continue
+      }
+      out.push({ x, y })
+    }
+  }
+  return out
+}
+
+/**
+ * 水印相对尺寸 → 实际像素尺寸。
+ *
+ * 基于**短边**而非宽或高：基于宽的话，同一配置在竖图上水印会比横图大得多。
+ */
+export function watermarkScaleToPixels(scale: number, cw: number, ch: number): number {
+  const shortSide = Math.min(cw, ch)
+  // 下限 1 像素：scale=0 时不能返回 0，否则字号为 0 会让 measureText 出怪值
+  return Math.max(1, Math.round(shortSide * Math.max(0, scale)))
+}
+
+/**
+ * 绘制水印（文字或图片）。
+ *
+ * # 为什么在最后一步画
+ *
+ * 水印必须盖在**所有内容之上**（背景、主体、滤镜之后）—— 否则会被后续
+ * 绘制覆盖，或者被滤镜一起调色（白水印被调成粉色就很难看）。
+ *
+ * # 旋转的处理
+ *
+ * 逐块 `save → translate(中心) → rotate → 以中心为原点绘制 → restore`。
+ * 若绕左上角旋转，水印会甩出很远（尤其平铺时大半跑到画布外）。
+ *
+ * # 平铺的尺寸推导
+ *
+ * 文字宽度只有画出来才知道（`measureText`）。所以先量一次拿到 w/h，
+ * 再算锚点 —— 不能先算锚点再画。
+ */
+export function drawWatermark(
+  ctx: CanvasRenderingContext2D,
+  cw: number,
+  ch: number,
+  cfg: WatermarkConfig,
+  resolve: AssetResolver,
+): void {
+  if (!cfg.enabled || cw <= 0 || ch <= 0) {
+    return
+  }
+
+  // 边距：短边的 3%，与尺寸同样用比例以保证预览/导出一致
+  const margin = Math.max(4, Math.round(Math.min(cw, ch) * 0.03))
+  const size = watermarkScaleToPixels(cfg.scale, cw, ch)
+  const opacity = Math.max(0, Math.min(1, cfg.opacity))
+  if (opacity <= 0) {
+    return
+  }
+
+  // 1) 量出水印块的尺寸
+  let blockW = 0
+  let blockH = 0
+  let asset: ImageAsset | undefined
+
+  if (cfg.kind === 'image') {
+    asset = resolve(cfg.imageAssetId)
+    if (!asset) {
+      return
+    }
+    // 图片水印的 `scale` 表示目标宽度占短边的比例
+    blockW = size
+    blockH = asset.height > 0 ? (size * asset.height) / asset.width : size
+  } else {
+    const text = cfg.text.trim()
+    if (!text) {
+      return
+    }
+    ctx.save()
+    ctx.font = watermarkFont(size)
+    const m = ctx.measureText(text)
+    // actualBoundingBox 在部分环境缺失，回退到字号估算
+    const ascent = m.actualBoundingBoxAscent ?? size * 0.8
+    const descent = m.actualBoundingBoxDescent ?? size * 0.2
+    blockW = m.width
+    blockH = ascent + descent
+    ctx.restore()
+    if (blockW <= 0 || blockH <= 0) {
+      return
+    }
+  }
+
+  // 2) 求锚点
+  let anchors: { x: number; y: number }[]
+  if (cfg.position === 'tile') {
+    // 平铺间距：块尺寸的 60%，疏密适中
+    const spacing = Math.max(blockW, blockH) * 0.6
+    anchors = watermarkTileAnchors(blockW, blockH, cw, ch, spacing)
+  } else {
+    const a = watermarkAnchor(cfg.position, blockW, blockH, cw, ch, margin)
+    anchors = a ? [a] : []
+  }
+
+  if (anchors.length === 0) {
+    return
+  }
+
+  // 3) 逐块绘制
+  ctx.save()
+  ctx.globalAlpha = opacity
+  const rad = (cfg.rotation * Math.PI) / 180
+
+  for (const { x, y } of anchors) {
+    ctx.save()
+    // 绕**水印块中心**旋转，而不是左上角（后者会把水印甩出画布）
+    ctx.translate(x + blockW / 2, y + blockH / 2)
+    if (rad !== 0) {
+      ctx.rotate(rad)
+    }
+
+    if (cfg.kind === 'image' && asset) {
+      ctx.drawImage(asset.source, -blockW / 2, -blockH / 2, blockW, blockH)
+    } else {
+      ctx.font = watermarkFont(size)
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      if (cfg.stroke) {
+        // 描边宽度按字号比例：固定像素在极小/极大字号下都会失衡
+        ctx.lineWidth = Math.max(1, size * 0.08)
+        ctx.strokeStyle = cfg.strokeColor
+        // miterLimit 调低避免尖角溢出（细笔画的字尤其明显）
+        ctx.miterLimit = 2
+        ctx.strokeText(cfg.text.trim(), 0, 0)
+      }
+      ctx.fillStyle = cfg.color
+      ctx.fillText(cfg.text.trim(), 0, 0)
+    }
+    ctx.restore()
+  }
+
+  ctx.restore()
+}
+
+/** 水印文字字体串（与字号分离，便于统一调整字重与字体族）。 */
+function watermarkFont(size: number): string {
+  return `600 ${size}px -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif`
+}
+
 // ==================== 主体绘制 ====================
 
 /**

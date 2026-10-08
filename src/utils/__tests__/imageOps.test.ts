@@ -15,6 +15,10 @@ import {
   DEFAULT_COLLAGE,
   collageSlots,
   collageCanvasSize,
+  DEFAULT_WATERMARK,
+  watermarkAnchor,
+  watermarkTileAnchors,
+  watermarkScaleToPixels,
   type ImageTransform,
 } from '@/utils/imageOps'
 
@@ -570,5 +574,147 @@ describe('collageSlots', () => {
     // 3 张图、间隔 500、画布只有 600 → 可用宽度为负
     const s = collageSlots('h', 3, 600, 100, { ...DEFAULT_COLLAGE, gap: 500, padding: 0 })
     expect(s).toEqual([])
+  })
+})
+
+// ==================== 水印 ====================
+
+describe('watermarkAnchor', () => {
+  // 水印块 100x50，画布 1000x800，边距 20
+  const W = 100
+  const H = 50
+  const CW = 1000
+  const CH = 800
+  const M = 20
+
+  it('九宫格各位置正确', () => {
+    expect(watermarkAnchor('top-left', W, H, CW, CH, M)).toEqual({ x: 20, y: 20 })
+    expect(watermarkAnchor('top-center', W, H, CW, CH, M)).toEqual({ x: 450, y: 20 })
+    expect(watermarkAnchor('top-right', W, H, CW, CH, M)).toEqual({ x: 880, y: 20 })
+
+    expect(watermarkAnchor('middle-left', W, H, CW, CH, M)).toEqual({ x: 20, y: 375 })
+    expect(watermarkAnchor('center', W, H, CW, CH, M)).toEqual({ x: 450, y: 375 })
+    expect(watermarkAnchor('middle-right', W, H, CW, CH, M)).toEqual({ x: 880, y: 375 })
+
+    expect(watermarkAnchor('bottom-left', W, H, CW, CH, M)).toEqual({ x: 20, y: 730 })
+    expect(watermarkAnchor('bottom-center', W, H, CW, CH, M)).toEqual({ x: 450, y: 730 })
+    expect(watermarkAnchor('bottom-right', W, H, CW, CH, M)).toEqual({ x: 880, y: 730 })
+  })
+
+  it('平铺位置返回 null（不走单点定位）', () => {
+    expect(watermarkAnchor('tile', W, H, CW, CH, M)).toBeNull()
+  })
+
+  it('所有位置都不超出画布', () => {
+    const positions = [
+      'top-left', 'top-center', 'top-right',
+      'middle-left', 'center', 'middle-right',
+      'bottom-left', 'bottom-center', 'bottom-right',
+    ] as const
+    for (const p of positions) {
+      const a = watermarkAnchor(p, W, H, CW, CH, M)!
+      expect(a.x).toBeGreaterThanOrEqual(0)
+      expect(a.y).toBeGreaterThanOrEqual(0)
+      expect(a.x + W).toBeLessThanOrEqual(CW)
+      expect(a.y + H).toBeLessThanOrEqual(CH)
+    }
+  })
+
+  it('画布比水印小时不产生 NaN（位置为负但有限）', () => {
+    const a = watermarkAnchor('center', 500, 300, 100, 80, 10)!
+    expect(Number.isFinite(a.x)).toBe(true)
+    expect(Number.isFinite(a.y)).toBe(true)
+  })
+})
+
+describe('watermarkTileAnchors', () => {
+  it('铺满画布并向外溢出一格（保证边缘无缝）', () => {
+    const a = watermarkTileAnchors(100, 40, 500, 300, 50)
+    expect(a.length).toBeGreaterThan(0)
+    // 应能覆盖到右下角
+    const maxX = Math.max(...a.map((p) => p.x))
+    const maxY = Math.max(...a.map((p) => p.y))
+    expect(maxX + 100).toBeGreaterThanOrEqual(500)
+    expect(maxY + 40).toBeGreaterThanOrEqual(300)
+  })
+
+  it('相邻行错开半个步长（防整块裁剪避开）', () => {
+    // 这是水印平铺的关键：整齐网格容易被裁图工具沿网格线整块切掉。
+    // 注意行内首块可能为负坐标（从画布左外侧起铺），故比较**模步长**的相位。
+    const w = 100
+    const h = 40
+    const spacing = 50
+    const a = watermarkTileAnchors(w, h, 600, 400, spacing)
+    // ⚠️ 步长**按轴分别计算**：横向 = w+spacing，纵向 = h+spacing。
+    // 两轴不相等，混用同一个 step 会得到错误的行位置。
+    const stepX = w + spacing // 150
+    const stepY = h + spacing // 90
+    const phase = (x: number) => ((x % stepX) + stepX) % stepX
+
+    const row0 = a.filter((p) => p.y === 0).map((p) => p.x)
+    const row1 = a.filter((p) => p.y === stepY).map((p) => p.x)
+    expect(row0.length).toBeGreaterThan(1)
+    expect(row1.length).toBeGreaterThan(1)
+
+    // 第 0 行相位应为 0；第 1 行相位应为 stepX/2
+    expect(phase(row0[0])).toBeCloseTo(0, 5)
+    expect(phase(row1[0])).toBeCloseTo(stepX / 2, 5)
+  })
+
+  it('块之间不重叠', () => {
+    const w = 100
+    const h = 40
+    const a = watermarkTileAnchors(w, h, 500, 300, 50)
+    // 同一行内相邻块的间距应 >= spacing
+    const byRow = new Map<number, number[]>()
+    for (const p of a) {
+      const arr = byRow.get(p.y) ?? []
+      arr.push(p.x)
+      byRow.set(p.y, arr)
+    }
+    for (const xs of byRow.values()) {
+      xs.sort((m, n) => m - n)
+      for (let i = 1; i < xs.length; i++) {
+        expect(xs[i] - xs[i - 1]).toBeGreaterThanOrEqual(w + 50 - 0.001)
+      }
+    }
+  })
+
+  it('退化输入返回空数组', () => {
+    expect(watermarkTileAnchors(0, 40, 500, 300, 50)).toEqual([])
+    expect(watermarkTileAnchors(100, 40, 0, 300, 50)).toEqual([])
+    expect(watermarkTileAnchors(100, 40, 500, 300, 0)).toEqual([])
+  })
+})
+
+describe('watermarkScaleToPixels', () => {
+  it('基于短边而非宽（否则竖图上水印会过大）', () => {
+    // 横图 1000x500：短边 500；竖图 500x1000：短边也是 500 → 结果应相同
+    expect(watermarkScaleToPixels(0.1, 1000, 500)).toBe(50)
+    expect(watermarkScaleToPixels(0.1, 500, 1000)).toBe(50)
+  })
+
+  it('缩放后至少有 1 像素（不能返回 0 导致字号为 0）', () => {
+    expect(watermarkScaleToPixels(0, 100, 100)).toBe(1)
+    expect(watermarkScaleToPixels(0.00001, 100, 100)).toBe(1)
+  })
+
+  it('负比例被夹到最小值而非返回负数', () => {
+    expect(watermarkScaleToPixels(-0.5, 100, 100)).toBe(1)
+  })
+})
+
+describe('DEFAULT_WATERMARK', () => {
+  it('默认关闭（不能未经用户同意就加水印）', () => {
+    expect(DEFAULT_WATERMARK.enabled).toBe(false)
+  })
+
+  it('默认不透明度小于 1（水印应声明来源而非遮挡内容）', () => {
+    expect(DEFAULT_WATERMARK.opacity).toBeLessThan(1)
+    expect(DEFAULT_WATERMARK.opacity).toBeGreaterThan(0)
+  })
+
+  it('默认开启描边（浅色背景上的白字需要描边才可读）', () => {
+    expect(DEFAULT_WATERMARK.stroke).toBe(true)
   })
 })

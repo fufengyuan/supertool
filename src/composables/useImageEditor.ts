@@ -40,9 +40,12 @@ import {
   type ImageTransform,
   type BackgroundConfig,
   type FilterConfig,
+  type WatermarkConfig,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
   NEUTRAL_FILTER,
+  DEFAULT_WATERMARK,
+  drawWatermark,
   isNeutralFilter,
   applyColorFilters,
   applySharpen,
@@ -57,6 +60,7 @@ export interface EditorState {
   transform: ImageTransform
   background: BackgroundConfig
   filters: FilterConfig
+  watermark: WatermarkConfig
 }
 
 /** 撤销栈上限。 */
@@ -70,6 +74,7 @@ function initialState(): EditorState {
     transform: { ...IDENTITY_TRANSFORM },
     background: { ...DEFAULT_BACKGROUND },
     filters: { ...NEUTRAL_FILTER },
+    watermark: { ...DEFAULT_WATERMARK },
   }
 }
 
@@ -78,6 +83,7 @@ function cloneState(s: EditorState): EditorState {
     transform: { ...s.transform },
     background: { ...s.background },
     filters: { ...s.filters },
+    watermark: { ...s.watermark },
   }
 }
 
@@ -289,6 +295,24 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     // 若在 scale 变换生效期间调用 getImageData，取到的区域会按逻辑坐标
     // 去索引物理像素 —— 缩放不是 1 时直接错位（预览缩小后滤镜只作用在左上角）。
     applyFilters(ctx, targetW, targetH)
+
+    // 4) 水印（最上层）
+    //
+    // 放在滤镜**之后**：水印要盖住全部内容，且不该被滤镜一起调色
+    // （白色水印被调成粉色就很难看）。
+    // 同样必须在 restore 之后 —— 它按设备像素定位，且水印尺寸应随输出
+    // 分辨率等比变化，不能受预览缩放影响。
+    drawWatermarkWithScale(ctx, targetW, targetH)
+  }
+
+  /**
+   * 按输出分辨率绘制水印。
+   *
+   * 水印的尺寸/边距都是**比例**，这里换算到实际像素 —— 预览与导出
+   * 因此得到视觉一致的结果（预览缩小，水印也等比缩小）。
+   */
+  function drawWatermarkWithScale(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+    drawWatermark(ctx, w, h, state.value.watermark, resolveAsset)
   }
 
   /**
@@ -376,8 +400,13 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     scheduleRender()
   }
 
-  /** 把一张背景图登记为资源，返回 id（供背景配置引用）。 */
-  async function loadBackgroundImage(input: File | Blob | string): Promise<AssetId> {
+  /**
+   * 把一张**辅助图**（背景图 / 水印图）登记为资源，返回 id。
+   *
+   * 两者逻辑相同：都不作为主体参与变换，只是被某个配置按 id 引用。
+   * 合并成一个方法避免重复；保留两个名字是为了调用点语义清晰。
+   */
+  async function loadAuxImage(input: File | Blob | string): Promise<AssetId> {
     const asset = await decode(input)
     return registerAsset(asset.source, asset.width, asset.height)
   }
@@ -435,7 +464,8 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     hasImage,
     // 资源
     loadImage,
-    loadBackgroundImage,
+    loadBackgroundImage: loadAuxImage,
+    loadWatermarkImage: loadAuxImage,
     clearImage,
     // 编辑
     commit,

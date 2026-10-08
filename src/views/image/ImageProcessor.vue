@@ -96,6 +96,19 @@
           />
         </div>
 
+        <!-- ============ 水印 ============ -->
+        <div v-else-if="activeTool === 'watermark'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <WatermarkPanel
+            v-else
+            :wm="editor.state.value.watermark"
+            :image-name="watermarkImageName"
+            @commit="onWatermarkCommit"
+            @live="onWatermarkLive"
+            @pick-image="pickWatermarkImage"
+          />
+        </div>
+
         <!-- ============ 智能抠图 ============ -->
         <div v-else-if="activeTool === 'cutout'" class="space-y-2.5">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
@@ -307,6 +320,7 @@ import BackgroundPanel from '@/components/image/BackgroundPanel.vue'
 import GeometryPanel from '@/components/image/GeometryPanel.vue'
 import FilterPanel from '@/components/image/FilterPanel.vue'
 import CollagePanel from '@/components/image/CollagePanel.vue'
+import WatermarkPanel from '@/components/image/WatermarkPanel.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
@@ -319,6 +333,7 @@ import type {
   CollageLayout,
   FilterConfig,
   ImageTransform,
+  WatermarkConfig,
 } from '@/utils/imageOps'
 
 // ============ 编辑器实例 ============
@@ -360,13 +375,23 @@ const hasImage = editor.hasImage
 
 // ============ 工具 ============
 
-type ToolId = 'cutout' | 'background' | 'geometry' | 'filter' | 'resize' | 'compress' | 'convert' | 'collage'
+type ToolId =
+  | 'cutout'
+  | 'background'
+  | 'geometry'
+  | 'filter'
+  | 'watermark'
+  | 'resize'
+  | 'compress'
+  | 'convert'
+  | 'collage'
 
 const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage: boolean }[] = [
   { id: 'cutout', label: '智能抠图', icon: 'sparkles', hint: 'AI 识别主体并移除背景', needsImage: true },
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
+  { id: 'watermark', label: '水印', icon: 'droplet', hint: '文字或图片水印，可平铺', needsImage: true },
   { id: 'resize', label: '尺寸调整', icon: 'maximize', hint: '即将支持', needsImage: true },
   { id: 'compress', label: '压缩', icon: 'compress', hint: '即将支持', needsImage: true },
   { id: 'convert', label: '格式转换', icon: 'refresh', hint: '即将支持', needsImage: true },
@@ -813,6 +838,66 @@ function onCollageConfig(patch: Partial<CollageConfig>) {
  */
 function onCollageLive(patch: Partial<CollageConfig>) {
   collage.setConfig(patch)
+}
+
+// ============ 水印 ============
+
+const watermarkImageName = ref('')
+
+function onWatermarkCommit(mutate: (s: { watermark: WatermarkConfig }) => void) {
+  editor.commit((s) => mutate(s as { watermark: WatermarkConfig }))
+}
+
+function onWatermarkLive(mutate: (s: { watermark: WatermarkConfig }) => void) {
+  editor.setLive((s) => mutate(s as { watermark: WatermarkConfig }))
+}
+
+/** 选水印图（与背景图同样的取图流程）。 */
+async function pickWatermarkImage() {
+  let input: string | File | null = null
+  let name = ''
+
+  if (isTauri()) {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg'] }],
+      })
+      if (!selected) { return }
+      const url = await resolveImageUrl(selected as string)
+      if (!url) { return }
+      input = url
+      name = (selected as string).replace(/\\/g, '/').split('/').pop() || ''
+    } catch (e: any) {
+      errorMsg.value = '选择水印图失败：' + (e?.message || String(e))
+      return
+    }
+  } else {
+    const f = await new Promise<File | null>((resolve) => {
+      const el = document.createElement('input')
+      el.type = 'file'
+      el.accept = 'image/*'
+      el.onchange = () => resolve(el.files?.[0] ?? null)
+      el.click()
+    })
+    if (!f) { return }
+    input = f
+    name = f.name
+  }
+
+  if (!input) { return }
+  try {
+    const assetId = await editor.loadWatermarkImage(input)
+    watermarkImageName.value = name
+    editor.commit((s) => {
+      s.watermark.kind = 'image'
+      s.watermark.enabled = true
+      s.watermark.imageAssetId = assetId
+    })
+  } catch (e: any) {
+    errorMsg.value = '水印图载入失败：' + (e?.message || String(e))
+  }
 }
 
 // ============ 几何 ============
