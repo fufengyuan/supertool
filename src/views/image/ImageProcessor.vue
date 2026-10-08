@@ -255,14 +255,6 @@
             @live="onElementLive"
           />
         </div>
-
-        <!-- ============ 后续功能占位 ============ -->
-        <div v-else class="space-y-2">
-          <div class="bg-base-200 rounded-lg p-3 text-center">
-            <SvgIcon name="sparkles" size="18" class="text-base-content/30 mb-1" />
-            <p class="text-[10px] text-base-content/60">{{ currentToolPlaceholder }}</p>
-          </div>
-        </div>
       </div>
 
       <!-- Execute / Actions -->
@@ -566,8 +558,6 @@ const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage
 ]
 
 const activeTool = ref<ToolId>('cutout')
-
-const currentToolPlaceholder = computed(() => '该功能正在开发中。')
 
 // ============ 文件选择 / 拖拽 ============
 
