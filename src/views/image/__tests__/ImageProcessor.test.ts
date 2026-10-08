@@ -411,3 +411,177 @@ describe('ImageProcessor - 输入校验', () => {
     expect(w.text()).toContain('请选择图片文件')
   })
 })
+describe('ImageProcessor - 文字贴纸图层', () => {
+  it('工具区提供「文字贴纸」入口', async () => {
+    const w = await mountPage()
+    expect(btn(w, '文字贴纸')).toBeTruthy()
+  })
+
+  it('未载入图片时不可进入（该工具依赖主体图）', async () => {
+    const w = await mountPage()
+    expect(btn(w, '文字贴纸')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('载入图片后可进入，面板显示图层区与加法按钮', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('图层（0）')
+    expect(w.text()).toContain('还没有图层')
+    expect(btn(w, '加文字')).toBeTruthy()
+    expect(btn(w, '加贴纸')).toBeTruthy()
+  })
+
+  it('面板不再显示「该功能正在开发中」占位', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('该功能正在开发中')
+  })
+
+  it('点「加文字」后图层列表出现条目与属性控件', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('图层（1）')
+    expect(w.text()).toContain('点击输入文字')
+    // 文字属性：内容输入框、字号、颜色预设、描边开关
+    expect(w.find('textarea').exists()).toBe(true)
+    expect(w.text()).toContain('字号')
+    expect(w.text()).toContain('描边')
+    // 通用属性
+    expect(w.text()).toContain('不透明度')
+  })
+
+  it('点「加贴纸」后 emoji 选择网格出现', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '加贴纸')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('图层（1）')
+    // 贴纸模式：显示分组标签，不再显示文字内容输入框
+    expect(w.text()).toContain('表情')
+    expect(w.text()).toContain('爱心')
+    expect(w.find('textarea').exists()).toBe(false)
+  })
+
+  it('可叠加多个图层，计数随之增加', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加贴纸')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('图层（2）')
+  })
+
+  it('删除按钮移除图层', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（1）')
+
+    const del = w.findAll('button').find((b) => b.attributes('title') === '删除')
+    expect(del).toBeTruthy()
+    await del!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（0）')
+  })
+
+  it('「全部清除」一次清空所有图层', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（2）')
+
+    await btn(w, '全部清除')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（0）')
+  })
+
+  it('修改文字内容会写进图层列表', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+
+    const ta = w.find('textarea')
+    await ta.setValue('新的标题')
+    await ta.trigger('change')
+    await flushPromises()
+    expect(w.text()).toContain('新的标题')
+  })
+
+  it('图层更改后可撤销（进入撤销栈）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeDefined()
+
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeUndefined()
+
+    await btn(w, '撤销')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（0）')
+  })
+
+  it('层级按钮在只有一个图层时都禁用', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+
+    const up = w.findAll('button').filter((b) => b.attributes('title') === '上移一层')
+    const down = w.findAll('button').filter((b) => b.attributes('title') === '下移一层')
+    expect(up.length).toBeGreaterThan(0)
+    expect(up[0].attributes('disabled')).toBeDefined()
+    expect(down[0].attributes('disabled')).toBeDefined()
+  })
+
+  it('切到其他工具再回来，图层数据保留', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    await btn(w, '加文字')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（1）')
+
+    await btn(w, '滤镜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '文字贴纸')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图层（1）')
+  })
+})

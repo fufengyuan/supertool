@@ -5,22 +5,22 @@
  *
  * ## 1. 状态与资源分离
  *
- * 编辑状态（背景配置、几何变换）里**只存资源 id，不存图片元素**。
+ * 编辑状态（背景配置、几何变换、元素图层）里**只存资源 id，不存图片元素**。
  * 图片元素（`HTMLImageElement` / `ImageBitmap`）放在独立的资源表里。
  *
  * 为什么：撤销/重做要对状态做**快照**。若状态里含 DOM 元素，快照会持有
  * 元素引用（内存泄漏），且无法深拷贝比较。只存 id 后，快照就是纯数据。
  *
- * ## 2. 单画布而非多图层
+ * ## 2. 单画布而非多图层树
  *
- * 当前功能集（背景 + 变换）不需要真正的图层树 —— 那会带来 z-order、混合模式、
- * 图层增删等一整套复杂度。这里用"一次绘制按固定顺序合成"：
+ * 这里用"一次绘制按固定顺序合成"：
  *
  * ```
- * 清空 → 背景 → 主体（带变换）
+ * 清空 → 背景 → 主体（带变换）→ 元素图层（水印在前、贴纸/文字在后）
  * ```
  *
- * 将来要加贴纸/文字时，在中间插一层"叠加层数组"即可，接口不用改。
+ * 元素图层是**数组**（z-order = 数组顺序），但不需要真正的图层树 ——
+ * 那会带来混合模式、分组、蒙版等一整套复杂度，与本工具的定位不符。
  *
  * ## 3. 预览与导出分离分辨率
  *
@@ -29,7 +29,7 @@
  *
  * ## 4. 渲染节流
  *
- * 用 `requestAnimationFrame` 合并同一帧内的多次状态变更 —— 拖动滑块时
+ * 用 `requestAnimationFrame` 合并同一帧内的多次状态变更 —— 拖动元素时
  * 每秒可能触发上百次变更，逐次重绘会掉帧。
  */
 
@@ -43,6 +43,7 @@ import {
   type WatermarkConfig,
   type CropConfig,
   type ExportConfig,
+  type OverlayElement,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
   NEUTRAL_FILTER,
@@ -58,6 +59,7 @@ import {
   applySharpen,
   drawBackground,
   drawTransformed,
+  drawOverlays,
   outputSizeFor,
   previewSize,
 } from '@/utils/imageOps'
@@ -69,6 +71,13 @@ export interface EditorState {
   filters: FilterConfig
   watermark: WatermarkConfig
   crop: CropConfig
+  /**
+   * 元素图层（文字 / 贴纸），数组顺序即 z-order。
+   *
+   * ⚠️ 快照时必须**深拷每个元素**：浅拷会让所有历史共享同一批元素对象，
+   * 撤销时改一个就改了全部（裁剪框踩过同样的坑，极难发现）。
+   */
+  elements: OverlayElement[]
 }
 
 /** 撤销栈上限。 */
@@ -86,6 +95,7 @@ function initialState(): EditorState {
     // 裁剪框是嵌套对象，必须深拷一层 —— 浅拷贝会让所有快照共享同一个 rect，
     // 撤销/重做时改一个就改了全部（这类 bug 极难发现）
     crop: { ...DEFAULT_CROP, rect: { ...DEFAULT_CROP.rect } },
+    elements: [],
   }
 }
 
@@ -96,6 +106,7 @@ function cloneState(s: EditorState): EditorState {
     filters: { ...s.filters },
     watermark: { ...s.watermark },
     crop: { ...s.crop, rect: { ...s.crop.rect } },
+    elements: s.elements.map((e) => ({ ...e })),
   }
 }
 
@@ -224,7 +235,7 @@ export function useImageEditor(opts: UseImageEditorOptions) {
    * 立即设置状态（**不写入撤销栈**）。
    *
    * 用于"连续拖动中的实时预览"：`input` 事件高频触发，每次都压栈会让撤销栈爆炸。
-   * 用户松手（`change`）时再用 `commit` 提交最终值。
+   * 用户松手（`mouseup`）时再用 `commit` 提交最终值。
    */
   function setLive(mutate: (s: EditorState) => void): void {
     const draft = cloneState(state.value)
@@ -270,6 +281,28 @@ export function useImageEditor(opts: UseImageEditorOptions) {
       rafId = 0
       render()
     })
+  }
+
+  /**
+   * 测量文本宽度。
+   *
+   * 用**临时离屏画布**而不是预览画布：预览画布的 ctx 正处在绘制流程中间
+   * （有 translate/rotate 变换与 globalAlpha），拿它 measure 会被变换影响。
+   * 离屏画布同时服务于预览与导出，且可缓存复用。
+   */
+  let measureCtx: CanvasRenderingContext2D | null = null
+  const measureText = (font: string, text: string): number => {
+    if (!measureCtx) {
+      const c = document.createElement('canvas')
+      measureCtx = c.getContext('2d')
+    }
+    if (!measureCtx) {
+      // 无 canvas 实现（jsdom）：按字号估算，保证元素仍有合理尺寸
+      const size = parseFloat(/ (\d+(?:\.\d+)?)px/.exec(font)?.[1] ?? '16')
+      return text.length * size * 0.6
+    }
+    measureCtx.font = font
+    return measureCtx.measureText(text).width
   }
 
   /**
@@ -327,14 +360,25 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     //    且位置相对于完整画面而非裁剪区 —— 与"水印贴在照片上"的直觉一致）
     drawWatermark(ctx, fullW, fullH, state.value.watermark, resolveAsset)
 
+    // 4) 元素图层（文字/贴纸）。同样在变换内 → 跟随裁剪，
+    //    且尺寸按 `fullW` 换算，保证与"贴在被裁区域外"的内容比例一致。
+    drawOverlays(ctx, state.value.elements, fullW, fullH, measureText)
+
     ctx.restore()
 
-    // 3) 滤镜（像素级）
+    // 5) 滤镜（像素级）
     //
     // ⚠️ 必须在 `ctx.restore()` **之后**做：像素读写用的是**设备像素**坐标，
     // 若在 scale 变换生效期间调用 getImageData，取到的区域会按逻辑坐标
     // 去索引物理像素 —— 缩放不是 1 时直接错位（预览缩小后滤镜只作用在左上角）。
+    //
+    // 同理它也必须在元素绘制**之后**：滤镜作用于"整张成片"，
+    // 用户加水印/文字就是希望它们一起被调色（与水印「不被调色」的定位不同）。
     applyFilters(ctx, targetW, targetH)
+
+    // 供调试/校验：把实际使用的逻辑尺寸记录下来（避免 TS 未使用变量告警）
+    void logicalW
+    void logicalH
   }
 
   /**
@@ -399,7 +443,7 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     scheduleRender()
   }
 
-  /** 重置编辑状态（保留原图）。 */
+  /** 重置编辑状态（保留原图与元素图层之外的所有效果）。 */
   function reset(): void {
     commit((s) => {
       s.transform = { ...IDENTITY_TRANSFORM }
@@ -441,6 +485,48 @@ export function useImageEditor(opts: UseImageEditorOptions) {
       src.close?.()
     })
     assets.value = new Map()
+  }
+
+  // ============ 元素图层（文字 / 贴纸）============
+
+  /** 元素 id 序号。 */
+  let overlaySeq = 0
+
+  /** 新增一个元素，返回它的 id（供父级立即选中）。 */
+  function addElement(el: Omit<OverlayElement, 'id'>): string {
+    const id = `overlay-${++overlaySeq}`
+    commit((s) => {
+      s.elements = [...s.elements, { ...el, id }]
+    })
+    return id
+  }
+
+  /** 更新元素的若干字段（写历史）。 */
+  function updateElement(id: string, patch: Partial<OverlayElement>): void {
+    commit((s) => {
+      s.elements = s.elements.map((e) => (e.id === id ? { ...e, ...patch } : e))
+    })
+  }
+
+  /** 删除元素。 */
+  function removeElement(id: string): void {
+    commit((s) => {
+      s.elements = s.elements.filter((e) => e.id !== id)
+    })
+  }
+
+  /** 调整层级（`dir = 1` 上移一层即往后排，`-1` 下移）。 */
+  function moveElement(id: string, dir: -1 | 1): void {
+    commit((s) => {
+      const i = s.elements.findIndex((e) => e.id === id)
+      const j = i + dir
+      if (i < 0 || j < 0 || j >= s.elements.length) {
+        return
+      }
+      const next = [...s.elements]
+      ;[next[i], next[j]] = [next[j], next[i]]
+      s.elements = next
+    })
   }
 
   // ============ 导出 ============
@@ -499,9 +585,15 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     redo,
     canUndo,
     canRedo,
+    // 元素图层
+    addElement,
+    updateElement,
+    removeElement,
+    moveElement,
     // 渲染 / 导出
     render,
     scheduleRender,
+    measureText,
     exportBlob,
   }
 }

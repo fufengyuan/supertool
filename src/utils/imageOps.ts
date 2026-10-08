@@ -1066,6 +1066,429 @@ function watermarkFont(size: number): string {
   return `600 ${size}px -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif`
 }
 
+// ==================== 元素图层（文字 / 贴纸）====================
+
+/**
+ * 元素类型。
+ *
+ * 文字与贴纸在**渲染与交互上完全同构**（都是一个带位置/尺寸/旋转的块），
+ * 差别只在内容来源（文字串 vs 图片）。合并成一个模型后，拖拽/缩放/旋转/层级
+ * 只需实现一份 —— 分开写会出现"贴纸能旋转、文字不能"这类不一致。
+ */
+export type OverlayKind = 'text' | 'sticker'
+
+/** 元素对齐方式（多行文字用；贴纸忽略）。 */
+export type OverlayAlign = 'left' | 'center' | 'right'
+
+/**
+ * 叠加元素。
+ *
+ * # 为什么用"中心 + 宽度"而不是"左上角 + 宽高"
+ *
+ * 旋转必须绕元素中心，否则拖动旋转手柄时元素会大幅甩出画布。以中心为基准后，
+ * 位置就是旋转的不动点；缩放时也天然"从中心向四周"生长，符合贴纸的直觉。
+ *
+ * # 为什么尺寸用**比例**而非像素
+ *
+ * 预览按 1600px 上限缩小、导出用全分辨率。若存绝对像素，同一配置在两个分辨率
+ * 下大小完全不同（预览里占满画面，导出只剩一角）。比例（占画布宽）保证视觉一致。
+ */
+export interface OverlayElement {
+  id: string
+  kind: OverlayKind
+  /** 中心位置（相对画布的比例 0..1）。 */
+  x: number
+  /** 中心位置（相对画布的比例 0..1）。 */
+  y: number
+  /**
+   * 宽度占**画布宽**的比例（0..1）。
+   *
+   * 文字与贴纸共用同一语义：文字是先量出文本尺寸再按此宽度等比缩放，
+   * 贴纸是直接按此宽度绘制。统一语义让缩放手柄对两者行为一致。
+   */
+  width: number
+  /** 旋转角度（度，0 = 水平，顺时针为正）。 */
+  rotation: number
+  /** 不透明度 0..1。 */
+  opacity: number
+
+  // ---- 文字专用 ----
+  text: string
+  /**
+   * 字号占**画布宽**的比例。
+   *
+   * 刻意不用 `width`：文字的宽度由内容与字号共同决定。若把字号绑到宽度上，
+   * 用户改一个字就会连带把字号改掉（"一二三"与"一二三四五六七"宽度差一倍，
+   * 同样的 width 会让后者字号只剩一半）。
+   */
+  fontSize: number
+  color: string
+  bold: boolean
+  italic: boolean
+  align: OverlayAlign
+  stroke: boolean
+  strokeColor: string
+
+  // ---- 贴纸专用 ----
+  /** 贴纸字符（emoji）。用字符而非图片资源：无需下载、可无限缩放不失真。 */
+  emoji: string
+}
+
+/**
+ * 元素默认值。
+ *
+ * 新增文字默认落在**画面中心偏下**：中心是视觉焦点，但完全正中会盖住主体脸部
+ * （最常见的用途是给人物照加标题），偏下更少遮挡。
+ */
+export const DEFAULT_OVERLAY: Omit<OverlayElement, 'id'> = {
+  kind: 'text',
+  x: 0.5,
+  y: 0.82,
+  width: 0.6,
+  rotation: 0,
+  opacity: 1,
+  text: '点击输入文字',
+  fontSize: 0.08,
+  color: '#ffffff',
+  bold: true,
+  italic: false,
+  align: 'center',
+  stroke: true,
+  strokeColor: '#000000',
+  emoji: '😀',
+}
+
+/** 元素尺寸下限/上限（占画布宽的比例）。拖手柄时夹住。 */
+export const OVERLAY_MIN_WIDTH = 0.03
+export const OVERLAY_MAX_WIDTH = 3
+
+/** 文字元素的字体串（与字号分离，便于统一调整字重/字形/字体族）。 */
+export function overlayFont(el: Pick<OverlayElement, 'bold' | 'italic'>, size: number): string {
+  const style = el.italic ? 'italic ' : ''
+  const weight = el.bold ? '700' : '400'
+  return `${style}${weight} ${size}px -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif`
+}
+
+/** 把元素位置夹回画布内（允许少量超出，因为用户可能故意让元素出血）。 */
+export function clampOverlayPos(x: number, y: number): { x: number; y: number } {
+  // 允许 -0.1..1.1：完全不允许超出会让"贴边缘"变得很难操作
+  const c = (v: number) => Math.max(-0.1, Math.min(1.1, v))
+  return { x: c(x), y: c(y) }
+}
+
+/** 把元素宽度夹到合理范围。 */
+export function clampOverlayWidth(w: number): number {
+  return Math.max(OVERLAY_MIN_WIDTH, Math.min(OVERLAY_MAX_WIDTH, w))
+}
+
+/**
+ * 文字元素的绘制尺寸（**像素**，在给定画布尺寸下）。
+ *
+ * # 缩放模型：手柄定"边界"，字号被"挤"出来
+ *
+ * 字号由 `fontSize` 独立控制（改文字内容不该改变字号）。当用户拖动缩放手柄时，
+ * 我们不直接改字号，而是改 `width` 作为**目标边界**：最终以
+ * `scale = width / naturalWidth` 缩放字号与行高。
+ *
+ * 这样"拖手柄改变大小"与"改字号输入框"互不干扰，且两者视觉上都"所见即所得"。
+ * `width` 为 0 时视为"自动"（按字号自然排布），用于刚创建还没拖过的元素。
+ *
+ * 返回值中的 `w`/`h` 是**缩放后**的尺寸（绘制与手柄定位都用它）。
+ */
+export function overlayTextMetrics(
+  el: OverlayElement,
+  cw: number,
+  ch: number,
+  measure: (font: string, text: string) => number,
+): { w: number; h: number; fontPx: number; lineHeight: number } {
+  const baseFont = Math.max(1, cw * Math.max(0, el.fontSize))
+  const font = overlayFont(el, baseFont)
+  // 空文本不能返回 0 尺寸：0 会让元素的手柄完全重合、再也拖不回来
+  const lines = el.text.split('\n').length > 0 ? el.text.split('\n') : [' ']
+  const naturalW = Math.max(...lines.map((l) => measure(font, l || ' ')), 1)
+  const naturalH = baseFont * 1.25 * lines.length
+
+  // width <= 0 → 自动（按字号）
+  const targetW = el.width > 0 ? cw * el.width : naturalW
+  // 等比缩放：以宽度为准。极小的自然宽（如单个空格）不能让 scale 爆炸
+  const scale = naturalW > 0 ? targetW / naturalW : 1
+  const fontPx = Math.max(1, baseFont * scale)
+  const lineHeight = fontPx * 1.25
+  return {
+    w: Math.max(1, naturalW * scale),
+    h: Math.max(1, naturalH * scale),
+    fontPx,
+    lineHeight,
+  }
+}
+
+/**
+ * 贴纸元素的绘制尺寸（像素）。
+ *
+ * 贴纸是近正方形字符块（emoji 的宽高比≈1:1），高度 = 宽度。
+ * 字号取宽度的 0.9：emoji 字形自带内边距，取满会让相邻贴纸视觉上"挨在一起"。
+ */
+export function overlayStickerMetrics(
+  el: OverlayElement,
+  cw: number,
+): { w: number; h: number; fontPx: number } {
+  const w = Math.max(1, cw * Math.max(0, el.width))
+  return { w, h: w, fontPx: Math.max(1, Math.round(w * 0.9)) }
+}
+
+/**
+ * 元素在画布上的包围盒（像素）。
+ *
+ * **未旋转**的包围盒 —— 旋转由绘制与手柄各自处理。抽出来是为了让
+ * "点选命中测试"与"手柄定位"用同一份计算，避免两处不一致。
+ */
+export function overlayBox(
+  el: OverlayElement,
+  cw: number,
+  ch: number,
+  measure: (font: string, text: string) => number,
+): Rect {
+  let w: number
+  let h: number
+  if (el.kind === 'sticker') {
+    const m = overlayStickerMetrics(el, cw)
+    w = m.w
+    h = m.h
+  } else {
+    const m = overlayTextMetrics(el, cw, ch, measure)
+    w = m.w
+    h = m.h
+  }
+  const cx = el.x * cw
+  const cy = el.y * ch
+  return { x: cx - w / 2, y: cy - h / 2, w, h }
+}
+
+/** 旋转一个点（绕原点）。 */
+function rotatePoint(px: number, py: number, rad: number): { x: number; y: number } {
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  return { x: px * cos - py * sin, y: px * sin + py * cos }
+}
+
+/**
+ * 命中测试：点 `(px, py)`（画布像素坐标）是否落在元素上。
+ *
+ * # 为什么要反旋转
+ *
+ * 元素旋转后是斜的，直接比较包围盒会把"角落的空白"也算作命中。
+ * 把**点**绕元素中心反向旋转后，问题就退化成未旋转的矩形比较 —— 精确且简单。
+ *
+ * # 为什么要放大判定区
+ *
+ * 手指/鼠标不可能精确点中细线条文字。按 `pad` 像素外扩判定区，
+ * 小元素的可点性会明显改善（专业编辑器都这么做）。
+ */
+export function hitTestOverlay(
+  el: OverlayElement,
+  px: number,
+  py: number,
+  cw: number,
+  ch: number,
+  measure: (font: string, text: string) => number,
+  pad = 4,
+): boolean {
+  const box = overlayBox(el, cw, ch, measure)
+  const cx = el.x * cw
+  const cy = el.y * ch
+  const rad = (-el.rotation * Math.PI) / 180
+  const p = rotatePoint(px - cx, py - cy, rad)
+  const hw = box.w / 2 + pad
+  const hh = box.h / 2 + pad
+  return Math.abs(p.x) <= hw && Math.abs(p.y) <= hh
+}
+
+/**
+ * 由两个屏幕点算出旋转角度（供旋转手柄）。
+ *
+ * 结果规范到 **`[0, 360)`**，且以**正上方为 0°**（与用户"把元素转正"的直觉一致）。
+ *
+ * ⚠️ 必须用取模而不是"负数加 360"：`dx` 是极小的负数（-1e-16）时
+ * `atan2` 会给出 -1e-16，加 360 得到恰好 360.0 —— 于是同一个正下方位置
+ * 有时报 0°、有时报 360°，属性和手柄会看到两个不同的值。
+ */
+export function rotationFromPoints(
+  cx: number,
+  cy: number,
+  px: number,
+  py: number,
+): number {
+  const dx = px - cx
+  const dy = py - cy
+  // atan2(dx, -dy)：正上方（dx=0, dy<0）得 0，顺时针增长
+  const deg = (Math.atan2(dx, -dy) * 180) / Math.PI
+  return normalizeAngle(deg)
+}
+
+/** 角度归一到 `[0, 360)`。 */
+export function normalizeAngle(deg: number): number {
+  if (!Number.isFinite(deg)) {
+    return 0
+  }
+  const d = deg % 360
+  // 注意 `d` 可能是 -0（-360 % 360），加 360 会得到 360.0；
+  // 用 `|| 0` 把 -0 归一成 0，再用取模兜住"恰好 360"的边界
+  return (((d + 360) % 360) || 0) % 360
+}
+
+/**
+ * 绘制一个元素（文字或贴纸）。
+ *
+ * # 顺序
+ *
+ * `save → translate(中心) → rotate → globalAlpha → 以中心为原点绘制 → restore`
+ *
+ * 绕**中心**旋转是硬性要求：绕左上角会把元素甩出画布（水印那里踩过同样的坑）。
+ *
+ * # 文字为什么逐行画
+ *
+ * 换行要手动处理（canvas 的 `fillText` 不认 `\n`）。多行还要按 `align` 水平对齐，
+ * 且垂直方向要整体居中 —— 否则加一行会让整块元素向下漂移。
+ */
+export function drawOverlay(
+  ctx: CanvasRenderingContext2D,
+  el: OverlayElement,
+  cw: number,
+  ch: number,
+  measure: (font: string, text: string) => number,
+): void {
+  if (cw <= 0 || ch <= 0) {
+    return
+  }
+  const opacity = Math.max(0, Math.min(1, el.opacity))
+  if (opacity <= 0) {
+    return
+  }
+  // 完全透明的文字/没有内容的贴纸直接跳过
+  if (el.kind === 'text' && !el.text.trim()) {
+    return
+  }
+  if (el.kind === 'sticker' && !el.emoji) {
+    return
+  }
+
+  const cx = el.x * cw
+  const cy = el.y * ch
+
+  ctx.save()
+  ctx.translate(cx, cy)
+  if (el.rotation !== 0) {
+    ctx.rotate((el.rotation * Math.PI) / 180)
+  }
+  ctx.globalAlpha = opacity
+
+  if (el.kind === 'sticker') {
+    const m = overlayStickerMetrics(el, cw)
+    // 贴纸也按对齐绘制（emoji 在不同平台基线差异大，用 middle 最稳）
+    ctx.font = `${m.fontPx}px -apple-system, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(el.emoji, 0, 0)
+  } else {
+    const m = overlayTextMetrics(el, cw, ch, measure)
+    const lines = el.text.split('\n')
+    ctx.font = overlayFont(el, m.fontPx)
+    ctx.textBaseline = 'middle'
+    ctx.textAlign = 'center'
+
+    // 多行整体垂直居中：第 i 行相对中心的偏移
+    const total = m.lineHeight * lines.length
+    const firstOffset = -total / 2 + m.lineHeight / 2
+
+    lines.forEach((line, i) => {
+      const oy = firstOffset + i * m.lineHeight
+      // 水平对齐相对**元素中心**：left/right 用半宽偏移，center 为 0
+      let ox = 0
+      if (el.align !== 'center') {
+        const lw = measure(ctx.font, line || ' ')
+        const dx = lw / 2
+        ox = el.align === 'left' ? -m.w / 2 + dx : m.w / 2 - dx
+      }
+      if (el.stroke) {
+        ctx.lineWidth = Math.max(1, m.fontPx * 0.1)
+        ctx.strokeStyle = el.strokeColor
+        ctx.miterLimit = 2
+        // join: round 让转角平滑，避免细笔画出现尖刺
+        ctx.lineJoin = 'round'
+        ctx.strokeText(line, ox, oy)
+      }
+      ctx.fillStyle = el.color
+      ctx.fillText(line, ox, oy)
+    })
+  }
+
+  ctx.restore()
+}
+
+/**
+ * 依次绘制元素图层。
+ *
+ * 数组顺序即 z-order（后面的盖前面的）—— 与"图层列表从上到下"的直觉一致，
+ * 所以列表 UI 里靠后的项应该显示在上面。
+ */
+export function drawOverlays(
+  ctx: CanvasRenderingContext2D,
+  list: OverlayElement[],
+  cw: number,
+  ch: number,
+  measure: (font: string, text: string) => number,
+): void {
+  for (const el of list) {
+    drawOverlay(ctx, el, cw, ch, measure)
+  }
+}
+
+/** 内置贴纸库（emoji 分组）。 */
+export const STICKER_GROUPS: { id: string; label: string; items: string[] }[] = [
+  {
+    id: 'face',
+    label: '表情',
+    items: ['😀', '😍', '🥰', '😎', '🤔', '😂', '😭', '😡', '😱', '🥳', '😴', '🤩', '😇', '🙃', '😜', '🤯'],
+  },
+  {
+    id: 'heart',
+    label: '爱心',
+    items: ['❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '💖', '💘', '💝', '💕', '💞', '💓', '❣️', '💔'],
+  },
+  {
+    id: 'star',
+    label: '星标',
+    items: ['⭐', '🌟', '✨', '💫', '⚡', '🔥', '💥', '🎉', '🎊', '🏆', '👑', '💎', '🎯', '📍', '✅', '❗'],
+  },
+  {
+    id: 'nature',
+    label: '自然',
+    items: ['🌸', '🌺', '🌻', '🌹', '🍀', '🌿', '🍁', '🌈', '☀️', '🌙', '☁️', '❄️', '🌊', '🦋', '🐾', '🍃'],
+  },
+  {
+    id: 'life',
+    label: '生活',
+    items: ['☕', '🍰', '🍕', '🍎', '🎁', '📷', '🎵', '🎨', '💻', '📱', '🏠', '🚗', '✈️', '⛵', '🎈', '🍺'],
+  },
+  {
+    id: 'arrow',
+    label: '指示',
+    items: ['👆', '👉', '👇', '👈', '↗️', '↘️', '↙️', '↖️', '➡️', '⬅️', '⬆️', '⬇️', '🔄', '🔍', '💬', '🔔'],
+  },
+]
+
+/** 文字常用颜色的快捷预设。 */
+export const TEXT_COLOR_PRESETS = [
+  '#ffffff',
+  '#000000',
+  '#ef4444',
+  '#f59e0b',
+  '#10b981',
+  '#3b82f6',
+  '#8b5cf6',
+  '#ec4899',
+]
+
 // ==================== 导出 ====================
 
 /** 支持的导出格式（对应 canvas 的 MIME）。 */

@@ -28,6 +28,21 @@ import {
   clampCropRect,
   applyAspectToCrop,
   cropRectToPixels,
+  DEFAULT_OVERLAY,
+  OVERLAY_MIN_WIDTH,
+  OVERLAY_MAX_WIDTH,
+  overlayFont,
+  clampOverlayPos,
+  clampOverlayWidth,
+  overlayTextMetrics,
+  overlayStickerMetrics,
+  overlayBox,
+  hitTestOverlay,
+  rotationFromPoints,
+  normalizeAngle,
+  STICKER_GROUPS,
+  TEXT_COLOR_PRESETS,
+  type OverlayElement,
   type ImageTransform,
 } from '@/utils/imageOps'
 
@@ -892,5 +907,305 @@ describe('DEFAULT_EXPORT / DEFAULT_CROP', () => {
 
   it('默认裁剪框为全幅', () => {
     expect(DEFAULT_CROP.rect).toEqual({ x: 0, y: 0, w: 1, h: 1 })
+  })
+})
+
+// ==================== 元素图层（文字 / 贴纸）====================
+
+/** 造一个元素（默认文字）。 */
+const el = (over: Partial<OverlayElement> = {}): OverlayElement => ({
+  ...DEFAULT_OVERLAY,
+  id: 'e1',
+  ...over,
+})
+
+/**
+ * 假测量器：按"字符数 × 字号 × 0.5"估算宽度。
+ *
+ * 用确定性公式而非 canvas：canvas 在 jsdom 下不可用，且真实字体度量
+ * 会让断言依赖具体字体的宽度，脆弱且不可移植。
+ */
+const fakeMeasure = (font: string, text: string): number => {
+  const size = parseFloat(/(\d+(?:\.\d+)?)px/.exec(font)?.[1] ?? '16')
+  return text.length * size * 0.5
+}
+
+describe('DEFAULT_OVERLAY', () => {
+  it('默认类型是文字', () => {
+    expect(DEFAULT_OVERLAY.kind).toBe('text')
+  })
+
+  it('默认带描边（白字压在亮背景上的可读性兜底）', () => {
+    expect(DEFAULT_OVERLAY.stroke).toBe(true)
+  })
+
+  it('默认不透明（与"水印"的默认半透明定位不同）', () => {
+    expect(DEFAULT_OVERLAY.opacity).toBe(1)
+  })
+
+  it('文字用宽度表示尺寸（0 = 自动），避免刚创建时与内容不匹配', () => {
+    expect(DEFAULT_OVERLAY.width).toBeGreaterThan(0)
+  })
+
+  it('默认位置在画面中心偏下（避开主体脸部）', () => {
+    expect(DEFAULT_OVERLAY.y).toBeGreaterThan(0.5)
+    expect(DEFAULT_OVERLAY.x).toBeCloseTo(0.5)
+  })
+})
+
+describe('overlayFont', () => {
+  it('加粗用 700、不加粗用 400', () => {
+    expect(overlayFont({ bold: true, italic: false }, 20)).toContain('700 20px')
+    expect(overlayFont({ bold: false, italic: false }, 20)).toContain('400 20px')
+  })
+
+  it('斜体加 italic 前缀', () => {
+    expect(overlayFont({ bold: false, italic: true }, 20)).toMatch(/^italic 400 20px/)
+  })
+
+  it('字号原样写进字体串（保留小数，避免取整损失比例）', () => {
+    expect(overlayFont({ bold: true, italic: false }, 12.5)).toContain('12.5px')
+  })
+})
+
+describe('clampOverlayPos', () => {
+  it('正常范围原样返回', () => {
+    expect(clampOverlayPos(0.3, 0.7)).toEqual({ x: 0.3, y: 0.7 })
+  })
+
+  it('允许小幅超出边界（便于"贴边出血"）', () => {
+    expect(clampOverlayPos(-0.05, 1.05)).toEqual({ x: -0.05, y: 1.05 })
+  })
+
+  it('超出上限被夹到 -0.1 / 1.1', () => {
+    expect(clampOverlayPos(-5, 5)).toEqual({ x: -0.1, y: 1.1 })
+  })
+})
+
+describe('clampOverlayWidth', () => {
+  it('过小被抬到下限（否则手柄重合后再也拖不回来）', () => {
+    expect(clampOverlayWidth(0.0001)).toBe(OVERLAY_MIN_WIDTH)
+  })
+
+  it('过大被压到上限', () => {
+    expect(clampOverlayWidth(99)).toBe(OVERLAY_MAX_WIDTH)
+  })
+
+  it('正常值原样返回', () => {
+    expect(clampOverlayWidth(0.5)).toBe(0.5)
+  })
+})
+
+describe('overlayTextMetrics', () => {
+  it('字号按画布宽的比例换算成像素', () => {
+    const m = overlayTextMetrics(el({ fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    expect(m.fontPx).toBe(100)
+  })
+
+  it('width = 0 时按自然宽度排布（不缩放）', () => {
+    // '点击输入文字' 6 字，字号 100，每字 50 → 自然宽 300
+    const m = overlayTextMetrics(el({ fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    expect(m.w).toBeCloseTo(300)
+    expect(m.fontPx).toBeCloseTo(100)
+  })
+
+  it('width > 0 时按目标宽度等比缩放字号', () => {
+    // 目标宽 = 画布宽 1000 × 0.6 = 600，自然宽 300 → scale 2 → 字号 200
+    const m = overlayTextMetrics(el({ fontSize: 0.1, width: 0.6 }), 1000, 500, fakeMeasure)
+    expect(m.w).toBeCloseTo(600)
+    expect(m.fontPx).toBeCloseTo(200)
+  })
+
+  it('行高随缩放同步变化（否则多行会重叠）', () => {
+    const a = overlayTextMetrics(el({ fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    const b = overlayTextMetrics(el({ fontSize: 0.1, width: 0.6 }), 1000, 500, fakeMeasure)
+    expect(b.lineHeight / a.lineHeight).toBeCloseTo(2, 5)
+  })
+
+  it('换行让高度按行数倍增', () => {
+    const one = overlayTextMetrics(el({ text: '一二三', fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    const two = overlayTextMetrics(el({ text: '一二三\n一二三', fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    expect(two.h).toBeCloseTo(one.h * 2, 5)
+  })
+
+  it('空文本不返回 0 尺寸（0 会让手柄重合、无法再选中）', () => {
+    const m = overlayTextMetrics(el({ text: '', fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    expect(m.w).toBeGreaterThan(0)
+    expect(m.h).toBeGreaterThan(0)
+  })
+
+  it('尺寸与画布宽成正比（保证预览/导出视觉一致）', () => {
+    const small = overlayTextMetrics(el({ fontSize: 0.08, width: 0 }), 500, 250, fakeMeasure)
+    const big = overlayTextMetrics(el({ fontSize: 0.08, width: 0 }), 1000, 500, fakeMeasure)
+    expect(big.w / small.w).toBeCloseTo(2, 5)
+    expect(big.fontPx / small.fontPx).toBeCloseTo(2, 5)
+  })
+
+  it('画布宽为 0 时不出 NaN/0（避免静默不绘制）', () => {
+    const m = overlayTextMetrics(el({ fontSize: 0.1, width: 0.5 }), 0, 0, fakeMeasure)
+    expect(Number.isFinite(m.w)).toBe(true)
+    expect(m.w).toBeGreaterThan(0)
+  })
+})
+
+describe('overlayStickerMetrics', () => {
+  it('高度等于宽度（emoji 近似正方形）', () => {
+    const m = overlayStickerMetrics(el({ kind: 'sticker', width: 0.2 }), 1000)
+    expect(m.w).toBeCloseTo(200)
+    expect(m.h).toBeCloseTo(200)
+  })
+
+  it('字号略小于宽度（emoji 字形自带内边距，取满会显得拥挤）', () => {
+    const m = overlayStickerMetrics(el({ kind: 'sticker', width: 0.2 }), 1000)
+    expect(m.fontPx).toBeLessThan(m.w)
+    expect(m.fontPx).toBeCloseTo(180)
+  })
+
+  it('尺寸与画布宽成正比', () => {
+    const a = overlayStickerMetrics(el({ kind: 'sticker', width: 0.2 }), 500)
+    const b = overlayStickerMetrics(el({ kind: 'sticker', width: 0.2 }), 1000)
+    expect(b.w / a.w).toBeCloseTo(2, 5)
+  })
+})
+
+describe('overlayBox', () => {
+  it('以中心为基准算包围盒（旋转的不动点）', () => {
+    const box = overlayBox(el({ x: 0.5, y: 0.5, fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    // 自然宽 300、高 = 100*1.25 = 125 → 左上角 = (500-150, 250-62.5)
+    expect(box.x).toBeCloseTo(350)
+    expect(box.y).toBeCloseTo(187.5)
+    expect(box.w).toBeCloseTo(300)
+    expect(box.h).toBeCloseTo(125)
+  })
+
+  it('位置偏移时包围盒同步平移', () => {
+    const a = overlayBox(el({ x: 0.2, y: 0.5, fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    const b = overlayBox(el({ x: 0.4, y: 0.5, fontSize: 0.1, width: 0 }), 1000, 500, fakeMeasure)
+    expect(b.x - a.x).toBeCloseTo(200)
+  })
+
+  it('贴纸走贴纸度量（宽高相等）', () => {
+    const box = overlayBox(el({ kind: 'sticker', width: 0.2, x: 0.5, y: 0.5 }), 1000, 500, fakeMeasure)
+    expect(box.w).toBeCloseTo(box.h)
+    expect(box.x).toBeCloseTo(500 - 100)
+  })
+})
+
+describe('hitTestOverlay', () => {
+  const cfg = { fontSize: 0.1, width: 0, x: 0.5, y: 0.5 }
+
+  it('点在元素中心 → 命中', () => {
+    expect(hitTestOverlay(el(cfg), 500, 250, 1000, 500, fakeMeasure, 0)).toBe(true)
+  })
+
+  it('点明显在元素外 → 不命中', () => {
+    expect(hitTestOverlay(el(cfg), 50, 50, 1000, 500, fakeMeasure, 0)).toBe(false)
+  })
+
+  it('pad 扩大判定区（细线条文字也能点中）', () => {
+    // 包围盒 x ∈ [350, 650]，取 x=660 刚好在外
+    expect(hitTestOverlay(el(cfg), 660, 250, 1000, 500, fakeMeasure, 0)).toBe(false)
+    expect(hitTestOverlay(el(cfg), 660, 250, 1000, 500, fakeMeasure, 20)).toBe(true)
+  })
+
+  it('旋转 90° 后判定跟随旋转：原包围盒的"角落"不再命中，而"侧边外"变成命中', () => {
+    // 元素 300×125（自然宽 300、高 125），中心 (500, 250)
+    const e = el({ ...cfg, rotation: 90 })
+    // 原包围盒的右上角 (650, 187.5) 距中心 (150, -62.5)
+    // 反旋转 90° → (-62.5, -150)，|y|=150 > 62.5 → 不命中
+    expect(hitTestOverlay(e, 650, 187.5, 1000, 500, fakeMeasure, 0)).toBe(false)
+    // 原包围盒正上方 (500, 187.5) 距中心 (0, -62.5)
+    // 反旋转 90° → (62.5, 0)，|x|=62.5 恰在边界上（<=），|y|=0 → 命中
+    expect(hitTestOverlay(e, 500, 187.5, 1000, 500, fakeMeasure, 0)).toBe(true)
+    // 旋转 90° 后元素在竖直方向变高（300），横向上反而只有 125 宽：
+    // 点 (560, 250) 距中心 (60, 0)，反旋转 → (0, 60)，|y|=60 <= 62.5 → 命中
+    expect(hitTestOverlay(e, 560, 250, 1000, 500, fakeMeasure, 0)).toBe(true)
+  })
+
+  it('旋转 180° 与不旋转的判定等价（中心对称）', () => {
+    const a = hitTestOverlay(el({ ...cfg, rotation: 0 }), 620, 250, 1000, 500, fakeMeasure, 0)
+    const b = hitTestOverlay(el({ ...cfg, rotation: 180 }), 620, 250, 1000, 500, fakeMeasure, 0)
+    expect(b).toBe(a)
+  })
+})
+
+describe('rotationFromPoints', () => {
+  it('正上方为 0°', () => {
+    expect(rotationFromPoints(0, 0, 0, -10)).toBeCloseTo(0)
+  })
+
+  it('正右方为 90°（顺时针增长）', () => {
+    expect(rotationFromPoints(0, 0, 10, 0)).toBeCloseTo(90)
+  })
+
+  it('正下方为 180°', () => {
+    expect(rotationFromPoints(0, 0, 0, 10)).toBeCloseTo(180)
+  })
+
+  it('正左方为 270°', () => {
+    expect(rotationFromPoints(0, 0, -10, 0)).toBeCloseTo(270)
+  })
+
+  it('结果恒在 [0, 360) 内', () => {
+    for (let i = 0; i < 16; i++) {
+      const a = (i * Math.PI) / 8
+      const r = rotationFromPoints(0, 0, Math.cos(a) * 10, Math.sin(a) * 10)
+      expect(r).toBeGreaterThanOrEqual(0)
+      expect(r).toBeLessThan(360)
+    }
+  })
+
+  it('正下方的浮点误差不会把 0°/360° 边界算错', () => {
+    // Math.cos(Math.PI) = -1、Math.sin(Math.PI) ≈ 1.22e-16。
+    // 直接照抄会得到 dx ≈ -1e-15（极小负数）、dy = +10；atan2 给出约 -180 的负角，
+    // "负数加 360" 会得到恰好 360.0 —— 所以必须取模归一到 [0,360)
+    const r = rotationFromPoints(0, 0, Math.cos(Math.PI) * 10, Math.sin(Math.PI) * 10)
+    expect(Number.isFinite(r)).toBe(true)
+    expect(r).toBeGreaterThanOrEqual(0)
+    expect(r).toBeLessThan(360)
+  })
+
+  it('近乎正上方（极小负 dx）不会跳到 359.99 附近', () => {
+    // 这是 atan2 在 0° 边界上的固有抖动：dx = -1e-13 时会得到
+    // 约 359.9999999999。断言它的量级，避免有人"优化"成常数 0 而掩盖真实角度
+    const r = rotationFromPoints(0, 0, -1e-13, -10)
+    expect(r === 0 || r > 359).toBe(true)
+  })
+})
+
+describe('normalizeAngle', () => {
+  it('负角转正', () => {
+    expect(normalizeAngle(-90)).toBe(270)
+  })
+
+  it('超过 360 取模', () => {
+    expect(normalizeAngle(450)).toBe(90)
+  })
+
+  it('360 归零', () => {
+    expect(normalizeAngle(360)).toBe(0)
+  })
+
+  it('正常值不变', () => {
+    expect(normalizeAngle(45)).toBe(45)
+  })
+})
+
+describe('STICKER_GROUPS / TEXT_COLOR_PRESETS', () => {
+  it('贴纸分组非空且每组都有条目', () => {
+    expect(STICKER_GROUPS.length).toBeGreaterThan(0)
+    for (const g of STICKER_GROUPS) {
+      expect(g.items.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('贴纸分组 id 唯一（否则切换分组会同时命中两个）', () => {
+    const ids = STICKER_GROUPS.map((g) => g.id)
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('文字色预设包含黑白两个极端（覆盖绝大多数场景）', () => {
+    expect(TEXT_COLOR_PRESETS).toContain('#ffffff')
+    expect(TEXT_COLOR_PRESETS).toContain('#000000')
   })
 })

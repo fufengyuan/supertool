@@ -199,6 +199,25 @@
           />
         </div>
 
+        <!-- ============ 文字 / 贴纸（元素图层） ============ -->
+        <div v-else-if="activeTool === 'layers'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <LayersPanel
+            v-else
+            ref="layersPanelRef"
+            :elements="editor.state.value.elements"
+            :selected-id="selectedElementId"
+            @select="selectedElementId = $event"
+            @add-text="addTextElement"
+            @add-sticker="addStickerElement"
+            @remove="onElementRemove"
+            @move="onElementMove"
+            @clear-all="onClearElements"
+            @patch="onElementPatch"
+            @live="onElementLive"
+          />
+        </div>
+
         <!-- ============ 后续功能占位 ============ -->
         <div v-else class="space-y-2">
           <div class="bg-base-200 rounded-lg p-3 text-center">
@@ -315,15 +334,32 @@
         @ready="onCanvasReady"
       >
         <template #overlay="{ displayW, displayH }">
-          <CropOverlay
-            v-if="activeTool === 'crop' && editor.state.value.crop.enabled && displayW > 0"
-            :crop="editor.state.value.crop"
+          <!--
+            裁剪叠加层与元素叠加层互斥：裁剪时元素不可编辑。
+            两者若同时存在，裁剪框的遮罩会盖住元素手柄，且「拖框」与「拖元素」
+            的手势会互相抢事件。
+          -->
+          <template v-if="activeTool === 'crop' && editor.state.value.crop.enabled && displayW > 0">
+            <CropOverlay
+              :crop="editor.state.value.crop"
+              :display-w="displayW"
+              :display-h="displayH"
+              :canvas-w="editor.transformedSize.value.w"
+              :canvas-h="editor.transformedSize.value.h"
+              @live="onCropLive"
+              @commit="onCropCommit"
+            />
+          </template>
+          <OverlayLayer
+            v-else-if="activeTool === 'layers' && displayW > 0"
+            :elements="editor.state.value.elements"
+            :selected-id="selectedElementId"
             :display-w="displayW"
             :display-h="displayH"
-            :canvas-w="editor.transformedSize.value.w"
-            :canvas-h="editor.transformedSize.value.h"
-            @live="onCropLive"
-            @commit="onCropCommit"
+            :measure="measureText"
+            @select="selectedElementId = $event"
+            @live="onElementLive"
+            @commit="onElementPatch"
           />
         </template>
       </ImageEditorCanvas>
@@ -362,6 +398,8 @@ import WatermarkPanel from '@/components/image/WatermarkPanel.vue'
 import CropPanel from '@/components/image/CropPanel.vue'
 import ExportPanel from '@/components/image/ExportPanel.vue'
 import CropOverlay from '@/components/image/CropOverlay.vue'
+import OverlayLayer from '@/components/image/OverlayLayer.vue'
+import LayersPanel from '@/components/image/LayersPanel.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
@@ -378,8 +416,9 @@ import type {
   CropConfig,
   CropRect,
   ExportConfig,
+  OverlayElement,
 } from '@/utils/imageOps'
-import { DEFAULT_EXPORT, formatToExt } from '@/utils/imageOps'
+import { DEFAULT_EXPORT, DEFAULT_OVERLAY, formatToExt } from '@/utils/imageOps'
 
 // ============ 编辑器实例 ============
 
@@ -426,6 +465,7 @@ type ToolId =
   | 'geometry'
   | 'filter'
   | 'watermark'
+  | 'layers'
   | 'crop'
   | 'collage'
   | 'export'
@@ -435,6 +475,7 @@ const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
+  { id: 'layers', label: '文字贴纸', icon: 'smile', hint: '文字与贴纸图层，可拖动缩放旋转', needsImage: true },
   { id: 'watermark', label: '水印', icon: 'droplet', hint: '文字或图片水印，可平铺', needsImage: true },
   { id: 'crop', label: '裁剪', icon: 'crop', hint: '拖框裁剪，支持固定比例', needsImage: true },
   { id: 'collage', label: '图片拼接', icon: 'layers', hint: '多图排版成一张', needsImage: false },
@@ -1032,6 +1073,90 @@ async function exportImage() {
     errorMsg.value = '导出失败：' + (e?.message || String(e))
   }
 }
+
+// ============ 元素图层（文字 / 贴纸）============
+
+/** 当前选中的元素 id（可拖拽/改属性）。null = 未选中。 */
+const selectedElementId = ref<string | null>(null)
+
+/** 图层 id 序号（用于默认命名）。 */
+let layerNameSeq = 0
+
+const layersPanelRef = ref<InstanceType<typeof LayersPanel> | null>(null)
+
+/**
+ * 在画布可见区域内放置新元素。
+ *
+ * 尺寸用 `outputSize`（**裁剪后**的画面）而不是 `transformedSize`：
+ * 元素最终显示在裁剪结果里，用未裁剪尺寸算会让元素在裁剪后偏到画面外。
+ */
+const editorCanvasSize = computed(() => editor.outputSize.value)
+
+/** 新增文字。 */
+function addTextElement() {
+  const seq = ++layerNameSeq
+  const id = editor.addElement({
+    ...DEFAULT_OVERLAY,
+    kind: 'text',
+    text: seq === 1 ? '点击输入文字' : `文字 ${seq}`,
+  })
+  selectedElementId.value = id
+}
+
+/** 新增贴纸（用当前分组的首个 emoji）。 */
+function addStickerElement() {
+  const emoji = layersPanelRef.value?.pickSticker() ?? '😀'
+  const id = editor.addElement({
+    ...DEFAULT_OVERLAY,
+    kind: 'sticker',
+    emoji,
+    // 贴纸默认比文字小一圈，且落在画面中心；emoji 是主体点缀而非标题
+    width: 0.18,
+    x: 0.5,
+    y: 0.5,
+    stroke: false,
+  })
+  selectedElementId.value = id
+}
+
+function onElementRemove(id: string) {
+  editor.removeElement(id)
+  if (selectedElementId.value === id) {
+    selectedElementId.value = null
+  }
+}
+
+function onElementMove(id: string, dir: -1 | 1) {
+  editor.moveElement(id, dir)
+}
+
+function onClearElements() {
+  editor.commit((s) => {
+    s.elements = []
+  })
+  selectedElementId.value = null
+}
+
+/** 属性面板提交（写历史）。 */
+function onElementPatch(id: string, patch: Partial<OverlayElement>) {
+  editor.updateElement(id, patch)
+}
+
+/** 拖动中的实时预览（不写历史）。 */
+function onElementLive(id: string, patch: Partial<OverlayElement>) {
+  editor.setLive((s) => {
+    s.elements = s.elements.map((e) => (e.id === id ? { ...e, ...patch } : e))
+  })
+}
+
+/**
+ * 测量回调：交给编辑器统一实现。
+ *
+ * 不能在这里用 `document.createElement('canvas')` 现算 —— 那样每次重渲染
+ * 都要新建画布测量，且与导出时的度量可能不一致（导出用另一张离屏画布）。
+ * 编辑器内部的 `measureText` 复用了同一份逻辑，保证预览与导出尺寸一致。
+ */
+const measureText = editor.measureText
 
 // ============ 状态栏 ============
 
