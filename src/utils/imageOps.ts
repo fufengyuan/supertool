@@ -1066,6 +1066,190 @@ function watermarkFont(size: number): string {
   return `600 ${size}px -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif`
 }
 
+// ==================== 导出 ====================
+
+/** 支持的导出格式（对应 canvas 的 MIME）。 */
+export type ExportFormat = 'png' | 'jpeg' | 'webp'
+
+/** 导出配置。 */
+export interface ExportConfig {
+  format: ExportFormat
+  /**
+   * 编码质量 0..1（**仅对 jpeg/webp 有效**，png 是无损的）。
+   *
+   * 之所以不隐藏它：用户选 JPEG 时最关心的就是"压多小"，
+   * 而 PNG 时显示质量滑块只会让人困惑（拖了没变化）。
+   */
+  quality: number
+  /**
+   * 输出宽度（像素）。`null` = 用画布原始尺寸。
+   *
+   * 只提供宽度（不提供高度）：高度按宽高比自动推算，
+   * 从根上避免用户填出变形的尺寸。
+   */
+  width: number | null
+}
+
+export const DEFAULT_EXPORT: ExportConfig = {
+  format: 'png',
+  quality: 0.92,
+  width: null,
+}
+
+/** 格式 → MIME。 */
+export function formatToMime(f: ExportFormat): string {
+  switch (f) {
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'webp':
+      return 'image/webp'
+    default:
+      return 'image/png'
+  }
+}
+
+/** 格式 → 文件扩展名。 */
+export function formatToExt(f: ExportFormat): string {
+  return f === 'jpeg' ? 'jpg' : f
+}
+
+/** 格式是否支持有损质量参数。 */
+export function formatSupportsQuality(f: ExportFormat): boolean {
+  return f !== 'png'
+}
+
+/**
+ * 计算导出尺寸。
+ *
+ * `width` 为 `null`/`0`/负数时用原始尺寸 —— 不返回 0 尺寸，
+ * 那会让 `toBlob` 产出空图（且不报错，用户只看到"导出失败"）。
+ */
+export function exportSize(
+  srcW: number,
+  srcH: number,
+  width: number | null,
+): { w: number; h: number } {
+  if (!width || width <= 0 || srcW <= 0 || srcH <= 0) {
+    return { w: Math.max(1, srcW), h: Math.max(1, srcH) }
+  }
+  const scale = width / srcW
+  return { w: Math.round(width), h: Math.max(1, Math.round(srcH * scale)) }
+}
+
+// ==================== 裁剪 ====================
+
+/** 裁剪框（**相对比例** 0..1，便于跨分辨率使用）。 */
+export interface CropRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** 裁剪的完整状态。 */
+export interface CropConfig {
+  /** 是否启用裁剪。 */
+  enabled: boolean
+  /** 裁剪框（比例坐标）。 */
+  rect: CropRect
+  /** 锁定宽高比（`null` = 自由）。 */
+  aspect: number | null
+}
+
+export const DEFAULT_CROP: CropConfig = {
+  enabled: false,
+  // 默认全幅：启用时不动任何内容，用户再拖框 —— 比默认裁掉一块安全
+  rect: { x: 0, y: 0, w: 1, h: 1 },
+  aspect: null,
+}
+
+/** 常用裁剪比例。 */
+export const CROP_ASPECTS: { label: string; value: number | null }[] = [
+  { label: '自由', value: null },
+  { label: '1:1', value: 1 },
+  { label: '4:3', value: 4 / 3 },
+  { label: '3:4', value: 3 / 4 },
+  { label: '16:9', value: 16 / 9 },
+  { label: '9:16', value: 9 / 16 },
+  { label: '3:2', value: 3 / 2 },
+  { label: '2:3', value: 2 / 3 },
+]
+
+/** 把比例裁剪框夹到画布内，并保证最小尺寸。 */
+export function clampCropRect(r: CropRect, minSize = 0.02): CropRect {
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
+  let w = Math.max(minSize, Math.min(1, r.w))
+  let h = Math.max(minSize, Math.min(1, r.h))
+  const x = clamp01(Math.min(r.x, 1 - w))
+  const y = clamp01(Math.min(r.y, 1 - h))
+  // 夹完位置后重新确认尺寸不越界
+  w = Math.min(w, 1 - x)
+  h = Math.min(h, 1 - y)
+  return { x, y, w, h }
+}
+
+/**
+ * 按目标宽高比调整裁剪框（保持中心与面积尽量不变）。
+ *
+ * 用于用户选了固定比例后，把当前框"贴合"到该比例。
+ * 策略：以当前框的中心为基准，取能容纳的最大内接比例框 ——
+ * 这样不会把框撑出画布。
+ */
+export function applyAspectToCrop(
+  r: CropRect,
+  aspect: number,
+  canvasAspect: number,
+): CropRect {
+  if (aspect <= 0 || canvasAspect <= 0) {
+    return clampCropRect(r)
+  }
+  // 目标比例换算到"比例坐标"下的比值：
+  // 比例坐标里 1.0 宽度 = canvasAspect 个单位的实际宽度
+  const targetRatioInUnit = aspect / canvasAspect
+
+  const cx = r.x + r.w / 2
+  const cy = r.y + r.h / 2
+
+  // 以内接方式求最大可行尺寸
+  let w = r.w
+  let h = w / targetRatioInUnit
+  if (h > r.h) {
+    h = r.h
+    w = h * targetRatioInUnit
+  }
+  // 若超出画布则继续收缩
+  if (w > 1) {
+    w = 1
+    h = w / targetRatioInUnit
+  }
+  if (h > 1) {
+    h = 1
+    w = h * targetRatioInUnit
+  }
+
+  return clampCropRect({ x: cx - w / 2, y: cy - h / 2, w, h })
+}
+
+/** 比例裁剪框 → 像素矩形（用于合成时取源区域）。 */
+export function cropRectToPixels(
+  r: CropRect,
+  w: number,
+  h: number,
+): Rect {
+  const c = clampCropRect(r)
+  const x = Math.round(c.x * w)
+  const y = Math.round(c.y * h)
+  // 用 round 后的边界相减，避免 "x+w" 与 "round(x)+round(w)" 的取整误差累积
+  const x2 = Math.round((c.x + c.w) * w)
+  const y2 = Math.round((c.y + c.h) * h)
+  return {
+    x,
+    y,
+    w: Math.max(1, x2 - x),
+    h: Math.max(1, y2 - y),
+  }
+}
+
 // ==================== 主体绘制 ====================
 
 /**

@@ -21,6 +21,9 @@
     >
       <div class="checkerboard absolute inset-0"></div>
       <canvas ref="canvasRef" class="relative block max-w-full max-h-full" :style="canvasStyle"></canvas>
+
+      <!-- 裁剪叠加层：只在裁剪工具下出现，覆盖在画布上 -->
+      <slot name="overlay" :display-w="stageW" :display-h="stageH" />
     </div>
   </div>
 </template>
@@ -47,6 +50,10 @@ const emit = defineEmits<{
   /** 画布元素就绪（父级据此把 ref 交给编辑器）。 */
   (e: 'ready', el: HTMLCanvasElement | null): void
 }>()
+
+/** 画布的**实际显示尺寸**（供叠加层把比例坐标换算成像素）。 */
+const stageW = computed(() => parseFloat(canvasStyle.value.width) || 0)
+const stageH = computed(() => parseFloat(canvasStyle.value.height) || 0)
 
 const wrapRef = ref<HTMLDivElement>()
 const canvasRef = ref<HTMLCanvasElement>()

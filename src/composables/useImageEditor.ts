@@ -41,10 +41,17 @@ import {
   type BackgroundConfig,
   type FilterConfig,
   type WatermarkConfig,
+  type CropConfig,
+  type ExportConfig,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
   NEUTRAL_FILTER,
   DEFAULT_WATERMARK,
+  DEFAULT_CROP,
+  DEFAULT_EXPORT,
+  cropRectToPixels,
+  exportSize,
+  formatToMime,
   drawWatermark,
   isNeutralFilter,
   applyColorFilters,
@@ -61,6 +68,7 @@ export interface EditorState {
   background: BackgroundConfig
   filters: FilterConfig
   watermark: WatermarkConfig
+  crop: CropConfig
 }
 
 /** 撤销栈上限。 */
@@ -75,6 +83,9 @@ function initialState(): EditorState {
     background: { ...DEFAULT_BACKGROUND },
     filters: { ...NEUTRAL_FILTER },
     watermark: { ...DEFAULT_WATERMARK },
+    // 裁剪框是嵌套对象，必须深拷一层 —— 浅拷贝会让所有快照共享同一个 rect，
+    // 撤销/重做时改一个就改了全部（这类 bug 极难发现）
+    crop: { ...DEFAULT_CROP, rect: { ...DEFAULT_CROP.rect } },
   }
 }
 
@@ -84,6 +95,7 @@ function cloneState(s: EditorState): EditorState {
     background: { ...s.background },
     filters: { ...s.filters },
     watermark: { ...s.watermark },
+    crop: { ...s.crop, rect: { ...s.crop.rect } },
   }
 }
 
@@ -151,10 +163,21 @@ export function useImageEditor(opts: UseImageEditorOptions) {
   /** 主体图原始尺寸（用于计算输出尺寸）。 */
   const sourceSize = ref({ w: 0, h: 0 })
 
-  /** 当前输出尺寸（应用变换后）。 */
-  const outputSize = computed(() =>
+  /** 变换后的完整尺寸（未裁剪）。 */
+  const transformedSize = computed(() =>
     outputSizeFor(sourceSize.value.w, sourceSize.value.h, state.value.transform),
   )
+
+  /** 当前输出尺寸（应用变换 + 裁剪后）。 */
+  const outputSize = computed(() => {
+    const full = transformedSize.value
+    const c = state.value.crop
+    if (!c.enabled) {
+      return full
+    }
+    const px = cropRectToPixels(c.rect, full.w, full.h)
+    return { w: px.w, h: px.h }
+  })
 
   /** 预览渲染尺寸。 */
   const previewDim = computed(() => previewSize(outputSize.value.w, outputSize.value.h, previewMax))
@@ -278,14 +301,31 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     ctx.save()
     ctx.scale(scale, scale)
 
+    const fullW = transformedSize.value.w
+    const fullH = transformedSize.value.h
     const logicalW = outputSize.value.w
     const logicalH = outputSize.value.h
 
-    // 1) 背景
-    drawBackground(ctx, logicalW, logicalH, state.value.background, resolveAsset)
+    // 裁剪：**平移到裁剪区的左上角**，让原图整体左移/上移即可，
+    // 不需要给每个绘制函数传裁剪参数 —— 它们仍按"完整画面"的坐标绘制，
+    // 平移让可视区域恰好落在裁剪框内。
+    //
+    // 为什么不用 clip：clip 会裁掉溢出，但我们本来就要让内容移出视野，
+    // 平移更直接，且不改变各绘制函数的坐标约定。
+    if (state.value.crop.enabled) {
+      const px = cropRectToPixels(state.value.crop.rect, fullW, fullH)
+      ctx.translate(-px.x, -px.y)
+    }
+
+    // 1) 背景（按**完整画面**尺寸，否则裁剪后背景会缩水到裁剪区大小）
+    drawBackground(ctx, fullW, fullH, state.value.background, resolveAsset)
 
     // 2) 主体（带旋转/翻转）
-    drawTransformed(ctx, asset, logicalW, logicalH, state.value.transform)
+    drawTransformed(ctx, asset, fullW, fullH, state.value.transform)
+
+    // 3) 水印（**在变换内**，这样它跟随画面被裁剪，
+    //    且位置相对于完整画面而非裁剪区 —— 与"水印贴在照片上"的直觉一致）
+    drawWatermark(ctx, fullW, fullH, state.value.watermark, resolveAsset)
 
     ctx.restore()
 
@@ -295,24 +335,6 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     // 若在 scale 变换生效期间调用 getImageData，取到的区域会按逻辑坐标
     // 去索引物理像素 —— 缩放不是 1 时直接错位（预览缩小后滤镜只作用在左上角）。
     applyFilters(ctx, targetW, targetH)
-
-    // 4) 水印（最上层）
-    //
-    // 放在滤镜**之后**：水印要盖住全部内容，且不该被滤镜一起调色
-    // （白色水印被调成粉色就很难看）。
-    // 同样必须在 restore 之后 —— 它按设备像素定位，且水印尺寸应随输出
-    // 分辨率等比变化，不能受预览缩放影响。
-    drawWatermarkWithScale(ctx, targetW, targetH)
-  }
-
-  /**
-   * 按输出分辨率绘制水印。
-   *
-   * 水印的尺寸/边距都是**比例**，这里换算到实际像素 —— 预览与导出
-   * 因此得到视觉一致的结果（预览缩小，水印也等比缩小）。
-   */
-  function drawWatermarkWithScale(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    drawWatermark(ctx, w, h, state.value.watermark, resolveAsset)
   }
 
   /**
@@ -429,18 +451,18 @@ export function useImageEditor(opts: UseImageEditorOptions) {
    * 用独立的离屏 canvas：不能复用预览画布 —— 那会把它改成高分辨率，
    * 界面上的预览立刻变大，而且后续 render 又要改回来（闪烁）。
    */
-  async function exportBlob(
-    type = 'image/png',
-    quality = 0.92,
-  ): Promise<Blob> {
-    const { w, h } = outputSize.value
-    if (!hasImage.value || w <= 0 || h <= 0) {
+  async function exportBlob(cfg: ExportConfig = DEFAULT_EXPORT): Promise<Blob> {
+    const base = outputSize.value
+    if (!hasImage.value || base.w <= 0 || base.h <= 0) {
       throw new Error('没有可导出的图片')
     }
+    // 用户可指定输出宽度（高度等比推算），否则用画布原始尺寸
+    const { w, h } = exportSize(base.w, base.h, cfg.width)
+
     const off = document.createElement('canvas')
     composeTo(off, w, h)
     const blob: Blob | null = await new Promise((resolve) =>
-      off.toBlob(resolve, type, quality),
+      off.toBlob(resolve, formatToMime(cfg.format), cfg.quality),
     )
     if (!blob) {
       throw new Error('图片编码失败')
@@ -460,6 +482,7 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     state,
     sourceSize,
     outputSize,
+    transformedSize,
     previewDim,
     hasImage,
     // 资源

@@ -197,14 +197,42 @@ describe('ImageProcessor - 工具切换', () => {
     expect(btn(w, '旋转翻转')?.classes()).toContain('bg-primary')
   })
 
-  it('未开发完的工具给出明确提示，而不是空白面板', async () => {
+  it('已实现的功能不再显示占位文案', async () => {
+    // 压缩/尺寸/格式转换已并入「导出设置」（作用于导出而非再走一遍后端），
+    // 裁剪已实现 —— 这些工具都不应再显示"开发中"。
     const w = await mountPage()
-    await dropImage(w) // 需图片的工具未载图时禁用，点击不会生效
-    // 尺寸调整尚未用新交互重做，应给出说明文案（空白面板会让用户以为坏了）。
-    // 注意断言"重构中"而非"开发中" —— 文案是"正在重构中，将支持更精确的缩放选项"。
-    await btn(w, '尺寸调整')!.trigger('click')
+    await dropImage(w)
+    for (const label of ['裁剪', '导出设置']) {
+      await btn(w, label)!.trigger('click')
+      await flushPromises()
+      expect(w.text()).not.toContain('正在开发中')
+    }
+  })
+
+  it('裁剪面板提供启用开关与比例选择', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '裁剪')!.trigger('click')
     await flushPromises()
-    expect(w.text()).toContain('正在重构中')
+    expect(w.text()).toContain('启用裁剪')
+
+    // 比例选择只在启用后才渲染（未启用时露出一堆参数会让人困惑）
+    expect(w.text()).not.toContain('1:1')
+    const cb = w.findAll('input[type=checkbox]')[0]
+    cb.setValue(true)
+    await flushPromises()
+    expect(w.text()).toContain('1:1')
+    expect(w.text()).toContain('全幅')
+  })
+
+  it('导出设置面板提供格式与尺寸', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '导出设置')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('格式')
+    expect(w.text()).toContain('输出尺寸')
+    expect(w.text()).toContain('JPEG')
   })
 
   it('图片拼接已实现，显示上传入口而非占位文案', async () => {
@@ -212,7 +240,7 @@ describe('ImageProcessor - 工具切换', () => {
     await btn(w, '图片拼接')!.trigger('click')
     await flushPromises()
     expect(w.text()).toContain('添加图片')
-    expect(w.text()).not.toContain('正在重构中')
+    expect(w.text()).not.toContain('正在开发中')
   })
 
   it('未载入图片时，需要图片的工具被禁用', async () => {

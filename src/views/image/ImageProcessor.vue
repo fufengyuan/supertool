@@ -156,6 +156,31 @@
           </template>
         </div>
 
+        <!-- ============ 裁剪 ============ -->
+        <div v-else-if="activeTool === 'crop'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <CropPanel
+            v-else
+            :crop="editor.state.value.crop"
+            :canvas-w="editor.transformedSize.value.w"
+            :canvas-h="editor.transformedSize.value.h"
+            @config="onCropCommit"
+          />
+        </div>
+
+        <!-- ============ 导出设置 ============ -->
+        <div v-else-if="activeTool === 'export'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <ExportPanel
+            v-else
+            :cfg="exportCfg"
+            :base-w="editor.outputSize.value.w"
+            :base-h="editor.outputSize.value.h"
+            @config="onExportCommit"
+            @live="onExportLive"
+          />
+        </div>
+
         <!-- ============ 图片拼接 ============ -->
         <div v-else-if="activeTool === 'collage'">
           <CollagePanel
@@ -288,7 +313,20 @@
         :output-w="editor.outputSize.value.w"
         :output-h="editor.outputSize.value.h"
         @ready="onCanvasReady"
-      />
+      >
+        <template #overlay="{ displayW, displayH }">
+          <CropOverlay
+            v-if="activeTool === 'crop' && editor.state.value.crop.enabled && displayW > 0"
+            :crop="editor.state.value.crop"
+            :display-w="displayW"
+            :display-h="displayH"
+            :canvas-w="editor.transformedSize.value.w"
+            :canvas-h="editor.transformedSize.value.h"
+            @live="onCropLive"
+            @commit="onCropCommit"
+          />
+        </template>
+      </ImageEditorCanvas>
 
       <!-- Status Bar -->
       <div
@@ -321,6 +359,9 @@ import GeometryPanel from '@/components/image/GeometryPanel.vue'
 import FilterPanel from '@/components/image/FilterPanel.vue'
 import CollagePanel from '@/components/image/CollagePanel.vue'
 import WatermarkPanel from '@/components/image/WatermarkPanel.vue'
+import CropPanel from '@/components/image/CropPanel.vue'
+import ExportPanel from '@/components/image/ExportPanel.vue'
+import CropOverlay from '@/components/image/CropOverlay.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
@@ -334,7 +375,11 @@ import type {
   FilterConfig,
   ImageTransform,
   WatermarkConfig,
+  CropConfig,
+  CropRect,
+  ExportConfig,
 } from '@/utils/imageOps'
+import { DEFAULT_EXPORT, formatToExt } from '@/utils/imageOps'
 
 // ============ 编辑器实例 ============
 
@@ -381,10 +426,9 @@ type ToolId =
   | 'geometry'
   | 'filter'
   | 'watermark'
-  | 'resize'
-  | 'compress'
-  | 'convert'
+  | 'crop'
   | 'collage'
+  | 'export'
 
 const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage: boolean }[] = [
   { id: 'cutout', label: '智能抠图', icon: 'sparkles', hint: 'AI 识别主体并移除背景', needsImage: true },
@@ -392,23 +436,14 @@ const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
   { id: 'watermark', label: '水印', icon: 'droplet', hint: '文字或图片水印，可平铺', needsImage: true },
-  { id: 'resize', label: '尺寸调整', icon: 'maximize', hint: '即将支持', needsImage: true },
-  { id: 'compress', label: '压缩', icon: 'compress', hint: '即将支持', needsImage: true },
-  { id: 'convert', label: '格式转换', icon: 'refresh', hint: '即将支持', needsImage: true },
+  { id: 'crop', label: '裁剪', icon: 'crop', hint: '拖框裁剪，支持固定比例', needsImage: true },
   { id: 'collage', label: '图片拼接', icon: 'layers', hint: '多图排版成一张', needsImage: false },
+  { id: 'export', label: '导出设置', icon: 'download', hint: '格式/质量/输出尺寸', needsImage: true },
 ]
 
 const activeTool = ref<ToolId>('cutout')
 
-const PLACEHOLDERS: Partial<Record<ToolId, string>> = {
-  resize: '尺寸调整正在重构中，将支持更精确的缩放选项。',
-  compress: '压缩正在重构中，将支持实时预览压缩效果。',
-  convert: '格式转换正在重构中。',
-}
-
-const currentToolPlaceholder = computed(
-  () => PLACEHOLDERS[activeTool.value] ?? '该功能正在开发中。',
-)
+const currentToolPlaceholder = computed(() => '该功能正在开发中。')
 
 // ============ 文件选择 / 拖拽 ============
 
@@ -840,6 +875,44 @@ function onCollageLive(patch: Partial<CollageConfig>) {
   collage.setConfig(patch)
 }
 
+// ============ 裁剪 ============
+
+/**
+ * 裁剪变更（写历史）。
+ *
+ * `CropPanel` 传的是 patch，`CropOverlay` 传的是完整的 rect ——
+ * 两者在这里归一化。
+ */
+function onCropCommit(patch: Partial<CropConfig> | CropRect) {
+  const isRect = 'x' in patch && 'y' in patch && 'w' in patch && 'h' in patch
+  editor.commit((s) => {
+    if (isRect) {
+      s.crop.rect = { ...(patch as CropRect) }
+    } else {
+      s.crop = { ...s.crop, ...(patch as Partial<CropConfig>) }
+    }
+  })
+}
+
+/** 拖动中的实时预览（不写历史）。 */
+function onCropLive(rect: CropRect) {
+  editor.setLive((s) => {
+    s.crop.rect = { ...rect }
+  })
+}
+
+// ============ 导出设置 ============
+
+const exportCfg = ref<ExportConfig>({ ...DEFAULT_EXPORT })
+
+function onExportCommit(patch: Partial<ExportConfig>) {
+  exportCfg.value = { ...exportCfg.value, ...patch }
+}
+
+function onExportLive(patch: Partial<ExportConfig>) {
+  exportCfg.value = { ...exportCfg.value, ...patch }
+}
+
 // ============ 水印 ============
 
 const watermarkImageName = ref('')
@@ -926,11 +999,13 @@ async function exportImage() {
   try {
     const blob = isCollage
       ? await collage.exportBlob('image/png')
-      : await editor.exportBlob('image/png')
+      : await editor.exportBlob(exportCfg.value)
     const base = isCollage
       ? 'collage'
       : (sourceName.value || 'image').replace(/\.\w+$/, '')
-    const fileName = `${base}_edited.png`
+    // 扩展名必须跟随实际格式：选了 JPEG 却存成 .png 会让下游误判
+    const ext = isCollage ? 'png' : formatToExt(exportCfg.value.format)
+    const fileName = `${base}_edited.${ext}`
 
     if (!isTauri()) {
       const url = URL.createObjectURL(blob)

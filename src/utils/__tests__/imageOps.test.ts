@@ -19,6 +19,15 @@ import {
   watermarkAnchor,
   watermarkTileAnchors,
   watermarkScaleToPixels,
+  DEFAULT_EXPORT,
+  DEFAULT_CROP,
+  exportSize,
+  formatToMime,
+  formatToExt,
+  formatSupportsQuality,
+  clampCropRect,
+  applyAspectToCrop,
+  cropRectToPixels,
   type ImageTransform,
 } from '@/utils/imageOps'
 
@@ -716,5 +725,172 @@ describe('DEFAULT_WATERMARK', () => {
 
   it('默认开启描边（浅色背景上的白字需要描边才可读）', () => {
     expect(DEFAULT_WATERMARK.stroke).toBe(true)
+  })
+})
+
+// ==================== 导出 ====================
+
+describe('exportSize', () => {
+  it('width 为 null 时用原始尺寸', () => {
+    expect(exportSize(800, 600, null)).toEqual({ w: 800, h: 600 })
+  })
+
+  it('按宽度等比缩放高度', () => {
+    expect(exportSize(800, 600, 400)).toEqual({ w: 400, h: 300 })
+  })
+
+  it('放大也支持', () => {
+    expect(exportSize(800, 600, 1600)).toEqual({ w: 1600, h: 1200 })
+  })
+
+  it('极端比例下高度至少 1 像素（不能算出 0）', () => {
+    // 0 高度会让 toBlob 产出空图且不报错
+    const r = exportSize(10000, 3, 100)
+    expect(r.h).toBeGreaterThanOrEqual(1)
+  })
+
+  it('width 为 0 或负数时回退到原始尺寸', () => {
+    expect(exportSize(800, 600, 0)).toEqual({ w: 800, h: 600 })
+    expect(exportSize(800, 600, -100)).toEqual({ w: 800, h: 600 })
+  })
+
+  it('退化源尺寸不产生 0', () => {
+    expect(exportSize(0, 0, 100).w).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe('formatToMime / formatToExt', () => {
+  it('三种格式的映射正确', () => {
+    expect(formatToMime('png')).toBe('image/png')
+    expect(formatToMime('jpeg')).toBe('image/jpeg')
+    expect(formatToMime('webp')).toBe('image/webp')
+    expect(formatToExt('png')).toBe('png')
+    expect(formatToExt('jpeg')).toBe('jpg')
+    expect(formatToExt('webp')).toBe('webp')
+  })
+
+  it('只有 jpeg/webp 支持质量参数（png 无损）', () => {
+    expect(formatSupportsQuality('png')).toBe(false)
+    expect(formatSupportsQuality('jpeg')).toBe(true)
+    expect(formatSupportsQuality('webp')).toBe(true)
+  })
+})
+
+// ==================== 裁剪 ====================
+
+describe('clampCropRect', () => {
+  it('正常范围保持不变', () => {
+    const r = { x: 0.1, y: 0.2, w: 0.5, h: 0.6 }
+    expect(clampCropRect(r)).toEqual(r)
+  })
+
+  it('位置越界被夹回', () => {
+    const r = clampCropRect({ x: -0.5, y: -0.5, w: 0.5, h: 0.5 })
+    expect(r.x).toBe(0)
+    expect(r.y).toBe(0)
+  })
+
+  it('尺寸过大时缩到画布内（x+w 不超 1）', () => {
+    const r = clampCropRect({ x: 0.8, y: 0.8, w: 0.9, h: 0.9 })
+    expect(r.x + r.w).toBeLessThanOrEqual(1.0001)
+    expect(r.y + r.h).toBeLessThanOrEqual(1.0001)
+  })
+
+  it('过小的框被抬到最小尺寸（避免选不中/无法拖）', () => {
+    const r = clampCropRect({ x: 0.5, y: 0.5, w: 0.001, h: 0.001 })
+    expect(r.w).toBeGreaterThanOrEqual(0.02)
+    expect(r.h).toBeGreaterThanOrEqual(0.02)
+  })
+})
+
+describe('applyAspectToCrop', () => {
+  it('1:1 在正方形画布上得到正方形框', () => {
+    // 画布 1000x1000 → canvasAspect=1，比例坐标下的 1:1 就是 1:1
+    const r = applyAspectToCrop({ x: 0.2, y: 0.2, w: 0.6, h: 0.4 }, 1, 1)
+    expect(r.w / r.h).toBeCloseTo(1, 5)
+  })
+
+  it('1:1 在 2:1 画布上按实际像素仍是正方形', () => {
+    // 画布 1000x500：比例坐标下 w 占 0.5 相当于 500px，h 占 1.0 也是 500px
+    const r = applyAspectToCrop({ x: 0.25, y: 0, w: 0.5, h: 1 }, 1, 2)
+    // 实际像素宽高应为 1:1
+    expect((r.w * 1000) / (r.h * 500)).toBeCloseTo(1, 4)
+  })
+
+  it('结果始终落在画布内', () => {
+    const cases = [1, 4 / 3, 3 / 4, 16 / 9, 9 / 16]
+    for (const a of cases) {
+      const r = applyAspectToCrop({ x: 0, y: 0, w: 1, h: 1 }, a, 1.5)
+      expect(r.x).toBeGreaterThanOrEqual(-0.0001)
+      expect(r.y).toBeGreaterThanOrEqual(-0.0001)
+      expect(r.x + r.w).toBeLessThanOrEqual(1.0001)
+      expect(r.y + r.h).toBeLessThanOrEqual(1.0001)
+    }
+  })
+
+  it('保持中心不变', () => {
+    const src = { x: 0.3, y: 0.3, w: 0.4, h: 0.4 }
+    const r = applyAspectToCrop(src, 16 / 9, 1)
+    expect(r.x + r.w / 2).toBeCloseTo(0.5, 4)
+    expect(r.y + r.h / 2).toBeCloseTo(0.5, 4)
+  })
+
+  it('无效比例时退化为夹取（不产生 NaN）', () => {
+    const r = applyAspectToCrop({ x: 0, y: 0, w: 0.5, h: 0.5 }, 0, 1)
+    expect(Number.isFinite(r.w)).toBe(true)
+    expect(r.w).toBeCloseTo(0.5, 5)
+  })
+})
+
+describe('cropRectToPixels', () => {
+  it('全幅裁剪得到完整尺寸', () => {
+    expect(cropRectToPixels({ x: 0, y: 0, w: 1, h: 1 }, 800, 600)).toEqual({
+      x: 0, y: 0, w: 800, h: 600,
+    })
+  })
+
+  it('中间裁剪位置与尺寸正确', () => {
+    expect(cropRectToPixels({ x: 0.25, y: 0.5, w: 0.5, h: 0.25 }, 800, 400)).toEqual({
+      x: 200, y: 200, w: 400, h: 100,
+    })
+  })
+
+  it('取整后用边界相减（避免误差累积成 1 像素偏差）', () => {
+    // 0.333*300 = 99.9 → 边界法得到 100-0 = 100，而不是 round(99.9)=100 但
+    // 可能与 x+w 不一致
+    const r = cropRectToPixels({ x: 0, y: 0, w: 1 / 3, h: 1 }, 300, 300)
+    expect(r.x + r.w).toBe(100)
+  })
+
+  it('极小的框也至少 1 像素', () => {
+    const r = cropRectToPixels({ x: 0, y: 0, w: 0.001, h: 0.001 }, 100, 100)
+    expect(r.w).toBeGreaterThanOrEqual(1)
+    expect(r.h).toBeGreaterThanOrEqual(1)
+  })
+
+  it('越界的输入被夹到画布内', () => {
+    const r = cropRectToPixels({ x: -1, y: -1, w: 3, h: 3 }, 100, 100)
+    expect(r.x).toBe(0)
+    expect(r.y).toBe(0)
+    expect(r.w).toBe(100)
+    expect(r.h).toBe(100)
+  })
+})
+
+describe('DEFAULT_EXPORT / DEFAULT_CROP', () => {
+  it('默认导出 PNG（无损，不知道用户意图时不引入画质损失）', () => {
+    expect(DEFAULT_EXPORT.format).toBe('png')
+  })
+
+  it('默认不缩放（width 为 null 表示原始尺寸）', () => {
+    expect(DEFAULT_EXPORT.width).toBeNull()
+  })
+
+  it('默认不启用裁剪（避免未经操作就裁掉内容）', () => {
+    expect(DEFAULT_CROP.enabled).toBe(false)
+  })
+
+  it('默认裁剪框为全幅', () => {
+    expect(DEFAULT_CROP.rect).toEqual({ x: 0, y: 0, w: 1, h: 1 })
   })
 })
