@@ -199,6 +199,27 @@
           />
         </div>
 
+        <!-- ============ 美颜（磨皮 / 液化）============ -->
+        <div v-else-if="activeTool === 'beauty'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <BeautyPanel
+            v-else
+            :smooth="editor.state.value.smooth"
+            :params="liquifyParams"
+            :kind="liquifyKind"
+            :ops="editor.state.value.liquify"
+            :tab="beautyTab"
+            @smooth="onSmoothCommit"
+            @smooth-live="onSmoothLive"
+            @kind="onLiquifyKind"
+            @params="onLiquifyParams"
+            @params-live="onLiquifyParamsLive"
+            @remove-op="onLiquifyRemove"
+            @clear-ops="onLiquifyClear"
+            @tab="beautyTab = $event"
+          />
+        </div>
+
         <!-- ============ 涂抹（画笔/马赛克/模糊/局部调整）============ -->
         <div v-else-if="activeTool === 'paint'">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
@@ -392,6 +413,16 @@
             @region="onPaintRegionCommit"
             @region-live="onPaintRegionLive"
           />
+          <LiquifyOverlay
+            v-else-if="activeTool === 'beauty' && displayW > 0"
+            :kind="liquifyKind"
+            :radius="liquifyParams.radius"
+            :display-w="displayW"
+            :display-h="displayH"
+            @begin="onLiquifyBegin"
+            @move="onLiquifyMove"
+            @end="onLiquifyEnd"
+          />
         </template>
       </ImageEditorCanvas>
 
@@ -433,6 +464,8 @@ import OverlayLayer from '@/components/image/OverlayLayer.vue'
 import LayersPanel from '@/components/image/LayersPanel.vue'
 import PaintOverlay from '@/components/image/PaintOverlay.vue'
 import PaintPanel from '@/components/image/PaintPanel.vue'
+import BeautyPanel from '@/components/image/BeautyPanel.vue'
+import LiquifyOverlay from '@/components/image/LiquifyOverlay.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
@@ -454,11 +487,15 @@ import type {
   StrokeKind,
   StrokePoint,
   Rect,
+  SmoothConfig,
+  LiquifyOp,
+  LiquifyKind,
 } from '@/utils/imageOps'
 import {
   DEFAULT_EXPORT,
   DEFAULT_OVERLAY,
   DEFAULT_STROKE,
+  DEFAULT_LIQUIFY,
   formatToExt,
 } from '@/utils/imageOps'
 
@@ -506,6 +543,7 @@ type ToolId =
   | 'background'
   | 'geometry'
   | 'filter'
+  | 'beauty'
   | 'paint'
   | 'layers'
   | 'watermark'
@@ -518,8 +556,9 @@ const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
+  { id: 'beauty', label: '美颜', icon: 'smile', hint: '保边磨皮 + 液化瘦脸/大眼', needsImage: true },
   { id: 'paint', label: '涂抹', icon: 'pencil', hint: '画笔涂色、马赛克打码、局部调整', needsImage: true },
-  { id: 'layers', label: '文字贴纸', icon: 'smile', hint: '文字与贴纸图层，可拖动缩放旋转', needsImage: true },
+  { id: 'layers', label: '文字贴纸', icon: 'fileText', hint: '文字与贴纸图层，可拖动缩放旋转', needsImage: true },
   { id: 'watermark', label: '水印', icon: 'droplet', hint: '文字或图片水印，可平铺', needsImage: true },
   { id: 'crop', label: '裁剪', icon: 'crop', hint: '拖框裁剪，支持固定比例', needsImage: true },
   { id: 'collage', label: '图片拼接', icon: 'layers', hint: '多图排版成一张', needsImage: false },
@@ -1225,9 +1264,6 @@ const paintParams = ref<Omit<Stroke, 'id' | 'kind'>>({
 /** 区域框（比例坐标）。区域笔迹创建后从笔迹反读，未创建前用这份。 */
 const paintRegion = ref<Rect>({ ...DEFAULT_STROKE.region })
 
-/** 正在涂抹的笔迹 id。null = 未在涂抹。 */
-let paintingStrokeId: string | null = null
-
 /**
  * 正在涂抹的笔迹的点。
  *
@@ -1265,7 +1301,12 @@ function onPaintKind(kind: StrokeKind) {
   }
 }
 
-/** 一次涂抹开始：创建一条只有起点的笔迹。 */
+/** 正在涂抹的笔迹（拖动期间临时存在于状态里，松手时"转正"）。 */
+let paintingStrokeId: string | null = null
+/** 拖动期间的 id 计数器（不经过 commit，避免污染撤销栈）。 */
+let draftSeq = 0
+
+/** 一次涂抹开始：清空累积点。 */
 function onStrokeBegin() {
   activeStrokePoints.value = []
   paintingStrokeId = null
@@ -1274,56 +1315,59 @@ function onStrokeBegin() {
 /**
  * 涂抹过程中的点。
  *
- * 第一批点到达时创建笔迹，之后用 `setLive` 追加 —— **不写历史**，
- * 否则每个采样点都会产生一档撤销（一次涂抹会灌满整个撤销栈）。
- * 松手时 `onStrokeEnd` 统一提交一次。
+ * ⚠️ **全程用 `setLive`（不写历史）**，松手时 `onStrokeEnd` 一次性 `commit`。
+ *
+ * 早先的实现是"首点 addStroke + 后续 setLive + 松手先删再加"，
+ * 结果**一次涂抹占 3 档撤销**（首点 commit、删除 commit、重新添加 commit），
+ * 用户撤销两次会让笔迹以"只有起点"的中间态**复活**。
+ * 正确做法是让整个拖拽过程只产生**一档**历史。
  */
 function onStrokePoints(pts: StrokePoint[]) {
   if (!hasImage.value) {
     return
   }
   activeStrokePoints.value = [...activeStrokePoints.value, ...pts]
+  const points = [...activeStrokePoints.value]
 
   if (!paintingStrokeId) {
-    // 首点：创建笔迹（写一次历史 —— 这次是"从无到有"，应当可撤销）
-    paintingStrokeId = editor.addStroke({
-      ...paintParams.value,
-      kind: paintKind.value,
-      points: [...activeStrokePoints.value],
+    // 首点：只在状态里放一条"草稿"（setLive 不写历史）
+    const draftId = `draft-${++draftSeq}`
+    paintingStrokeId = draftId
+    editor.setLive((s) => {
+      s.strokes = [...s.strokes, { ...paintParams.value, kind: paintKind.value, id: draftId, points }]
     })
     return
   }
 
-  // 后续点：只更新预览，不写历史
   const id = paintingStrokeId
-  const points = [...activeStrokePoints.value]
   editor.setLive((s) => {
     s.strokes = s.strokes.map((x) => (x.id === id ? { ...x, points } : x))
   })
 }
 
 /**
- * 涂抹结束：提交最终路径（写历史）。
+ * 涂抹结束：把草稿"转正"为正式笔迹（**只写一档历史**）。
  *
- * 这里刻意"先删再加"：首点时创建的那条笔迹只含起点，若直接提交最终点，
- * 撤销栈里会留下"起点版本"这一档（用户撤销一次会觉得"没反应"）。
- * 删掉首点版本再以完整路径重新提交，一次涂抹恰好一档撤销。
+ * 做法：一次 `commit` 里同时"移除草稿 + 加入正式 id 的笔迹"。
+ * 撤销时这一档会把状态整体还原到"拖拽开始前" —— 符合用户直觉。
  */
 function onStrokeEnd() {
-  const id = paintingStrokeId
+  const draftId = paintingStrokeId
   paintingStrokeId = null
+  const points = [...activeStrokePoints.value]
   activeStrokePoints.value = []
-  if (!id) {
+  if (!draftId) {
     return
   }
-  const points = editor.state.value.strokes.find((s) => s.id === id)?.points ?? []
-  editor.commit((s) => {
-    s.strokes = s.strokes.filter((x) => x.id !== id)
+
+  // 把草稿从状态里清掉（setLive，不留历史），再以正式 id 一次性 commit
+  editor.setLive((s) => {
+    s.strokes = s.strokes.filter((x) => x.id !== draftId)
   })
-  // 只有真正画出了内容才留档（点一下没拖动 = 一个点，仍算有效）
-  if (points.length > 0) {
-    editor.addStroke({ ...paintParams.value, kind: paintKind.value, points })
+  if (points.length === 0) {
+    return
   }
+  editor.addStroke({ ...paintParams.value, kind: paintKind.value, points })
 }
 
 /** 删除一条笔迹。 */
@@ -1419,6 +1463,147 @@ function onPaintRegionCommit(rect: Rect) {
     points: [],
     region: { ...rect },
   })
+}
+
+// ============ 美颜（磨皮 / 液化）============
+
+/**
+ * 当前页签（磨皮 / 液化）。
+ *
+ * ⚠️ 状态必须放在**父级**：切到其他工具时 `BeautyPanel` 会被 `v-else-if`
+ * 卸载，组件内的 ref 随之丢失 —— 用户切回来会发现页签被重置。
+ * 与涂抹面板的 `paintKind`、图层面板的 `selectedElementId` 同理。
+ */
+const beautyTab = ref<'smooth' | 'liquify'>('smooth')
+
+/** 磨皮参数提交（写历史）。 */
+function onSmoothCommit(patch: Partial<SmoothConfig>) {
+  editor.commit((s) => {
+    s.smooth = { ...s.smooth, ...patch }
+  })
+}
+
+/** 磨皮参数实时预览（不写历史）。 */
+function onSmoothLive(patch: Partial<SmoothConfig>) {
+  editor.setLive((s) => {
+    s.smooth = { ...s.smooth, ...patch }
+  })
+}
+
+/** 当前液化工具类型。 */
+const liquifyKind = ref<LiquifyKind>('push')
+
+/**
+ * 当前液化参数。
+ *
+ * 与"已有操作"分开：还没拖动时也要能预览笔刷大小（圆圈），
+ * 所以需要一份"待用参数"。与涂抹面板同理。
+ */
+const liquifyParams = ref<Omit<LiquifyOp, 'id'>>({
+  ...DEFAULT_LIQUIFY,
+  x: 0.5,
+  y: 0.5,
+})
+
+/** 正在拖动的液化操作 id（拖动期间是草稿，松手时转正）。 */
+let liquifyOpId: string | null = null
+
+function onLiquifyKind(kind: LiquifyKind) {
+  liquifyKind.value = kind
+  // 切工具时把位移/强度复位：`push` 靠位移生效、`expand`/`contract` 靠强度，
+  // 不复位会让"上一次拖动的位移"残留在新工具的参数里（看起来像自动变形了）
+  liquifyParams.value = { ...liquifyParams.value, dx: 0, dy: 0 }
+}
+
+function onLiquifyParams(patch: Partial<Omit<LiquifyOp, 'id'>>) {
+  liquifyParams.value = { ...liquifyParams.value, ...patch }
+}
+
+function onLiquifyParamsLive(patch: Partial<Omit<LiquifyOp, 'id'>>) {
+  liquifyParams.value = { ...liquifyParams.value, ...patch }
+}
+
+/**
+ * 拖动开始：创建一条液化操作（含起点，位移为 0）。
+ *
+ * 与笔迹同理：先创建再实时改，让一次拖拽恰好一档撤销。
+ */
+function onLiquifyBegin(point: { x: number; y: number }) {
+  if (!hasImage.value) {
+    return
+  }
+  liquifyParams.value = { ...liquifyParams.value, x: point.x, y: point.y, dx: 0, dy: 0 }
+  // 草稿：只在状态里放一条（setLive 不写历史，见 onStrokePoints 的说明）
+  const draftId = `draft-liq-${++draftSeq}`
+  liquifyOpId = draftId
+  const draft: LiquifyOp = {
+    ...liquifyParams.value,
+    kind: liquifyKind.value,
+    id: draftId,
+    x: point.x,
+    y: point.y,
+    dx: 0,
+    dy: 0,
+  }
+  editor.setLive((s) => {
+    s.liquify = [...s.liquify, draft]
+  })
+}
+
+/** 拖动中：实时更新位移（不写历史）。 */
+function onLiquifyMove(dx: number, dy: number) {
+  const id = liquifyOpId
+  if (!id) {
+    return
+  }
+  liquifyParams.value = { ...liquifyParams.value, dx, dy }
+  editor.setLive((s) => {
+    s.liquify = s.liquify.map((o) => (o.id === id ? { ...o, dx, dy } : o))
+  })
+}
+
+/**
+ * 拖动结束：草稿转正（**只写一档历史**）。
+ *
+ * 位移为 0 的操作（点一下没拖动）直接丢弃 —— 留着它既没有视觉效果，
+ * 又会让操作列表里出现莫名其妙的空条目。
+ */
+function onLiquifyEnd() {
+  const draftId = liquifyOpId
+  liquifyOpId = null
+  if (!draftId) {
+    return
+  }
+  const cur = editor.state.value.liquify.find((o) => o.id === draftId)
+  const finalDx = cur?.dx ?? 0
+  const finalDy = cur?.dy ?? 0
+  const px0 = cur?.x ?? liquifyParams.value.x
+  const py0 = cur?.y ?? liquifyParams.value.y
+
+  // 清掉草稿（setLive，不留历史）
+  editor.setLive((s) => {
+    s.liquify = s.liquify.filter((o) => o.id !== draftId)
+  })
+
+  // 只有真正产生形变才留档（一次性 commit，占一档历史）
+  if (Math.abs(finalDx) > 1e-6 || Math.abs(finalDy) > 1e-6) {
+    editor.addLiquify({
+      ...liquifyParams.value,
+      kind: liquifyKind.value,
+      x: px0,
+      y: py0,
+      dx: finalDx,
+      dy: finalDy,
+    })
+  }
+}
+
+function onLiquifyRemove(id: string) {
+  editor.removeLiquify(id)
+}
+
+function onLiquifyClear() {
+  editor.clearLiquify()
 }
 
 // ============ 状态栏 ============

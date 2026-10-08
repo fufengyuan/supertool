@@ -765,3 +765,140 @@ describe('ImageProcessor - 局部调整参数自动生效', () => {
     expect(w.text()).toContain('还没有笔迹')
   })
 })
+
+describe('ImageProcessor - 美颜（磨皮 / 液化）', () => {
+  it('工具区提供「美颜」入口', async () => {
+    const w = await mountPage()
+    expect(btn(w, '美颜')).toBeTruthy()
+  })
+
+  it('未载入图片时不可进入', async () => {
+    const w = await mountPage()
+    expect(btn(w, '美颜')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('载入后可进入，默认磨皮页签且未启用', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+
+    expect(btn(w, '磨皮')).toBeTruthy()
+    expect(btn(w, '液化')).toBeTruthy()
+    expect(w.text()).toContain('启用磨皮')
+    // 未启用时只显示说明，不显示参数滑块
+    expect(w.text()).toContain('保边磨皮')
+    expect(w.text()).not.toContain('磨皮强度')
+  })
+
+  it('勾选启用后出现四个参数与快捷档位', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+
+    const cb = w.findAll('input[type="checkbox"]')[0]
+    await cb.setValue(true)
+    await flushPromises()
+
+    for (const label of ['磨皮强度', '平滑范围', '保边程度', '质感保留']) {
+      expect(w.text()).toContain(label)
+    }
+    for (const label of ['轻度', '标准', '强力']) {
+      expect(btn(w, label)).toBeTruthy()
+    }
+  })
+
+  it('磨皮参数可撤销（进入撤销栈）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeDefined()
+
+    const cb = w.findAll('input[type="checkbox"]')[0]
+    await cb.setValue(true)
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeUndefined()
+  })
+
+  it('切到液化页签显示三种操作与半径预设', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '液化')!.trigger('click')
+    await flushPromises()
+
+    for (const label of ['推拉', '膨胀', '收缩']) {
+      expect(btn(w, label)).toBeTruthy()
+    }
+    for (const label of ['眼睛', '脸颊', '身体']) {
+      expect(btn(w, label)).toBeTruthy()
+    }
+    expect(w.text()).toContain('还没有液化操作')
+    // push 模式不显示强度滑块
+    expect(w.text()).not.toContain('强度')
+  })
+
+  it('切到膨胀后出现强度滑块', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '液化')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '膨胀')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('强度')
+  })
+
+  it('半径预设可切换', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '液化')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '眼睛')!.trigger('click')
+    await flushPromises()
+    // 半径值应变成 5%
+    expect(w.text()).toContain('5%')
+  })
+
+  it('美颜面板不再显示「该功能正在开发中」', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('该功能正在开发中')
+  })
+
+  it('切到其他工具再回来，美颜参数保留', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '液化')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '滤镜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '美颜')!.trigger('click')
+    await flushPromises()
+    // 页签选择保留在液化
+    expect(w.text()).toContain('还没有液化操作')
+  })
+
+  it('工具总数为 11', async () => {
+    const w = await mountPage()
+    const names = ['智能抠图', '换背景', '旋转翻转', '滤镜', '美颜', '涂抹', '文字贴纸', '水印', '裁剪', '图片拼接', '导出设置']
+    for (const n of names) {
+      expect(btn(w, n)).toBeTruthy()
+    }
+  })
+})
+

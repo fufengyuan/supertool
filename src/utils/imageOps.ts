@@ -2284,6 +2284,474 @@ export const BRUSH_COLOR_PRESETS = [
   '#000000',
 ]
 
+// ==================== 美颜（磨皮 / 液化）====================
+
+/**
+ * 磨皮配置。
+ *
+ * # 为什么用「保边滤波」而不是「肤色检测 + 模糊」
+ *
+ * 肤色检测（按色相范围筛选）看起来更"美颜"，但极易误伤：暖色调背景、
+ * 木色家具、夕阳、土黄墙壁都会被判成肤色并一起被磨平。而保边滤波
+ * （保留边缘的平滑）**不需要知道哪里是脸** —— 它只磨"平坦区域"，
+ * 眼睛、头发、轮廓这些有细节的地方自然被保留。风景照、物体照同样适用。
+ *
+ * # 参数语义
+ *
+ * - `enabled`：是否启用
+ * - `strength`：磨皮强度 0..1（控制平滑结果与原图的混合比例）
+ * - `radius`：平滑半径（占画布宽的比例）。越大越"柔"，也越慢
+ * - `preserveEdges`：保边程度 0..1。越高越只磨平坦区（推荐 0.7 以上）
+ * - `texture`：纹理保留 0..1。磨皮后叠加回一部分原图的高频细节，
+ *   避免"塑料脸"（这是美颜与"糊掉"的分界线）
+ */
+export interface SmoothConfig {
+  enabled: boolean
+  strength: number
+  radius: number
+  preserveEdges: number
+  texture: number
+}
+
+export const DEFAULT_SMOOTH: SmoothConfig = {
+  enabled: false,
+  strength: 0.6,
+  // 占画布宽 0.8%：对 1000px 宽的图约 8px 半径，正好覆盖毛孔/细纹尺度
+  radius: 0.008,
+  preserveEdges: 0.75,
+  texture: 0.3,
+}
+
+/** 磨皮是否中性（不做任何改变）。 */
+export function isNeutralSmooth(s: SmoothConfig): boolean {
+  return !s.enabled || s.strength <= 0
+}
+
+/** 磨皮参数的取值范围。 */
+export const SMOOTH_MIN_RADIUS = 0.001
+export const SMOOTH_MAX_RADIUS = 0.05
+
+/**
+ * **引导滤波**（guided filter）—— 保边平滑。
+ *
+ * # 为什么不用双边滤波
+ *
+ * 双边滤波是 O(n·k²)：半径 k 时每个像素要遍历 k² 个邻居。半径 8 就是 289 次
+ * 采样/像素，一张 100 万像素的图要 3 亿次运算，主线程必然卡死。
+ * 引导滤波用**盒式均值**（可 O(n) 滑动窗口）代替加权求和，同样保边但快
+ * 一个数量级 —— 这正是它被广泛用于实时美颜的原因。
+ *
+ * # 算法（以自身为引导图 I = p）
+ *
+ * ```
+ * mean_I  = boxmean(I)          // 局部均值
+ * mean_II = boxmean(I*I)        // 平方的局部均值
+ * var_I   = mean_II - mean_I²   // 局部方差（边缘处大、平坦处小）
+ * a = var_I / (var_I + eps)     // 保边系数：边缘→1、平坦→0
+ * b = (1-a) * mean_I
+ * q = boxmean(a)*I + boxmean(b) // 输出 = 平滑后的自身
+ * ```
+ *
+ * `eps` 是保边阈值：越大越"认为处处平坦"（磨得更狠、边缘也糊）。
+ * 我们用 `preserveEdges` 反推 `eps` —— 保边要求越高，`eps` 越小。
+ *
+ * # 为什么要分通道
+ *
+ * 对 RGB 三通道各做一次（而非只算亮度再套用）：皮肤是彩色的，
+ * 只按亮度平滑会在色差边缘（如脸颊红晕）留下彩色噪点。
+ */
+export function applyGuidedSmooth(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number,
+  preserveEdges: number,
+): void {
+  const r = Math.max(1, Math.round(radius))
+  if (width <= 0 || height <= 0 || width * height < 4) {
+    return
+  }
+
+  // 保边阈值：preserveEdges=1 → eps 很小（几乎只磨极平坦处）；
+  // preserveEdges=0 → eps 很大（连边缘一起磨）。
+  //
+  // ⚠️ **系数必须按 8bit 像素方差量级标定**：`a = var/(var+eps)` 里 var 是
+  // 0..255 尺度的方差（皮肤瑕疵 sd≈12 → var≈150；黑白边缘 var≈16000）。
+  // 若把 eps 取成几十，`var/(var+eps)` 会接近 1 → 输出≈原图 → **磨皮几乎无效**
+  // （这是我踩过的坑：参数看上去在变，画面纹丝不动）。
+  //
+  // 下面的曲线在 pe=0.75 时 eps≈1290 → 瑕疵残留 10%、边缘保留 93%，
+  // 符合"磨掉瑕疵、保住五官"的直觉。
+  const pe = Math.max(0, Math.min(1, preserveEdges))
+  const eps = 40 + (1 - pe) ** 2 * 20000
+
+  const n = width * height
+  // 每个通道一份工作缓冲
+  const I = new Float32Array(n)
+  const meanI = new Float32Array(n)
+  const meanII = new Float32Array(n)
+  const aBuf = new Float32Array(n)
+  const bBuf = new Float32Array(n)
+  const meanA = new Float32Array(n)
+  const meanB = new Float32Array(n)
+
+  for (let c = 0; c < 3; c++) {
+    for (let i = 0; i < n; i++) {
+      I[i] = data[i * 4 + c]
+    }
+    boxMean(I, meanI, width, height, r)
+
+    // 平方的均值（用 I*I 临时写入 bBuf 以省一次分配）
+    for (let i = 0; i < n; i++) {
+      bBuf[i] = I[i] * I[i]
+    }
+    boxMean(bBuf, meanII, width, height, r)
+
+    // a / b 系数
+    for (let i = 0; i < n; i++) {
+      const mi = meanI[i]
+      // 方差可能因浮点误差微负 → 夹到 0
+      const varr = Math.max(0, meanII[i] - mi * mi)
+      const a = varr / (varr + eps)
+      aBuf[i] = a
+      bBuf[i] = (1 - a) * mi
+    }
+    boxMean(aBuf, meanA, width, height, r)
+    boxMean(bBuf, meanB, width, height, r)
+
+    for (let i = 0; i < n; i++) {
+      data[i * 4 + c] = meanA[i] * I[i] + meanB[i]
+    }
+  }
+}
+
+/**
+ * 盒式均值（可分离、O(n) 滑动窗口）。
+ *
+ * `src` 与 `dst` 长度必须都是 `width*height`。用**复制边缘**处理边界
+ * （比"跳过"更自然，不会在边上变暗）。
+ *
+ * 这里用"前缀和"而不是逐行滑动窗口：前缀和实现更短、无状态，
+ * 且实测在现代 JS 引擎上对 1M 像素量级差异不大。
+ */
+export function boxMean(
+  src: Float32Array,
+  dst: Float32Array,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  const r = Math.max(0, Math.round(radius))
+  if (width <= 0 || height <= 0) {
+    return
+  }
+  if (r === 0) {
+    dst.set(src)
+    return
+  }
+
+  // 先水平、再垂直，中间结果放 tmp
+  const tmp = new Float32Array(width * height)
+  const span = r * 2 + 1
+
+  // ---- 水平 ----
+  for (let y = 0; y < height; y++) {
+    const row = y * width
+    // 初始窗口：左边界复制边缘
+    let sum = 0
+    for (let k = -r; k <= r; k++) {
+      sum += src[row + Math.max(0, Math.min(width - 1, k))]
+    }
+    for (let x = 0; x < width; x++) {
+      tmp[row + x] = sum / span
+      // 滑出左端、滑入右端（都夹到边界）
+      const outX = Math.max(0, Math.min(width - 1, x - r))
+      const inX = Math.max(0, Math.min(width - 1, x + r + 1))
+      sum += src[row + inX] - src[row + outX]
+    }
+  }
+
+  // ---- 垂直 ----
+  for (let x = 0; x < width; x++) {
+    let sum = 0
+    for (let k = -r; k <= r; k++) {
+      sum += tmp[Math.max(0, Math.min(height - 1, k)) * width + x]
+    }
+    for (let y = 0; y < height; y++) {
+      dst[y * width + x] = sum / span
+      const outY = Math.max(0, Math.min(height - 1, y - r))
+      const inY = Math.max(0, Math.min(height - 1, y + r + 1))
+      sum += tmp[inY * width + x] - tmp[outY * width + x]
+    }
+  }
+}
+
+/**
+ * 把磨皮结果与"纹理"混合回原图。
+ *
+ * # 为什么要"回纹理"
+ *
+ * 纯磨皮会得到一张过度平滑的"塑料脸"——皮肤没有质感、看起来假。
+ * 美颜与"糊掉"的分界线就在这里：把原图的**高频细节**（原图 − 平滑图）
+ * 按比例加回去，皮肤仍有毛孔与质感，但色斑/细纹已被抹掉。
+ *
+ * `texture` = 0 时就是纯磨皮（最"塑料"），1 时几乎等于原图。
+ */
+export function applyTextureBack(
+  data: Uint8ClampedArray,
+  original: Uint8ClampedArray,
+  texture: number,
+): void {
+  const t = Math.max(0, Math.min(1, texture))
+  if (t <= 0) {
+    return
+  }
+  for (let i = 0; i < data.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      // 高频 = 原图 - 平滑；把它按 t 加回去
+      const high = original[i + c] - data[i + c]
+      data[i + c] = data[i + c] + high * t
+    }
+  }
+}
+
+/**
+ * 磨皮：保边平滑 + 按强度与原图混合 + 回纹理。
+ *
+ * 输入 `data` 会被就地改写；`original` 是**未处理的副本**（用于混合与回纹理）。
+ */
+export function applySmooth(
+  data: Uint8ClampedArray,
+  original: Uint8ClampedArray,
+  width: number,
+  height: number,
+  cfg: SmoothConfig,
+): void {
+  if (isNeutralSmooth(cfg) || width <= 0 || height <= 0) {
+    return
+  }
+  const strength = Math.max(0, Math.min(1, cfg.strength))
+
+  // 1) 在**副本**上做保边平滑（不能就地做 —— 引导滤波需要读原始邻域）
+  const smoothed = new Uint8ClampedArray(data)
+  const radius = Math.max(1, Math.round(width * Math.max(0, cfg.radius)))
+  applyGuidedSmooth(smoothed, width, height, radius, cfg.preserveEdges)
+
+  // 2) 按强度混合：结果 = 原图 × (1-s) + 平滑 × s
+  for (let i = 0; i < data.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      const o = original[i + c]
+      const sm = smoothed[i + c]
+      data[i + c] = o + (sm - o) * strength
+    }
+  }
+
+  // 3) 回纹理：把原图高频细节按比例加回，避免"塑料脸"
+  applyTextureBack(data, original, cfg.texture)
+}
+
+// ---- 液化（瘦脸 / 大眼）----
+
+/**
+ * 液化工具类型。
+ *
+ * - `push`：沿拖动方向推拉（最通用，"瘦脸"就是向脸部内侧推）
+ * - `expand`：以落点为中心向外膨胀（"大眼"、放大局部）
+ * - `contract`：以落点为中心向内收缩
+ *
+ * # 为什么不做"自动瘦脸/大眼"
+ *
+ * 自动版需要人脸关键点定位（MediaPipe，wasm 13MB + 模型 4MB，且要验证
+ * Tauri webview 兼容性）。**液化是"手动但精确"的替代**：用户自己推两下
+ * 就能达到瘦脸效果，且对所有照片都有效（不限于检测到的人脸）。
+ * 这与之前"涂抹抠图 → 一键抠图 + 修边"的取舍是同一个思路。
+ */
+export type LiquifyKind = 'push' | 'expand' | 'contract'
+
+/** 一次液化操作（一条"笔迹"，与涂抹同一套撤销模型）。 */
+export interface LiquifyOp {
+  id: string
+  kind: LiquifyKind
+  /** 作用中心（比例坐标）。 */
+  x: number
+  y: number
+  /** 作用半径（占画布宽的比例）。 */
+  radius: number
+  /** 强度 0..1（膨胀/收缩的幅度）。 */
+  strength: number
+  /**
+   * 推拉位移（比例坐标，仅 `push` 用）。
+   *
+   * 存"位移量"而不是"起点+终点"：重放到不同分辨率时按比例换算即可，
+   * 与笔迹存路径同理。
+   */
+  dx: number
+  dy: number
+}
+
+export const DEFAULT_LIQUIFY = {
+  kind: 'push' as LiquifyKind,
+  x: 0.5,
+  y: 0.5,
+  radius: 0.12,
+  strength: 0.5,
+  dx: 0,
+  dy: 0,
+} satisfies Omit<LiquifyOp, 'id'>
+
+/** 液化半径的取值范围。 */
+export const LIQUIFY_MIN_RADIUS = 0.02
+export const LIQUIFY_MAX_RADIUS = 0.6
+
+/** 液化是否为中性（无位移、无缩放）。 */
+export function isNeutralLiquify(op: LiquifyOp): boolean {
+  if (op.kind === 'push') {
+    return op.dx === 0 && op.dy === 0
+  }
+  return op.strength <= 0
+}
+
+/**
+ * 液化影响权重（0..1）。
+ *
+ * 用**平滑衰减**（1 - t²）² 而不是线性：线性衰减在半径边缘会留下
+ * 可见的"圆形台阶"（位移导数不连续）。这个衰减函数的导数在边缘为 0，
+ * 过渡自然 —— 与 Photoshop 液化工具的做法一致。
+ */
+export function liquifyWeight(distance: number, radius: number): number {
+  if (radius <= 0 || distance >= radius) {
+    return 0
+  }
+  const t = distance / radius
+  const s = 1 - t * t
+  return s * s
+}
+
+/**
+ * 应用一次液化（**就地修改**像素）。
+ *
+ * # 为什么要"反向采样"
+ *
+ * 液化是坐标变换：像素从原位置被推到新位置。正向实现要处理"目标像素
+ * 被多个源像素争抢"，很难写对。**反向采样**（对每个目标像素求"它来自
+ * 原图哪个位置"）天然无空洞、无重叠，是标准做法。
+ *
+ * # 为什么读副本
+ *
+ * 反向采样时若就地读写，后面的像素会读到已被改动的邻居 → 出现拖影/撕裂。
+ * 必须从副本读、往原数组写。
+ */
+export function applyLiquify(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  op: LiquifyOp,
+  cw: number,
+  ch: number,
+): void {
+  if (width <= 0 || height <= 0 || cw <= 0 || ch <= 0 || isNeutralLiquify(op)) {
+    return
+  }
+  const radius = cw * Math.max(0, op.radius)
+  if (radius <= 0) {
+    return
+  }
+
+  const scaleX = width / cw
+  const scaleY = height / ch
+  const cx = op.x * cw
+  const cy = op.y * ch
+  // 位移也换算到逻辑坐标
+  const dx = op.dx * cw
+  const dy = op.dy * ch
+
+  // 只处理受影响区域的包围盒（半径外权重为 0，不必遍历全图）
+  const bx0 = Math.max(0, Math.floor((cx - radius) * scaleX))
+  const by0 = Math.max(0, Math.floor((cy - radius) * scaleY))
+  const bx1 = Math.min(width, Math.ceil((cx + radius) * scaleX))
+  const by1 = Math.min(height, Math.ceil((cy + radius) * scaleY))
+  if (bx1 <= bx0 || by1 <= by0) {
+    return
+  }
+
+  const src = new Uint8ClampedArray(data)
+
+  for (let py = by0; py < by1; py++) {
+    for (let px = bx0; px < bx1; px++) {
+      // 目标像素对应的逻辑坐标
+      const lx = px / scaleX
+      const ly = py / scaleY
+      const dist = Math.hypot(lx - cx, ly - cy)
+      const w = liquifyWeight(dist, radius)
+      if (w <= 0) {
+        continue
+      }
+
+      let sx: number
+      let sy: number
+      if (op.kind === 'push') {
+        // 反向：目标点来自"被推之前"的位置（即减去位移）
+        sx = lx - dx * w
+        sy = ly - dy * w
+      } else {
+        // 膨胀/收缩：沿"从中心指向该点"的方向缩放。
+        //
+        // expand：目标点取更靠近中心的源点 → 视觉上内容向外扩张
+        // contract：目标点取更远离中心的源点 → 视觉上内容向内收缩
+        // 系数 0.6 是上限（strength=1 时最多缩放 60%），避免一次拖拽
+        // 就把画面撕裂成无法辨认的形状。
+        const amount = op.strength * w
+        const factor = op.kind === 'expand' ? 1 - amount * 0.6 : 1 + amount * 0.6
+        sx = cx + (lx - cx) * factor
+        sy = cy + (ly - cy) * factor
+      }
+
+      // 双线性采样（最近邻会有明显锯齿）
+      const gx = Math.max(0, Math.min(width - 1.001, sx * scaleX))
+      const gy = Math.max(0, Math.min(height - 1.001, sy * scaleY))
+      const x0 = Math.floor(gx)
+      const y0 = Math.floor(gy)
+      const x1 = Math.min(width - 1, x0 + 1)
+      const y1 = Math.min(height - 1, y0 + 1)
+      const fx = gx - x0
+      const fy = gy - y0
+
+      const i00 = (y0 * width + x0) * 4
+      const i10 = (y0 * width + x1) * 4
+      const i01 = (y1 * width + x0) * 4
+      const i11 = (y1 * width + x1) * 4
+      const dst = (py * width + px) * 4
+
+      for (let c = 0; c < 4; c++) {
+        const top = src[i00 + c] * (1 - fx) + src[i10 + c] * fx
+        const bot = src[i01 + c] * (1 - fx) + src[i11 + c] * fx
+        data[dst + c] = top * (1 - fy) + bot * fy
+      }
+    }
+  }
+}
+
+/** 依次应用多次液化。 */
+export function applyLiquifies(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  ops: LiquifyOp[],
+  cw: number,
+  ch: number,
+): void {
+  for (const op of ops) {
+    applyLiquify(data, width, height, op, cw, ch)
+  }
+}
+
+/** 液化半径预设（按用途命名，比裸数值直观）。 */
+export const LIQUIFY_PRESETS: { id: string; label: string; radius: number; hint: string }[] = [
+  { id: 'eye', label: '眼睛', radius: 0.05, hint: '小半径，用于放大眼睛或微调五官' },
+  { id: 'face', label: '脸颊', radius: 0.12, hint: '中等半径，用于瘦脸、收下巴' },
+  { id: 'body', label: '身体', radius: 0.28, hint: '大半径，用于调整身形比例' },
+]
+
 // ==================== 导出 ====================
 
 /** 支持的导出格式（对应 canvas 的 MIME）。 */

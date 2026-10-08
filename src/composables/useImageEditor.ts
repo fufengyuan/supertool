@@ -46,6 +46,8 @@ import {
   type OverlayElement,
   type Stroke,
   type HslConfig,
+  type SmoothConfig,
+  type LiquifyOp,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
   NEUTRAL_FILTER,
@@ -53,6 +55,7 @@ import {
   DEFAULT_CROP,
   DEFAULT_EXPORT,
   DEFAULT_HSL,
+  DEFAULT_SMOOTH,
   cropRectToPixels,
   exportSize,
   formatToMime,
@@ -63,6 +66,9 @@ import {
   applyHslFilters,
   isNeutralHsl,
   applyStrokes,
+  applySmooth,
+  isNeutralSmooth,
+  applyLiquifies,
   drawBackground,
   drawTransformed,
   drawOverlays,
@@ -93,6 +99,16 @@ export interface EditorState {
    * 后续 `push` 会同时改到所有快照（比元素图层更深一层的坑）。
    */
   strokes: Stroke[]
+  /** 磨皮（保边平滑）。 */
+  smooth: SmoothConfig
+  /**
+   * 液化操作（瘦脸 / 大眼）。
+   *
+   * 与笔迹分开：笔迹作用于"像素运算"，液化作用于"**坐标变换**"，
+   * 两者的重放顺序与实现完全不同。合在一起会让 `applyStroke` 里出现
+   * "这个 kind 要变形、那个 kind 要调色"的分支。
+   */
+  liquify: LiquifyOp[]
 }
 
 /** 撤销栈上限。 */
@@ -113,6 +129,8 @@ function initialState(): EditorState {
     crop: { ...DEFAULT_CROP, rect: { ...DEFAULT_CROP.rect } },
     elements: [],
     strokes: [],
+    smooth: { ...DEFAULT_SMOOTH },
+    liquify: [],
   }
 }
 
@@ -137,6 +155,8 @@ function cloneState(s: EditorState): EditorState {
     crop: { ...s.crop, rect: { ...s.crop.rect } },
     elements: s.elements.map((e) => ({ ...e })),
     strokes: s.strokes.map(cloneStroke),
+    smooth: { ...s.smooth },
+    liquify: s.liquify.map((o) => ({ ...o })),
   }
 }
 
@@ -411,7 +431,9 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     const needsPixels =
       !isNeutralFilter(state.value.filters) ||
       !isNeutralHsl(state.value.hsl) ||
-      state.value.strokes.length > 0
+      state.value.strokes.length > 0 ||
+      !isNeutralSmooth(state.value.smooth) ||
+      state.value.liquify.length > 0
     if (needsPixels) {
       applyPixelPasses(ctx, targetW, targetH)
     }
@@ -439,6 +461,29 @@ export function useImageEditor(opts: UseImageEditorOptions) {
       return
     }
 
+    const logical = outputSize.value
+
+    // 0) 液化（**坐标变换，必须最先做**）
+    //
+    // 液化改变的是"像素从哪里来"。若放在调色之后，被推拉进来的像素是
+    // **已调色**的、原位置的像素是**调色两次**的 —— 会出现明显的色块错位。
+    // 放在最前，后续所有处理都作用在"变形后的画面"上，符合直觉。
+    if (state.value.liquify.length > 0) {
+      applyLiquifies(img.data, w, h, state.value.liquify, logical.w, logical.h)
+    }
+
+    // 1) 磨皮（保边平滑）
+    //
+    // 在滤镜之前：磨皮是"修正皮肤瑕疵"，属于修图的基础步骤；
+    // 而滤镜/HSL 是"风格化调色"。先修后调符合修图工作流，
+    // 且磨皮后再调色不会把刚磨掉的瑕疵重新"提"出来。
+    const sm = state.value.smooth
+    if (!isNeutralSmooth(sm)) {
+      // 需要一份未处理副本用于混合与回纹理（`applySmooth` 会就地改 data）
+      const original = new Uint8ClampedArray(img.data)
+      applySmooth(img.data, original, w, h, sm)
+    }
+
     const f = state.value.filters
     if (!isNeutralFilter(f)) {
       applyColorFilters(img.data, f)
@@ -455,7 +500,6 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     if (state.value.strokes.length > 0) {
       // 笔迹按**输出逻辑尺寸**（`outputSize`）重放，不是按设备像素 ——
       // 笔迹参数存的是"占画布宽的比例"，用逻辑尺寸才能让预览与导出粗细一致。
-      const logical = outputSize.value
       applyStrokes(img.data, w, h, state.value.strokes, logical.w, logical.h)
     }
 
@@ -625,6 +669,46 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     })
   }
 
+  // ============ 美颜（磨皮 / 液化）============
+
+  /** 液化 id 序号。 */
+  let liquifySeq = 0
+
+  /**
+   * 新增一次液化操作，返回它的 id。
+   *
+   * 与笔迹同理：拖动过程用 `updateLiquify` 实时改最后一条，松手时提交一次 ——
+   * 一次拖拽只占一档撤销。
+   */
+  function addLiquify(op: Omit<LiquifyOp, 'id'>): string {
+    const id = `liquify-${++liquifySeq}`
+    commit((s) => {
+      s.liquify = [...s.liquify, { ...op, id }]
+    })
+    return id
+  }
+
+  /** 更新一次液化操作（写历史）。 */
+  function updateLiquify(id: string, patch: Partial<LiquifyOp>): void {
+    commit((s) => {
+      s.liquify = s.liquify.map((o) => (o.id === id ? { ...o, ...patch } : o))
+    })
+  }
+
+  /** 删除一次液化操作。 */
+  function removeLiquify(id: string): void {
+    commit((s) => {
+      s.liquify = s.liquify.filter((o) => o.id !== id)
+    })
+  }
+
+  /** 清空所有液化操作。 */
+  function clearLiquify(): void {
+    commit((s) => {
+      s.liquify = []
+    })
+  }
+
   // ============ 导出 ============
 
   /**
@@ -691,6 +775,11 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     updateStroke,
     removeStroke,
     clearStrokes,
+    // 美颜
+    addLiquify,
+    updateLiquify,
+    removeLiquify,
+    clearLiquify,
     // 渲染 / 导出
     render,
     scheduleRender,

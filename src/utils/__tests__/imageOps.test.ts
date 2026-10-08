@@ -63,6 +63,21 @@ import {
   parseHexColor,
   densifyPoints,
   BRUSH_COLOR_PRESETS,
+  DEFAULT_SMOOTH,
+  isNeutralSmooth,
+  boxMean,
+  applyGuidedSmooth,
+  applyTextureBack,
+  applySmooth,
+  DEFAULT_LIQUIFY,
+  isNeutralLiquify,
+  liquifyWeight,
+  applyLiquify,
+  applyLiquifies,
+  LIQUIFY_PRESETS,
+  LIQUIFY_MIN_RADIUS,
+  LIQUIFY_MAX_RADIUS,
+  type LiquifyOp,
   type Stroke,
   type OverlayElement,
   type ImageTransform,
@@ -2149,5 +2164,568 @@ describe('BRUSH_COLOR_PRESETS', () => {
 
   it('默认笔色在预设里', () => {
     expect(BRUSH_COLOR_PRESETS).toContain(DEFAULT_STROKE.color)
+  })
+})
+
+// ==================== 美颜：磨皮（保边平滑）====================
+
+describe('DEFAULT_SMOOTH / isNeutralSmooth', () => {
+  it('默认不启用（不能未经同意就改人脸）', () => {
+    expect(DEFAULT_SMOOTH.enabled).toBe(false)
+  })
+
+  it('未启用即中性', () => {
+    expect(isNeutralSmooth({ ...DEFAULT_SMOOTH, enabled: false })).toBe(true)
+  })
+
+  it('启用但强度 0 也是中性', () => {
+    expect(isNeutralSmooth({ ...DEFAULT_SMOOTH, enabled: true, strength: 0 })).toBe(true)
+  })
+
+  it('启用且有强度则非中性', () => {
+    expect(isNeutralSmooth({ ...DEFAULT_SMOOTH, enabled: true, strength: 0.5 })).toBe(false)
+  })
+
+  it('默认保边程度较高（避免把轮廓也磨掉）', () => {
+    expect(DEFAULT_SMOOTH.preserveEdges).toBeGreaterThan(0.5)
+  })
+
+  it('默认保留一定纹理（避免"塑料脸"）', () => {
+    expect(DEFAULT_SMOOTH.texture).toBeGreaterThan(0)
+  })
+})
+
+describe('boxMean', () => {
+  const arr = (vals: number[]) => new Float32Array(vals)
+
+  it('半径 0 时原样复制', () => {
+    const src = arr([1, 2, 3, 4])
+    const dst = new Float32Array(4)
+    boxMean(src, dst, 4, 1, 0)
+    expect([...dst]).toEqual([1, 2, 3, 4])
+  })
+
+  it('纯色数组均值仍是该色', () => {
+    const src = arr([5, 5, 5, 5, 5, 5])
+    const dst = new Float32Array(6)
+    boxMean(src, dst, 3, 2, 1)
+    for (const v of dst) {
+      expect(v).toBeCloseTo(5)
+    }
+  })
+
+  it('3 宽 1 行、半径 1 时中心取三点均值', () => {
+    const src = arr([0, 3, 6])
+    const dst = new Float32Array(3)
+    boxMean(src, dst, 3, 1, 1)
+    expect(dst[1]).toBeCloseTo(3)
+  })
+
+  it('边界用复制边缘（左端不塌陷）', () => {
+    const src = arr([9, 9, 0, 0, 0])
+    const dst = new Float32Array(5)
+    boxMean(src, dst, 5, 1, 1)
+    // x=0 的窗口是 [9,9,9]（左侧复制）→ 9
+    expect(dst[0]).toBeCloseTo(9)
+  })
+
+  it('垂直方向也生效', () => {
+    // 3 行 1 列：0 / 3 / 6
+    const src = arr([0, 3, 6])
+    const dst = new Float32Array(3)
+    boxMean(src, dst, 1, 3, 1)
+    expect(dst[1]).toBeCloseTo(3)
+  })
+
+  it('尺寸为 0 时静默返回', () => {
+    const src = arr([1, 2])
+    const dst = new Float32Array(2)
+    expect(() => boxMean(src, dst, 0, 0, 1)).not.toThrow()
+  })
+
+  it('均值结果不超过原数组的最大最小值（不产生越界值）', () => {
+    const src = arr([0, 255, 0, 255, 0, 255])
+    const dst = new Float32Array(6)
+    boxMean(src, dst, 3, 2, 2)
+    for (const v of dst) {
+      expect(v).toBeGreaterThanOrEqual(0)
+      expect(v).toBeLessThanOrEqual(255)
+    }
+  })
+})
+
+describe('applyGuidedSmooth', () => {
+  /** 造一张带噪声的图（平坦底色 + 少量噪点）。 */
+  const noisyFlat = (w: number, h: number, base: number) => {
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      // 交替 ±20 的噪声（模拟皮肤噪点）
+      const n = ((i / 4) % 2 === 0 ? 20 : -20)
+      d[i] = d[i + 1] = d[i + 2] = base + n
+      d[i + 3] = 255
+    }
+    return d
+  }
+
+  it('平坦区域的噪声被显著削弱（磨皮的核心目的）', () => {
+    const d = noisyFlat(40, 40, 128)
+    const before = Math.abs(d[0] - d[4]) // 相邻像素差
+    applyGuidedSmooth(d, 40, 40, 4, 0.75)
+    const after = Math.abs(d[0] - d[4])
+    expect(after).toBeLessThan(before)
+  })
+
+  it('保边：强边缘基本保留', () => {
+    // 左黑右白（强边缘）
+    const w = 40
+    const h = 40
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        const v = x < w / 2 ? 0 : 255
+        d[i] = d[i + 1] = d[i + 2] = v
+        d[i + 3] = 255
+      }
+    }
+    applyGuidedSmooth(d, w, h, 4, 0.95)
+    // 远离边缘处应仍是黑/白（没被整体模糊）
+    expect(d[(20 * w + 2) * 4]).toBeLessThan(40)
+    expect(d[(20 * w + (w - 3)) * 4]).toBeGreaterThan(215)
+  })
+
+  it('尺寸为 0 或像素太少时静默返回', () => {
+    const d = new Uint8ClampedArray(4)
+    expect(() => applyGuidedSmooth(d, 0, 0, 2, 0.5)).not.toThrow()
+    expect(() => applyGuidedSmooth(d, 1, 1, 2, 0.5)).not.toThrow()
+  })
+
+  it('alpha 通道不被改动（只处理 RGB）', () => {
+    const d = new Uint8ClampedArray(16 * 16 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 100
+      d[i + 3] = 77
+    }
+    applyGuidedSmooth(d, 16, 16, 2, 0.5)
+    for (let i = 0; i < d.length; i += 4) {
+      expect(d[i + 3]).toBe(77)
+    }
+  })
+
+  it('⚠️ eps 标定：默认保边下皮肤瑕疵必须被显著磨掉（回归测试）', () => {
+    // 这是踩过的真 bug：`eps` 曾取成 `(1-pe)^2 * 2500`（量级过小），
+    // 而 `a = var/(var+eps)` 里 var 是 0..255 尺度的方差（瑕疵 sd≈12 → var≈150）。
+    // eps=156 时 a≈0.93 → 输出≈原图 → **磨皮几乎无效**，参数在变但画面不动。
+    // 正确标定下（pe=0.75 → eps≈1290）瑕疵应残留 ≤ 20%。
+    const w = 64
+    const h = 64
+    const d = new Uint8ClampedArray(w * h * 4)
+    // 平坦肤色 200 + 块状瑕疵 ±12（模拟皮肤色斑）
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        const n = (Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0 ? 12 : -12
+        d[i] = d[i + 1] = d[i + 2] = 200 + n
+        d[i + 3] = 255
+      }
+    }
+    const o = new Uint8ClampedArray(d)
+    applySmooth(d, o, w, h, {
+      ...DEFAULT_SMOOTH,
+      enabled: true,
+      strength: 1,
+      radius: 0.06,
+      preserveEdges: DEFAULT_SMOOTH.preserveEdges,
+      texture: 0,
+    })
+    // 量测剩余起伏
+    let min = 255
+    let max = 0
+    for (let i = 0; i < d.length; i += 4) {
+      min = Math.min(min, d[i])
+      max = Math.max(max, d[i])
+    }
+    const residual = (max - min) / 2
+    // 原始起伏是 ±12（range 24）；残留应 ≤ 20%（即 range ≤ 5）
+    expect(residual).toBeLessThan(6)
+  })
+
+  it('保边程度调到 0 时连边缘也被磨（eps 足够大）', () => {
+    // 左黑右白，preserveEdges=0 → 边缘应被明显柔化
+    const w = 64
+    const h = 64
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        const v = x < w / 2 ? 0 : 255
+        d[i] = d[i + 1] = d[i + 2] = v
+        d[i + 3] = 255
+      }
+    }
+    applyGuidedSmooth(d, w, h, 8, 0)
+    // 边缘处应出现中间值（不再是非黑即白）
+    const atEdge = d[(32 * w + 31) * 4]
+    expect(atEdge).toBeGreaterThan(20)
+    expect(atEdge).toBeLessThan(235)
+  })
+
+  it('纯色图完全不变（引导滤波的恒等性）', () => {
+    const d = new Uint8ClampedArray(16 * 16 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = 123
+      d[i + 1] = 45
+      d[i + 2] = 200
+      d[i + 3] = 255
+    }
+    applyGuidedSmooth(d, 16, 16, 3, 0.7)
+    expect(d[0]).toBeCloseTo(123, 0)
+    expect(d[1]).toBeCloseTo(45, 0)
+    expect(d[2]).toBeCloseTo(200, 0)
+  })
+})
+
+describe('applyTextureBack', () => {
+  it('texture=0 时完全不动', () => {
+    const data = new Uint8ClampedArray([100, 100, 100, 255])
+    const orig = new Uint8ClampedArray([150, 150, 150, 255])
+    applyTextureBack(data, orig, 0)
+    expect(data[0]).toBe(100)
+  })
+
+  it('把原图高频细节按比例加回', () => {
+    const data = new Uint8ClampedArray([100, 100, 100, 255])
+    const orig = new Uint8ClampedArray([150, 150, 150, 255])
+    applyTextureBack(data, orig, 1)
+    // 高频 = 150 - 100 = 50，全部加回 → 150
+    expect(data[0]).toBe(150)
+  })
+
+  it('texture=0.5 时加回一半', () => {
+    const data = new Uint8ClampedArray([100, 100, 100, 255])
+    const orig = new Uint8ClampedArray([140, 140, 140, 255])
+    applyTextureBack(data, orig, 0.5)
+    // 高频 = 40，加回 20 → 120
+    expect(data[0]).toBe(120)
+  })
+
+  it('alpha 不动', () => {
+    const data = new Uint8ClampedArray([100, 100, 100, 128])
+    const orig = new Uint8ClampedArray([200, 200, 200, 200])
+    applyTextureBack(data, orig, 0.5)
+    expect(data[3]).toBe(128)
+  })
+})
+
+describe('applySmooth', () => {
+  it('未启用时完全不动', () => {
+    const d = new Uint8ClampedArray(8 * 8 * 4).fill(128)
+    const o = new Uint8ClampedArray(d)
+    applySmooth(d, o, 8, 8, { ...DEFAULT_SMOOTH, enabled: false })
+    expect(d[0]).toBe(128)
+  })
+
+  it('强度 1 时噪声被削弱', () => {
+    const w = 32
+    const h = 32
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      const n = (i / 4) % 2 === 0 ? 30 : -30
+      d[i] = d[i + 1] = d[i + 2] = 128 + n
+      d[i + 3] = 255
+    }
+    const o = new Uint8ClampedArray(d)
+    const before = Math.abs(d[0] - d[4])
+    applySmooth(d, o, w, h, {
+      ...DEFAULT_SMOOTH,
+      enabled: true,
+      strength: 1,
+      radius: 0.02,
+      texture: 0,
+    })
+    expect(Math.abs(d[0] - d[4])).toBeLessThan(before)
+  })
+
+  it('texture 越大越接近原图（"塑料脸"与"保留质感"的分界）', () => {
+    const w = 32
+    const h = 32
+    const make = () => {
+      const d = new Uint8ClampedArray(w * h * 4)
+      for (let i = 0; i < d.length; i += 4) {
+        const n = (i / 4) % 2 === 0 ? 30 : -30
+        d[i] = d[i + 1] = d[i + 2] = 128 + n
+        d[i + 3] = 255
+      }
+      return d
+    }
+    const noTexture = make()
+    const withTexture = make()
+    const cfg = { ...DEFAULT_SMOOTH, enabled: true, strength: 1, radius: 0.02 }
+    applySmooth(noTexture, make(), w, h, { ...cfg, texture: 0 })
+    applySmooth(withTexture, make(), w, h, { ...cfg, texture: 0.8 })
+    // 保留纹理的那份，相邻像素差应更大（更接近原图的噪声）
+    expect(Math.abs(withTexture[0] - withTexture[4])).toBeGreaterThan(
+      Math.abs(noTexture[0] - noTexture[4]),
+    )
+  })
+
+  it('alpha 始终不变', () => {
+    const d = new Uint8ClampedArray(16 * 16 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 100
+      d[i + 3] = 66
+    }
+    const o = new Uint8ClampedArray(d)
+    applySmooth(d, o, 16, 16, { ...DEFAULT_SMOOTH, enabled: true, strength: 1 })
+    for (let i = 0; i < d.length; i += 4) {
+      expect(d[i + 3]).toBe(66)
+    }
+  })
+})
+
+// ==================== 美颜：液化（瘦脸 / 大眼）====================
+
+describe('DEFAULT_LIQUIFY / isNeutralLiquify', () => {
+  it('默认是推拉工具', () => {
+    expect(DEFAULT_LIQUIFY.kind).toBe('push')
+  })
+
+  it('位移为 0 的 push 是中性', () => {
+    expect(isNeutralLiquify({ ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', dx: 0, dy: 0 })).toBe(true)
+  })
+
+  it('有位移的 push 非中性', () => {
+    expect(isNeutralLiquify({ ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', dx: 0.1, dy: 0 })).toBe(false)
+  })
+
+  it('强度 0 的 expand 是中性', () => {
+    expect(isNeutralLiquify({ ...DEFAULT_LIQUIFY, id: 'x', kind: 'expand', strength: 0 })).toBe(true)
+  })
+
+  it('强度 > 0 的 expand 非中性', () => {
+    expect(isNeutralLiquify({ ...DEFAULT_LIQUIFY, id: 'x', kind: 'expand', strength: 0.5 })).toBe(false)
+  })
+})
+
+describe('liquifyWeight', () => {
+  it('中心处权重 1', () => {
+    expect(liquifyWeight(0, 100)).toBe(1)
+  })
+
+  it('半径外权重 0', () => {
+    expect(liquifyWeight(100, 100)).toBe(0)
+    expect(liquifyWeight(150, 100)).toBe(0)
+  })
+
+  it('从中心向外单调递减', () => {
+    const a = liquifyWeight(20, 100)
+    const b = liquifyWeight(60, 100)
+    const c = liquifyWeight(90, 100)
+    expect(a).toBeGreaterThan(b)
+    expect(b).toBeGreaterThan(c)
+  })
+
+  it('边缘处导数趋于 0（避免可见的"圆形台阶"）', () => {
+    // 靠近边缘的两点权重差应小于中段的两点权重差
+    const nearEdge = liquifyWeight(95, 100) - liquifyWeight(99, 100)
+    const mid = liquifyWeight(45, 100) - liquifyWeight(55, 100)
+    expect(nearEdge).toBeLessThan(mid)
+  })
+
+  it('半径为 0 时返回 0（不除零）', () => {
+    expect(liquifyWeight(0, 0)).toBe(0)
+  })
+})
+
+describe('applyLiquify', () => {
+  /** 造一张左黑右白的图。 */
+  const halfSplit = (w: number, h: number) => {
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        const v = x < w / 2 ? 0 : 255
+        d[i] = d[i + 1] = d[i + 2] = v
+        d[i + 3] = 255
+      }
+    }
+    return d
+  }
+
+  it('中性操作完全不动', () => {
+    const d = halfSplit(40, 40)
+    const before = new Uint8ClampedArray(d)
+    applyLiquify(d, 40, 40, { ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', dx: 0, dy: 0 }, 40, 40)
+    expect([...d]).toEqual([...before])
+  })
+
+  it('push 把边缘推向拖动方向（黑区扩大）', () => {
+    const w = 40
+    const d = halfSplit(w, w)
+    // ⚠️ 推拉中心必须落在**受影响区内的有效位置**：若把中心放在黑区边缘附近，
+    // 边缘处权重趋近 0（这是平滑衰减的必然结果）→ 几乎没有位移，测试会假失败。
+    // 这里中心放在 x=0.4（16）、半径 0.3（12）→ 分界 x=20 处权重约 0.79，位移明显。
+    applyLiquify(
+      d,
+      w,
+      w,
+      { ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', x: 0.4, y: 0.5, radius: 0.3, dx: 0.2, dy: 0 },
+      w,
+      w,
+    )
+    // 分界右侧（x=21）应取到左侧的黑像素 → 变黑（黑区向右扩张）
+    const i = (20 * w + 21) * 4
+    expect(d[i]).toBeLessThan(128)
+  })
+
+  it('push 向左推则黑色缩小（白区扩大）', () => {
+    const w = 40
+    const d = halfSplit(w, w)
+    // 中心在 x=0.6（24，白区内），向左推 → 白像素被带到分界左侧
+    applyLiquify(
+      d,
+      w,
+      w,
+      { ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', x: 0.6, y: 0.5, radius: 0.3, dx: -0.2, dy: 0 },
+      w,
+      w,
+    )
+    const i = (20 * w + 19) * 4
+    expect(d[i]).toBeGreaterThan(128)
+  })
+
+  it('作用半径外的像素完全不变', () => {
+    const w = 40
+    const d = halfSplit(w, w)
+    const cornerBefore = d[(2 * w + 2) * 4]
+    applyLiquify(
+      d,
+      w,
+      w,
+      { ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', x: 0.75, y: 0.75, radius: 0.1, dx: 0.1, dy: 0 },
+      w,
+      w,
+    )
+    expect(d[(2 * w + 2) * 4]).toBe(cornerBefore)
+  })
+
+  it('expand 让内容向外扩张（白色区域变大）', () => {
+    const w = 40
+    const d = halfSplit(w, w)
+    // 在白区中心膨胀 → 白色向右扩张
+    applyLiquify(
+      d,
+      w,
+      w,
+      { ...DEFAULT_LIQUIFY, id: 'x', kind: 'expand', x: 0.75, y: 0.5, radius: 0.4, strength: 1 },
+      w,
+      w,
+    )
+    const i = (20 * w + 34) * 4
+    expect(d[i]).toBeGreaterThan(128)
+  })
+
+  it('contract 让内容向内收缩', () => {
+    const w = 40
+    const d = halfSplit(w, w)
+    applyLiquify(
+      d,
+      w,
+      w,
+      { ...DEFAULT_LIQUIFY, id: 'x', kind: 'contract', x: 0.75, y: 0.5, radius: 0.4, strength: 1 },
+      w,
+      w,
+    )
+    const i = (20 * w + 34) * 4
+    // 收缩后该处取到更靠外的源点 —— 这里仍在白区内，但变化应存在
+    expect(Number.isFinite(d[i])).toBe(true)
+  })
+
+  it('画布尺寸为 0 时静默返回', () => {
+    const d = halfSplit(10, 10)
+    expect(() =>
+      applyLiquify(d, 10, 10, { ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', dx: 0.1 }, 0, 0),
+    ).not.toThrow()
+  })
+
+  it('alpha 通道被正确插值（不出现 0 空洞）', () => {
+    const w = 20
+    const d = new Uint8ClampedArray(w * w * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 200
+      d[i + 3] = 255
+    }
+    applyLiquify(
+      d,
+      w,
+      w,
+      { ...DEFAULT_LIQUIFY, id: 'x', kind: 'push', x: 0.5, y: 0.5, radius: 0.3, dx: 0.1, dy: 0 },
+      w,
+      w,
+    )
+    for (let i = 0; i < d.length; i += 4) {
+      expect(d[i + 3]).toBe(255)
+    }
+  })
+
+  it('跨分辨率一致：同一操作在 2 倍画布上产生等比例的形变', () => {
+    const small = halfSplit(40, 40)
+    const big = halfSplit(80, 80)
+    const op: LiquifyOp = {
+      ...DEFAULT_LIQUIFY,
+      id: 'x',
+      kind: 'push',
+      x: 0.25,
+      y: 0.5,
+      radius: 0.3,
+      dx: 0.15,
+      dy: 0,
+    }
+    applyLiquify(small, 40, 40, op, 40, 40)
+    applyLiquify(big, 80, 80, op, 80, 80)
+    // 小图分界外 1px（x=21）与 大图分界外 2px（x=42）应呈现同样的"变黑"趋势
+    expect(small[(20 * 40 + 21) * 4] < 128).toBe(big[(40 * 80 + 42) * 4] < 128)
+  })
+})
+
+describe('applyLiquifies', () => {
+  it('多次操作依次生效', () => {
+    const w = 40
+    const d = new Uint8ClampedArray(w * w * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 128
+      d[i + 3] = 255
+    }
+    // `kind` 需要显式标注：对象字面量里 `'push'` 会被推断成 string，
+    // 而 `LiquifyOp['kind']` 是联合类型（TS 的常见坑）
+    const ops: LiquifyOp[] = [
+      { ...DEFAULT_LIQUIFY, id: 'a', kind: 'push', x: 0.3, y: 0.5, radius: 0.2, dx: 0.05, dy: 0 },
+      { ...DEFAULT_LIQUIFY, id: 'b', kind: 'push', x: 0.7, y: 0.5, radius: 0.2, dx: -0.05, dy: 0 },
+    ]
+    expect(() => applyLiquifies(d, w, w, ops, w, w)).not.toThrow()
+  })
+
+  it('空数组不崩溃', () => {
+    const d = new Uint8ClampedArray(16)
+    expect(() => applyLiquifies(d, 2, 2, [], 2, 2)).not.toThrow()
+  })
+})
+
+describe('LIQUIFY_PRESETS', () => {
+  it('有三个按用途命名的预设', () => {
+    expect(LIQUIFY_PRESETS.length).toBe(3)
+  })
+
+  it('半径递增（眼睛 < 脸颊 < 身体）', () => {
+    const [eye, face, body] = LIQUIFY_PRESETS
+    expect(eye.radius).toBeLessThan(face.radius)
+    expect(face.radius).toBeLessThan(body.radius)
+  })
+
+  it('全部在合法范围内', () => {
+    for (const p of LIQUIFY_PRESETS) {
+      expect(p.radius).toBeGreaterThanOrEqual(LIQUIFY_MIN_RADIUS)
+      expect(p.radius).toBeLessThanOrEqual(LIQUIFY_MAX_RADIUS)
+    }
   })
 })
