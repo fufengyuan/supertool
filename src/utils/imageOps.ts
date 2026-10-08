@@ -380,6 +380,204 @@ export function applyColorFilters(data: Uint8ClampedArray, f: FilterConfig): voi
 }
 
 /**
+ * HSL 精细调色配置。
+ *
+ * # 为什么与 `FilterConfig` 分开
+ *
+ * `FilterConfig` 是「整体调色」，参数用倍率（`1` = 不变），适合快速套预设；
+ * HSL 是「按色相通道精准改」，需要**色相选择 + 色相范围内的局部作用**，
+ * 两者的交互与语义都不同（HSL 不会整体改亮度，只动选中的色）。
+ *
+ * # 为什么用「色相中心 ± 带宽」
+ *
+ * 直接给 6 个固定通道（红/黄/绿/青/蓝/品红）不够灵活 —— 用户想调"橙色"时
+ * 只能二选一将就。这里用**色相中心 + 作用带宽 + 羽化**，滑块可以停在任意色相上，
+ * 且羽化让边界过渡自然（硬切会在调整量大时出现色带）。
+ */
+export interface HslConfig {
+  /** 是否启用。 */
+  enabled: boolean
+  /** 目标色相中心（0..360，0=红、120=绿、240=蓝）。 */
+  hue: number
+  /** 作用带宽（度，1..180）。色相落在中心 ± 带宽内才被影响。 */
+  range: number
+  /** 边缘羽化（0..1）。0 = 硬边界，1 = 从中心向外线性衰减。 */
+  feather: number
+  /** 色相偏移（-180..180 度）。 */
+  hueShift: number
+  /** 饱和度倍率（0..2，1 = 不变）。 */
+  saturation: number
+  /** 明度倍率（0..2，1 = 不变）。 */
+  lightness: number
+}
+
+export const DEFAULT_HSL: HslConfig = {
+  enabled: false,
+  hue: 0,
+  range: 30,
+  feather: 0.5,
+  hueShift: 0,
+  saturation: 1,
+  lightness: 1,
+}
+
+/** HSL 是否为中性（不做任何改变）。 */
+export function isNeutralHsl(h: HslConfig): boolean {
+  return (
+    !h.enabled ||
+    (h.hueShift === 0 && h.saturation === 1 && h.lightness === 1)
+  )
+}
+
+/** RGB(0..255) → HSL（H 0..360，S/L 0..1）。 */
+export function rgbToHsl(r: number, g: number, b: number): { h: number; s: number; l: number } {
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const l = (max + min) / 2
+  const d = max - min
+
+  if (d === 0) {
+    // 灰色：色相无定义，取 0；饱和度为 0
+    return { h: 0, s: 0, l }
+  }
+
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+
+  let h: number
+  if (max === rn) {
+    h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60
+  } else if (max === gn) {
+    h = ((bn - rn) / d + 2) * 60
+  } else {
+    h = ((rn - gn) / d + 4) * 60
+  }
+  return { h, s, l }
+}
+
+/** HSL → RGB(0..255)。 */
+export function hslToRgb(h: number, s: number, l: number): { r: number; g: number; b: number } {
+  const hh = ((h % 360) + 360) % 360
+  const sn = Math.max(0, Math.min(1, s))
+  const ln = Math.max(0, Math.min(1, l))
+
+  if (sn === 0) {
+    const v = ln * 255
+    return { r: v, g: v, b: v }
+  }
+
+  const q = ln < 0.5 ? ln * (1 + sn) : ln + sn - ln * sn
+  const p = 2 * ln - q
+  const hk = hh / 360
+
+  const conv = (t: number): number => {
+    let tt = t
+    if (tt < 0) tt += 1
+    if (tt > 1) tt -= 1
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt
+    if (tt < 1 / 2) return q
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6
+    return p
+  }
+
+  return {
+    r: conv(hk + 1 / 3) * 255,
+    g: conv(hk) * 255,
+    b: conv(hk - 1 / 3) * 255,
+  }
+}
+
+/**
+ * 色相在环上的**最短距离**（0..180）。
+ *
+ * 色相是环形量：350° 与 10° 只差 20°，直接相减会得到 340。用环形距离
+ * 才能让"红色"这个中心同时覆盖 350..360 与 0..10 两侧 —— 否则调红色时
+ * 只会作用到一半（分界线正好落在红色中间）。
+ */
+export function hueDistance(a: number, b: number): number {
+  const d = Math.abs(((a - b) % 360) + 360) % 360
+  return d > 180 ? 360 - d : d
+}
+
+/**
+ * 某个色相受当前 HSL 配置影响的权重（0..1）。
+ *
+ * 带宽内为 1，带宽外为 0，`feather` 决定过渡的平滑程度：
+ * `feather = 1` 时从中心向外线性衰减到带宽边缘，`feather = 0` 时硬切。
+ */
+export function hslWeight(hue: number, cfg: HslConfig): number {
+  if (!cfg.enabled) {
+    return 0
+  }
+  const range = Math.max(1, Math.min(180, cfg.range))
+  const d = hueDistance(hue, cfg.hue)
+  if (d >= range) {
+    return 0
+  }
+  if (cfg.feather <= 0) {
+    return 1
+  }
+  // 从中心到边缘的归一化距离，按 feather 系数衰减
+  const t = d / range
+  return Math.max(0, 1 - t * cfg.feather)
+}
+
+/**
+ * 对像素数据应用 HSL 精细调色（**就地修改**）。
+ *
+ * # 为什么按色相选择
+ *
+ * 整图调色（`FilterConfig`）改不了"只让天空更蓝、别动草地"。按色相筛选后，
+ * 只有落在目标色相范围内的像素被改，其余原样 —— 这是专业调色的基本能力。
+ *
+ * # 为什么在中性像素上直接跳过
+ *
+ * 灰度像素（S≈0）的色相无定义，若参与计算会被随机染色（值由浮点误差决定）。
+ * 所以低饱和像素的权重归零，保持灰色不变。
+ */
+export function applyHslFilters(data: Uint8ClampedArray, cfg: HslConfig): void {
+  if (isNeutralHsl(cfg)) {
+    return
+  }
+  const hueShift = cfg.hueShift
+  const satMul = cfg.saturation
+  const lightMul = cfg.lightness
+
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) {
+      continue
+    }
+    const r = data[i]
+    const g = data[i + 1]
+    const b = data[i + 2]
+
+    const { h, s, l } = rgbToHsl(r, g, b)
+    // 饱和度极低的像素色相无意义，参与计算会被浮点误差随机染色
+    if (s < 0.02) {
+      continue
+    }
+
+    const w = hslWeight(h, cfg)
+    if (w <= 0) {
+      continue
+    }
+
+    const nh = h + hueShift * w
+    const ns = Math.max(0, Math.min(1, s * (1 + (satMul - 1) * w)))
+    const nl = Math.max(0, Math.min(1, l * (1 + (lightMul - 1) * w)))
+
+    const out = hslToRgb(nh, ns, nl)
+    // 按权重在"原色"与"调整后"之间插值 —— 羽化的核心，
+    // 直接写 out 会让边界出现硬切（色带）
+    data[i] = r + (out.r - r) * w
+    data[i + 1] = g + (out.g - g) * w
+    data[i + 2] = b + (out.b - b) * w
+  }
+}
+
+/**
  * 对像素数据应用锐化（3x3 反锐化掩模）。
  *
  * # 为什么单独一遍
@@ -1487,6 +1685,603 @@ export const TEXT_COLOR_PRESETS = [
   '#3b82f6',
   '#8b5cf6',
   '#ec4899',
+]
+
+// ==================== 笔迹图层（画笔 / 马赛克 / 局部调整）====================
+
+/**
+ * 笔迹类型。
+ *
+ * # 为什么三种工具共用一条笔迹模型
+ *
+ * 它们的手势完全相同（按住拖动、经过的路径生效），差别只在"路径上的像素
+ * 做什么运算"。共用模型后，笔刷大小/硬度/不透明度/撤销粒度只需实现一份。
+ * 分开做会出现"画笔能调硬度、马赛克不能"这类无意义的不一致。
+ *
+ * - `brush`：在路径上涂颜色（自由绘制）
+ * - `mosaic`：把路径覆盖的区域打成马赛克（隐私打码）
+ * - `blur`：路径覆盖区域做高斯模糊（比马赛克柔和的遮挡）
+ * - `region`：路径**框选**一个区域，对该区域整体应用一组滤镜/HSL 参数
+ */
+export type StrokeKind = 'brush' | 'mosaic' | 'blur' | 'region'
+
+/** 笔迹上的一个点（**相对画布的比例坐标 0..1**）。 */
+export interface StrokePoint {
+  x: number
+  y: number
+}
+
+/**
+ * 一条笔迹。
+ *
+ * # 为什么存路径而不是"直接改像素"
+ *
+ * 存路径后：①撤销只需删一条记录，不用存整张位图快照；②**导出时按目标分辨率
+ * 重放**，所以放大导出不会让笔迹变模糊（存像素的做法会）；③参数可后期调整
+ * （改笔刷大小能让已有笔迹一起变）。代价是重放要重算，但只在渲染时发生一次。
+ *
+ * # 尺寸为什么用比例
+ *
+ * 与元素图层同理：预览按上限缩小、导出用全分辨率。存绝对像素会让同一笔迹
+ * 在预览与导出里粗细不同。
+ */
+export interface Stroke {
+  id: string
+  kind: StrokeKind
+  /** 路径点（比例坐标）。单点也应保留（点一下画一个点）。 */
+  points: StrokePoint[]
+  /** 笔刷半径占**画布宽**的比例（`region` 忽略）。 */
+  size: number
+  /**
+   * 硬度 0..1（`brush`/`mosaic`/`blur` 用）。
+   * 1 = 边缘锐利，0 = 从中心向外完全羽化。
+   */
+  hardness: number
+  /** 不透明度 0..1。 */
+  opacity: number
+  /** 颜色（仅 `brush` 用）。 */
+  color: string
+
+  // ---- mosaic ----
+  /** 马赛克块大小占**画布宽**的比例（0.005..0.2）。 */
+  mosaicSize: number
+
+  // ---- blur ----
+  /** 模糊半径占**画布宽**的比例（0.002..0.05）。 */
+  blurRadius: number
+
+  // ---- region ----
+  /**
+   * 区域框（**比例坐标**，仅 `region` 用）。
+   *
+   * 刻意与 `points` 分开：区域的语义是"矩形范围"而不是"路径经过处"，
+   * 让用户能拖出一个框再精调边距，比"涂抹出一片"精确得多。
+   */
+  region: Rect
+  /** 区域要应用的滤镜参数（仅 `region` 用）。 */
+  regionFilters: FilterConfig
+  /** 区域要应用的 HSL 参数（仅 `region` 用）。 */
+  regionHsl: HslConfig
+}
+
+/** 一条笔迹的默认参数。 */
+export const DEFAULT_STROKE: Omit<Stroke, 'id' | 'kind'> = {
+  points: [],
+  size: 0.04,
+  hardness: 0.8,
+  opacity: 1,
+  color: '#ff3b30',
+  mosaicSize: 0.02,
+  blurRadius: 0.008,
+  region: { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
+  regionFilters: { ...NEUTRAL_FILTER },
+  regionHsl: { ...DEFAULT_HSL },
+}
+
+/** 笔刷尺寸的取值范围（占画布宽）。 */
+export const STROKE_MIN_SIZE = 0.005
+export const STROKE_MAX_SIZE = 0.5
+/** 马赛克块大小的取值范围。 */
+export const MOSAIC_MIN_SIZE = 0.004
+export const MOSAIC_MAX_SIZE = 0.2
+/** 模糊半径的取值范围。 */
+export const BLUR_MIN_RADIUS = 0.001
+export const BLUR_MAX_RADIUS = 0.05
+
+/** 夹住笔刷尺寸。 */
+export function clampStrokeSize(v: number): number {
+  return Math.max(STROKE_MIN_SIZE, Math.min(STROKE_MAX_SIZE, v))
+}
+
+/**
+ * 点到某条线段的距离。
+ *
+ * 用于「点一下画一个点」与「两次采样之间补点」——鼠标移动事件的采样是离散的，
+ * 快速划动时两个采样点之间可能隔很远，不插值会画出一串断续的圆点而不是线。
+ */
+export function distToSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): number {
+  const dx = x2 - x1
+  const dy = y2 - y1
+  const lenSq = dx * dx + dy * dy
+  if (lenSq === 0) {
+    return Math.hypot(px - x1, py - y1)
+  }
+  // 投影参数夹到 0..1，保证最近点落在线段内（而不是延长线上）
+  let t = ((px - x1) * dx + (py - y1) * dy) / lenSq
+  t = Math.max(0, Math.min(1, t))
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+}
+
+/**
+ * 路径在**任意画布尺寸**下需要覆盖的像素包围盒（含笔刷半径的外扩）。
+ *
+ * 抽出来是为了：预览与导出共用同一套"哪些像素要动"的判断，
+ * 且能把重放限制在局部 —— 全图重算在大图上不可接受。
+ */
+export function strokeBounds(
+  stroke: Stroke,
+  cw: number,
+  ch: number,
+): Rect | null {
+  if (cw <= 0 || ch <= 0) {
+    return null
+  }
+  if (stroke.kind === 'region') {
+    const r = stroke.region
+    return {
+      x: r.x * cw,
+      y: r.y * ch,
+      w: r.w * cw,
+      h: r.h * ch,
+    }
+  }
+  if (stroke.points.length === 0) {
+    return null
+  }
+  const pad = cw * Math.max(0, stroke.size)
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const p of stroke.points) {
+    const x = p.x * cw
+    const y = p.y * ch
+    minX = Math.min(minX, x)
+    minY = Math.min(minY, y)
+    maxX = Math.max(maxX, x)
+    maxY = Math.max(maxY, y)
+  }
+  return {
+    x: minX - pad,
+    y: minY - pad,
+    w: maxX - minX + pad * 2,
+    h: maxY - minY + pad * 2,
+  }
+}
+
+/**
+ * 笔迹的"有效覆盖"判断：某个像素是否在笔迹范围内，以及在范围内的**强度**（0..1）。
+ *
+ * # 为什么要单独抽出来
+ *
+ * 三种工具都要这个判断（画什么颜色另说），而它是纯几何、可精确验证。
+ * 强度用于硬度羽化与不透明度叠加 —— 写错会让笔迹出现硬边或整体过淡。
+ *
+ * # 硬度的语义
+ *
+ * 距路径中心 `d`、笔刷半径 `r`：
+ * - `hardness = 1`：`d <= r` 全强度（硬边）
+ * - `hardness = 0`：从中心线性衰减到 `r` 处归零
+ * - 中间值：内圈 `r * hardness` 为全强度，之后线性衰减到 `r`
+ */
+export function strokeInfluence(
+  stroke: Stroke,
+  px: number,
+  py: number,
+  cw: number,
+  ch: number,
+): number {
+  if (stroke.kind === 'region') {
+    const r = stroke.region
+    const x0 = r.x * cw
+    const y0 = r.y * ch
+    const x1 = (r.x + r.w) * cw
+    const y1 = (r.y + r.h) * ch
+    return px >= x0 && px <= x1 && py >= y0 && py <= y1 ? 1 : 0
+  }
+
+  const r = cw * Math.max(0, stroke.size)
+  if (r <= 0 || stroke.points.length === 0) {
+    return 0
+  }
+
+  // 求点到路径的**最短距离**（逐线段算，取最小）
+  let d = Infinity
+  if (stroke.points.length === 1) {
+    const p = stroke.points[0]
+    d = Math.hypot(px - p.x * cw, py - p.y * ch)
+  } else {
+    for (let i = 1; i < stroke.points.length; i++) {
+      const a = stroke.points[i - 1]
+      const b = stroke.points[i]
+      d = Math.min(d, distToSegment(px, py, a.x * cw, a.y * ch, b.x * cw, b.y * ch))
+    }
+  }
+
+  if (d >= r) {
+    return 0
+  }
+  const hard = Math.max(0, Math.min(1, stroke.hardness))
+  // 全强度内圈半径
+  const inner = r * hard
+  if (d <= inner) {
+    return 1
+  }
+  // 内圈边缘 → 外边缘线性衰减
+  const span = r - inner
+  if (span <= 0) {
+    return 1
+  }
+  return Math.max(0, 1 - (d - inner) / span)
+}
+
+/**
+ * 把像素区域打成马赛克（**就地修改**）。
+ *
+ * # 实现：块内取平均再回填
+ *
+ * 平均而不是取左上角像素：取单点会让马赛克里出现不相关的杂色（尤其有噪点的
+ * 照片），平均能保留区域的整体色调，看起来像"低分辨率版本"而不是"花屏"。
+ *
+ * # 为什么按 alpha 加权
+ *
+ * 透明/半透明区域（抠图后的背景）不该把透明像素的颜色也算进去 ——
+ * 那会让马赛克的边缘发黑（透明像素的 RGB 通常是 0）。
+ */
+export function applyMosaic(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  blockSize: number,
+): void {
+  const bs = Math.max(2, Math.round(blockSize))
+  if (width <= 0 || height <= 0) {
+    return
+  }
+
+  for (let by = 0; by < height; by += bs) {
+    for (let bx = 0; bx < width; bx += bs) {
+      const x1 = Math.min(bx + bs, width)
+      const y1 = Math.min(by + bs, height)
+      let r = 0
+      let g = 0
+      let b = 0
+      let a = 0
+      let n = 0
+      let alphaSum = 0
+
+      for (let y = by; y < y1; y++) {
+        for (let x = bx; x < x1; x++) {
+          const i = (y * width + x) * 4
+          const av = data[i + 3]
+          // alpha 加权（见函数头说明）
+          r += data[i] * av
+          g += data[i + 1] * av
+          b += data[i + 2] * av
+          a += av
+          alphaSum += av
+          n++
+        }
+      }
+      if (n === 0) {
+        continue
+      }
+      const denom = alphaSum > 0 ? alphaSum : n
+      const avgR = r / denom
+      const avgG = g / denom
+      const avgB = b / denom
+      const avgA = a / n
+
+      for (let y = by; y < y1; y++) {
+        for (let x = bx; x < x1; x++) {
+          const i = (y * width + x) * 4
+          data[i] = avgR
+          data[i + 1] = avgG
+          data[i + 2] = avgB
+          data[i + 3] = avgA
+        }
+      }
+    }
+  }
+}
+
+/**
+ * 对像素区域做**盒式模糊**（就地修改）。
+ *
+ * # 为什么用盒式而不是真高斯
+ *
+ * 盒式（两次一维滑动窗口）是 O(n)，高斯卷积是 O(n·k²)。在浏览器主线程里
+ * 对大图做真高斯会明显卡顿。盒式模糊**两次**（水平 + 垂直）的结果已经非常
+ * 接近高斯（中心极限定理），肉眼几乎分辨不出，而快一个数量级。
+ *
+ * # 为什么读副本
+ *
+ * 水平方向的结果要作为垂直方向的输入，但直接就地写会让垂直方向读到"半成品"
+ * 的水平结果 —— 实际上这正是正确做法（可分离卷积本就该这样）。
+ * 真正需要副本的是**同一个方向内部**：滑动窗口求和时不能读到已改的像素。
+ * 这里用副本简化实现，代价是一份内存。
+ */
+export function applyBoxBlur(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  const r = Math.max(1, Math.round(radius))
+  // 只有宽度和高度都 <= 1 才无事可做。
+  //
+  // ⚠️ 不能写成 `width <= 1 || height <= 1`：那会让 1 像素高的细长区域
+  // **完全不被模糊**。用户用笔刷在窄条上涂模糊时会发现"没反应"。
+  // 两个方向各自判断（某方向只有 1 像素就跳过该方向）才对。
+  if (width <= 0 || height <= 0) {
+    return
+  }
+  if (width === 1 && height === 1) {
+    return
+  }
+
+  const src = new Float32Array(width * height * 4)
+  for (let i = 0; i < src.length; i++) {
+    src[i] = data[i]
+  }
+
+  // 水平方向
+  const tmp = new Float32Array(width * height * 4)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const o = (y * width + x) * 4
+      let sumR = 0
+      let sumG = 0
+      let sumB = 0
+      let sumA = 0
+      let n = 0
+      for (let k = -r; k <= r; k++) {
+        // 夹到边界（"复制边缘"在视觉上比"跳过"更自然，不会在边上变暗）
+        const sx = Math.max(0, Math.min(width - 1, x + k))
+        const si = (y * width + sx) * 4
+        sumR += src[si]
+        sumG += src[si + 1]
+        sumB += src[si + 2]
+        sumA += src[si + 3]
+        n++
+      }
+      tmp[o] = sumR / n
+      tmp[o + 1] = sumG / n
+      tmp[o + 2] = sumB / n
+      tmp[o + 3] = sumA / n
+    }
+  }
+
+  // 垂直方向
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const o = (y * width + x) * 4
+      let sumR = 0
+      let sumG = 0
+      let sumB = 0
+      let sumA = 0
+      let n = 0
+      for (let k = -r; k <= r; k++) {
+        const sy = Math.max(0, Math.min(height - 1, y + k))
+        const si = (sy * width + x) * 4
+        sumR += tmp[si]
+        sumG += tmp[si + 1]
+        sumB += tmp[si + 2]
+        sumA += tmp[si + 3]
+        n++
+      }
+      data[o] = sumR / n
+      data[o + 1] = sumG / n
+      data[o + 2] = sumB / n
+      data[o + 3] = sumA / n
+    }
+  }
+}
+
+/**
+ * 重放一条笔迹（就地修改像素）。
+ *
+ * # 为什么先算影响图再应用
+ *
+ * 三种工具都需要"每个像素的强度"，而算强度是纯几何。先算一遍强度图，
+ * 之后各工具只消费它 —— 避免在每个像素上重复算最短距离（那是 O(点数)，
+ * 大路径会慢到不可用）。
+ *
+ * # mosaic / blur 为什么要"先复制原图"
+ *
+ * 马赛克与模糊是**邻域**运算：就地修改会让后面处理的像素读到已改的值。
+ * 所以先把要动的区域抠出来做运算，再按强度混回去。
+ */
+export function applyStroke(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  stroke: Stroke,
+  cw: number,
+  ch: number,
+): void {
+  const bounds = strokeBounds(stroke, cw, ch)
+  if (!bounds || width <= 0 || height <= 0 || cw <= 0 || ch <= 0) {
+    return
+  }
+  // 画布尺寸与像素尺寸的比例（预览 1:1，导出可能不是）
+  const scaleX = width / cw
+  const scaleY = height / ch
+
+  // 夹到画布内（负坐标会让 getImageData 抛错）
+  const x0 = Math.max(0, Math.floor(bounds.x * scaleX))
+  const y0 = Math.max(0, Math.floor(bounds.y * scaleY))
+  const x1 = Math.min(width, Math.ceil((bounds.x + bounds.w) * scaleX))
+  const y1 = Math.min(height, Math.ceil((bounds.y + bounds.h) * scaleY))
+  const bw = x1 - x0
+  const bh = y1 - y0
+  if (bw <= 0 || bh <= 0) {
+    return
+  }
+
+  const opacity = Math.max(0, Math.min(1, stroke.opacity))
+  if (opacity <= 0) {
+    return
+  }
+
+  // 把局部区域抠出来（后续的邻域运算在副本上做）
+  const patch = new Uint8ClampedArray(bw * bh * 4)
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const src = ((y0 + y) * width + (x0 + x)) * 4
+      const dst = (y * bw + x) * 4
+      patch[dst] = data[src]
+      patch[dst + 1] = data[src + 1]
+      patch[dst + 2] = data[src + 2]
+      patch[dst + 3] = data[src + 3]
+    }
+  }
+
+  // 邻域类工具的"运算结果"（在副本上算）
+  if (stroke.kind === 'mosaic') {
+    applyMosaic(patch, bw, bh, cw * stroke.mosaicSize * scaleX)
+  } else if (stroke.kind === 'blur') {
+    applyBoxBlur(patch, bw, bh, cw * stroke.blurRadius * scaleX)
+  } else if (stroke.kind === 'region') {
+    // 区域：先按整体滤镜/HSL 处理副本，再按权重混回
+    applyColorFilters(patch, stroke.regionFilters)
+    if (stroke.regionFilters.sharpen > 0) {
+      applySharpen(patch, bw, bh, stroke.regionFilters.sharpen)
+    }
+    applyHslFilters(patch, stroke.regionHsl)
+  }
+
+  // 目标颜色（仅 brush 用）
+  const brushRgb = parseHexColor(stroke.color)
+
+  // 按权重把结果混回原图
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      // 换算回"逻辑坐标"（比例坐标 → 画布像素）供 strokeInfluence 使用
+      const lx = (x0 + x) / scaleX
+      const ly = (y0 + y) / scaleY
+      const w = strokeInfluence(stroke, lx, ly, cw, ch) * opacity
+      if (w <= 0) {
+        continue
+      }
+      const dst = ((y0 + y) * width + (x0 + x)) * 4
+      const sp = (y * bw + x) * 4
+
+      if (stroke.kind === 'brush') {
+        // 涂色：按权重向目标色插值（alpha 保持在原值上不透明化，
+        // 否则在透明背景上刷一笔会出现"半透明色块浮在空中"）
+        data[dst] = data[dst] + (brushRgb.r - data[dst]) * w
+        data[dst + 1] = data[dst + 1] + (brushRgb.g - data[dst + 1]) * w
+        data[dst + 2] = data[dst + 2] + (brushRgb.b - data[dst + 2]) * w
+      } else {
+        // 其余工具：结果已在 patch 里算好，按权重混回
+        data[dst] = data[dst] + (patch[sp] - data[dst]) * w
+        data[dst + 1] = data[dst + 1] + (patch[sp + 1] - data[dst + 1]) * w
+        data[dst + 2] = data[dst + 2] + (patch[sp + 2] - data[dst + 2]) * w
+        data[dst + 3] = data[dst + 3] + (patch[sp + 3] - data[dst + 3]) * w
+      }
+    }
+  }
+}
+
+/** 解析 `#rrggbb` / `#rgb` 颜色。非法输入回退到黑色（而不是 NaN → 静默不画）。 */
+export function parseHexColor(hex: string): { r: number; g: number; b: number } {
+  const s = (hex || '').trim().replace(/^#/, '')
+  if (s.length === 3) {
+    const r = parseInt(s[0] + s[0], 16)
+    const g = parseInt(s[1] + s[1], 16)
+    const b = parseInt(s[2] + s[2], 16)
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return { r, g, b }
+    }
+  } else if (s.length === 6) {
+    const r = parseInt(s.slice(0, 2), 16)
+    const g = parseInt(s.slice(2, 4), 16)
+    const b = parseInt(s.slice(4, 6), 16)
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return { r, g, b }
+    }
+  }
+  return { r: 0, g: 0, b: 0 }
+}
+
+/** 依次重放多条笔迹。 */
+export function applyStrokes(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  strokes: Stroke[],
+  cw: number,
+  ch: number,
+): void {
+  for (const s of strokes) {
+    applyStroke(data, width, height, s, cw, ch)
+  }
+}
+
+/**
+ * 把一串原始采样点**自适应补点**，让快速划动不会画成断续圆点。
+ *
+ * # 为什么按"最大间距"而不是固定插值
+ *
+ * 采样点疏密取决于设备与移动速度（鼠标事件频率固定，手快则间距大）。
+ * 按"相邻点间距不超过笔刷半径的一半"补点，能保证任何速度下笔迹都是连续的，
+ * 且慢速划动时不会产生大量冗余点（那是固定步长插值的问题）。
+ */
+export function densifyPoints(
+  points: StrokePoint[],
+  distance: number,
+  cw: number,
+  ch: number,
+): StrokePoint[] {
+  if (points.length < 2 || distance <= 0) {
+    return points
+  }
+  const out: StrokePoint[] = [points[0]]
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]
+    const b = points[i]
+    const ax = a.x * cw
+    const ay = a.y * ch
+    const bx = b.x * cw
+    const by = b.y * ch
+    const d = Math.hypot(bx - ax, by - ay)
+    const steps = Math.ceil(d / distance)
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps
+      out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+    }
+  }
+  return out
+}
+
+/** 画笔常用颜色。 */
+export const BRUSH_COLOR_PRESETS = [
+  '#ff3b30',
+  '#ff9500',
+  '#ffcc00',
+  '#34c759',
+  '#007aff',
+  '#af52de',
+  '#ffffff',
+  '#000000',
 ]
 
 // ==================== 导出 ====================

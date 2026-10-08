@@ -44,12 +44,15 @@ import {
   type CropConfig,
   type ExportConfig,
   type OverlayElement,
+  type Stroke,
+  type HslConfig,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
   NEUTRAL_FILTER,
   DEFAULT_WATERMARK,
   DEFAULT_CROP,
   DEFAULT_EXPORT,
+  DEFAULT_HSL,
   cropRectToPixels,
   exportSize,
   formatToMime,
@@ -57,6 +60,9 @@ import {
   isNeutralFilter,
   applyColorFilters,
   applySharpen,
+  applyHslFilters,
+  isNeutralHsl,
+  applyStrokes,
   drawBackground,
   drawTransformed,
   drawOverlays,
@@ -69,6 +75,8 @@ export interface EditorState {
   transform: ImageTransform
   background: BackgroundConfig
   filters: FilterConfig
+  /** HSL 精细调色（按色相通道）。与 `filters` 分开：那是整体调色。 */
+  hsl: HslConfig
   watermark: WatermarkConfig
   crop: CropConfig
   /**
@@ -78,6 +86,13 @@ export interface EditorState {
    * 撤销时改一个就改了全部（裁剪框踩过同样的坑，极难发现）。
    */
   elements: OverlayElement[]
+  /**
+   * 笔迹图层（画笔 / 马赛克 / 模糊 / 局部调整），数组顺序即绘制顺序。
+   *
+   * ⚠️ 同样要深拷 —— 且 `points` 是**嵌套数组**，浅拷只复制了数组引用，
+   * 后续 `push` 会同时改到所有快照（比元素图层更深一层的坑）。
+   */
+  strokes: Stroke[]
 }
 
 /** 撤销栈上限。 */
@@ -91,11 +106,24 @@ function initialState(): EditorState {
     transform: { ...IDENTITY_TRANSFORM },
     background: { ...DEFAULT_BACKGROUND },
     filters: { ...NEUTRAL_FILTER },
+    hsl: { ...DEFAULT_HSL },
     watermark: { ...DEFAULT_WATERMARK },
     // 裁剪框是嵌套对象，必须深拷一层 —— 浅拷贝会让所有快照共享同一个 rect，
     // 撤销/重做时改一个就改了全部（这类 bug 极难发现）
     crop: { ...DEFAULT_CROP, rect: { ...DEFAULT_CROP.rect } },
     elements: [],
+    strokes: [],
+  }
+}
+
+/** 深拷一条笔迹（`points` 是嵌套数组，必须逐点复制）。 */
+function cloneStroke(s: Stroke): Stroke {
+  return {
+    ...s,
+    points: s.points.map((p) => ({ ...p })),
+    region: { ...s.region },
+    regionFilters: { ...s.regionFilters },
+    regionHsl: { ...s.regionHsl },
   }
 }
 
@@ -104,9 +132,11 @@ function cloneState(s: EditorState): EditorState {
     transform: { ...s.transform },
     background: { ...s.background },
     filters: { ...s.filters },
+    hsl: { ...s.hsl },
     watermark: { ...s.watermark },
     crop: { ...s.crop, rect: { ...s.crop.rect } },
     elements: s.elements.map((e) => ({ ...e })),
+    strokes: s.strokes.map(cloneStroke),
   }
 }
 
@@ -366,15 +396,25 @@ export function useImageEditor(opts: UseImageEditorOptions) {
 
     ctx.restore()
 
-    // 5) 滤镜（像素级）
+    // 5) 像素级处理（滤镜 → HSL → 笔迹）
     //
     // ⚠️ 必须在 `ctx.restore()` **之后**做：像素读写用的是**设备像素**坐标，
     // 若在 scale 变换生效期间调用 getImageData，取到的区域会按逻辑坐标
     // 去索引物理像素 —— 缩放不是 1 时直接错位（预览缩小后滤镜只作用在左上角）。
     //
-    // 同理它也必须在元素绘制**之后**：滤镜作用于"整张成片"，
+    // 同理它也必须在元素绘制**之后**：这些处理作用于"整张成片"，
     // 用户加水印/文字就是希望它们一起被调色（与水印「不被调色」的定位不同）。
-    applyFilters(ctx, targetW, targetH)
+    //
+    // ⚠️ 顺序固定：滤镜 → HSL → 笔迹。笔迹在最后，因为马赛克/模糊是**破坏性**
+    // 的局部运算，若先做笔迹再做整体调色，打码区域会被滤镜二次影响
+    // （面色变了但马赛克块还在，看起来像"没打干净"）。
+    const needsPixels =
+      !isNeutralFilter(state.value.filters) ||
+      !isNeutralHsl(state.value.hsl) ||
+      state.value.strokes.length > 0
+    if (needsPixels) {
+      applyPixelPasses(ctx, targetW, targetH)
+    }
 
     // 供调试/校验：把实际使用的逻辑尺寸记录下来（避免 TS 未使用变量告警）
     void logicalW
@@ -382,28 +422,43 @@ export function useImageEditor(opts: UseImageEditorOptions) {
   }
 
   /**
-   * 对已绘制内容应用滤镜（就地读写像素）。
+   * 一次 `getImageData` 完成所有像素级处理。
    *
-   * 无滤镜时**完全跳过**：`getImageData` + `putImageData` 在大图上要搬运上千万
-   * 像素，无谓地做一遍会明显拖慢拖动与导出。
+   * # 为什么要合并成一遍
+   *
+   * `getImageData` + `putImageData` 在大图上要搬运上千万像素。三项各做一遍
+   * 就是三倍搬运量，拖动时明显掉帧。合并后只搬一次，中间结果都在内存里。
    */
-  function applyFilters(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    const f = state.value.filters
-    if (isNeutralFilter(f) || w <= 0 || h <= 0) {
-      return
-    }
+  function applyPixelPasses(ctx: CanvasRenderingContext2D, w: number, h: number): void {
     let img: ImageData
     try {
       img = ctx.getImageData(0, 0, w, h)
     } catch {
       // 画布被跨域图片污染时 getImageData 会抛 SecurityError。
-      // 静默跳过滤镜而不是让整个渲染失败 —— 用户至少还能看到未加滤镜的画面。
+      // 静默跳过而不是让整个渲染失败 —— 用户至少还能看到未处理的画面。
       return
     }
-    applyColorFilters(img.data, f)
-    if (f.sharpen > 0) {
-      applySharpen(img.data, w, h, f.sharpen)
+
+    const f = state.value.filters
+    if (!isNeutralFilter(f)) {
+      applyColorFilters(img.data, f)
+      if (f.sharpen > 0) {
+        applySharpen(img.data, w, h, f.sharpen)
+      }
     }
+
+    const hsl = state.value.hsl
+    if (!isNeutralHsl(hsl)) {
+      applyHslFilters(img.data, hsl)
+    }
+
+    if (state.value.strokes.length > 0) {
+      // 笔迹按**输出逻辑尺寸**（`outputSize`）重放，不是按设备像素 ——
+      // 笔迹参数存的是"占画布宽的比例"，用逻辑尺寸才能让预览与导出粗细一致。
+      const logical = outputSize.value
+      applyStrokes(img.data, w, h, state.value.strokes, logical.w, logical.h)
+    }
+
     ctx.putImageData(img, 0, 0)
   }
 
@@ -529,6 +584,47 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     })
   }
 
+  // ============ 笔迹图层（画笔 / 马赛克 / 模糊 / 局部调整）============
+
+  /** 笔迹 id 序号。 */
+  let strokeSeq = 0
+
+  /**
+   * 新增一条笔迹，返回它的 id。
+   *
+   * 一次性加入完整路径（而不是"开始 - 加点 - 结束"三步）：拖动过程用
+   * `updateStroke` 实时改最后一条，松手时 commit 一次 —— 这样一次涂抹
+   * 只占一档撤销，而不是每个采样点一档。
+   */
+  function addStroke(s: Omit<Stroke, 'id'>): string {
+    const id = `stroke-${++strokeSeq}`
+    commit((st) => {
+      st.strokes = [...st.strokes, { ...s, id, points: s.points.map((p) => ({ ...p })) }]
+    })
+    return id
+  }
+
+  /** 更新一条笔迹（写历史）。 */
+  function updateStroke(id: string, patch: Partial<Stroke>): void {
+    commit((s) => {
+      s.strokes = s.strokes.map((x) => (x.id === id ? { ...cloneStroke(x), ...patch } : x))
+    })
+  }
+
+  /** 删除一条笔迹。 */
+  function removeStroke(id: string): void {
+    commit((s) => {
+      s.strokes = s.strokes.filter((x) => x.id !== id)
+    })
+  }
+
+  /** 清空所有笔迹。 */
+  function clearStrokes(): void {
+    commit((s) => {
+      s.strokes = []
+    })
+  }
+
   // ============ 导出 ============
 
   /**
@@ -590,6 +686,11 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     updateElement,
     removeElement,
     moveElement,
+    // 笔迹图层
+    addStroke,
+    updateStroke,
+    removeStroke,
+    clearStrokes,
     // 渲染 / 导出
     render,
     scheduleRender,

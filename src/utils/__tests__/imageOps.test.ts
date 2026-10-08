@@ -42,6 +42,28 @@ import {
   normalizeAngle,
   STICKER_GROUPS,
   TEXT_COLOR_PRESETS,
+  DEFAULT_HSL,
+  isNeutralHsl,
+  rgbToHsl,
+  hslToRgb,
+  hueDistance,
+  hslWeight,
+  applyHslFilters,
+  DEFAULT_STROKE,
+  STROKE_MIN_SIZE,
+  STROKE_MAX_SIZE,
+  clampStrokeSize,
+  distToSegment,
+  strokeBounds,
+  strokeInfluence,
+  applyMosaic,
+  applyBoxBlur,
+  applyStroke,
+  applyStrokes,
+  parseHexColor,
+  densifyPoints,
+  BRUSH_COLOR_PRESETS,
+  type Stroke,
   type OverlayElement,
   type ImageTransform,
 } from '@/utils/imageOps'
@@ -1207,5 +1229,925 @@ describe('STICKER_GROUPS / TEXT_COLOR_PRESETS', () => {
   it('文字色预设包含黑白两个极端（覆盖绝大多数场景）', () => {
     expect(TEXT_COLOR_PRESETS).toContain('#ffffff')
     expect(TEXT_COLOR_PRESETS).toContain('#000000')
+  })
+})
+
+// ==================== HSL 精细调色 ====================
+
+describe('rgbToHsl / hslToRgb', () => {
+  it('纯红 → H=0', () => {
+    expect(rgbToHsl(255, 0, 0).h).toBeCloseTo(0)
+  })
+
+  it('纯绿 → H=120', () => {
+    expect(rgbToHsl(0, 255, 0).h).toBeCloseTo(120)
+  })
+
+  it('纯蓝 → H=240', () => {
+    expect(rgbToHsl(0, 0, 255).h).toBeCloseTo(240)
+  })
+
+  it('灰色饱和度 0', () => {
+    expect(rgbToHsl(128, 128, 128).s).toBeCloseTo(0)
+  })
+
+  it('黑/白明度为 0 / 1', () => {
+    expect(rgbToHsl(0, 0, 0).l).toBeCloseTo(0)
+    expect(rgbToHsl(255, 255, 255).l).toBeCloseTo(1)
+  })
+
+  it('往返转换保持数值（误差 < 1）', () => {
+    const cases: [number, number, number][] = [
+      [255, 0, 0],
+      [0, 255, 0],
+      [0, 0, 255],
+      [128, 64, 32],
+      [17, 200, 130],
+      [250, 200, 10],
+    ]
+    for (const [r, g, b] of cases) {
+      const hsl = rgbToHsl(r, g, b)
+      const back = hslToRgb(hsl.h, hsl.s, hsl.l)
+      expect(Math.abs(back.r - r)).toBeLessThan(1)
+      expect(Math.abs(back.g - g)).toBeLessThan(1)
+      expect(Math.abs(back.b - b)).toBeLessThan(1)
+    }
+  })
+
+  it('灰色（s=0）转回也是灰色', () => {
+    const back = hslToRgb(0, 0, 0.5)
+    expect(back.r).toBeCloseTo(back.g)
+    expect(back.g).toBeCloseTo(back.b)
+  })
+
+  it('色相 360 等价于 0（避免滑块拖到底出现跳变）', () => {
+    const a = hslToRgb(0, 1, 0.5)
+    const b = hslToRgb(360, 1, 0.5)
+    expect(b.r).toBeCloseTo(a.r)
+    expect(b.g).toBeCloseTo(a.g)
+    expect(b.b).toBeCloseTo(a.b)
+  })
+
+  it('负色相被规范到等价角度', () => {
+    const a = hslToRgb(-90, 1, 0.5)
+    const b = hslToRgb(270, 1, 0.5)
+    expect(a.r).toBeCloseTo(b.r)
+  })
+})
+
+describe('hueDistance', () => {
+  it('350° 与 10° 只差 20°（环形最短距离）', () => {
+    expect(hueDistance(350, 10)).toBeCloseTo(20)
+  })
+
+  it('直接相减会得到 340 —— 这是必须用环形距离的原因', () => {
+    expect(Math.abs(350 - 10)).toBe(340)
+    expect(hueDistance(350, 10)).not.toBe(340)
+  })
+
+  it('同色相距离 0', () => {
+    expect(hueDistance(120, 120)).toBe(0)
+  })
+
+  it('最大值是 180（对径）', () => {
+    expect(hueDistance(0, 180)).toBeCloseTo(180)
+  })
+
+  it('交换顺序结果相同', () => {
+    expect(hueDistance(30, 200)).toBeCloseTo(hueDistance(200, 30))
+  })
+
+  it('距离恒不超过 180', () => {
+    for (let a = 0; a < 360; a += 17) {
+      for (let b = 0; b < 360; b += 23) {
+        expect(hueDistance(a, b)).toBeLessThanOrEqual(180)
+      }
+    }
+  })
+})
+
+describe('hslWeight', () => {
+  const base = { ...DEFAULT_HSL, enabled: true, hue: 0, range: 30, feather: 0 }
+
+  it('未启用时权重为 0', () => {
+    expect(hslWeight(0, { ...base, enabled: false })).toBe(0)
+  })
+
+  it('中心处权重为 1', () => {
+    expect(hslWeight(0, base)).toBe(1)
+  })
+
+  it('硬边界（feather=0）时范围内全 1、范围外 0', () => {
+    expect(hslWeight(29, base)).toBe(1)
+    expect(hslWeight(31, base)).toBe(0)
+  })
+
+  it('范围内侧（色相环另一侧）也算命中 —— 调红色必须覆盖 350..360', () => {
+    expect(hslWeight(355, base)).toBe(1)
+  })
+
+  it('羽化让边缘权重线性衰减', () => {
+    const f = { ...base, feather: 1 }
+    expect(hslWeight(0, f)).toBe(1)
+    expect(hslWeight(15, f)).toBeCloseTo(0.5, 2)
+    expect(hslWeight(30, f)).toBe(0)
+  })
+
+  it('羽化系数越小衰减越慢（边界更"实"）', () => {
+    const gentle = { ...base, feather: 0.3 }
+    const strong = { ...base, feather: 1 }
+    expect(hslWeight(20, gentle)).toBeGreaterThan(hslWeight(20, strong))
+  })
+
+  it('range 为 0 时不崩塌（夹到最小 1）', () => {
+    expect(Number.isFinite(hslWeight(0, { ...base, range: 0 }))).toBe(true)
+  })
+})
+
+describe('isNeutralHsl', () => {
+  it('未启用即为中性', () => {
+    expect(isNeutralHsl({ ...DEFAULT_HSL, enabled: false })).toBe(true)
+  })
+
+  it('启用但三项都不变也是中性', () => {
+    expect(
+      isNeutralHsl({ ...DEFAULT_HSL, enabled: true, hueShift: 0, saturation: 1, lightness: 1 }),
+    ).toBe(true)
+  })
+
+  it('有色相偏移即非中性', () => {
+    expect(
+      isNeutralHsl({ ...DEFAULT_HSL, enabled: true, hueShift: 10, saturation: 1, lightness: 1 }),
+    ).toBe(false)
+  })
+})
+
+describe('applyHslFilters', () => {
+  /** 造一个 1×1 的像素数组。 */
+  const px = (r: number, g: number, b: number, a = 255) =>
+    new Uint8ClampedArray([r, g, b, a])
+
+  it('未启用时原样返回', () => {
+    const d = px(255, 0, 0)
+    applyHslFilters(d, { ...DEFAULT_HSL, enabled: false })
+    expect([d[0], d[1], d[2]]).toEqual([255, 0, 0])
+  })
+
+  it('命中色相且提升饱和度 → 颜色更浓（偏离中灰更远）', () => {
+    const d = px(200, 100, 100)
+    const before = rgbToHsl(d[0], d[1], d[2])
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: before.h,
+      range: 30,
+      feather: 0,
+      saturation: 1.6,
+      lightness: 1,
+    })
+    const after = rgbToHsl(d[0], d[1], d[2])
+    expect(after.s).toBeGreaterThan(before.s)
+  })
+
+  it('未命中色相 → 完全不变', () => {
+    const d = px(255, 0, 0)
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: 120, // 绿
+      range: 20,
+      feather: 0,
+      saturation: 0,
+    })
+    expect([d[0], d[1], d[2]]).toEqual([255, 0, 0])
+  })
+
+  it('低饱和像素被跳过（色相无定义，参与计算会被浮点误差染色）', () => {
+    const d = px(128, 128, 128)
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: 0,
+      range: 180,
+      feather: 0,
+      hueShift: 90,
+      saturation: 2,
+    })
+    // 灰色必须保持灰色：三通道仍然相等
+    expect(d[0]).toBe(d[1])
+    expect(d[1]).toBe(d[2])
+  })
+
+  it('完全透明像素被跳过', () => {
+    const d = px(255, 0, 0, 0)
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: 0,
+      range: 60,
+      feather: 0,
+      saturation: 0,
+    })
+    expect([d[0], d[1], d[2]]).toEqual([255, 0, 0])
+  })
+
+  it('色相偏移让红色转向（H 变化接近偏移量）', () => {
+    const d = px(255, 0, 0)
+    const before = rgbToHsl(d[0], d[1], d[2]).h
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: 0,
+      range: 30,
+      feather: 0,
+      hueShift: 60,
+      saturation: 1,
+      lightness: 1,
+    })
+    const after = rgbToHsl(d[0], d[1], d[2]).h
+    // 环形比较，避免 0/360 边界干扰
+    expect(hueDistance(after, before + 60)).toBeLessThan(3)
+  })
+
+  it('只在命中像素上生效（多像素数组只改其一）', () => {
+    // 两个像素：红（命中）与绿（不命中）
+    const d = new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 255])
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: 0,
+      range: 30,
+      feather: 0,
+      saturation: 0,
+    })
+    // 红被去色（R=G=B），绿原样
+    expect(d[0]).toBe(d[1])
+    expect(d[1]).toBe(d[2])
+    expect([d[4], d[5], d[6]]).toEqual([0, 255, 0])
+  })
+
+  it('alpha 始终不变', () => {
+    const d = px(255, 0, 0, 128)
+    applyHslFilters(d, {
+      ...DEFAULT_HSL,
+      enabled: true,
+      hue: 0,
+      range: 30,
+      feather: 0,
+      saturation: 0,
+    })
+    expect(d[3]).toBe(128)
+  })
+})
+
+// ==================== 笔迹（画笔 / 马赛克 / 模糊 / 区域）====================
+
+/** 造一条笔迹。 */
+const stroke = (over: Partial<Stroke> = {}): Stroke => ({
+  ...DEFAULT_STROKE,
+  id: 's1',
+  kind: 'brush',
+  points: [{ x: 0.5, y: 0.5 }],
+  ...over,
+})
+
+describe('DEFAULT_STROKE', () => {
+  it('默认是画笔', () => {
+    expect(DEFAULT_STROKE.size).toBeGreaterThan(0)
+  })
+
+  it('默认颜色是红色（最常用作标注）', () => {
+    expect(DEFAULT_STROKE.color).toBe('#ff3b30')
+  })
+
+  it('默认马赛克块大小在合理范围（2%）', () => {
+    expect(DEFAULT_STROKE.mosaicSize).toBeCloseTo(0.02)
+  })
+
+  it('默认区域有非零尺寸（拖框前就可见）', () => {
+    const r = DEFAULT_STROKE.region
+    expect(r.w).toBeGreaterThan(0)
+    expect(r.h).toBeGreaterThan(0)
+  })
+})
+
+describe('clampStrokeSize', () => {
+  it('过小抬到下限', () => {
+    expect(clampStrokeSize(0)).toBe(STROKE_MIN_SIZE)
+  })
+
+  it('过大压到上限', () => {
+    expect(clampStrokeSize(99)).toBe(STROKE_MAX_SIZE)
+  })
+
+  it('正常值原样返回', () => {
+    expect(clampStrokeSize(0.05)).toBe(0.05)
+  })
+})
+
+describe('distToSegment', () => {
+  it('点在线上距离 0', () => {
+    expect(distToSegment(5, 0, 0, 0, 10, 0)).toBeCloseTo(0)
+  })
+
+  it('点到垂足落在段内', () => {
+    expect(distToSegment(5, 3, 0, 0, 10, 0)).toBeCloseTo(3)
+  })
+
+  it('垂足在段外时取到端点的距离（不是延长线的距离）', () => {
+    // 点 (20,0) 到段 (0,0)-(10,0)：最近点是端点 (10,0)，距离 10 而不是 0
+    expect(distToSegment(20, 0, 0, 0, 10, 0)).toBeCloseTo(10)
+  })
+
+  it('退化成一点（零长度段）时按点距计算', () => {
+    expect(distToSegment(3, 4, 0, 0, 0, 0)).toBeCloseTo(5)
+  })
+
+  it('斜线段距离正确', () => {
+    // 点 (0,10) 到段 (0,0)-(10,10)：垂足在中点 (5,5)，距离 5√2
+    expect(distToSegment(0, 10, 0, 0, 10, 10)).toBeCloseTo(Math.sqrt(50), 1)
+  })
+})
+
+describe('strokeBounds', () => {
+  it('空路径返回 null（无点可画）', () => {
+    expect(strokeBounds(stroke({ points: [] }), 100, 100)).toBeNull()
+  })
+
+  it('画布尺寸为 0 返回 null', () => {
+    expect(strokeBounds(stroke(), 0, 0)).toBeNull()
+  })
+
+  it('包围盒含笔刷半径的外扩（否则边缘会被切掉）', () => {
+    const s = stroke({ points: [{ x: 0.5, y: 0.5 }], size: 0.1 })
+    const b = strokeBounds(s, 1000, 1000)!
+    // 中心 500，半径 100 → 左上 400
+    expect(b.x).toBeCloseTo(400)
+    expect(b.w).toBeCloseTo(200)
+  })
+
+  it('多点路径覆盖全部点的范围', () => {
+    const s = stroke({
+      points: [
+        { x: 0.1, y: 0.1 },
+        { x: 0.9, y: 0.9 },
+      ],
+      size: 0.02,
+    })
+    const b = strokeBounds(s, 1000, 1000)!
+    expect(b.w).toBeCloseTo(800 + 40) // 跨度 800 + 两侧半径
+  })
+
+  it('region 用区域框而不是路径', () => {
+    const s = stroke({
+      kind: 'region',
+      points: [{ x: 0.9, y: 0.9 }], // 应被忽略
+      region: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 },
+    })
+    const b = strokeBounds(s, 1000, 1000)!
+    expect(b.x).toBeCloseTo(100)
+    expect(b.y).toBeCloseTo(200)
+    expect(b.w).toBeCloseTo(300)
+    expect(b.h).toBeCloseTo(400)
+  })
+})
+
+describe('strokeInfluence', () => {
+  const s = stroke({ points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 1 })
+
+  it('笔心处强度为 1', () => {
+    expect(strokeInfluence(s, 500, 500, 1000, 1000)).toBe(1)
+  })
+
+  it('半径外强度为 0', () => {
+    expect(strokeInfluence(s, 500 + 101, 500, 1000, 1000)).toBe(0)
+  })
+
+  it('硬边（hardness=1）在半径内全强度', () => {
+    expect(strokeInfluence(s, 500 + 99, 500, 1000, 1000)).toBe(1)
+  })
+
+  it('软边（hardness=0）从中心线性衰减', () => {
+    const soft = stroke({ points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 0 })
+    expect(strokeInfluence(soft, 500, 500, 1000, 1000)).toBeCloseTo(1)
+    expect(strokeInfluence(soft, 550, 500, 1000, 1000)).toBeCloseTo(0.5, 2)
+  })
+
+  it('多段路径上任意一点附近都是全强度（不是只有端点）', () => {
+    const seg = stroke({
+      points: [
+        { x: 0.1, y: 0.5 },
+        { x: 0.9, y: 0.5 },
+      ],
+      size: 0.05,
+      hardness: 1,
+    })
+    expect(strokeInfluence(seg, 500, 500, 1000, 1000)).toBe(1)
+    expect(strokeInfluence(seg, 200, 500, 1000, 1000)).toBe(1)
+  })
+
+  it('region 在框内 1、框外 0', () => {
+    const r = stroke({
+      kind: 'region',
+      region: { x: 0.2, y: 0.2, w: 0.4, h: 0.4 },
+    })
+    expect(strokeInfluence(r, 400, 400, 1000, 1000)).toBe(1)
+    expect(strokeInfluence(r, 100, 100, 1000, 1000)).toBe(0)
+  })
+
+  it('零半径返回 0（不出现除零或 NaN）', () => {
+    expect(strokeInfluence(stroke({ size: 0 }), 500, 500, 1000, 1000)).toBe(0)
+  })
+})
+
+describe('applyMosaic', () => {
+  /** 造一块纯色位图。 */
+  const solid = (w: number, h: number, r: number, g: number, b: number) => {
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = r
+      d[i + 1] = g
+      d[i + 2] = b
+      d[i + 3] = 255
+    }
+    return d
+  }
+
+  it('纯色图打码后仍是纯色（平均值 = 原值）', () => {
+    const d = solid(8, 8, 100, 150, 200)
+    applyMosaic(d, 8, 8, 4)
+    expect(d[0]).toBe(100)
+    expect(d[1]).toBe(150)
+    expect(d[2]).toBe(200)
+  })
+
+  it('同一块内的像素被统一成同一个值（这才是"马赛克"）', () => {
+    // 左半黑右半白
+    const d = new Uint8ClampedArray(8 * 8 * 4)
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        const i = (y * 8 + x) * 4
+        const v = x < 4 ? 0 : 255
+        d[i] = v
+        d[i + 1] = v
+        d[i + 2] = v
+        d[i + 3] = 255
+      }
+    }
+    applyMosaic(d, 8, 8, 8)
+    // 整块取平均 → 全图同一个值（不再有左右差异）
+    const first = d[0]
+    for (let i = 0; i < d.length; i += 4) {
+      expect(d[i]).toBe(first)
+    }
+    expect(first).toBeGreaterThan(0)
+    expect(first).toBeLessThan(255)
+  })
+
+  it('块大小小于 2 时夹到 2（否则不是马赛克）', () => {
+    const d = solid(4, 4, 10, 20, 30)
+    applyMosaic(d, 4, 4, 1)
+    expect(d[0]).toBe(10)
+  })
+
+  it('负尺寸不崩溃', () => {
+    const d = solid(4, 4, 10, 20, 30)
+    expect(() => applyMosaic(d, -1, -1, 4)).not.toThrow()
+  })
+
+  it('alpha 参与加权（透明区域的 RGB 不会污染结果）', () => {
+    // 一半不透明白、一半全透明黑。
+    // ⚠️ 数组长度必须是 w*h*4 —— 漏掉 *4 会让越界写入被**静默丢弃**，
+    // 断言看到的是全 0（这个坑我踩过）
+    const d = new Uint8ClampedArray(8 * 4 * 4)
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 8; x++) {
+        const i = (y * 8 + x) * 4
+        if (x < 4) {
+          d[i] = d[i + 1] = d[i + 2] = 255
+          d[i + 3] = 255
+        } else {
+          d[i] = d[i + 1] = d[i + 2] = 0
+          d[i + 3] = 0
+        }
+      }
+    }
+    applyMosaic(d, 8, 4, 8)
+    // 透明像素权重 0，故平均后仍是白（而不是被黑色拉低）
+    expect(d[0]).toBe(255)
+    // alpha 本身取算术平均（4 个 255 + 4 个 0 → 128）
+    expect(d[3]).toBe(128)
+  })
+})
+
+describe('applyBoxBlur', () => {
+  it('纯色图模糊后不变', () => {
+    const d = new Uint8ClampedArray(8 * 8 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = 100
+      d[i + 1] = 100
+      d[i + 2] = 100
+      d[i + 3] = 255
+    }
+    applyBoxBlur(d, 8, 8, 2)
+    expect(d[0]).toBe(100)
+  })
+
+  it('黑白分界被柔化（中间出现灰，而不是硬切）', () => {
+    // 数组长度必须是 w*h*4（漏 *4 会静默丢弃越界写入）
+    const d = new Uint8ClampedArray(16 * 1 * 4)
+    for (let x = 0; x < 16; x++) {
+      const i = x * 4
+      const v = x < 8 ? 0 : 255
+      d[i] = d[i + 1] = d[i + 2] = v
+      d[i + 3] = 255
+    }
+    applyBoxBlur(d, 16, 1, 3)
+    // 分界处（第 7、8 个像素）应出现中间值
+    const v7 = d[7 * 4]
+    const v8 = d[8 * 4]
+    expect(v7).toBeGreaterThan(0)
+    expect(v7).toBeLessThan(255)
+    expect(v8).toBeGreaterThan(0)
+    expect(v8).toBeLessThan(255)
+  })
+
+  it('半径 0 被夹到 1（不出现无操作）', () => {
+    const d = new Uint8ClampedArray(4 * 1 * 4)
+    for (let x = 0; x < 4; x++) {
+      const i = x * 4
+      d[i] = d[i + 1] = d[i + 2] = x === 0 ? 0 : 255
+      d[i + 3] = 255
+    }
+    applyBoxBlur(d, 4, 1, 0)
+    expect(d[0]).toBeGreaterThan(0)
+  })
+
+  it('1 像素高的细长区域仍能被模糊（不能整体早退）', () => {
+    // ⚠️ 曾经的实现是 `if (width <= 1 || height <= 1) return`，
+    // 会让 1 像素高的区域完全不被处理 —— 用户涂模糊会"没反应"
+    const d = new Uint8ClampedArray(8 * 1 * 4)
+    for (let x = 0; x < 8; x++) {
+      const i = x * 4
+      d[i] = d[i + 1] = d[i + 2] = 90
+      d[i + 3] = 255
+    }
+    applyBoxBlur(d, 8, 1, 2)
+    // 纯色不该被改动（证明它确实跑过了而不是早退后"碰巧没变"）
+    expect(d[0]).toBe(90)
+    // 真正证明跑过的判据：含边界的图会被柔化
+    const e = new Uint8ClampedArray(8 * 1 * 4)
+    for (let x = 0; x < 8; x++) {
+      const i = x * 4
+      const v = x === 0 ? 0 : 255
+      e[i] = e[i + 1] = e[i + 2] = v
+      e[i + 3] = 255
+    }
+    applyBoxBlur(e, 8, 1, 2)
+    expect(e[0]).toBeGreaterThan(0)
+    expect(e[0]).toBeLessThan(255)
+  })
+
+  it('单像素宽不崩溃', () => {
+    const d = new Uint8ClampedArray(4)
+    d[0] = 10
+    d[1] = 20
+    d[2] = 30
+    d[3] = 255
+    expect(() => applyBoxBlur(d, 1, 1, 3)).not.toThrow()
+  })
+
+  it('模糊后中心值介于原图最小与最大之间（不产生越界色）', () => {
+    const d = new Uint8ClampedArray(9 * 9 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      const v = (i / 4) % 2 === 0 ? 0 : 255
+      d[i] = d[i + 1] = d[i + 2] = v
+      d[i + 3] = 255
+    }
+    applyBoxBlur(d, 9, 9, 2)
+    for (let i = 0; i < d.length; i += 4) {
+      expect(d[i]).toBeGreaterThanOrEqual(0)
+      expect(d[i]).toBeLessThanOrEqual(255)
+    }
+  })
+})
+
+describe('parseHexColor', () => {
+  it('解析 6 位十六进制', () => {
+    expect(parseHexColor('#ff3b30')).toEqual({ r: 255, g: 59, b: 48 })
+  })
+
+  it('解析 3 位缩写', () => {
+    expect(parseHexColor('#f00')).toEqual({ r: 255, g: 0, b: 0 })
+  })
+
+  it('不带 # 也能解析', () => {
+    expect(parseHexColor('00ff00')).toEqual({ r: 0, g: 255, b: 0 })
+  })
+
+  it('非法输入回退黑色（而不是 NaN → 静默不画）', () => {
+    expect(parseHexColor('nope')).toEqual({ r: 0, g: 0, b: 0 })
+    expect(parseHexColor('')).toEqual({ r: 0, g: 0, b: 0 })
+  })
+
+  it('大小写都能解析', () => {
+    expect(parseHexColor('#FFAA00')).toEqual(parseHexColor('#ffaa00'))
+  })
+})
+
+describe('densifyPoints', () => {
+  it('两点距离小于步长时只补中点', () => {
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 0.01, y: 0 },
+    ]
+    // 画布 1000 → 距离 10，步长 20 → 1 段，补 1 个点，共 2 个
+    const out = densifyPoints(pts, 20, 1000, 1000)
+    expect(out.length).toBe(2)
+  })
+
+  it('长距离被拆成多段（快速划动不画成断续圆点）', () => {
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+    ]
+    // 距离 1000，步长 100 → 10 段 → 11 个点
+    const out = densifyPoints(pts, 100, 1000, 1000)
+    expect(out.length).toBe(11)
+  })
+
+  it('保持首尾点不变', () => {
+    const pts = [
+      { x: 0.1, y: 0.2 },
+      { x: 0.9, y: 0.8 },
+    ]
+    const out = densifyPoints(pts, 50, 1000, 1000)
+    expect(out[0]).toEqual(pts[0])
+    expect(out[out.length - 1].x).toBeCloseTo(0.9)
+    expect(out[out.length - 1].y).toBeCloseTo(0.8)
+  })
+
+  it('点少于 2 个时原样返回', () => {
+    const pts = [{ x: 0.5, y: 0.5 }]
+    expect(densifyPoints(pts, 10, 1000, 1000)).toBe(pts)
+  })
+
+  it('步长 <= 0 时原样返回（避免除零）', () => {
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 1, y: 1 },
+    ]
+    expect(densifyPoints(pts, 0, 1000, 1000)).toBe(pts)
+  })
+
+  it('补点是等距的（不出现忽疏忽密）', () => {
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+    ]
+    const out = densifyPoints(pts, 100, 1000, 1000)
+    for (let i = 1; i < out.length; i++) {
+      expect(out[i].x - out[i - 1].x).toBeCloseTo(0.1, 3)
+    }
+  })
+})
+
+describe('applyStroke', () => {
+  /** 造一张纯色位图。 */
+  const solid = (w: number, h: number, r: number, g: number, b: number) => {
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = r
+      d[i + 1] = g
+      d[i + 2] = b
+      d[i + 3] = 255
+    }
+    return d
+  }
+
+  const center = (d: Uint8ClampedArray, w: number, x: number, y: number) => {
+    const i = (y * w + x) * 4
+    return [d[i], d[i + 1], d[i + 2]]
+  }
+
+  it('画笔在笔心处涂上目标色', () => {
+    const d = solid(100, 100, 255, 255, 255)
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({ kind: 'brush', points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 1, color: '#ff0000' }),
+      100,
+      100,
+    )
+    expect(center(d, 100, 50, 50)).toEqual([255, 0, 0])
+  })
+
+  it('画笔不影响远离路径的像素', () => {
+    const d = solid(100, 100, 255, 255, 255)
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({ points: [{ x: 0.5, y: 0.5 }], size: 0.05, hardness: 1, color: '#ff0000' }),
+      100,
+      100,
+    )
+    expect(center(d, 100, 5, 5)).toEqual([255, 255, 255])
+  })
+
+  it('不透明度影响混合结果', () => {
+    const d = solid(100, 100, 255, 255, 255)
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({
+        points: [{ x: 0.5, y: 0.5 }],
+        size: 0.1,
+        hardness: 1,
+        color: '#000000',
+        opacity: 0.5,
+      }),
+      100,
+      100,
+    )
+    // 白 → 50% 黑 ≈ 128（不是纯黑）
+    const [r] = center(d, 100, 50, 50)
+    expect(r).toBeGreaterThan(100)
+    expect(r).toBeLessThan(160)
+  })
+
+  it('不透明度 0 时完全不动', () => {
+    const d = solid(100, 100, 255, 255, 255)
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({ points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 1, opacity: 0 }),
+      100,
+      100,
+    )
+    expect(center(d, 100, 50, 50)).toEqual([255, 255, 255])
+  })
+
+  it('马赛克让区域失去细节（多色图变均匀）', () => {
+    // 棋盘格
+    const d = new Uint8ClampedArray(100 * 100 * 4)
+    for (let y = 0; y < 100; y++) {
+      for (let x = 0; x < 100; x++) {
+        const i = (y * 100 + x) * 4
+        const v = (x + y) % 2 === 0 ? 0 : 255
+        d[i] = d[i + 1] = d[i + 2] = v
+        d[i + 3] = 255
+      }
+    }
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({
+        kind: 'mosaic',
+        points: [{ x: 0.5, y: 0.5 }],
+        size: 0.3,
+        hardness: 1,
+        mosaicSize: 0.1,
+      }),
+      100,
+      100,
+    )
+    // 笔心处变成中间灰（棋盘被平均掉）
+    const [r] = center(d, 100, 50, 50)
+    expect(r).toBeGreaterThan(60)
+    expect(r).toBeLessThan(200)
+  })
+
+  it('模糊让硬边界变柔', () => {
+    // 左黑右白
+    const d = new Uint8ClampedArray(100 * 100 * 4)
+    for (let y = 0; y < 100; y++) {
+      for (let x = 0; x < 100; x++) {
+        const i = (y * 100 + x) * 4
+        const v = x < 50 ? 0 : 255
+        d[i] = d[i + 1] = d[i + 2] = v
+        d[i + 3] = 255
+      }
+    }
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({
+        kind: 'blur',
+        points: [{ x: 0.5, y: 0.5 }],
+        size: 0.15,
+        hardness: 1,
+        blurRadius: 0.05,
+      }),
+      100,
+      100,
+    )
+    // 分界处（x=49）出现中间值
+    const [r] = center(d, 100, 49, 50)
+    expect(r).toBeGreaterThan(0)
+    expect(r).toBeLessThan(255)
+  })
+
+  it('区域应用滤镜到框内，框外不变', () => {
+    const d = solid(100, 100, 200, 100, 100)
+    applyStroke(
+      d,
+      100,
+      100,
+      stroke({
+        kind: 'region',
+        points: [],
+        region: { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
+        opacity: 1,
+        regionFilters: { ...NEUTRAL_FILTER, saturation: 0 },
+      }),
+      100,
+      100,
+    )
+    // 框内（50,50）变灰
+    const [r, g, b] = center(d, 100, 50, 50)
+    expect(r).toBe(g)
+    expect(g).toBe(b)
+    // 框外（10,10）原样
+    expect(center(d, 100, 10, 10)).toEqual([200, 100, 100])
+  })
+
+  it('画布尺寸为 0 时静默返回', () => {
+    const d = solid(10, 10, 255, 255, 255)
+    expect(() => applyStroke(d, 10, 10, stroke(), 0, 0)).not.toThrow()
+  })
+
+  it('空路径不崩溃', () => {
+    const d = solid(10, 10, 255, 255, 255)
+    expect(() => applyStroke(d, 10, 10, stroke({ points: [] }), 10, 10)).not.toThrow()
+  })
+
+  it('笔迹在预览与导出尺寸下粗细一致（按比例换算）', () => {
+    // 同一笔迹在 100 与 200 的画布上，覆盖的**相对**范围应相同。
+    // 关键：笔迹参数（size）存的是"占画布宽的比例"，所以两边的相对半径一致。
+    const s = stroke({ points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 1, color: '#ff0000' })
+    const small = solid(100, 100, 255, 255, 255)
+    const big = solid(200, 200, 255, 255, 255)
+    applyStroke(small, 100, 100, s, 100, 100)
+    applyStroke(big, 200, 200, s, 200, 200)
+    // 半径 = 画布宽 × 0.1 → 小图 10px、大图 20px。
+    // 取"刚好在半径内"的位置验证：小图 (59,50) 距中心 9 < 10；大图 (118,100) 距 18 < 20
+    expect(center(small, 100, 59, 50)).toEqual([255, 0, 0])
+    expect(center(big, 200, 118, 100)).toEqual([255, 0, 0])
+    // 对照：小图的 (61,50) 距 11 > 10 未被涂；大图 (122,100) 距 22 > 20 未被涂。
+    // 两者**同时**不被涂，才说明粗细是"按比例"而非"按绝对像素"
+    expect(center(small, 100, 61, 50)).toEqual([255, 255, 255])
+    expect(center(big, 200, 122, 100)).toEqual([255, 255, 255])
+  })
+})
+
+describe('applyStrokes', () => {
+  it('多条笔迹依次生效（后面的覆盖前面的）', () => {
+    const d = new Uint8ClampedArray(100 * 100 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 255
+      d[i + 3] = 255
+    }
+    const list: Stroke[] = [
+      stroke({ id: 'a', points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 1, color: '#ff0000' }),
+      stroke({ id: 'b', points: [{ x: 0.5, y: 0.5 }], size: 0.1, hardness: 1, color: '#0000ff' }),
+    ]
+    applyStrokes(d, 100, 100, list, 100, 100)
+    const i = (50 * 100 + 50) * 4
+    // 后画的蓝色覆盖了红色
+    expect([d[i], d[i + 1], d[i + 2]]).toEqual([0, 0, 255])
+  })
+
+  it('空数组不崩溃', () => {
+    const d = new Uint8ClampedArray(4)
+    expect(() => applyStrokes(d, 1, 1, [], 1, 1)).not.toThrow()
+  })
+})
+
+describe('BRUSH_COLOR_PRESETS', () => {
+  it('包含黑白两端', () => {
+    expect(BRUSH_COLOR_PRESETS).toContain('#ffffff')
+    expect(BRUSH_COLOR_PRESETS).toContain('#000000')
+  })
+
+  it('全部能被无歧义解析（不会出现"选了没反应"）', () => {
+    // ⚠️ 不能用 `r+g+b > 0` 判断 —— `#000000` 合法地等于全 0，
+    // 那样会把正确的黑色误判成"解析失败"。正确判据是"解析结果等于预期值"。
+    for (const c of BRUSH_COLOR_PRESETS) {
+      const p = parseHexColor(c)
+      const hex = c.replace('#', '').toLowerCase()
+      expect(p.r).toBe(parseInt(hex.slice(0, 2), 16))
+      expect(p.g).toBe(parseInt(hex.slice(2, 4), 16))
+      expect(p.b).toBe(parseInt(hex.slice(4, 6), 16))
+    }
+  })
+
+  it('默认笔色在预设里', () => {
+    expect(BRUSH_COLOR_PRESETS).toContain(DEFAULT_STROKE.color)
   })
 })

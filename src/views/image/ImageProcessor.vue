@@ -199,6 +199,23 @@
           />
         </div>
 
+        <!-- ============ 涂抹（画笔/马赛克/模糊/局部调整）============ -->
+        <div v-else-if="activeTool === 'paint'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <PaintPanel
+            v-else
+            :active-kind="paintKind"
+            :params="paintParams"
+            :strokes="editor.state.value.strokes"
+            :region="paintRegion"
+            @kind="onPaintKind"
+            @remove="onStrokeRemove"
+            @clear-all="onStrokesClear"
+            @patch="onPaintPatch"
+            @live="onPaintLive"
+          />
+        </div>
+
         <!-- ============ 文字 / 贴纸（元素图层） ============ -->
         <div v-else-if="activeTool === 'layers'">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
@@ -361,6 +378,20 @@
             @live="onElementLive"
             @commit="onElementPatch"
           />
+          <PaintOverlay
+            v-else-if="activeTool === 'paint' && displayW > 0"
+            :mode="paintKind"
+            :brush-size="paintParams.size"
+            :display-w="displayW"
+            :display-h="displayH"
+            :region="paintRegion"
+            :current-points="activeStrokePoints"
+            @begin="onStrokeBegin"
+            @points="onStrokePoints"
+            @end="onStrokeEnd"
+            @region="onPaintRegionCommit"
+            @region-live="onPaintRegionLive"
+          />
         </template>
       </ImageEditorCanvas>
 
@@ -400,6 +431,8 @@ import ExportPanel from '@/components/image/ExportPanel.vue'
 import CropOverlay from '@/components/image/CropOverlay.vue'
 import OverlayLayer from '@/components/image/OverlayLayer.vue'
 import LayersPanel from '@/components/image/LayersPanel.vue'
+import PaintOverlay from '@/components/image/PaintOverlay.vue'
+import PaintPanel from '@/components/image/PaintPanel.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
@@ -417,8 +450,17 @@ import type {
   CropRect,
   ExportConfig,
   OverlayElement,
+  Stroke,
+  StrokeKind,
+  StrokePoint,
+  Rect,
 } from '@/utils/imageOps'
-import { DEFAULT_EXPORT, DEFAULT_OVERLAY, formatToExt } from '@/utils/imageOps'
+import {
+  DEFAULT_EXPORT,
+  DEFAULT_OVERLAY,
+  DEFAULT_STROKE,
+  formatToExt,
+} from '@/utils/imageOps'
 
 // ============ 编辑器实例 ============
 
@@ -464,8 +506,9 @@ type ToolId =
   | 'background'
   | 'geometry'
   | 'filter'
-  | 'watermark'
+  | 'paint'
   | 'layers'
+  | 'watermark'
   | 'crop'
   | 'collage'
   | 'export'
@@ -475,6 +518,7 @@ const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
+  { id: 'paint', label: '涂抹', icon: 'pencil', hint: '画笔涂色、马赛克打码、局部调整', needsImage: true },
   { id: 'layers', label: '文字贴纸', icon: 'smile', hint: '文字与贴纸图层，可拖动缩放旋转', needsImage: true },
   { id: 'watermark', label: '水印', icon: 'droplet', hint: '文字或图片水印，可平铺', needsImage: true },
   { id: 'crop', label: '裁剪', icon: 'crop', hint: '拖框裁剪，支持固定比例', needsImage: true },
@@ -1157,6 +1201,225 @@ function onElementLive(id: string, patch: Partial<OverlayElement>) {
  * 编辑器内部的 `measureText` 复用了同一份逻辑，保证预览与导出尺寸一致。
  */
 const measureText = editor.measureText
+
+// ============ 涂抹（画笔/马赛克/模糊/局部调整）============
+
+/** 当前涂抹工具类型。 */
+const paintKind = ref<StrokeKind>('brush')
+
+/**
+ * 当前参数。
+ *
+ * 与「已有笔迹」分开：用户在面板上调的参数要先能**预览笔刷大小**
+ * （还没落笔就看不到笔迹），所以需要一份"待用参数"。
+ * 使用同一 `patch` 通道修改，避免两套状态不一致。
+ */
+const paintParams = ref<Omit<Stroke, 'id' | 'kind'>>({
+  ...DEFAULT_STROKE,
+  points: [],
+  region: { ...DEFAULT_STROKE.region },
+  regionFilters: { ...DEFAULT_STROKE.regionFilters },
+  regionHsl: { ...DEFAULT_STROKE.regionHsl },
+})
+
+/** 区域框（比例坐标）。区域笔迹创建后从笔迹反读，未创建前用这份。 */
+const paintRegion = ref<Rect>({ ...DEFAULT_STROKE.region })
+
+/** 正在涂抹的笔迹 id。null = 未在涂抹。 */
+let paintingStrokeId: string | null = null
+
+/**
+ * 正在涂抹的笔迹的点。
+ *
+ * 不用 `paintParams.points`：那份是"待用参数"，涂抹中的点属于**笔迹状态**。
+ * 混在一起会让"涂抹中改参数"意外清掉已画的点。
+ */
+const activeStrokePoints = ref<StrokePoint[]>([])
+
+/** 当前生效的区域笔迹（若已有）。 */
+const activeRegionStroke = computed(
+  () => editor.state.value.strokes.filter((s) => s.kind === 'region').slice(-1)[0] ?? null,
+)
+
+/**
+ * 切换涂抹工具。
+ *
+ * 区域笔迹是**单例**（画面同时只能有一个调整区域，多个区域框会互相遮挡且
+ * 难以分辨）：切到其他工具时保留，再切回来继续用同一条；
+ * 而画笔/马赛克是累积的（可以补涂），不复用。
+ */
+function onPaintKind(kind: StrokeKind) {
+  paintKind.value = kind
+  if (kind === 'region') {
+    // 已有区域笔迹 → 用它的框与参数；否则用当前参数
+    const s = activeRegionStroke.value
+    if (s) {
+      paintRegion.value = { ...s.region }
+      paintParams.value = {
+        ...paintParams.value,
+        region: { ...s.region },
+        regionFilters: { ...s.regionFilters },
+        regionHsl: { ...s.regionHsl },
+      }
+    }
+  }
+}
+
+/** 一次涂抹开始：创建一条只有起点的笔迹。 */
+function onStrokeBegin() {
+  activeStrokePoints.value = []
+  paintingStrokeId = null
+}
+
+/**
+ * 涂抹过程中的点。
+ *
+ * 第一批点到达时创建笔迹，之后用 `setLive` 追加 —— **不写历史**，
+ * 否则每个采样点都会产生一档撤销（一次涂抹会灌满整个撤销栈）。
+ * 松手时 `onStrokeEnd` 统一提交一次。
+ */
+function onStrokePoints(pts: StrokePoint[]) {
+  if (!hasImage.value) {
+    return
+  }
+  activeStrokePoints.value = [...activeStrokePoints.value, ...pts]
+
+  if (!paintingStrokeId) {
+    // 首点：创建笔迹（写一次历史 —— 这次是"从无到有"，应当可撤销）
+    paintingStrokeId = editor.addStroke({
+      ...paintParams.value,
+      kind: paintKind.value,
+      points: [...activeStrokePoints.value],
+    })
+    return
+  }
+
+  // 后续点：只更新预览，不写历史
+  const id = paintingStrokeId
+  const points = [...activeStrokePoints.value]
+  editor.setLive((s) => {
+    s.strokes = s.strokes.map((x) => (x.id === id ? { ...x, points } : x))
+  })
+}
+
+/**
+ * 涂抹结束：提交最终路径（写历史）。
+ *
+ * 这里刻意"先删再加"：首点时创建的那条笔迹只含起点，若直接提交最终点，
+ * 撤销栈里会留下"起点版本"这一档（用户撤销一次会觉得"没反应"）。
+ * 删掉首点版本再以完整路径重新提交，一次涂抹恰好一档撤销。
+ */
+function onStrokeEnd() {
+  const id = paintingStrokeId
+  paintingStrokeId = null
+  activeStrokePoints.value = []
+  if (!id) {
+    return
+  }
+  const points = editor.state.value.strokes.find((s) => s.id === id)?.points ?? []
+  editor.commit((s) => {
+    s.strokes = s.strokes.filter((x) => x.id !== id)
+  })
+  // 只有真正画出了内容才留档（点一下没拖动 = 一个点，仍算有效）
+  if (points.length > 0) {
+    editor.addStroke({ ...paintParams.value, kind: paintKind.value, points })
+  }
+}
+
+/** 删除一条笔迹。 */
+function onStrokeRemove(id: string) {
+  editor.removeStroke(id)
+}
+
+/** 清空所有笔迹。 */
+function onStrokesClear() {
+  editor.clearStrokes()
+}
+
+/**
+ * 参数提交（写历史）。
+ *
+ * # 为什么区域参数改动要"落到笔迹上"
+ *
+ * 区域参数（滤镜/HSL）改动后必须立刻在画面上可见。但区域本身是一条笔迹，
+ * 所以这里：有笔迹就改笔迹，**没有就自动创建一条**（用当前区域框）。
+ *
+ * ⚠️ 必须自动创建，不能"等用户拖框才生效"：用户的心理模型是
+ * "我调了参数 → 画面就变了"。若只改参数不建笔迹，滑块会动而画面纹丝不动
+ * —— 看起来像"参数没生效"的功能故障。（这个坑我踩过：预设点了没反应。）
+ */
+function onPaintPatch(patch: Partial<Omit<Stroke, 'id' | 'kind'>>) {
+  paintParams.value = { ...paintParams.value, ...patch }
+  paintRegion.value = patch.region ? { ...patch.region } : paintRegion.value
+
+  if (paintKind.value !== 'region') {
+    return
+  }
+  const cur = activeRegionStroke.value
+  if (cur) {
+    editor.updateStroke(cur.id, patch)
+    return
+  }
+  // 还没有区域笔迹 → 以当前参数 + 当前区域框创建一条，让参数立刻可见
+  editor.addStroke({
+    ...paintParams.value,
+    kind: 'region',
+    points: [],
+    region: { ...paintRegion.value },
+  })
+}
+
+/** 参数实时预览（不写历史）。 */
+function onPaintLive(patch: Partial<Omit<Stroke, 'id' | 'kind'>>) {
+  paintParams.value = { ...paintParams.value, ...patch }
+  if (patch.region) {
+    paintRegion.value = { ...patch.region }
+  }
+
+  if (paintKind.value !== 'region') {
+    return
+  }
+  const cur = activeRegionStroke.value
+  if (cur) {
+    const id = cur.id
+    editor.setLive((s) => {
+      s.strokes = s.strokes.map((x) => (x.id === id ? { ...x, ...patch } : x))
+    })
+  }
+}
+
+/** 区域框拖动中的实时预览（不写历史）。 */
+function onPaintRegionLive(rect: Rect) {
+  paintRegion.value = { ...rect }
+  const cur = activeRegionStroke.value
+  if (cur) {
+    const id = cur.id
+    editor.setLive((s) => {
+      s.strokes = s.strokes.map((x) => (x.id === id ? { ...x, region: { ...rect } } : x))
+    })
+  }
+}
+
+/**
+ * 区域框确定（写历史）。
+ *
+ * 没有区域笔迹则**创建一条** —— 这样"局部调整"这个工具不需要用户额外
+ * 点"新建"，拖出框就已经生效。已有则更新。
+ */
+function onPaintRegionCommit(rect: Rect) {
+  paintRegion.value = { ...rect }
+  const cur = activeRegionStroke.value
+  if (cur) {
+    editor.updateStroke(cur.id, { region: { ...rect } })
+    return
+  }
+  editor.addStroke({
+    ...paintParams.value,
+    kind: 'region',
+    points: [],
+    region: { ...rect },
+  })
+}
 
 // ============ 状态栏 ============
 

@@ -585,3 +585,183 @@ describe('ImageProcessor - 文字贴纸图层', () => {
     expect(w.text()).toContain('图层（1）')
   })
 })
+
+describe('ImageProcessor - 涂抹（画笔/马赛克/模糊/局部调整）', () => {
+  it('工具区提供「涂抹」入口', async () => {
+    const w = await mountPage()
+    expect(btn(w, '涂抹')).toBeTruthy()
+  })
+
+  it('未载入图片时不可进入', async () => {
+    const w = await mountPage()
+    expect(btn(w, '涂抹')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('载入后可进入，默认画笔并显示四种工具', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+
+    // 四个子工具按钮
+    for (const label of ['画笔', '马赛克', '模糊', '局部调整']) {
+      expect(btn(w, label)).toBeTruthy()
+    }
+    // 画笔专有参数
+    expect(w.text()).toContain('笔刷大小')
+    expect(w.text()).toContain('边缘硬度')
+    expect(w.text()).toContain('不透明度')
+    // 空态提示
+    expect(w.text()).toContain('还没有笔迹')
+  })
+
+  it('切到马赛克显示块大小参数，切到模糊显示模糊强度', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '马赛克')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('马赛克块大小')
+
+    await btn(w, '模糊')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('模糊强度')
+  })
+
+  it('切到局部调整显示区域参数与 HSL 开关，且不再有笔刷大小', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '局部调整')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('区域调整')
+    expect(w.text()).toContain('按色相精准调色')
+    expect(w.text()).not.toContain('笔刷大小')
+    // 区域调整的滤镜滑块
+    expect(w.text()).toContain('亮度')
+    expect(w.text()).toContain('对比度')
+  })
+
+  it('局部调整的快捷预设可点，启用 HSL 后出现色相滑块', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    await btn(w, '局部调整')!.trigger('click')
+    await flushPromises()
+
+    expect(btn(w, '提亮')).toBeTruthy()
+    expect(btn(w, '暖调')).toBeTruthy()
+
+    // HSL 复选框
+    const hslCb = w.findAll('input[type="checkbox"]').find((c) => {
+      const label = c.element.parentElement?.textContent ?? ''
+      return label.includes('按色相精准调色')
+    })
+    expect(hslCb).toBeTruthy()
+    await hslCb!.setValue(true)
+    await flushPromises()
+    expect(w.text()).toContain('目标色相')
+    expect(w.text()).toContain('作用范围')
+    expect(w.text()).toContain('色相偏移')
+  })
+
+  it('涂抹面板不再显示「该功能正在开发中」', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('该功能正在开发中')
+  })
+
+  it('切到其他工具再回来，涂抹参数保留', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    await btn(w, '马赛克')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('马赛克块大小')
+
+    await btn(w, '滤镜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    // 工具选择保留
+    expect(w.text()).toContain('马赛克块大小')
+  })
+
+  it('画笔颜色预设可选', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    // 颜色预设是 title 为色值的按钮
+    const preset = w.findAll('button').find((b) => b.attributes('title') === '#ff3b30')
+    expect(preset).toBeTruthy()
+  })
+})
+
+describe('ImageProcessor - 局部调整参数自动生效', () => {
+  it('未拖框时点快捷预设也应产生区域笔迹（否则"点了没反应"）', async () => {
+    // ⚠️ 这是踩过的真 bug：预设只改了面板参数，却没有创建 region 笔迹，
+    // 于是滑块动了、画布纹丝不动 —— 用户看起来就是"功能坏了"。
+    // 修法：没有区域笔迹时，以当前区域框自动创建一条。
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    await btn(w, '局部调整')!.trigger('click')
+    await flushPromises()
+
+    // 进入时还没有笔迹
+    expect(w.text()).toContain('还没有笔迹')
+
+    await btn(w, '压暗')!.trigger('click')
+    await flushPromises()
+
+    // 应当出现一条笔迹（且不是"还没有笔迹"）
+    expect(w.text()).not.toContain('还没有笔迹')
+    expect(w.text()).toContain('笔迹（1）')
+    expect(w.text()).toContain('局部调整')
+  })
+
+  it('连续点不同预设只保留一条区域笔迹（不重复叠加）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    await btn(w, '局部调整')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '压暗')!.trigger('click')
+    await flushPromises()
+    await btn(w, '提亮')!.trigger('click')
+    await flushPromises()
+
+    // 区域调整是**单例**：画面同时只有一个调整区域
+    expect(w.text()).toContain('笔迹（1）')
+  })
+
+  it('切换预设时可撤销回上一步参数', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '涂抹')!.trigger('click')
+    await flushPromises()
+    await btn(w, '局部调整')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '压暗')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeUndefined()
+
+    await btn(w, '撤销')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('还没有笔迹')
+  })
+})
