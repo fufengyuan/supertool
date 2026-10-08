@@ -1,0 +1,454 @@
+/**
+ * 图像编辑器核心（组合式函数）。
+ *
+ * # 设计要点
+ *
+ * ## 1. 状态与资源分离
+ *
+ * 编辑状态（背景配置、几何变换）里**只存资源 id，不存图片元素**。
+ * 图片元素（`HTMLImageElement` / `ImageBitmap`）放在独立的资源表里。
+ *
+ * 为什么：撤销/重做要对状态做**快照**。若状态里含 DOM 元素，快照会持有
+ * 元素引用（内存泄漏），且无法深拷贝比较。只存 id 后，快照就是纯数据。
+ *
+ * ## 2. 单画布而非多图层
+ *
+ * 当前功能集（背景 + 变换）不需要真正的图层树 —— 那会带来 z-order、混合模式、
+ * 图层增删等一整套复杂度。这里用"一次绘制按固定顺序合成"：
+ *
+ * ```
+ * 清空 → 背景 → 主体（带变换）
+ * ```
+ *
+ * 将来要加贴纸/文字时，在中间插一层"叠加层数组"即可，接口不用改。
+ *
+ * ## 3. 预览与导出分离分辨率
+ *
+ * 预览限制在 `previewSize` 上限内（保证拖动流畅），导出用**原始全分辨率**。
+ * 两者共用同一个 `composeTo()`，所以所见即所得。
+ *
+ * ## 4. 渲染节流
+ *
+ * 用 `requestAnimationFrame` 合并同一帧内的多次状态变更 —— 拖动滑块时
+ * 每秒可能触发上百次变更，逐次重绘会掉帧。
+ */
+
+import { ref, shallowRef, computed, onUnmounted, type Ref } from 'vue'
+import {
+  type AssetId,
+  type ImageAsset,
+  type ImageTransform,
+  type BackgroundConfig,
+  IDENTITY_TRANSFORM,
+  DEFAULT_BACKGROUND,
+  drawBackground,
+  drawTransformed,
+  outputSizeFor,
+  previewSize,
+} from '@/utils/imageOps'
+
+/** 可快照的编辑状态（**只含纯数据**，见文件头说明）。 */
+export interface EditorState {
+  transform: ImageTransform
+  background: BackgroundConfig
+}
+
+/** 撤销栈上限。 */
+const MAX_HISTORY = 50
+
+/** 默认预览上限（像素）。 */
+const DEFAULT_PREVIEW_MAX = 1600
+
+function initialState(): EditorState {
+  return {
+    transform: { ...IDENTITY_TRANSFORM },
+    background: { ...DEFAULT_BACKGROUND },
+  }
+}
+
+function cloneState(s: EditorState): EditorState {
+  return {
+    transform: { ...s.transform },
+    background: { ...s.background },
+  }
+}
+
+/** 解码结果：可绘制源 + 尺寸。 */
+export interface DecodedAsset {
+  source: CanvasImageSource
+  width: number
+  height: number
+}
+
+/** 解码器：把输入转成可绘制资源。 */
+export type ImageDecoder = (input: File | Blob | string) => Promise<DecodedAsset>
+
+export interface UseImageEditorOptions {
+  /** 预览画布。未挂载前 render 是空操作。 */
+  canvas: Ref<HTMLCanvasElement | null>
+  /** 预览边长上限（像素）。 */
+  previewMax?: number
+  /**
+   * 自定义解码器。
+   *
+   * 默认用浏览器 API 解码。留出这个口子有两个用途：
+   * 1. **测试**：jsdom 无法解码图片（`Image` 不会触发 load、
+   *    没有 `createImageBitmap`），不注入假解码器就无法验证"载入后"的行为；
+   * 2. **扩展**：将来接入非浏览器解码（如调用后端解 RAW）时可替换。
+   */
+  decode?: ImageDecoder
+}
+
+export function useImageEditor(opts: UseImageEditorOptions) {
+  const previewMax = opts.previewMax ?? DEFAULT_PREVIEW_MAX
+  // 解码器：可注入（见 UseImageEditorOptions.decode 说明）
+  const decode = opts.decode ?? decodeToAsset
+
+  // ============ 资源表 ============
+
+  /**
+   * 资源表：id → 图片。
+   *
+   * 用 `shallowRef` + Map：图片元素本身不需要响应式（它是绘制输入而非渲染数据），
+   * 深层响应式反而会给 DOM 元素加代理，既浪费又可能触发意外行为。
+   */
+  const assets = shallowRef(new Map<AssetId, ImageAsset>())
+  let assetSeq = 0
+
+  /** 主体图资源 id。 */
+  const sourceAssetId = ref<AssetId | null>(null)
+
+  function registerAsset(source: CanvasImageSource, width: number, height: number): AssetId {
+    const id = `asset-${++assetSeq}`
+    const next = new Map(assets.value)
+    next.set(id, { id, source, width, height })
+    assets.value = next
+    return id
+  }
+
+  /** 按 id 取资源（供绘制函数回调）。 */
+  const resolveAsset = (id: AssetId | null): ImageAsset | undefined =>
+    id ? assets.value.get(id) : undefined
+
+  // ============ 状态 ============
+
+  const state = ref<EditorState>(initialState())
+
+  /** 主体图原始尺寸（用于计算输出尺寸）。 */
+  const sourceSize = ref({ w: 0, h: 0 })
+
+  /** 当前输出尺寸（应用变换后）。 */
+  const outputSize = computed(() =>
+    outputSizeFor(sourceSize.value.w, sourceSize.value.h, state.value.transform),
+  )
+
+  /** 预览渲染尺寸。 */
+  const previewDim = computed(() => previewSize(outputSize.value.w, outputSize.value.h, previewMax))
+
+  const hasImage = computed(() => sourceAssetId.value !== null)
+
+  // ============ 撤销 / 重做 ============
+
+  const undoStack = shallowRef<EditorState[]>([])
+  const redoStack = shallowRef<EditorState[]>([])
+
+  const canUndo = computed(() => undoStack.value.length > 0)
+  const canRedo = computed(() => redoStack.value.length > 0)
+
+  /**
+   * 提交一次变更（**会写入撤销栈**）。
+   *
+   * `mutate` 直接修改 `state.value`；函数返回后自动把**变更前**的快照压栈。
+   * 调用方无需手动管理快照 —— 这是最容易出错的地方（漏压栈 = 该步无法撤销）。
+   *
+   * ⚠️ 只在**用户完成一次操作**时调用（如滑块 `change` 而非 `input`）。
+   * 拖动过程中连续提交会把撤销栈灌满无意义的中间态。
+   */
+  function commit(mutate: (s: EditorState) => void): void {
+    const before = cloneState(state.value)
+    const draft = cloneState(state.value)
+    mutate(draft)
+
+    // 无实际变化则不产生历史（避免"点一下没改也算一步"）
+    if (JSON.stringify(before) === JSON.stringify(draft)) {
+      return
+    }
+
+    state.value = draft
+    const stack = [...undoStack.value, before]
+    // 超出上限时丢弃最旧的
+    undoStack.value = stack.length > MAX_HISTORY ? stack.slice(stack.length - MAX_HISTORY) : stack
+    // 新操作让"重做"失效（标准编辑器语义）
+    redoStack.value = []
+    scheduleRender()
+  }
+
+  /**
+   * 立即设置状态（**不写入撤销栈**）。
+   *
+   * 用于"连续拖动中的实时预览"：`input` 事件高频触发，每次都压栈会让撤销栈爆炸。
+   * 用户松手（`change`）时再用 `commit` 提交最终值。
+   */
+  function setLive(mutate: (s: EditorState) => void): void {
+    const draft = cloneState(state.value)
+    mutate(draft)
+    state.value = draft
+    scheduleRender()
+  }
+
+  function undo(): void {
+    const stack = undoStack.value
+    if (stack.length === 0) {
+      return
+    }
+    const prev = stack[stack.length - 1]
+    redoStack.value = [...redoStack.value, cloneState(state.value)]
+    undoStack.value = stack.slice(0, -1)
+    state.value = prev
+    scheduleRender()
+  }
+
+  function redo(): void {
+    const stack = redoStack.value
+    if (stack.length === 0) {
+      return
+    }
+    const next = stack[stack.length - 1]
+    undoStack.value = [...undoStack.value, cloneState(state.value)]
+    redoStack.value = stack.slice(0, -1)
+    state.value = next
+    scheduleRender()
+  }
+
+  // ============ 渲染 ============
+
+  let rafId = 0
+
+  /** 合并同一帧内的多次变更（见文件头"渲染节流"）。 */
+  function scheduleRender(): void {
+    if (rafId) {
+      return
+    }
+    rafId = requestAnimationFrame(() => {
+      rafId = 0
+      render()
+    })
+  }
+
+  /**
+   * 把当前状态合成到指定 canvas（预览与导出共用）。
+   *
+   * `targetW/targetH` 是**输出**尺寸，与源图尺寸无关 —— 变换后宽高可能互换，
+   * 且导出可能用更高的分辨率。
+   */
+  function composeTo(canvas: HTMLCanvasElement, targetW: number, targetH: number): void {
+    const asset = resolveAsset(sourceAssetId.value)
+    if (!asset || targetW <= 0 || targetH <= 0) {
+      return
+    }
+    canvas.width = targetW
+    canvas.height = targetH
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      // jsdom 等环境没有 2d 上下文实现。这里**静默返回**而不是抛错：
+      // 绘制失败不该让"载入图片"这类操作整体失败（尺寸与状态仍然有效）。
+      return
+    }
+
+    // 每次绘制前清空：不这么做的话，切换背景类型时旧内容会残留
+    // （尤其"图片背景 → 透明背景"时，会看到上一次的背景图还在）
+    ctx.clearRect(0, 0, targetW, targetH)
+
+    // 缩放：预览时按比例缩小；导出时 scale = 1
+    const scale = targetW / outputSize.value.w
+    ctx.save()
+    ctx.scale(scale, scale)
+
+    const logicalW = outputSize.value.w
+    const logicalH = outputSize.value.h
+
+    // 1) 背景
+    drawBackground(ctx, logicalW, logicalH, state.value.background, resolveAsset)
+
+    // 2) 主体（带旋转/翻转）
+    drawTransformed(ctx, asset, logicalW, logicalH, state.value.transform)
+
+    ctx.restore()
+  }
+
+  /** 重绘预览画布。 */
+  function render(): void {
+    const canvas = opts.canvas.value
+    if (!canvas) {
+      return
+    }
+    const { w, h } = previewDim.value
+    if (w <= 0 || h <= 0) {
+      // 无图时清空，避免残留上一张图
+      const ctx = canvas.getContext('2d')
+      ctx?.clearRect(0, 0, canvas.width, canvas.height)
+      return
+    }
+    composeTo(canvas, w, h)
+  }
+
+  // ============ 载入 / 重置 ============
+
+  /**
+   * 载入一张图作为主体。
+   *
+   * 接受任意可解码的源（File / Blob / URL 字符串）。用 `createImageBitmap`
+   * 优先（可指定解码参数、不占 DOM），失败回退 `<img>`（兼容老 WebView）。
+   */
+  async function loadImage(input: File | Blob | string): Promise<void> {
+    const asset = await decode(input)
+    sourceAssetId.value = registerAsset(asset.source, asset.width, asset.height)
+    sourceSize.value = { w: asset.width, h: asset.height }
+    // 换图后清空历史：旧历史里的操作对新图没有意义，
+    // 保留会让用户"撤销到一半变成另一张图的配置"
+    undoStack.value = []
+    redoStack.value = []
+    state.value = initialState()
+    scheduleRender()
+  }
+
+  /** 重置编辑状态（保留原图）。 */
+  function reset(): void {
+    commit((s) => {
+      s.transform = { ...IDENTITY_TRANSFORM }
+      s.background = { ...DEFAULT_BACKGROUND }
+    })
+  }
+
+  /**
+   * 清空当前图片（保留资源表，仅取消主体引用并复位状态）。
+   *
+   * 为什么不直接删资源：撤销栈里的历史可能还引用着它们；等 `dispose()`
+   * 统一释放更安全，代价只是内存晚一点回收。
+   */
+  function clearImage(): void {
+    sourceAssetId.value = null
+    sourceSize.value = { w: 0, h: 0 }
+    undoStack.value = []
+    redoStack.value = []
+    state.value = initialState()
+    scheduleRender()
+  }
+
+  /** 把一张背景图登记为资源，返回 id（供背景配置引用）。 */
+  async function loadBackgroundImage(input: File | Blob | string): Promise<AssetId> {
+    const asset = await decode(input)
+    return registerAsset(asset.source, asset.width, asset.height)
+  }
+
+  /** 释放所有资源（组件卸载时调用，避免持有大图）。 */
+  function dispose(): void {
+    assets.value.forEach((a) => {
+      // ImageBitmap 需要显式关闭；HTMLImageElement 无需处理
+      const src = a.source as ImageBitmap
+      src.close?.()
+    })
+    assets.value = new Map()
+  }
+
+  // ============ 导出 ============
+
+  /**
+   * 导出为 Blob（**全分辨率**）。
+   *
+   * 用独立的离屏 canvas：不能复用预览画布 —— 那会把它改成高分辨率，
+   * 界面上的预览立刻变大，而且后续 render 又要改回来（闪烁）。
+   */
+  async function exportBlob(
+    type = 'image/png',
+    quality = 0.92,
+  ): Promise<Blob> {
+    const { w, h } = outputSize.value
+    if (!hasImage.value || w <= 0 || h <= 0) {
+      throw new Error('没有可导出的图片')
+    }
+    const off = document.createElement('canvas')
+    composeTo(off, w, h)
+    const blob: Blob | null = await new Promise((resolve) =>
+      off.toBlob(resolve, type, quality),
+    )
+    if (!blob) {
+      throw new Error('图片编码失败')
+    }
+    return blob
+  }
+
+  onUnmounted(() => {
+    if (rafId) {
+      cancelAnimationFrame(rafId)
+    }
+    dispose()
+  })
+
+  return {
+    // 状态
+    state,
+    sourceSize,
+    outputSize,
+    previewDim,
+    hasImage,
+    // 资源
+    loadImage,
+    loadBackgroundImage,
+    clearImage,
+    // 编辑
+    commit,
+    setLive,
+    reset,
+    // 历史
+    undo,
+    redo,
+    canUndo,
+    canRedo,
+    // 渲染 / 导出
+    render,
+    scheduleRender,
+    exportBlob,
+  }
+}
+
+/**
+ * 把任意输入解码成可绘制资源。
+ *
+ * 优先 `createImageBitmap`：不占用 DOM、解码后即可用、且支持 `close()` 及时
+ * 释放内存（大图很重要）。失败回退 `<img>` + objectURL，覆盖老 WebView。
+ */
+export async function decodeToAsset(
+  input: File | Blob | string,
+): Promise<{ source: CanvasImageSource; width: number; height: number }> {
+  // 1) 优先 ImageBitmap
+  if (typeof createImageBitmap === 'function' && typeof input !== 'string') {
+    try {
+      const bmp = await createImageBitmap(input)
+      return { source: bmp, width: bmp.width, height: bmp.height }
+    } catch {
+      // 某些格式（如部分 WebView 的 webp）可能失败，落到 <img> 路径
+    }
+  }
+
+  // 2) 回退：<img> / objectURL
+  const url = typeof input === 'string' ? input : URL.createObjectURL(input)
+  const revoke = typeof input !== 'string'
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      // 跨域图片若不带 CORS 头，绘制到 canvas 会污染画布导致导出失败。
+      // 桌面端走 asset 协议（同源），Web 端走 data URL / blob，均不受影响。
+      el.crossOrigin = 'anonymous'
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error('图片解码失败'))
+      el.src = url
+    })
+    return { source: img, width: img.naturalWidth, height: img.naturalHeight }
+  } finally {
+    if (revoke) {
+      // 已在 onload 后拿到元素，可以安全释放 objectURL
+      URL.revokeObjectURL(url)
+    }
+  }
+}

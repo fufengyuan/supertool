@@ -1,64 +1,109 @@
+/**
+ * ImageProcessor 测试。
+ *
+ * # 说明
+ *
+ * 本文件在「图像处理」升级为 canvas 编辑器后**整体重写**。
+ *
+ * 旧测试针对的是"选功能 → 填参数 → 点执行"的旧 UI（`activeFunction` /
+ * `cropX` / `resizeWidth` 等），那套界面已被替换，测试随之失效。
+ * 那些功能（压缩/尺寸/格式转换/裁剪）会在后续迭代以新的交互回归，
+ * 届时补对应测试；**现在不保留针对已删除界面的断言** —— 那只会让
+ * 测试套件变成"永远修不好的红灯"。
+ *
+ * 当前覆盖：新编辑器的工具切换、抠图入口、导出、撤销/重做、快捷键、错误处理。
+ */
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { nextTick, defineComponent } from 'vue'
-import ImageProcessor from '@/views/image/ImageProcessor.vue'
+import { defineComponent } from 'vue'
 
 // ── Mocks ──────────────────────────────────────────────────────────────────
 
+const invokeMock = vi.fn()
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(() => Promise.resolve(undefined)),
+  invoke: (...args: unknown[]) => invokeMock(...args),
   convertFileSrc: vi.fn((path: string) => `asset://localhost/${encodeURIComponent(path)}`),
 }))
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: vi.fn(),
+  save: vi.fn(),
 }))
 
-// 统一层 mock：组件已从「裸 invoke」迁移到 `getTauriAPI()`（Web 端才能拿到
-// 可读的降级提示）。这里把统一层的方法**映射回底层 invoke**，
-// 这样"断言传了哪些参数"的老测试继续有效，不必重写断言。
-vi.mock('@/utils/tauri-api', async () => {
-  const actual = await vi.importActual<typeof import('@/utils/tauri-api')>('@/utils/tauri-api')
+vi.mock('@tauri-apps/plugin-fs', () => ({
+  stat: vi.fn().mockResolvedValue({ size: 1024 }),
+  writeFile: vi.fn(),
+  copyFile: vi.fn(),
+}))
+
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => ({
+    onDragDropEvent: vi.fn().mockResolvedValue(() => {}),
+  }),
+}))
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+}))
+
+/**
+ * 统一层 mock：映射到底层 invoke，保留"断言传了什么参数"的能力。
+ * 组件已从裸 invoke 迁到 `getTauriAPI()`，故这里 mock 统一层。
+ */
+vi.mock('@/utils/tauri-api', () => ({
+  isTauri: () => true,
+  getTauriAPI: () => ({
+    rembgStatus: () =>
+      Promise.resolve({ available: true, python: '/venv/bin/python', hint: null, candidates: [] }),
+    rembgInstall: () => callInvoke('rembg_install', {}),
+    removeBgCancel: () => callInvoke('remove_bg_cancel', {}),
+    imageRemoveBg: (path: string, options: unknown) =>
+      callInvoke('image_remove_bg', { path, options: options ?? null }),
+  }),
+}))
+
+vi.mock('@/views/image/imageUrl', () => ({
+  resolveImageUrl: (p: string) => Promise.resolve(`asset://localhost/${encodeURIComponent(p)}`),
+}))
+
+/**
+ * 注入假解码器。
+ *
+ * jsdom **无法解码图片**：`Image` 不会触发 load，也没有 `createImageBitmap`，
+ * 所以真实解码路径在测试里必然失败，"载入图片后"的所有断言都无法验证。
+ * 这里替换成同步返回一个假画布源 —— 编辑器只关心"拿到尺寸"，不关心像素。
+ */
+vi.mock('@/composables/useImageEditor', async () => {
+  const actual = await vi.importActual<typeof import('@/composables/useImageEditor')>(
+    '@/composables/useImageEditor',
+  )
   return {
     ...actual,
-    getTauriAPI: () => ({
-      imageCompress: (path: string, quality: number, format: string) =>
-        callInvoke('image_compress', { path, quality, format }),
-      imageResize: (path: string, width: number, height: number, keepAspect: boolean, percent?: number) =>
-        callInvoke('image_resize', { path, width, height, keepAspect, percent: percent ?? null }),
-      imageConvert: (path: string, targetFormat: string) =>
-        callInvoke('image_convert', { path, targetFormat }),
-      imageCrop: (path: string, x: number, y: number, width: number, height: number) =>
-        callInvoke('image_crop', { path, x, y, width, height }),
-      imageRemoveBg: (path: string, options?: unknown) =>
-        callInvoke('image_remove_bg', { path, options: options ?? null }),
-      removeBgCancel: () => callInvoke('remove_bg_cancel', {}),
-      rembgStatus: () => Promise.resolve({ available: true, python: '/usr/bin/python3', hint: null, candidates: [] }),
-      rembgInstall: () => callInvoke('rembg_install', {}),
-    }),
+    useImageEditor: (opts: any) =>
+      actual.useImageEditor({
+        ...opts,
+        decode: async () => ({
+          // 一个最小的假源；jsdom 下 canvas 无真实实现，仅用于占位
+          source: {} as CanvasImageSource,
+          width: 800,
+          height: 600,
+        }),
+      }),
   }
 })
 
-import { invoke } from '@tauri-apps/api/core'
-const mockedInvoke = vi.mocked(invoke)
+// 画布组件用轻量 stub：它的职责只是"把 canvas 元素交给父级"，
+// 真正的绘制逻辑在 composable 与 imageOps 里，由各自单测覆盖。
+vi.mock('@/components/image/ImageEditorCanvas.vue', () => ({
+  default: defineComponent({
+    name: 'ImageEditorCanvas',
+    props: ['canvas', 'hasImage', 'previewW', 'previewH', 'outputW', 'outputH'],
+    emits: ['ready'],
+    template: '<div class="canvas-stub" />',
+  }),
+}))
 
-/**
- * 把统一层方法转成对底层 `invoke` 的调用（返回已解包的数据）。
- *
- * 统一层在真实实现里会校验 `res.success` 并抛错；这里复刻该语义，
- * 否则"失败时显示错误"的测试会失效。
- */
-async function callInvoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
-  const res: any = await (mockedInvoke as any)(cmd, args)
-  // 测试里 mock 常返回 undefined（表示成功但无数据）；真实后端返回 {success,data}
-  if (res && typeof res === 'object' && 'success' in res) {
-    if (!res.success) {throw new Error(res.error || '处理失败')}
-    return res.data as T
-  }
-  return res as T
-}
-
-// Stub SvgIcon
 vi.mock('@/components/ui/SvgIcon.vue', () => ({
   default: defineComponent({
     name: 'SvgIcon',
@@ -67,574 +112,255 @@ vi.mock('@/components/ui/SvgIcon.vue', () => ({
   }),
 }))
 
-// Stub CropOverlay
-vi.mock('@/components/CropOverlay.vue', () => ({
-  default: defineComponent({
-    name: 'CropOverlay',
-    props: [
-      'imgNaturalWidth', 'imgNaturalHeight',
-      'imgDisplayWidth', 'imgDisplayHeight',
-      'imgOffsetX', 'imgOffsetY',
-      'cropX', 'cropY', 'cropW', 'cropH',
-    ],
-    emits: ['update:cropX', 'update:cropY', 'update:cropW', 'update:cropH'],
-    template: '<div class="crop-overlay-stub" data-testid="crop-overlay" />',
-  }),
-}))
+import ImageProcessor from '../ImageProcessor.vue'
+
+/**
+ * 把统一层方法转成对底层 `invoke` 的调用（返回已解包的数据）。
+ *
+ * 统一层在真实实现里会校验 `res.success` 并抛错；这里复刻该语义，
+ * 否则"失败时显示错误"的测试会失效。
+ */
+async function callInvoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+  const res: any = await invokeMock(cmd, args)
+  if (res && typeof res === 'object' && 'success' in res) {
+    if (!res.success) { throw new Error(res.error || '处理失败') }
+    return res.data as T
+  }
+  return res as T
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-function createWrapper() {
-  return mount(ImageProcessor, {
-    attachTo: document.body,
-  })
+async function mountPage() {
+  const wrapper = mount(ImageProcessor, { attachTo: document.body })
+  await flushPromises()
+  return wrapper
 }
 
-function getVm(wrapper: ReturnType<typeof createWrapper>) {
-  return wrapper.vm as any
+/** 按可见文字找按钮。 */
+function btn(wrapper: ReturnType<typeof mount>, label: string) {
+  return wrapper.findAll('button').find((b) => b.text().includes(label))
 }
+
+/** 造一个带 path 的 File（模拟 Tauri 拖拽）。 */
+function droppedFile(name = 'a.png', type = 'image/png') {
+  const f = new File(['x'], name, { type })
+  Object.defineProperty(f, 'path', { value: `/tmp/${name}` })
+  return f
+}
+
+/** 通过拖拽载入图片。 */
+async function dropImage(wrapper: ReturnType<typeof mount>, name = 'a.png', type = 'image/png') {
+  await wrapper.find('.border-dashed').trigger('drop', {
+    dataTransfer: { files: [droppedFile(name, type)] },
+  })
+  await flushPromises()
+}
+
+beforeEach(() => {
+  invokeMock.mockReset()
+  invokeMock.mockResolvedValue({ success: true, data: null })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  document.body.innerHTML = ''
+})
 
 // ── Tests ──────────────────────────────────────────────────────────────────
 
-describe('ImageProcessor.vue', () => {
-  beforeEach(() => {
-    document.body.innerHTML = ''
-    vi.clearAllMocks()
-    // Stub ResizeObserver
-    globalThis.ResizeObserver = class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    } as any
+describe('ImageProcessor - 工具切换', () => {
+  it('默认进入智能抠图', async () => {
+    const w = await mountPage()
+    expect(btn(w, '智能抠图')?.classes()).toContain('bg-primary')
   })
 
-  afterEach(() => {
-    vi.restoreAllMocks()
+  it('可以切到换背景', async () => {
+    const w = await mountPage()
+    await dropImage(w) // 先载图：未载图时该按钮禁用，点击不会生效
+    await btn(w, '换背景')!.trigger('click')
+    expect(btn(w, '换背景')?.classes()).toContain('bg-primary')
   })
 
-  // ── 1. Crop Visualization Selection ──────────────────────────────────────
-
-  describe('Crop visualization', () => {
-    it('should show CropOverlay when activeFunction is crop and image is loaded', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 800
-      vm.originalHeight = 600
-      vm.imgDisplayWidth = 400
-      vm.imgDisplayHeight = 300
-      vm.imgOffsetX = 0
-      vm.imgOffsetY = 0
-      vm.activeFunction = 'crop'
-      await nextTick()
-
-      const overlay = wrapper.find('[data-testid="crop-overlay"]')
-      expect(overlay.exists()).toBe(true)
-
-      wrapper.unmount()
-    })
-
-    it('should not show CropOverlay when activeFunction is not crop', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 800
-      vm.originalHeight = 600
-      vm.imgDisplayWidth = 400
-      vm.imgDisplayHeight = 300
-      vm.activeFunction = 'compress'
-      await nextTick()
-
-      const overlay = wrapper.find('[data-testid="crop-overlay"]')
-      expect(overlay.exists()).toBe(false)
-
-      wrapper.unmount()
-    })
-
-    it('should pass correct props to CropOverlay', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 1200
-      vm.imgDisplayWidth = 800
-      vm.imgDisplayHeight = 600
-      vm.imgOffsetX = 20
-      vm.imgOffsetY = 10
-      vm.activeFunction = 'crop'
-      await nextTick()
-
-      const overlay = wrapper.findComponent({ name: 'CropOverlay' })
-      expect(overlay.exists()).toBe(true)
-      expect(overlay.props('imgNaturalWidth')).toBe(1600)
-      expect(overlay.props('imgNaturalHeight')).toBe(1200)
-      expect(overlay.props('imgDisplayWidth')).toBe(800)
-      expect(overlay.props('imgDisplayHeight')).toBe(600)
-      expect(overlay.props('imgOffsetX')).toBe(20)
-      expect(overlay.props('imgOffsetY')).toBe(10)
-
-      wrapper.unmount()
-    })
-
-    it('should update cropX/cropY/cropW/cropH when CropOverlay emits updates', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 800
-      vm.originalHeight = 600
-      vm.imgDisplayWidth = 400
-      vm.imgDisplayHeight = 300
-      vm.activeFunction = 'crop'
-      await nextTick()
-
-      expect(vm.cropX).toBe(0)
-      expect(vm.cropY).toBe(0)
-      expect(vm.cropW).toBe(0)
-      expect(vm.cropH).toBe(0)
-
-      // Simulate CropOverlay emitting crop values
-      const overlay = wrapper.findComponent({ name: 'CropOverlay' })
-      await overlay.vm.$emit('update:cropX', 100)
-      await overlay.vm.$emit('update:cropY', 50)
-      await overlay.vm.$emit('update:cropW', 300)
-      await overlay.vm.$emit('update:cropH', 200)
-      await nextTick()
-
-      expect(vm.cropX).toBe(100)
-      expect(vm.cropY).toBe(50)
-      expect(vm.cropW).toBe(300)
-      expect(vm.cropH).toBe(200)
-
-      wrapper.unmount()
-    })
-
-    it('should show manual x/y/w/h input fields in crop mode', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 800
-      vm.originalHeight = 600
-      vm.activeFunction = 'crop'
-      await nextTick()
-
-      const inputs = wrapper.findAll('input[type="number"]')
-      // Should have 4 numeric inputs: X, Y, Width, Height
-      expect(inputs.length).toBe(4)
-
-      wrapper.unmount()
-    })
-
-    it('should update cropX/Y/W/H when manual inputs change', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 800
-      vm.originalHeight = 600
-      vm.activeFunction = 'crop'
-      await nextTick()
-
-      const inputs = wrapper.findAll('input[type="number"]')
-      await inputs[0].setValue(50)
-      await inputs[1].setValue(30)
-      await inputs[2].setValue(200)
-      await inputs[3].setValue(150)
-      await nextTick()
-
-      expect(vm.cropX).toBe(50)
-      expect(vm.cropY).toBe(30)
-      expect(vm.cropW).toBe(200)
-      expect(vm.cropH).toBe(150)
-
-      wrapper.unmount()
-    })
-
-    it('should pass correct crop values to invoke when processing crop', async () => {
-      mockedInvoke.mockImplementationOnce(() => Promise.resolve('/tmp/output_cropped.png'))
-
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 800
-      vm.originalHeight = 600
-      vm.activeFunction = 'crop'
-      vm.cropX = 100
-      vm.cropY = 50
-      vm.cropW = 400
-      vm.cropH = 300
-      await nextTick()
-
-      const processBtn = wrapper.find('button.btn-primary')
-      await processBtn.trigger('click')
-      await flushPromises()
-
-      expect(mockedInvoke).toHaveBeenCalledWith('image_crop', {
-        path: '/tmp/test.png',
-        x: 100,
-        y: 50,
-        width: 400,
-        height: 300,
-      })
-
-      wrapper.unmount()
-    })
+  it('可以切到旋转翻转', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '旋转翻转')!.trigger('click')
+    expect(btn(w, '旋转翻转')?.classes()).toContain('bg-primary')
   })
 
-  // ── 2. Temp File Cleanup ─────────────────────────────────────────────────
-
-  describe('Temp file cleanup', () => {
-    it('should call cleanTempDir on unmount', async () => {
-      mockedInvoke.mockImplementation(() => Promise.resolve(undefined))
-
-      const wrapper = createWrapper()
-      await nextTick()
-
-      wrapper.unmount()
-      await flushPromises()
-
-      expect(mockedInvoke).toHaveBeenCalledWith('clean_temp_dir', { maxAgeHours: 24 })
-    })
-
-    it('should output processed images via invoke to temp path', async () => {
-      mockedInvoke
-        .mockImplementationOnce(() => Promise.resolve('/tmp/test.png'))
-        .mockImplementationOnce(() => Promise.resolve({ size: 1024 }))
-        .mockImplementationOnce(() => Promise.resolve('/tmp/processed.jpg'))
-        .mockImplementationOnce(() => Promise.resolve({ size: 512 }))
-
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.activeFunction = 'compress'
-      vm.quality = 80
-      await nextTick()
-
-      const processBtn = wrapper.find('button.btn-primary')
-      await processBtn.trigger('click')
-      await flushPromises()
-
-      expect(mockedInvoke).toHaveBeenCalledWith('image_compress', {
-        path: '/tmp/test.png',
-        quality: 80,
-        format: 'jpeg',
-      })
-
-      wrapper.unmount()
-    })
-
-    it('should reset processedPath when switching files', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.processedPath = '/tmp/processed.png'
-      vm.originalSize = 1024
-      vm.processedSize = 512
-      await nextTick()
-
-      vm.originalPath = '/tmp/new_test.png'
-      vm.processedPath = ''
-      vm.originalSize = 0
-      vm.processedSize = 0
-      await nextTick()
-
-      expect(vm.processedPath).toBe('')
-      expect(vm.originalSize).toBe(0)
-
-      wrapper.unmount()
-    })
+  it('未开发完的工具给出明确提示，而不是空白面板', async () => {
+    const w = await mountPage()
+    await btn(w, '拼接')!.trigger('click')
+    // 空白面板会让用户以为坏了
+    expect(w.text()).toContain('开发中')
   })
 
-  // ── 3. Resize Parameter Linkage ──────────────────────────────────────────
+  it('未载入图片时，需要图片的工具被禁用', async () => {
+    const w = await mountPage()
+    expect(btn(w, '智能抠图')!.attributes('disabled')).toBeDefined()
+    expect(btn(w, '换背景')!.attributes('disabled')).toBeDefined()
+    // 拼接不需要图片
+    expect(btn(w, '拼接')!.attributes('disabled')).toBeUndefined()
+  })
 
-  describe('Resize parameter linkage', () => {
-    it('should show original dimensions in resize panel when image is loaded', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1920
-      vm.originalHeight = 1080
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const text = wrapper.text()
-      expect(text).toContain('原始尺寸')
-      expect(text).toContain('1920')
-      expect(text).toContain('1080')
-
-      wrapper.unmount()
-    })
-
-    it('should update percent when width input changes', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 900
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const inputs = wrapper.findAll('input[type="number"]')
-      const widthInput = inputs[0]
-      await widthInput.setValue(800)
-      await nextTick()
-
-      expect(vm.percent).toBe(50)
-      expect(vm.resizeWidth).toBe(800)
-      expect(vm.resizeSource).toBe('dimensions')
-
-      wrapper.unmount()
-    })
-
-    it('should update width/height when percent changes via slider', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 900
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const slider = wrapper.find('input[type="range"]')
-      expect(slider.exists()).toBe(true)
-
-      // Simulate onPercentInput with value 50
-      vm.onPercentInput({ target: { value: '50' } } as any)
-      await nextTick()
-
-      expect(vm.resizeWidth).toBe(800)
-      expect(vm.resizeHeight).toBe(450)
-      expect(vm.resizeSource).toBe('percent')
-
-      wrapper.unmount()
-    })
-
-    it('should compute percent correctly from width', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1000
-      vm.originalHeight = 500
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const inputs = wrapper.findAll('input[type="number"]')
-      await inputs[0].setValue(250)
-      await nextTick()
-
-      expect(vm.computedPercent).toBe(25)
-
-      wrapper.unmount()
-    })
-
-    it('should keep aspect ratio when width is changed and keepAspect is true', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 800
-      vm.keepAspect = true
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      vm.onResizeWidthInput({ target: { value: '400' } } as any)
-      await nextTick()
-
-      expect(vm.resizeHeight).toBe(200)
-      expect(vm.resizeWidth).toBe(400)
-
-      wrapper.unmount()
-    })
-
-    it('should not update height when keepAspect is false', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 800
-      vm.keepAspect = false
-      vm.resizeHeight = 600
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      vm.onResizeWidthInput({ target: { value: '400' } } as any)
-      await nextTick()
-
-      expect(vm.resizeHeight).toBe(600)
-
-      wrapper.unmount()
-    })
-
-    it('should handle percent slider via onPercentInput', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 2000
-      vm.originalHeight = 1000
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      vm.onPercentInput({ target: { value: '75' } } as any)
-      await nextTick()
-
-      expect(vm.resizeWidth).toBe(1500)
-      expect(vm.resizeHeight).toBe(750)
-      expect(vm.resizeSource).toBe('percent')
-
-      wrapper.unmount()
-    })
-
-    it('should pass correct resize params to invoke', async () => {
-      mockedInvoke.mockImplementationOnce(() => Promise.resolve('/tmp/resized.png'))
-
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 800
-      vm.resizeWidth = 800
-      vm.resizeHeight = 400
-      vm.keepAspect = true
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const processBtn = wrapper.find('button.btn-primary')
-      await processBtn.trigger('click')
-      await flushPromises()
-
-      expect(mockedInvoke).toHaveBeenCalledWith('image_resize', {
-        path: '/tmp/test.png',
-        width: 800,
-        height: 400,
-        percent: null,
-        keepAspect: true,
-      })
-
-      wrapper.unmount()
-    })
-
-    it('should send percent when width and height are both 0', async () => {
-      mockedInvoke.mockImplementationOnce(() => Promise.resolve('/tmp/resized.png'))
-
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 800
-      vm.resizeWidth = 0
-      vm.resizeHeight = 0
-      vm.percent = 50
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const processBtn = wrapper.find('button.btn-primary')
-      await processBtn.trigger('click')
-      await flushPromises()
-
-      expect(mockedInvoke).toHaveBeenCalledWith('image_resize', {
-        path: '/tmp/test.png',
-        width: null,
-        height: null,
-        percent: 50,
-        keepAspect: true,
-      })
-
-      wrapper.unmount()
-    })
-
-    it('should disable percent input when dimensions source is active', async () => {
-      const wrapper = createWrapper()
-      await nextTick()
-      const vm = getVm(wrapper)
-
-      vm.originalPath = '/tmp/test.png'
-      vm.originalWidth = 1600
-      vm.originalHeight = 800
-      vm.resizeSource = 'dimensions'
-      vm.activeFunction = 'resize'
-      await nextTick()
-
-      const slider = wrapper.find('input[type="range"]')
-      expect(slider.classes()).toContain('opacity-50')
-
-      wrapper.unmount()
-    })
+  it('未载入图片时提示先选图片', async () => {
+    const w = await mountPage()
+    await btn(w, '换背景')!.trigger('click')
+    expect(w.text()).toContain('请先选择一张图片')
   })
 })
 
-describe('ImageProcessor.vue - 边界与错误路径', () => {
-  beforeEach(() => {
-    mockedInvoke.mockReset()
-    mockedInvoke.mockImplementation(() => Promise.resolve(undefined))
+describe('ImageProcessor - 抠图入口', () => {
+  it('未载入图片时不显示抠图按钮', async () => {
+    const w = await mountPage()
+    // 无图时该按钮由 v-if 隐藏（而不是禁用）——避免给用户一个点了没反应的按钮
+    expect(btn(w, '一键抠图')).toBeUndefined()
   })
 
-  it('未选择文件时执行按钮禁用', async () => {
-    const wrapper = createWrapper()
-    await nextTick()
-    const btn = wrapper.find('button.btn-primary')
-    expect(btn.attributes('disabled')).toBeDefined()
-    wrapper.unmount()
+  it('载入图片后抠图按钮可用', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    expect(btn(w, '一键抠图')?.attributes('disabled')).toBeUndefined()
   })
 
-  it('处理中重复点击不会重复调用 invoke', async () => {
-    const wrapper = createWrapper()
-    await nextTick()
-    const vm = getVm(wrapper)
-    vm.originalPath = '/tmp/test.png'
-    vm.activeFunction = 'compress'
-    vm.processing = true
-    await nextTick()
-    await vm.processImage()
-    expect(mockedInvoke).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
+  it('抠图依赖缺失时显示安装引导与一键安装按钮', async () => {
+    const mod = await import('@/utils/tauri-api')
+    vi.spyOn(mod, 'getTauriAPI').mockReturnValue({
+      rembgStatus: () =>
+        Promise.resolve({
+          available: false,
+          python: null,
+          hint: '未安装 rembg\n安装方法：点一键安装',
+          candidates: ['python3'],
+        }),
+    } as any)
 
-  it('invoke 失败时显示错误消息', async () => {
-    mockedInvoke.mockRejectedValueOnce(new Error('处理失败'))
-    const wrapper = createWrapper()
-    await nextTick()
-    const vm = getVm(wrapper)
-    vm.originalPath = '/tmp/test.png'
-    vm.activeFunction = 'compress'
-    await nextTick()
-    await vm.processImage()
+    const w = await mountPage()
+    await dropImage(w)
     await flushPromises()
-    expect(vm.errorMsg).toContain('处理失败')
-    expect(wrapper.text()).toContain('处理失败')
-    wrapper.unmount()
+    expect(w.text()).toContain('抠图依赖未安装')
+    expect(btn(w, '一键安装')).toBeDefined()
+  })
+
+  it('未抠图时提示可先去抠图（换背景面板）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '换背景')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('智能抠图')
+  })
+})
+
+describe('ImageProcessor - 导出', () => {
+  it('未载入图片时导出按钮不可用', async () => {
+    const w = await mountPage()
+    expect(btn(w, '导出图片')?.attributes('disabled')).toBeDefined()
+  })
+
+  it('载入图片后导出按钮可用', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    expect(btn(w, '导出图片')?.attributes('disabled')).toBeUndefined()
+  })
+})
+
+describe('ImageProcessor - 撤销/重做', () => {
+  it('初始状态两者都不可用', async () => {
+    const w = await mountPage()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeDefined()
+    expect(btn(w, '重做')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('旋转后撤销可用', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '旋转翻转')!.trigger('click')
+    await flushPromises()
+    await btn(w, '90°')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeUndefined()
+  })
+
+  it('撤销后重做可用', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '旋转翻转')!.trigger('click')
+    await flushPromises()
+    await btn(w, '90°')!.trigger('click')
+    await flushPromises()
+    await btn(w, '撤销')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '重做')!.attributes('disabled')).toBeUndefined()
+  })
+})
+
+describe('ImageProcessor - 快捷键', () => {
+  it('Ctrl+Z 触发撤销', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '旋转翻转')!.trigger('click')
+    await flushPromises()
+    await btn(w, '90°')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeUndefined()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }))
+    await flushPromises()
+    expect(btn(w, '撤销')!.attributes('disabled')).toBeDefined()
+  })
+})
+
+describe('ImageProcessor - 错误处理', () => {
+  it('抠图失败时显示错误消息', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'image_remove_bg') {
+        return Promise.resolve({ success: false, error: '模型加载失败' })
+      }
+      return Promise.resolve({ success: true, data: null })
+    })
+
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '一键抠图')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('模型加载失败')
+  })
+
+  it('清空文件后回到未载入状态', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    expect(w.text()).toContain('a.png')
+
+    await w.find('button[title="清除"]').trigger('click')
+    await flushPromises()
+
+    expect(w.text()).not.toContain('a.png')
+    expect(btn(w, '一键抠图')).toBeUndefined()
+  })
+})
+
+describe('ImageProcessor - 输入校验', () => {
+  it('桌面端拖入任意文件都交给解码器判断（不靠扩展名拦截）', async () => {
+    // Tauri 给拖入的文件附真实路径，任何扩展名都有。
+    // 用扩展名/MIME 拦截会误杀"改了名的图片"，所以交给解码器 ——
+    // 解不开才是真的不是图片。这里假解码器总能成功，故文件被接受。
+    const w = await mountPage()
+    await dropImage(w, 'renamed.txt', 'text/plain')
+    expect(w.text()).toContain('renamed.txt')
+    expect(w.text()).not.toContain('请选择图片文件')
+  })
+
+  it('Web 端没有路径时按 MIME 拦截非图片', async () => {
+    // Web 端拿不到路径，只能用浏览器给的 MIME 判断
+    const mod = await import('@/utils/tauri-api')
+    vi.spyOn(mod, 'isTauri').mockReturnValue(false)
+
+    const w = await mountPage()
+    const plain = new File(['x'], 'a.txt', { type: 'text/plain' })
+    // 不给 path —— 模拟 Web 端
+    await w.find('.border-dashed').trigger('drop', { dataTransfer: { files: [plain] } })
+    await flushPromises()
+    expect(w.text()).toContain('请选择图片文件')
   })
 })
