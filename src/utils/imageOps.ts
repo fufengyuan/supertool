@@ -235,6 +235,537 @@ export function drawBackground(
   }
 }
 
+// ==================== 滤镜 ====================
+
+/**
+ * 滤镜参数。
+ *
+ * # 为什么用"归一化倍率"而不是绝对像素值
+ *
+ * 亮度/对比度/饱和度这些若用 `-100..100` 的绝对刻度，**非专业用户很难预判**
+ * 拖到 30 是什么效果。这里统一用 `0..2` 的倍率（`1` = 不变），语义更直接：
+ * `1.2` 就是"多两成"。零值即中性，无需记"中点是 50"。
+ *
+ * # 为什么不用 canvas `ctx.filter`（CSS filter）
+ *
+ * 它看似省事，但有两个硬伤：
+ * 1. **各引擎实现不一致**（Safari 与 Chrome 对饱和度的算法不同），
+ *    同一组参数在不同平台导出不同结果；
+ * 2. **不与导出流程对齐**：`ctx.filter` 只作用于绘制，取不到数值，导致
+ *    "所见即所得"依赖浏览器实现细节。
+ *
+ * 自己按像素算虽然慢一点，但**结果确定、可测试**。
+ */
+export interface FilterConfig {
+  /** 亮度倍率（0 = 全黑，1 = 不变，2 = 加亮一倍）。 */
+  brightness: number
+  /** 对比度倍率（0 = 全灰，1 = 不变）。 */
+  contrast: number
+  /** 饱和度倍率（0 = 灰度，1 = 不变，2 = 浓艳）。 */
+  saturation: number
+  /** 色温：负值偏冷（蓝），正值偏暖（橙）。范围 -1..1。 */
+  temperature: number
+  /** 锐化强度（0 = 不变，最大 1）。 */
+  sharpen: number
+  /** 复古/褪色（0 = 不变，最大 1）。 */
+  fade: number
+}
+
+/** 滤镜的中性值（不做任何改变）。 */
+export const NEUTRAL_FILTER: FilterConfig = {
+  brightness: 1,
+  contrast: 1,
+  saturation: 1,
+  temperature: 0,
+  sharpen: 0,
+  fade: 0,
+}
+
+/** 判断滤镜是否为中性（无任何改变）。 */
+export function isNeutralFilter(f: FilterConfig): boolean {
+  return (
+    f.brightness === 1 &&
+    f.contrast === 1 &&
+    f.saturation === 1 &&
+    f.temperature === 0 &&
+    f.sharpen === 0 &&
+    f.fade === 0
+  )
+}
+
+/**
+ * 色温偏移量（加到 R/B 通道上的值）。
+ *
+ * 暖（正）加红减蓝，冷（负）反之。系数 40 是经验值：再大就明显偏色到失真，
+ * 再小则滑块拖到底也看不出区别。
+ */
+export function temperatureShift(temp: number): { r: number; b: number } {
+  const t = Math.max(-1, Math.min(1, temp))
+  return { r: t * 40, b: -t * 40 }
+}
+
+/**
+ * 对像素数据应用颜色类滤镜（亮度/对比度/饱和度/色温/褪色）。
+ *
+ * **就地修改** `data`（Uint8ClampedArray）—— 图像动辄上千万像素，
+ * 再复制一份会让内存翻倍，这里不值得为函数纯度付这个代价。
+ *
+ * 按通道独立计算，顺序固定为：
+ * `亮度 → 对比度 → 饱和度 → 色温 → 褪色`
+ * 顺序会影响结果，改动时需同步更新测试中的期望值。
+ *
+ * `Uint8ClampedArray` 会自动把结果截断到 0..255（含 NaN → 0），
+ * 所以无需手动 clamp。
+ */
+export function applyColorFilters(data: Uint8ClampedArray, f: FilterConfig): void {
+  const { r: tempR, b: tempB } = temperatureShift(f.temperature)
+  const brightness = f.brightness
+  const contrast = f.contrast
+  const sat = f.saturation
+  const fade = Math.max(0, Math.min(1, f.fade))
+
+  // 灰度权重用 Rec.709（与 sRGB 的亮度感知一致；Rec.601 在红色上偏差明显）
+  const LR = 0.2126
+  const LG = 0.7152
+  const LB = 0.0722
+
+  for (let i = 0; i < data.length; i += 4) {
+    let r = data[i]
+    let g = data[i + 1]
+    let b = data[i + 2]
+
+    // 1) 亮度：乘法而非加法 —— 加常数会让暗部先饱和，整体发灰
+    if (brightness !== 1) {
+      r *= brightness
+      g *= brightness
+      b *= brightness
+    }
+
+    // 2) 对比度：围绕中灰 128 拉伸
+    if (contrast !== 1) {
+      r = (r - 128) * contrast + 128
+      g = (g - 128) * contrast + 128
+      b = (b - 128) * contrast + 128
+    }
+
+    // 3) 饱和度：向灰度插值（sat=0 完全灰度，sat=1 不变）
+    if (sat !== 1) {
+      const lum = LR * r + LG * g + LB * b
+      r = lum + (r - lum) * sat
+      g = lum + (g - lum) * sat
+      b = lum + (b - lum) * sat
+    }
+
+    // 4) 色温
+    if (tempR !== 0) {
+      r += tempR
+      b += tempB
+    }
+
+    // 5) 褪色：抬黑场 + 压低对比，做出"老照片"的朦胧感。
+    //    只做乘法（把颜色推向中间灰）而不是简单加偏移，
+    //    否则会整体泛白且暗部糊成一片。
+    if (fade > 0) {
+      const k = 1 - fade * 0.35
+      r = r * k + 128 * (1 - k)
+      g = g * k + 128 * (1 - k)
+      b = b * k + 128 * (1 - k)
+    }
+
+    data[i] = r
+    data[i + 1] = g
+    data[i + 2] = b
+    // alpha 不动
+  }
+}
+
+/**
+ * 对像素数据应用锐化（3x3 反锐化掩模）。
+ *
+ * # 为什么单独一遍
+ *
+ * 锐化是**空间**滤波：每个像素要用到邻居的值。若和颜色滤镜混在一遍里做，
+ * 邻居的值可能是"已改过的"或"没改过的"——取决于遍历顺序，结果不可预测。
+ * 分两遍：先做完所有逐像素的颜色变换，再统一做邻域运算。
+ *
+ * # 边界处理
+ *
+ * 边缘像素取不到完整 3x3 邻域，直接**跳过不处理**。用"复制边缘"补齐也能做，
+ * 但会在一圈边上产生轻微光晕，而跳过只是最外圈略不锐 —— 后者更难察觉。
+ */
+export function applySharpen(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  amount: number,
+): void {
+  const a = Math.max(0, Math.min(1, amount))
+  if (a <= 0 || width < 3 || height < 3) {
+    return
+  }
+
+  // 中心权重随强度增长：a=1 时 5，a→0 时 1
+  const center = 1 + 4 * a
+  const side = -a
+
+  // 需要读原始值：就地修改会让下一次采样读到已处理的值，相当于累积多次锐化
+  const src = new Uint8ClampedArray(data)
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = (y * width + x) * 4
+      const up = i - width * 4
+      const down = i + width * 4
+
+      for (let c = 0; c < 3; c++) {
+        const v =
+          src[i + c] * center +
+          (src[up + c] + src[down + c] + src[i - 4 + c] + src[i + 4 + c]) * side
+        data[i + c] = v
+      }
+    }
+  }
+}
+
+/** 滤镜预设：一键应用一组参数。 */
+export interface FilterPreset {
+  id: string
+  label: string
+  config: FilterConfig
+}
+
+export const FILTER_PRESETS: FilterPreset[] = [
+  { id: 'original', label: '原图', config: { ...NEUTRAL_FILTER } },
+  {
+    id: 'bright',
+    label: '明亮',
+    config: { ...NEUTRAL_FILTER, brightness: 1.15, contrast: 1.05 },
+  },
+  {
+    id: 'warm',
+    label: '暖阳',
+    config: { ...NEUTRAL_FILTER, temperature: 0.5, brightness: 1.05 },
+  },
+  {
+    id: 'cool',
+    label: '清冷',
+    config: { ...NEUTRAL_FILTER, temperature: -0.5, contrast: 1.08 },
+  },
+  {
+    id: 'vivid',
+    label: '鲜艳',
+    config: { ...NEUTRAL_FILTER, saturation: 1.4, contrast: 1.1 },
+  },
+  {
+    id: 'mono',
+    label: '黑白',
+    config: { ...NEUTRAL_FILTER, saturation: 0, contrast: 1.1 },
+  },
+  {
+    id: 'fade',
+    label: '复古',
+    config: { ...NEUTRAL_FILTER, fade: 0.5, saturation: 0.85, temperature: 0.2 },
+  },
+  {
+    id: 'sharp',
+    label: '锐利',
+    config: { ...NEUTRAL_FILTER, sharpen: 0.6, contrast: 1.05 },
+  },
+]
+
+// ==================== 拼图排版 ====================
+
+/** 拼图版式。 */
+export type CollageLayout =
+  | 'h' // 横向并排
+  | 'v' // 纵向堆叠
+  | 'grid' // 网格
+  | 'grid2' // 上下两行（每行两张）
+  | 'grid3' // 上一下二（主图 + 两张小图）
+  | 'h3' // 横向三张
+  | 'v3' // 纵向三张
+
+/** 单元格（相对画布的比例坐标 0..1，便于按任意分辨率等比渲染）。 */
+export interface CollageCell {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** 每张图在拼图中的位置与尺寸。 */
+export interface CollageSlot {
+  /** 源图索引（对应输入数组）。 */
+  index: number
+  /** 目标矩形（**像素**坐标，已在最终画布尺寸下算好）。 */
+  rect: Rect
+}
+
+/** 拼图配置。 */
+export interface CollageConfig {
+  layout: CollageLayout
+  /** 图片之间的间隔（像素，相对最终画布）。 */
+  gap: number
+  /** 外边框留白（像素）。 */
+  padding: number
+  /** 画布底色。 */
+  background: string
+  /** 圆角半径（像素）。 */
+  radius: number
+  /** 输出画布宽度（高度按版式推算）。 */
+  outputWidth: number
+}
+
+export const DEFAULT_COLLAGE: CollageConfig = {
+  layout: 'h',
+  gap: 8,
+  padding: 8,
+  background: '#ffffff',
+  radius: 0,
+  outputWidth: 1200,
+}
+
+/**
+ * 版式的**单元格定义**（比例坐标）。
+ *
+ * 返回的是"每张图占画布哪个比例区域"，与图片数量、实际像素无关 ——
+ * 这样同一套定义能适配任意输出尺寸，且可被精确测试。
+ *
+ * 超出定义数量的图片会被**忽略**（由调用方决定是否提示用户）。
+ */
+export function collageCells(layout: CollageLayout): CollageCell[] {
+  const full: CollageCell = { x: 0, y: 0, w: 1, h: 1 }
+
+  switch (layout) {
+    case 'h':
+      // 横向并排：每张占等宽的一列
+      return [full] // `h` 的列数由图片数量决定，见 collageSlots
+    case 'v':
+      return [full] // 同上
+
+    case 'grid':
+      // 2x2 网格
+      return [
+        { x: 0, y: 0, w: 0.5, h: 0.5 },
+        { x: 0.5, y: 0, w: 0.5, h: 0.5 },
+        { x: 0, y: 0.5, w: 0.5, h: 0.5 },
+        { x: 0.5, y: 0.5, w: 0.5, h: 0.5 },
+      ]
+
+    case 'grid2':
+      // 上下两行，每行两张（与 grid 的排布相同，保留为独立版式以便将来区分）
+      return [
+        { x: 0, y: 0, w: 0.5, h: 0.5 },
+        { x: 0.5, y: 0, w: 0.5, h: 0.5 },
+        { x: 0, y: 0.5, w: 0.5, h: 0.5 },
+        { x: 0.5, y: 0.5, w: 0.5, h: 0.5 },
+      ]
+
+    case 'grid3':
+      // 上一下二：上方整宽，下方左右各一
+      return [
+        { x: 0, y: 0, w: 1, h: 0.5 },
+        { x: 0, y: 0.5, w: 0.5, h: 0.5 },
+        { x: 0.5, y: 0.5, w: 0.5, h: 0.5 },
+      ]
+
+    case 'h3':
+      return [
+        { x: 0, y: 0, w: 1 / 3, h: 1 },
+        { x: 1 / 3, y: 0, w: 1 / 3, h: 1 },
+        { x: 2 / 3, y: 0, w: 1 / 3, h: 1 },
+      ]
+
+    case 'v3':
+      return [
+        { x: 0, y: 0, w: 1, h: 1 / 3 },
+        { x: 0, y: 1 / 3, w: 1, h: 1 / 3 },
+        { x: 0, y: 2 / 3, w: 1, h: 1 / 3 },
+      ]
+  }
+}
+
+/**
+ * 计算所有图片的目标矩形（像素坐标）。
+ *
+ * # 为什么分两步（先比例、后像素）
+ *
+ * 比例定义（`collageCells`）是**版式的本质**，与输出尺寸无关；
+ * 像素换算还要叠加间隔与留白。分开后：
+ * - 版式可独立测试（比例对不对）
+ * - 换算可独立测试（间隔/留白算对没有）
+ * 混在一起时，一个"间隙算错"的表现是"图片被裁掉一点"，很难归因。
+ *
+ * # 间隔的分配方式
+ *
+ * 间隔从**可用区域内部**扣除（先减去留白与总间隔，再等分剩余空间），
+ * 而不是"每格宽度 = 画布宽/列数，然后各自内缩"。后者会让最外侧的图片
+ * 距离画布边缘只有半个间隔，看起来不齐。
+ */
+export function collageSlots(
+  layout: CollageLayout,
+  count: number,
+  canvasW: number,
+  canvasH: number,
+  cfg: CollageConfig,
+): CollageSlot[] {
+  if (count <= 0 || canvasW <= 0 || canvasH <= 0) {
+    return []
+  }
+
+  const pad = Math.max(0, cfg.padding)
+  const gap = Math.max(0, cfg.gap)
+
+  // `h` / `v` 的行列数由图片数量决定，需单独处理
+  if (layout === 'h' || layout === 'v') {
+    const n = count
+    if (layout === 'h') {
+      // 横向：n 列，每列等宽，高度撑满可用区
+      const cellW = (canvasW - pad * 2 - gap * (n - 1)) / n
+      if (cellW <= 0) {
+        return []
+      }
+      const slots: CollageSlot[] = []
+      for (let i = 0; i < n; i++) {
+        slots.push({
+          index: i,
+          rect: { x: pad + i * (cellW + gap), y: pad, w: cellW, h: canvasH - pad * 2 },
+        })
+      }
+      return slots
+    }
+    // 纵向：n 行，每行等高
+    const cellH = (canvasH - pad * 2 - gap * (n - 1)) / n
+    if (cellH <= 0) {
+      return []
+    }
+    const slots: CollageSlot[] = []
+    for (let i = 0; i < n; i++) {
+      slots.push({
+        index: i,
+        rect: { x: pad, y: pad + i * (cellH + gap), w: canvasW - pad * 2, h: cellH },
+      })
+    }
+    return slots
+  }
+
+  // 其余版式按预定义比例换算
+  const cells = collageCells(layout)
+  // 统计**实际用到**的行列数，用于扣除间隔。
+  // 不能简单用 2 —— `h3` 是 3 列、`grid3` 是 2 列 2 行，硬编码会算错间隔。
+  const xs = new Set(cells.map((c) => c.x))
+  const ys = new Set(cells.map((c) => c.y))
+  const cols = xs.size
+  const rows = ys.size
+
+  const innerW = canvasW - pad * 2 - gap * Math.max(0, cols - 1)
+  const innerH = canvasH - pad * 2 - gap * Math.max(0, rows - 1)
+  if (innerW <= 0 || innerH <= 0) {
+    return []
+  }
+
+  const slots: CollageSlot[] = []
+  for (let i = 0; i < Math.min(count, cells.length); i++) {
+    const c = cells[i]
+    // 比例坐标 → 像素：先算"第几列/第几行"，避免用 c.x/c.y 直接乘
+    // （那样会把间隔也算进比例里，导致位置漂移）
+    const colIdx = Math.round(c.x * cols)
+    const rowIdx = Math.round(c.y * rows)
+    slots.push({
+      index: i,
+      rect: {
+        x: pad + colIdx * (innerW / cols + gap),
+        y: pad + rowIdx * (innerH / rows + gap),
+        w: (innerW / cols) * (c.w * cols),
+        h: (innerH / rows) * (c.h * rows),
+      },
+    })
+  }
+  return slots
+}
+
+/**
+ * 由版式与图片数量推算画布尺寸。
+ *
+ * 用户只填**宽度**，高度按版式与图片内容推算 —— 让用户同时填宽高很容易
+ * 得到拉伸变形的结果，而"只定一个维度"能从根上避免这个问题。
+ *
+ * 单张图的高度由**第一张图**的宽高比决定（拼图里通常比例接近）。
+ */
+export function collageCanvasSize(
+  layout: CollageLayout,
+  count: number,
+  cfg: CollageConfig,
+  firstImageAspect: number,
+): { w: number; h: number } {
+  const w = Math.max(1, Math.round(cfg.outputWidth))
+  if (count <= 0 || w <= 0) {
+    return { w, h: w }
+  }
+  const aspect = firstImageAspect > 0 ? firstImageAspect : 1
+  const pad = Math.max(0, cfg.padding)
+  const gap = Math.max(0, cfg.gap)
+
+  switch (layout) {
+    case 'h': {
+      // 每格宽度 = (W - 2pad - (n-1)gap) / n；高度 = 格宽 / 宽高比
+      const cellW = (w - pad * 2 - gap * (count - 1)) / Math.max(1, count)
+      return { w, h: Math.round(cellW / aspect + pad * 2) }
+    }
+    case 'v': {
+      const innerW = w - pad * 2
+      const rowH = innerW / aspect
+      return { w, h: Math.round(rowH * count + gap * (count - 1) + pad * 2) }
+    }
+    case 'grid':
+    case 'grid2': {
+      const cellW = (w - pad * 2 - gap) / 2
+      return { w, h: Math.round((cellW / aspect) * 2 + gap + pad * 2) }
+    }
+    case 'grid3': {
+      const rowH = (w - pad * 2) / aspect
+      const smallW = (w - pad * 2 - gap) / 2
+      return { w, h: Math.round(rowH + (smallW / aspect) + gap + pad * 2) }
+    }
+    case 'h3': {
+      const cellW = (w - pad * 2 - gap * 2) / 3
+      return { w, h: Math.round(cellW / aspect + pad * 2) }
+    }
+    case 'v3': {
+      const rowH = (w - pad * 2) / aspect
+      return { w, h: Math.round(rowH * 3 + gap * 2 + pad * 2) }
+    }
+  }
+}
+
+/**
+ * 绘制圆角矩形路径（供裁剪用）。
+ *
+ * `radius` 会被夹到不超过矩形短边的一半 —— 否则画出的圆角会互相穿插，
+ * 形状会变成奇怪的多边形。
+ */
+export function roundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r = Math.max(0, Math.min(radius, Math.min(w, h) / 2))
+  ctx.beginPath()
+  if (r === 0) {
+    ctx.rect(x, y, w, h)
+    return
+  }
+  ctx.moveTo(x + r, y)
+  ctx.arcTo(x + w, y, x + w, y + h, r)
+  ctx.arcTo(x + w, y + h, x, y + h, r)
+  ctx.arcTo(x, y + h, x, y, r)
+  ctx.arcTo(x, y, x + w, y, r)
+  ctx.closePath()
+}
+
 // ==================== 主体绘制 ====================
 
 /**

@@ -6,6 +6,15 @@ import {
   previewSize,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
+  NEUTRAL_FILTER,
+  isNeutralFilter,
+  applyColorFilters,
+  applySharpen,
+  temperatureShift,
+  FILTER_PRESETS,
+  DEFAULT_COLLAGE,
+  collageSlots,
+  collageCanvasSize,
   type ImageTransform,
 } from '@/utils/imageOps'
 
@@ -201,5 +210,365 @@ describe('DEFAULT_BACKGROUND', () => {
 
   it('默认渐变角度为 90（CSS 约定下为从左到右）', () => {
     expect(DEFAULT_BACKGROUND.gradientAngle).toBe(90)
+  })
+})
+// ==================== 滤镜 ====================
+
+describe('applyColorFilters', () => {
+  /** 造一个单像素的 RGBA 数组。 */
+  const px = (r: number, g: number, b: number, a = 255) =>
+    new Uint8ClampedArray([r, g, b, a])
+
+  const neutral = NEUTRAL_FILTER
+
+  it('中性参数不改变任何像素', () => {
+    const d = px(10, 120, 200)
+    applyColorFilters(d, neutral)
+    expect([d[0], d[1], d[2], d[3]]).toEqual([10, 120, 200, 255])
+  })
+
+  it('亮度是乘法：暗部与亮部按比例缩放', () => {
+    // 乘法而非加法：加法会让暗部先饱和，整体发灰
+    const d = px(100, 100, 100)
+    applyColorFilters(d, { ...neutral, brightness: 1.5 })
+    expect(d[0]).toBe(150)
+  })
+
+  it('亮度 0 得到纯黑', () => {
+    const d = px(200, 100, 50)
+    applyColorFilters(d, { ...neutral, brightness: 0 })
+    expect([d[0], d[1], d[2]]).toEqual([0, 0, 0])
+  })
+
+  it('对比度围绕中灰 128 拉伸', () => {
+    // 128 是支点：不改；低于它的更暗，高于它的更亮
+    const dark = px(100, 100, 100)
+    const mid = px(128, 128, 128)
+    const light = px(160, 160, 160)
+    const f = { ...neutral, contrast: 1.5 }
+    applyColorFilters(dark, f)
+    applyColorFilters(mid, f)
+    applyColorFilters(light, f)
+    expect(mid[0]).toBe(128)
+    expect(dark[0]).toBeLessThan(100)
+    expect(light[0]).toBeGreaterThan(160)
+  })
+
+  it('饱和度 0 得到灰度（三通道相等）', () => {
+    const d = px(255, 0, 0)
+    applyColorFilters(d, { ...neutral, saturation: 0 })
+    expect(d[0]).toBe(d[1])
+    expect(d[1]).toBe(d[2])
+  })
+
+  it('灰度用 Rec.709 权重（红色偏暗，绿色偏亮）', () => {
+    // 若误用等权平均，纯红与纯绿的灰度会相同 —— 那是错的
+    const red = px(255, 0, 0)
+    const green = px(0, 255, 0)
+    const f = { ...neutral, saturation: 0 }
+    applyColorFilters(red, f)
+    applyColorFilters(green, f)
+    expect(green[1]).toBeGreaterThan(red[0])
+  })
+
+  it('饱和度大于 1 让颜色更鲜艳', () => {
+    const d = px(200, 100, 100)
+    applyColorFilters(d, { ...neutral, saturation: 1.5 })
+    // 红通道相对绿通道的差距被拉大
+    expect(d[0] - d[1]).toBeGreaterThan(100)
+  })
+
+  it('色温为正时偏暖（加红减蓝）', () => {
+    const d = px(128, 128, 128)
+    applyColorFilters(d, { ...neutral, temperature: 1 })
+    expect(d[0]).toBeGreaterThan(128) // 红增
+    expect(d[2]).toBeLessThan(128) // 蓝减
+    expect(d[1]).toBe(128) // 绿不变
+  })
+
+  it('色温为负时偏冷（加蓝减红）', () => {
+    const d = px(128, 128, 128)
+    applyColorFilters(d, { ...neutral, temperature: -1 })
+    expect(d[0]).toBeLessThan(128)
+    expect(d[2]).toBeGreaterThan(128)
+  })
+
+  it('褪色把颜色推向中间灰', () => {
+    const d = px(255, 255, 255)
+    applyColorFilters(d, { ...neutral, fade: 1 })
+    // 白不再纯白（朦胧感）
+    expect(d[0]).toBeLessThan(255)
+    expect(d[0]).toBeGreaterThan(150)
+  })
+
+  it('alpha 通道不被修改（不要把半透明图变不透明）', () => {
+    const d = px(100, 100, 100, 0)
+    applyColorFilters(d, { ...neutral, brightness: 2, saturation: 0, fade: 1, temperature: 1 })
+    expect(d[3]).toBe(0)
+  })
+
+  it('超范围结果被截断到 0..255 而不是回绕', () => {
+    // Uint8ClampedArray 的语义：>255 变 255，不是取模
+    const d = px(250, 250, 250)
+    applyColorFilters(d, { ...neutral, brightness: 3 })
+    expect(d[0]).toBe(255)
+  })
+
+  it('多像素按 stride 4 正确遍历（不串色）', () => {
+    // 每 4 个一组，错位会表现为颜色跑到邻居身上
+    const d = new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 255])
+    applyColorFilters(d, { ...neutral, saturation: 0 })
+    // 第 1 像素原为红，第 2 个原为绿；灰度后各自独立
+    expect(d[0]).toBe(d[1])
+    expect(d[1]).toBe(d[2])
+    expect(d[4]).toBe(d[5])
+    expect(d[5]).toBe(d[6])
+    // 两者灰度不同（红与绿权重差很大）
+    expect(d[4]).not.toBe(d[0])
+  })
+})
+
+describe('applySharpen', () => {
+  it('强度 0 时不做任何修改', () => {
+    const d = new Uint8ClampedArray(9 * 4).fill(100)
+    const before = [...d]
+    applySharpen(d, 3, 3, 0)
+    expect([...d]).toEqual(before)
+  })
+
+  it('尺寸小于 3x3 时跳过（取不到完整邻域）', () => {
+    const d = new Uint8ClampedArray(2 * 2 * 4).fill(100)
+    const before = [...d]
+    applySharpen(d, 2, 2, 1)
+    expect([...d]).toEqual(before)
+  })
+
+  it('边缘像素保持不变（只有内部像素参与锐化）', () => {
+    const w = 3
+    const h = 3
+    const d = new Uint8ClampedArray(w * h * 4)
+    // 全部填 128，中心填 200（亮斑）
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 128
+      d[i + 3] = 255
+    }
+    const centerIdx = (1 * w + 1) * 4
+    d[centerIdx] = d[centerIdx + 1] = d[centerIdx + 2] = 200
+
+    applySharpen(d, w, h, 1)
+
+    // 四角是边缘像素：值不变
+    expect(d[0]).toBe(128)
+    expect(d[(0 * w + 2) * 4]).toBe(128)
+    expect(d[(2 * w + 0) * 4]).toBe(128)
+    // 中心是亮点：锐化后更亮
+    expect(d[centerIdx]).toBeGreaterThan(200)
+  })
+
+  it('平坦区域锐化后基本不变（没有可锐化的细节）', () => {
+    const d = new Uint8ClampedArray(5 * 5 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 100
+      d[i + 3] = 255
+    }
+    applySharpen(d, 5, 5, 1)
+    // 中心像素邻域全是 100，加权和应为 100
+    const c = (2 * 5 + 2) * 4
+    expect(Math.abs(d[c] - 100)).toBeLessThanOrEqual(1)
+  })
+
+  it('不改动 alpha 通道', () => {
+    const d = new Uint8ClampedArray(3 * 3 * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 100
+      d[i + 3] = 123
+    }
+    applySharpen(d, 3, 3, 1)
+    for (let i = 3; i < d.length; i += 4) {
+      expect(d[i]).toBe(123)
+    }
+  })
+
+  it('读取的是原始副本（不累积多次锐化）', () => {
+    // 若就地读写同一数组，中心会被反复叠加，结果随实现细节漂移
+    const w = 3
+    const h = 3
+    const d = new Uint8ClampedArray(w * h * 4)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i + 1] = d[i + 2] = 100
+      d[i + 3] = 255
+    }
+    const c = 4 * 4
+    d[c] = d[c + 1] = d[c + 2] = 200
+
+    const a = new Uint8ClampedArray(d)
+    const b = new Uint8ClampedArray(d)
+    applySharpen(a, w, h, 1)
+    applySharpen(b, w, h, 1)
+    expect([...a]).toEqual([...b])
+  })
+})
+
+describe('isNeutralFilter', () => {
+  it('中性配置返回 true', () => {
+    expect(isNeutralFilter(NEUTRAL_FILTER)).toBe(true)
+  })
+
+  it('任一项偏离即返回 false', () => {
+    const keys = Object.keys(NEUTRAL_FILTER) as (keyof typeof NEUTRAL_FILTER)[]
+    for (const k of keys) {
+      const f = { ...NEUTRAL_FILTER, [k]: NEUTRAL_FILTER[k] + 0.1 }
+      expect(isNeutralFilter(f)).toBe(false)
+    }
+  })
+})
+
+describe('temperatureShift', () => {
+  it('正温度加红减蓝，且幅度相等（不改变整体亮度感知）', () => {
+    const s = temperatureShift(0.5)
+    expect(s.r).toBeGreaterThan(0)
+    expect(s.b).toBeLessThan(0)
+    expect(s.r).toBe(-s.b)
+  })
+
+  it('超出范围被夹到 ±1', () => {
+    expect(temperatureShift(5)).toEqual(temperatureShift(1))
+    expect(temperatureShift(-5)).toEqual(temperatureShift(-1))
+  })
+})
+
+describe('FILTER_PRESETS', () => {
+  it('第一个是原图（中性）', () => {
+    expect(isNeutralFilter(FILTER_PRESETS[0].config)).toBe(true)
+  })
+
+  it('预设 id 唯一', () => {
+    const ids = FILTER_PRESETS.map((p) => p.id)
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('每个预设都有中文标签', () => {
+    for (const p of FILTER_PRESETS) {
+      expect(p.label.length).toBeGreaterThan(0)
+    }
+  })
+})
+
+// ==================== 拼图 ====================
+
+describe('collageCanvasSize', () => {
+  const cfg = { ...DEFAULT_COLLAGE, outputWidth: 1000, gap: 0, padding: 0 }
+
+  it('横向：n 张等分宽度，高度由首图比例决定', () => {
+    // 1000 宽、2 张、比例 1:1 → 每格 500 宽 → 高 500
+    const s = collageCanvasSize('h', 2, cfg, 1)
+    expect(s.w).toBe(1000)
+    expect(s.h).toBe(500)
+  })
+
+  it('纵向：高度 = 单行高 × 张数', () => {
+    // 1000 宽、比例 2:1 → 单行高 500；3 行 → 1500
+    const s = collageCanvasSize('v', 3, cfg, 2)
+    expect(s.h).toBe(1500)
+  })
+
+  it('网格：2 行高 + 间隔', () => {
+    const s = collageCanvasSize('grid', 4, { ...cfg, gap: 10 }, 1)
+    // 每格 (1000-10)/2 = 495 → 高 495；两行 + 间隔 10 = 1000
+    expect(s.h).toBe(1000)
+  })
+
+  it('间隔与留白都计入总高', () => {
+    const withSpacing = collageCanvasSize('v', 2, { ...cfg, gap: 20, padding: 30 }, 1)
+    // 单行高 = (1000-60)/1 = 940；总高 = 940*2 + 20 + 60 = 1960
+    expect(withSpacing.h).toBe(1960)
+  })
+
+  it('退化输入不产生 NaN 或负数', () => {
+    for (const layout of ['h', 'v', 'grid', 'grid3', 'h3', 'v3'] as const) {
+      const s = collageCanvasSize(layout, 0, cfg, 1)
+      expect(s.w).toBeGreaterThan(0)
+      expect(Number.isFinite(s.h)).toBe(true)
+      const s2 = collageCanvasSize(layout, 2, cfg, 0)
+      expect(Number.isFinite(s2.h)).toBe(true)
+      expect(s2.h).toBeGreaterThan(0)
+    }
+  })
+})
+
+describe('collageSlots', () => {
+  const base = { ...DEFAULT_COLLAGE, gap: 0, padding: 0 }
+
+  it('横向 2 张各占一半', () => {
+    const s = collageSlots('h', 2, 1000, 500, base)
+    expect(s).toHaveLength(2)
+    expect(s[0].rect).toEqual({ x: 0, y: 0, w: 500, h: 500 })
+    expect(s[1].rect).toEqual({ x: 500, y: 0, w: 500, h: 500 })
+  })
+
+  it('间隔从可用区内部扣除，最外侧贴边', () => {
+    // 关键：最左图 x=pad、最右图右边缘 = W-pad，
+    // 否则四角看起来不齐
+    const cfg = { ...DEFAULT_COLLAGE, gap: 20, padding: 30 }
+    const s = collageSlots('h', 3, 1000, 400, cfg)
+    expect(s[0].rect.x).toBe(30)
+    const last = s[s.length - 1]
+    expect(last.rect.x + last.rect.w).toBeCloseTo(1000 - 30, 5)
+    // 相邻间隔恰好为 gap
+    expect(s[1].rect.x - (s[0].rect.x + s[0].rect.w)).toBeCloseTo(20, 5)
+  })
+
+  it('纵向按行堆叠', () => {
+    const s = collageSlots('v', 3, 400, 900, base)
+    expect(s[0].rect.y).toBe(0)
+    expect(s[1].rect.y).toBe(300)
+    expect(s[2].rect.y).toBe(600)
+    expect(s[0].rect.w).toBe(400)
+  })
+
+  it('图片数量超过版式容量时忽略多余的', () => {
+    // grid 只有 4 格，给 6 张 → 只排 4 张
+    const s = collageSlots('grid', 6, 400, 400, base)
+    expect(s).toHaveLength(4)
+  })
+
+  it('grid3 上一下二：首张占整宽', () => {
+    const s = collageSlots('grid3', 3, 400, 400, base)
+    expect(s[0].rect.w).toBe(400)
+    expect(s[0].rect.h).toBe(200)
+    expect(s[1].rect.w).toBe(200)
+    expect(s[2].rect.x).toBe(200)
+  })
+
+  it('h3 三列等宽', () => {
+    const s = collageSlots('h3', 3, 900, 300, base)
+    expect(s[0].rect.w).toBeCloseTo(300, 5)
+    expect(s[1].rect.x).toBeCloseTo(300, 5)
+    expect(s[2].rect.x).toBeCloseTo(600, 5)
+  })
+
+  it('所有矩形都不超出画布', () => {
+    const cfg = { ...DEFAULT_COLLAGE, gap: 10, padding: 10 }
+    for (const layout of ['h', 'v', 'grid', 'grid3', 'h3', 'v3'] as const) {
+      const slots = collageSlots(layout, 4, 500, 500, cfg)
+      for (const s of slots) {
+        expect(s.rect.x).toBeGreaterThanOrEqual(-0.001)
+        expect(s.rect.y).toBeGreaterThanOrEqual(-0.001)
+        expect(s.rect.x + s.rect.w).toBeLessThanOrEqual(500.001)
+        expect(s.rect.y + s.rect.h).toBeLessThanOrEqual(500.001)
+      }
+    }
+  })
+
+  it('退化输入返回空数组而不是 NaN 矩形', () => {
+    expect(collageSlots('h', 0, 100, 100, base)).toEqual([])
+    expect(collageSlots('h', 2, 0, 100, base)).toEqual([])
+    expect(collageSlots('grid', 4, 100, -5, base)).toEqual([])
+  })
+
+  it('间隔过大挤掉空间时返回空而不是负尺寸', () => {
+    // 3 张图、间隔 500、画布只有 600 → 可用宽度为负
+    const s = collageSlots('h', 3, 600, 100, { ...DEFAULT_COLLAGE, gap: 500, padding: 0 })
+    expect(s).toEqual([])
   })
 })

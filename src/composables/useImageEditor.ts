@@ -39,8 +39,13 @@ import {
   type ImageAsset,
   type ImageTransform,
   type BackgroundConfig,
+  type FilterConfig,
   IDENTITY_TRANSFORM,
   DEFAULT_BACKGROUND,
+  NEUTRAL_FILTER,
+  isNeutralFilter,
+  applyColorFilters,
+  applySharpen,
   drawBackground,
   drawTransformed,
   outputSizeFor,
@@ -51,6 +56,7 @@ import {
 export interface EditorState {
   transform: ImageTransform
   background: BackgroundConfig
+  filters: FilterConfig
 }
 
 /** 撤销栈上限。 */
@@ -63,6 +69,7 @@ function initialState(): EditorState {
   return {
     transform: { ...IDENTITY_TRANSFORM },
     background: { ...DEFAULT_BACKGROUND },
+    filters: { ...NEUTRAL_FILTER },
   }
 }
 
@@ -70,6 +77,7 @@ function cloneState(s: EditorState): EditorState {
   return {
     transform: { ...s.transform },
     background: { ...s.background },
+    filters: { ...s.filters },
   }
 }
 
@@ -274,6 +282,39 @@ export function useImageEditor(opts: UseImageEditorOptions) {
     drawTransformed(ctx, asset, logicalW, logicalH, state.value.transform)
 
     ctx.restore()
+
+    // 3) 滤镜（像素级）
+    //
+    // ⚠️ 必须在 `ctx.restore()` **之后**做：像素读写用的是**设备像素**坐标，
+    // 若在 scale 变换生效期间调用 getImageData，取到的区域会按逻辑坐标
+    // 去索引物理像素 —— 缩放不是 1 时直接错位（预览缩小后滤镜只作用在左上角）。
+    applyFilters(ctx, targetW, targetH)
+  }
+
+  /**
+   * 对已绘制内容应用滤镜（就地读写像素）。
+   *
+   * 无滤镜时**完全跳过**：`getImageData` + `putImageData` 在大图上要搬运上千万
+   * 像素，无谓地做一遍会明显拖慢拖动与导出。
+   */
+  function applyFilters(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+    const f = state.value.filters
+    if (isNeutralFilter(f) || w <= 0 || h <= 0) {
+      return
+    }
+    let img: ImageData
+    try {
+      img = ctx.getImageData(0, 0, w, h)
+    } catch {
+      // 画布被跨域图片污染时 getImageData 会抛 SecurityError。
+      // 静默跳过滤镜而不是让整个渲染失败 —— 用户至少还能看到未加滤镜的画面。
+      return
+    }
+    applyColorFilters(img.data, f)
+    if (f.sharpen > 0) {
+      applySharpen(img.data, w, h, f.sharpen)
+    }
+    ctx.putImageData(img, 0, 0)
   }
 
   /** 重绘预览画布。 */

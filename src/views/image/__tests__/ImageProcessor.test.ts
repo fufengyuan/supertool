@@ -137,9 +137,17 @@ async function mountPage() {
   return wrapper
 }
 
-/** 按可见文字找按钮。 */
+/**
+ * 按可见文字找按钮。
+ *
+ * 用 **trim 后包含** 而不是 `includes` 直接匹配：`text()` 会带上按钮内的
+ * 其他文本（图标 stub、徽标），但不会带 title —— 这里要求足够精确，
+ * 避免匹配到"文本里恰好提到该词"的其他按钮。
+ */
 function btn(wrapper: ReturnType<typeof mount>, label: string) {
-  return wrapper.findAll('button').find((b) => b.text().includes(label))
+  return wrapper
+    .findAll('button')
+    .find((b) => b.text().replace(/\s+/g, '').includes(label.replace(/\s+/g, '')))
 }
 
 /** 造一个带 path 的 File（模拟 Tauri 拖拽）。 */
@@ -191,17 +199,28 @@ describe('ImageProcessor - 工具切换', () => {
 
   it('未开发完的工具给出明确提示，而不是空白面板', async () => {
     const w = await mountPage()
-    await btn(w, '拼接')!.trigger('click')
-    // 空白面板会让用户以为坏了
-    expect(w.text()).toContain('开发中')
+    await dropImage(w) // 需图片的工具未载图时禁用，点击不会生效
+    // 尺寸调整尚未用新交互重做，应给出说明文案（空白面板会让用户以为坏了）。
+    // 注意断言"重构中"而非"开发中" —— 文案是"正在重构中，将支持更精确的缩放选项"。
+    await btn(w, '尺寸调整')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('正在重构中')
+  })
+
+  it('图片拼接已实现，显示上传入口而非占位文案', async () => {
+    const w = await mountPage()
+    await btn(w, '图片拼接')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('添加图片')
+    expect(w.text()).not.toContain('正在重构中')
   })
 
   it('未载入图片时，需要图片的工具被禁用', async () => {
     const w = await mountPage()
     expect(btn(w, '智能抠图')!.attributes('disabled')).toBeDefined()
     expect(btn(w, '换背景')!.attributes('disabled')).toBeDefined()
-    // 拼接不需要图片
-    expect(btn(w, '拼接')!.attributes('disabled')).toBeUndefined()
+    // 图片拼接不需要单张图片（自己管理图片列表）
+    expect(btn(w, '图片拼接')!.attributes('disabled')).toBeUndefined()
   })
 
   it('未载入图片时提示先选图片', async () => {

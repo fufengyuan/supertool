@@ -47,7 +47,7 @@
               : 'bg-base-200 text-base-content/60 hover:bg-base-300 hover:text-base-content'"
             :disabled="tl.needsImage && !hasImage"
             :title="tl.hint"
-            @click="activeTool = tl.id"
+            @click="switchTool(tl.id)"
           >
             <SvgIcon :name="tl.icon" :size="12" class="shrink-0" />
             <span class="truncate">{{ tl.label }}</span>
@@ -83,6 +83,17 @@
         <div v-else-if="activeTool === 'geometry'">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
           <GeometryPanel v-else :t="editor.state.value.transform" @commit="onGeomCommit" />
+        </div>
+
+        <!-- ============ 滤镜 ============ -->
+        <div v-else-if="activeTool === 'filter'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <FilterPanel
+            v-else
+            :f="editor.state.value.filters"
+            @commit="onFilterCommit"
+            @live="onFilterLive"
+          />
         </div>
 
         <!-- ============ 智能抠图 ============ -->
@@ -132,6 +143,24 @@
           </template>
         </div>
 
+        <!-- ============ 图片拼接 ============ -->
+        <div v-else-if="activeTool === 'collage'">
+          <CollagePanel
+            :items="collage.items.value"
+            :cfg="collage.config.value"
+            :count-hint="collage.countHint.value"
+            :canvas-w="collage.canvasSize.value.w"
+            :canvas-h="collage.canvasSize.value.h"
+            @add="pickCollageImages"
+            @remove="onCollageRemove"
+            @move="onCollageMove"
+            @clear="collage.clear"
+            @layout="onCollageLayout"
+            @config="onCollageConfig"
+            @live="onCollageLive"
+          />
+        </div>
+
         <!-- ============ 后续功能占位 ============ -->
         <div v-else class="space-y-2">
           <div class="bg-base-200 rounded-lg p-3 text-center">
@@ -154,6 +183,14 @@
             模型较大（{{ currentModelSize }}），下载期间请保持网络畅通。仅需一次，之后会缓存复用。
           </p>
         </div>
+
+        <!-- 拼图：导出由通用导出按钮处理，这里只提示状态 -->
+        <p
+          v-if="activeTool === 'collage' && collage.count.value > 0 && !collage.countSatisfied.value"
+          class="text-[10px] text-warning/90 leading-relaxed"
+        >
+          {{ collage.countHint.value }}
+        </p>
 
         <!-- 抠图：主按钮 -->
         <button
@@ -199,7 +236,7 @@
         <!-- 导出 -->
         <button
           class="btn btn-primary btn-sm w-full gap-1.5 text-[11px]"
-          :disabled="!hasImage"
+          :disabled="activeTool === 'collage' ? !collage.hasImages.value : !hasImage"
           @click="exportImage"
         >
           <SvgIcon name="download" size="12" />
@@ -268,12 +305,21 @@ defineOptions({ name: 'ImageProcessor' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import BackgroundPanel from '@/components/image/BackgroundPanel.vue'
 import GeometryPanel from '@/components/image/GeometryPanel.vue'
+import FilterPanel from '@/components/image/FilterPanel.vue'
+import CollagePanel from '@/components/image/CollagePanel.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useImageEditor } from '@/composables/useImageEditor'
-import type { BackgroundConfig, ImageTransform } from '@/utils/imageOps'
+import { useCollage } from '@/composables/useCollage'
+import type {
+  BackgroundConfig,
+  CollageConfig,
+  CollageLayout,
+  FilterConfig,
+  ImageTransform,
+} from '@/utils/imageOps'
 
 // ============ 编辑器实例 ============
 
@@ -281,10 +327,31 @@ const editorCanvas = ref<HTMLCanvasElement | null>(null)
 
 const editor = useImageEditor({ canvas: editorCanvas })
 
+// 拼图是**独立的合成模型**（多图排版 vs 单图编辑），故独立一套状态与画布。
+// 两者共用同一个 canvas 元素（同一时刻只有一个工具在编辑它）。
+const collageCanvas = ref<HTMLCanvasElement | null>(null)
+const collage = useCollage({ canvas: collageCanvas })
+
 function onCanvasReady(el: HTMLCanvasElement | null) {
   editorCanvas.value = el
+  // 两个编辑器共用画布元素，都要拿到引用
+  collageCanvas.value = el
   // 画布挂载/切换后必须重绘一次：否则首次载入图片时画布还是空白
   if (el) {
+    redrawActive()
+  }
+}
+
+/**
+ * 重绘当前工具对应的画布。
+ *
+ * 编辑器与拼图各自持有渲染逻辑，切换工具时必须重绘 ——
+ * 否则切到拼图会看到上一张单图编辑的画面残留。
+ */
+function redrawActive() {
+  if (activeTool.value === 'collage') {
+    collage.render()
+  } else {
     editor.render()
   }
 }
@@ -293,16 +360,17 @@ const hasImage = editor.hasImage
 
 // ============ 工具 ============
 
-type ToolId = 'cutout' | 'background' | 'geometry' | 'resize' | 'compress' | 'convert' | 'collage'
+type ToolId = 'cutout' | 'background' | 'geometry' | 'filter' | 'resize' | 'compress' | 'convert' | 'collage'
 
 const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage: boolean }[] = [
   { id: 'cutout', label: '智能抠图', icon: 'sparkles', hint: 'AI 识别主体并移除背景', needsImage: true },
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
+  { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
   { id: 'resize', label: '尺寸调整', icon: 'maximize', hint: '即将支持', needsImage: true },
   { id: 'compress', label: '压缩', icon: 'compress', hint: '即将支持', needsImage: true },
   { id: 'convert', label: '格式转换', icon: 'refresh', hint: '即将支持', needsImage: true },
-  { id: 'collage', label: '拼接', icon: 'layers', hint: '即将支持', needsImage: false },
+  { id: 'collage', label: '图片拼接', icon: 'layers', hint: '多图排版成一张', needsImage: false },
 ]
 
 const activeTool = ref<ToolId>('cutout')
@@ -311,7 +379,6 @@ const PLACEHOLDERS: Partial<Record<ToolId, string>> = {
   resize: '尺寸调整正在重构中，将支持更精确的缩放选项。',
   compress: '压缩正在重构中，将支持实时预览压缩效果。',
   convert: '格式转换正在重构中。',
-  collage: '拼接（多图合并）正在开发中，将支持横向/纵向/网格排版。',
 }
 
 const currentToolPlaceholder = computed(
@@ -668,20 +735,116 @@ async function pickBackgroundImage() {
   }
 }
 
+// ============ 工具切换 ============
+
+/**
+ * 切换工具。
+ *
+ * ⚠️ 必须重绘：编辑器与拼图共用同一个 canvas 元素，不重绘会把上一个工具
+ * 的画面留在屏幕上（切到拼图却看到单图编辑的结果）。用 nextTick 等面板
+ * 渲染完再画，避免画到尺寸还没更新的画布上。
+ */
+function switchTool(id: ToolId) {
+  activeTool.value = id
+  nextTick(() => redrawActive())
+}
+
+// ============ 图片拼接 ============
+
+/** 选择多张图片加入拼图。 */
+async function pickCollageImages() {
+  if (isTauri()) {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const selected = await open({
+        multiple: true,
+        filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }],
+      })
+      if (!selected) { return }
+      const paths = Array.isArray(selected) ? selected : [selected]
+      const urls: string[] = []
+      for (const p of paths) {
+        const u = await resolveImageUrl(p as string)
+        if (u) { urls.push(u) }
+      }
+      await collage.addImages(urls)
+    } catch (e: any) {
+      errorMsg.value = '选择图片失败：' + (e?.message || String(e))
+    }
+    return
+  }
+
+  // Web 端：原生多选
+  const files = await new Promise<File[]>((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = 'image/*'
+    input.multiple = true
+    input.onchange = () => resolve([...(input.files ?? [])])
+    input.click()
+  })
+  if (files.length) {
+    await collage.addImages(files)
+  }
+}
+
+function onCollageRemove(id: string) {
+  collage.removeImage(id)
+}
+
+function onCollageMove(id: string, dir: -1 | 1) {
+  collage.moveImage(id, dir)
+}
+
+function onCollageLayout(layout: CollageLayout) {
+  collage.setLayout(layout)
+}
+
+function onCollageConfig(patch: Partial<CollageConfig>) {
+  collage.setConfig(patch)
+}
+
+/**
+ * 拼图的实时预览。
+ *
+ * 拼图没有撤销栈（它的"历史"是图片列表本身，用增删来管理更直观），
+ * 所以 live 与 config 目前等价 —— 保留两个事件是为了将来接撤销栈时
+ * 不必改调用方。
+ */
+function onCollageLive(patch: Partial<CollageConfig>) {
+  collage.setConfig(patch)
+}
+
 // ============ 几何 ============
 
 function onGeomCommit(mutate: (s: { transform: ImageTransform }) => void) {
   editor.commit((s) => mutate(s as { transform: ImageTransform }))
 }
 
+// ============ 滤镜 ============
+
+function onFilterCommit(mutate: (s: { filters: FilterConfig }) => void) {
+  editor.commit((s) => mutate(s as { filters: FilterConfig }))
+}
+
+function onFilterLive(mutate: (s: { filters: FilterConfig }) => void) {
+  editor.setLive((s) => mutate(s as { filters: FilterConfig }))
+}
+
 // ============ 导出 ============
 
 async function exportImage() {
-  if (!hasImage.value) { return }
+  // 按当前工具分流出图：拼图与单图编辑是两套合成模型
+  const isCollage = activeTool.value === 'collage'
+  if (isCollage ? !collage.hasImages.value : !hasImage.value) { return }
   errorMsg.value = ''
   try {
-    const blob = await editor.exportBlob('image/png')
-    const base = (sourceName.value || 'image').replace(/\.\w+$/, '')
+    const blob = isCollage
+      ? await collage.exportBlob('image/png')
+      : await editor.exportBlob('image/png')
+    const base = isCollage
+      ? 'collage'
+      : (sourceName.value || 'image').replace(/\.\w+$/, '')
     const fileName = `${base}_edited.png`
 
     if (!isTauri()) {
