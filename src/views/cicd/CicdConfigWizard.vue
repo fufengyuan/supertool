@@ -56,9 +56,29 @@
             </div>
             <div>
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">分组</label>
-              <select v-model="draft.groupName" class="select select-bordered w-full bg-base-200">
-                <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
-              </select>
+              <!-- 默认：下拉选择 + 新建按钮 -->
+              <div v-if="!creatingGroup" class="flex gap-1.5">
+                <select v-model="draft.groupName" class="select select-bordered w-full bg-base-200 flex-1 min-w-0">
+                  <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
+                  <option v-if="draft.groupName && !groups.includes(draft.groupName)" :value="draft.groupName">{{ draft.groupName }}</option>
+                </select>
+                <button class="btn btn-ghost shrink-0" title="新建分组" @click="startCreateGroup">
+                  <SvgIcon name="plus" :size="16" />
+                </button>
+              </div>
+              <!-- 新建中：就地输入，回车确认 / Esc 取消 -->
+              <div v-else class="flex gap-1.5">
+                <input
+                  ref="newGroupInputRef"
+                  v-model="newGroupName"
+                  class="input input-bordered w-full bg-base-200 flex-1 min-w-0"
+                  placeholder="输入分组名称，回车确认"
+                  @keydown.enter.prevent="confirmCreateGroup"
+                  @keydown.esc.prevent="cancelCreateGroup" />
+                <button class="btn btn-primary shrink-0" :disabled="!newGroupName.trim()" @click="confirmCreateGroup">确定</button>
+                <button class="btn btn-ghost shrink-0" @click="cancelCreateGroup">取消</button>
+              </div>
+              <p v-if="creatingGroup && groupError" class="mt-1 text-xs text-error">{{ groupError }}</p>
             </div>
             <div>
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">部署分支</label>
@@ -439,7 +459,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import GroupedServerSelector from '../server/GroupedServerSelector.vue'
@@ -492,6 +512,8 @@ const emit = defineEmits<{
   cancel: []
   /** 编辑模式下跳转原「高级设置」分组表单（改高级字段） */
   openAdvanced: []
+  /** 向导内新建分组：把名称交给父级登记（父级持有 groups 数据源） */
+  'create-group': [name: string]
 }>()
 
 // 是否编辑模式（存在 id 即编辑）
@@ -556,6 +578,40 @@ const draft = reactive({
 })
 // 高级设置折叠面板是否展开
 const showAdvanced = ref(false)
+
+/**
+ * 向导内「新建分组」：就地展开输入行，确认后写入 draft 并通知父级登记。
+ * 不走父级的分组对话框——那样新分组无法自动回填到本组件的 draft.groupName。
+ */
+const creatingGroup = ref(false)
+const newGroupName = ref('')
+const groupError = ref('')
+const newGroupInputRef = ref<HTMLInputElement | null>(null)
+
+function startCreateGroup() {
+  creatingGroup.value = true
+  newGroupName.value = ''
+  groupError.value = ''
+  nextTick(() => newGroupInputRef.value?.focus())
+}
+
+function cancelCreateGroup() {
+  creatingGroup.value = false
+  newGroupName.value = ''
+  groupError.value = ''
+}
+
+function confirmCreateGroup() {
+  const name = newGroupName.value.trim()
+  if (!name) { groupError.value = '请输入分组名称'; return }
+  if (name === '未分组') { groupError.value = '「未分组」是内置分组，请换一个名称'; return }
+  if (props.groups.includes(name)) { groupError.value = `分组「${name}」已存在`; return }
+  draft.groupName = name
+  emit('create-group', name)
+  cancelCreateGroup()
+}
+
+
 
 // ── 仓库切换相关状态（必须在 prefillFromInitial 的 immediate watch 之前声明，否则 TDZ 崩溃）──
 /** 用户是否手动选过实际代码目录：选过后换仓库不再用仓库默认路径覆盖它 */

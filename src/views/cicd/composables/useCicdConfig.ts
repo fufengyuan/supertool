@@ -157,6 +157,13 @@ export function useCicdConfig() {
   // Group management
   const groups = ref<string[]>([]);
   const expandedGroups = ref<Set<string>>(new Set());
+  /**
+   * 前端本地新建、但还没被任何配置引用的分组。
+   * 后端 get_cicd_groups 是 `SELECT DISTINCT groupName FROM cicd_configs` 派生的，
+   * 空分组在库里根本不存在，刷新后会消失——这里用本地列表兜住，
+   * 让用户新建后立刻能在列表和下拉框里看到（有配置落库后即成为真实分组）。
+   */
+  const localGroups = ref<string[]>([]);
 
   // ─── Group Name Dialog ───
   const showGroupDialog = ref(false);
@@ -363,10 +370,20 @@ export function useCicdConfig() {
   const groupedConfigs = computed(() => {
     const filtered = filteredConfigs.value;
     const map = new Map<string, CicdConfigEntry[]>();
+    // 先把本地新建的空分组铺进去，保证它们即使没有配置也能显示出来
+    for (const g of localGroups.value) {
+      if (!map.has(g)) {map.set(g, []);}
+    }
     for (const cfg of filtered) {
       const group = cfg.groupName || '未分组';
       if (!map.has(group)) {map.set(group, []);}
       map.get(group)!.push(cfg);
+    }
+    // 搜索时隐藏「空的本地分组」：用户明确在找配置，空分组只会干扰
+    if (searchQuery.value.trim()) {
+      for (const [name, list] of [...map]) {
+        if (list.length === 0) {map.delete(name);}
+      }
     }
     return map;
   });
@@ -429,21 +446,82 @@ export function useCicdConfig() {
   function toggleGroup(name: string) { if (expandedGroups.value.has(name)) {expandedGroups.value.delete(name);} else {expandedGroups.value.add(name);} }
 
   async function renameGroup(oldName: string) {
-    const newName = await openGroupDialog('rename', oldName);
+    const newName = (await openGroupDialog('rename', oldName))?.trim();
     if (!newName || newName === oldName) {return;}
+    if (newName === '未分组') { toast.error('「未分组」是内置分组，请换一个名称'); return; }
+    if (groups.value.includes(newName)) { toast.error(`分组 "${newName}" 已存在`); return; }
+    // 同步本地空分组列表，否则重命名后旧名会以空分组形式残留
+    const li = localGroups.value.indexOf(oldName);
+    if (li >= 0) { localGroups.value.splice(li, 1, newName); }
+    const gi = groups.value.indexOf(oldName);
+    if (gi >= 0) { groups.value.splice(gi, 1, newName); }
     const updated = configs.value.filter(c => c.groupName === oldName);
+    if (updated.length === 0) {
+      toast.success(`分组已重命名为 "${newName}"`);
+      return;
+    }
     for (const cfg of updated) {cfg.groupName = newName;}
     Promise.all(updated.map(cfg => getTauriAPI().updateCicdConfig({ ...cfg, updatedAt: new Date().toISOString() })))
       .then(() => { loadConfigs(); toast.success(`分组已重命名为 "${newName}"`); })
       .catch(err => handleError(err, { context: '重命名分组' }));
   }
 
-  async function addGroup() {
-    const name = await openGroupDialog('add');
-    if (!name) {return;}
-    if (groups.value.includes(name)) { toast.error('分组已存在'); return; }
-    groups.value.push(name); config.value.groupName = name; expandedGroups.value.add(name);
-    toast.success(`分组 "${name}" 已创建，保存配置后生效`);
+  /**
+   * 新建分组。传 name 时直接用该名称（向导内联输入已校验过），
+   * 不传则弹对话框让用户输入。
+   */
+  async function addGroup(name?: string) {
+    let groupName = name?.trim();
+    if (!groupName) {
+      groupName = (await openGroupDialog('add'))?.trim();
+    }
+    if (!groupName) {return;}
+    if (groupName === '未分组') { toast.error('「未分组」是内置分组，请换一个名称'); return; }
+    if (groups.value.includes(groupName)) { toast.error(`分组 "${groupName}" 已存在`); return; }
+    // 同时写入本地列表与下拉框数据源
+    localGroups.value.push(groupName);
+    groups.value.push(groupName);
+    // 从向导内联输入调用时，向导自己已把 draft.groupName 设好，这里只在非向导场景回填
+    if (!name) { config.value.groupName = groupName; }
+    expandedGroups.value.add(groupName);
+    toast.success(`分组 "${groupName}" 已创建`);
+  }
+
+  /**
+   * 删除分组：把组内配置移到「未分组」，不删配置本身。
+   * 本地空分组直接从本地列表移除。
+   */
+  async function removeGroup(name: string) {
+    if (name === '未分组') { toast.error('「未分组」是内置分组，不能删除'); return; }
+    const affected = configs.value.filter(c => c.groupName === name);
+    const confirmed = window.confirm(
+      affected.length === 0
+        ? `确定删除空分组「${name}」吗？`
+        : `分组「${name}」下有 ${affected.length} 个配置，删除分组后这些配置会移到「未分组」，配置本身不会被删除。\n\n确定继续吗？`
+    );
+    if (!confirmed) {return;}
+    // 从本地列表与下拉框移除
+    localGroups.value = localGroups.value.filter(g => g !== name);
+    groups.value = groups.value.filter(g => g !== name);
+    expandedGroups.value.delete(name);
+    // 当前正在编辑的配置若挂在该分组下，同步改到「未分组」——
+    // 否则用户保存后会把已删除的分组「复活」
+    if (config.value.groupName === name) {config.value.groupName = '未分组';}
+    if (affected.length === 0) {
+      toast.success(`分组「${name}」已删除`);
+      return;
+    }
+    for (const cfg of affected) {cfg.groupName = '未分组';}
+    try {
+      await Promise.all(affected.map(cfg =>
+        getTauriAPI().updateCicdConfig({ ...cfg, updatedAt: new Date().toISOString() })
+      ));
+      await loadConfigs();
+      toast.success(`分组「${name}」已删除，${affected.length} 个配置已移到「未分组」`);
+    } catch (err) {
+      handleError(err, { context: '删除分组' });
+      await loadConfigs();
+    }
   }
 
   function getServerLabel(cfg: CicdConfigEntry): string {
@@ -462,7 +540,16 @@ export function useCicdConfig() {
   // ─── Config CRUD ───
   async function loadConfigs() {
     configs.value = (await getTauriAPI().getCicdConfigs()) as CicdConfigEntry[];
-    groups.value = await getTauriAPI().getCicdGroups() as string[];
+    // 后端分组是从配置派生的，必须并上本地新建的空分组，否则刷新后刚建的分组会消失
+    const remoteGroups = (await getTauriAPI().getCicdGroups()) as string[];
+    const merged = [...remoteGroups];
+    for (const g of localGroups.value) {
+      if (!merged.includes(g)) {merged.push(g);}
+    }
+    // 本地分组一旦有配置引用，就成为真实分组，可从本地列表摘掉
+    const referenced = new Set(configs.value.map(c => c.groupName).filter(Boolean));
+    localGroups.value = localGroups.value.filter(g => !referenced.has(g));
+    groups.value = merged;
     initExpandedGroups();
   }
 
@@ -476,6 +563,13 @@ export function useCicdConfig() {
 
     // 异步检测工具路径和SDK版本（不阻塞界面显示）
     runToolDetection();
+  }
+
+  /** 在指定分组下新建配置：先走标准新建流程，再把分组名覆盖过去 */
+  function createConfigInGroup(groupName: string) {
+    createNewConfig();
+    config.value.groupName = groupName;
+    expandedGroups.value.add(groupName);
   }
 
   // 工具检测：只在用户点击新建配置时才执行，异步填充
@@ -1148,7 +1242,7 @@ export function useCicdConfig() {
   return {
     // State
     configs, projects, gitRepos, servers, serverGroups, selectedConfigId, isNewConfig, searchQuery, sidebarCollapsed,
-    selectedServerId, deployServers, activeServerIdx, groups, expandedGroups,
+    selectedServerId, deployServers, activeServerIdx, groups, localGroups, expandedGroups,
     showGroupDialog, groupNameInput, groupDialogMode, groupDialogOldName,
     showGroupEditor, newGroupName,
     config, modules, testResult, detectedTools, availableBranches, loadingBranches,
@@ -1164,7 +1258,7 @@ export function useCicdConfig() {
     makeDefaultServer, getServerName, onServerSelect, addServer, removeServer,
     testServerById, onJavaVersionSelected, onNodeVersionSelected, reDetectToolPaths,
     getProjectName, getGitRepoName, getToolBadge, getBuildToolIcon, getBuildToolName, formatTime,
-    toggleGroup, renameGroup, addGroup, getServerLabel,
+    toggleGroup, renameGroup, addGroup, removeGroup, createConfigInGroup, getServerLabel,
     loadConfigs, createNewConfig, selectConfig, onProjectChange, onGitRepoChange, selectLocalDir,
     selectServer, copyGitUrl, loadBranches, testConnection,
     addModule, toggleModuleExpand, scanModules, toggleTreeNode, isModuleAlreadyAdded,

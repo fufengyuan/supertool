@@ -29,6 +29,10 @@
               <SvgIcon name="plus" :size="16" :stroke-width="2.5" />
               <span v-show="!sidebarCollapsed">新建配置</span>
             </button>
+            <button v-if="!sidebarCollapsed" @click="addGroup()" class="btn btn-ghost" title="新建分组">
+              <SvgIcon name="folder" :size="16" />
+              <span>新建分组</span>
+            </button>
             <button @click="sidebarCollapsed = !sidebarCollapsed" :class="['btn btn-ghost', sidebarCollapsed ? 'p-0 w-9 h-9 rounded-xl' : '']" :title="sidebarCollapsed ? '展开列表' : '收起列表'">
               <SvgIcon :name="sidebarCollapsed ? 'chevronRight' : 'chevronLeft'" :size="16" />
               <span v-show="!sidebarCollapsed">收起</span>
@@ -56,11 +60,29 @@
                 <SvgIcon name="chevronDown" :size="14" class="text-base-content/60 transition-transform duration-200 flex-shrink-0" :class="{ '-rotate-90': !expandedGroups.has(groupName) }" />
                 <span class="flex-1 truncate" :title="groupName">{{ groupName }}</span>
                 <span class="text-xs font-normal text-base-content/60 bg-black/5 px-1.5 py-0.5 rounded-full">{{ groupConfigs.length }}</span>
-                <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-white/10" title="重命名分组">
-                  <SvgIcon name="pencil" :size="12" />
-                </button>
+                <span class="flex items-center gap-0.5 shrink-0">
+                  <button
+                    class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-white/10"
+                    title="在此分组新建配置"
+                    @click.stop="createConfigInGroup(groupName)">
+                    <SvgIcon name="plus" :size="12" />
+                  </button>
+                  <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-white/10" title="重命名分组">
+                    <SvgIcon name="pencil" :size="12" />
+                  </button>
+                  <button v-if="groupName !== '未分组'" @click.stop="removeGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-error/20 hover:text-error" title="删除分组">
+                    <SvgIcon name="trash" :size="12" />
+                  </button>
+                </span>
               </div>
               <div v-show="expandedGroups.has(groupName)">
+                <!-- 空分组提示：本地新建的分组还没有配置 -->
+                <div v-if="groupConfigs.length === 0" class="flex items-center gap-2 px-2.5 py-2 pl-7 text-xs text-base-content/50">
+                  <span class="flex-1 italic">暂无配置</span>
+                  <button class="btn btn-ghost btn-xs min-h-0 h-auto py-0.5 px-1.5" @click.stop="createConfigInGroup(groupName)">
+                    新建配置
+                  </button>
+                </div>
                 <div
                   v-for="cfg in groupConfigs"
                   :key="cfg.id"
@@ -128,6 +150,7 @@
             :initial="editWizardInitial"
             @complete="applyWizardPayload"
             @cancel="cancelWizard"
+            @create-group="addGroup"
           />
         </div>
       </main>
@@ -359,7 +382,7 @@ const {
   makeDefaultServer, getServerName, onServerSelect, addServer, removeServer,
   testServerById, onJavaVersionSelected, onNodeVersionSelected, reDetectToolPaths,
   getProjectName, getGitRepoName, getToolBadge, getBuildToolIcon, getBuildToolName, formatTime,
-  toggleGroup, renameGroup, addGroup, getServerLabel,
+  toggleGroup, renameGroup, addGroup, removeGroup, createConfigInGroup, getServerLabel,
   loadConfigs, createNewConfig, selectConfig, onProjectChange, onGitRepoChange, selectLocalDir,
   selectServer, copyGitUrl, loadBranches, testConnection,
   addModule, scanModules, toggleTreeNode, isModuleAlreadyAdded,
