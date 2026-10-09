@@ -532,8 +532,27 @@ mod tests {
         assert!(AI_SCRIPT.contains("buff2fs") || AI_SCRIPT.contains("emap"),
                 "脚本未处理 emap（漏掉换脸结果不像源脸）");
         assert!(AI_SCRIPT.contains("inswapper_128.onnx"), "脚本缺少换脸模型引用");
-        // face 是模型组：download 必须能展开成三个模型
+        // face 是模型组：download 必须能展开成四个模型（含修复）
         assert!(AI_SCRIPT.contains("FACE_MODELS"), "脚本缺少换脸模型组定义");
+    }
+
+    #[test]
+    fn script_supports_face_restore() {
+        // 换脸输出是 128px 低频结果，必须带 GFPGAN 修复环节
+        assert!(AI_SCRIPT.contains("gfpgan_1.4.onnx"), "脚本缺少修复模型引用");
+        assert!(AI_SCRIPT.contains("_restore_face"), "脚本缺少修复函数");
+        // 修复模型必须在 face 组里（否则用户下不到）
+        assert!(AI_SCRIPT.contains("\"gfpgan\""), "face 组未包含 gfpgan");
+        // 迭代次数是可调常量（实测 2 次是甜点，3 次塑料化）
+        assert!(AI_SCRIPT.contains("GFPGAN_ITERS"), "脚本缺少修复迭代常量");
+    }
+
+    #[test]
+    fn restore_model_is_optional() {
+        // 缺修复模型时应跳过修复而不是整体失败 —— 换脸已经完成，
+        // 不该因为一个可选增强没下就让用户拿不到任何结果。
+        assert!(AI_SCRIPT.contains("未下载修复模型，跳过细节修复"),
+                "脚本未处理修复模型缺失的情况");
     }
 
     #[test]

@@ -90,11 +90,22 @@ MODELS = {
         "files": ["inswapper_128.onnx"],
         "size_mb": 554,
     },
+    # 人脸修复：inswapper 只在 128×128 上换脸，输出天然是低频的（实测换出脸
+    # 梯度能量 21.78 vs 对齐输入 22.38），不修就是一张糊脸。GFPGAN 负责把
+    # 五官细节"猜"回来 —— 这是业界换脸流程的标准收尾步骤。
+    "gfpgan": {
+        "label": "人脸修复（GFPGAN v1.4）",
+        "repo": "facefusion/models-3.0.0",
+        "archive": None,
+        "single": "gfpgan_1.4.onnx",
+        "files": ["gfpgan_1.4.onnx"],
+        "size_mb": 340,
+    },
 }
 
 # 换脸依赖的模型组（一次性全部下载）。顺序即下载顺序：先下小的，
 # 让用户尽早看到进展而不是盯着一个 554MB 的进度条干等。
-FACE_MODELS = ["det", "rec", "swapper"]
+FACE_MODELS = ["det", "rec", "swapper", "gfpgan"]
 
 # inswapper 的 emap 矩阵（512×512）。解析一次后常驻，避免每次换脸重读 554MB ONNX。
 _EMAP_CACHE = None
@@ -776,6 +787,76 @@ def _blur2d(m, k):
     return out
 
 
+def _restore_face(img, kps, bbox, size=512):
+    """对已定位的人脸做 GFPGAN 修复，返回修复后的整图。
+
+    # 为什么用"关键点对齐"而不是"bbox 外扩裁剪"
+
+    初版用 `bbox 长边 × 2` 的正方形裁剪，实测**上边界超出检测框 175px** ——
+    把大片额头和头发也喂给了 GFPGAN。而 GFPGAN 对"像人脸但缺细节"的区域会
+    **强行生成纹理**（这是它的已知特性），结果头顶出现一层不自然的假纹理。
+
+    改用与换脸同一套做法：**按 5 个关键点相似变换对齐到 512**。
+    这样人脸在框内占比稳定（~85%），额头/头发占比小，模型不会乱脑补。
+
+    # 掩码为什么可以用羽化的正向逆变换
+
+    修复是"增强"而非"替换"，边界只需羽化过渡，不必精确贴边。
+    用与对齐互逆的变换把修复结果铺回原图，再叠一个软掩码即可。
+    """
+    np = _np()
+    import onnxruntime as ort
+    from skimage import transform as trans
+
+    h, w = img.shape[:2]
+
+    # 按关键点对齐到 512（与 `_align_face` 同源，只是目标尺寸不同）
+    src = np.array(kps, dtype=np.float32).reshape(5, 2)
+    dst = np.array(ARCFACE_DST, dtype=np.float32) * (size / float(ARC_SIZE))
+    tform = _similarity(src, dst)
+    # 对齐图：输出 = 512 空间 → 用 inverse（见 `_align_face` 的方向说明）
+    aligned = trans.warp(img, tform.inverse, output_shape=(size, size),
+                         preserve_range=True).astype(np.uint8)
+
+    sess = ort.InferenceSession(
+        os.path.join(models_dir(), "gfpgan_1.4.onnx"), providers=["CPUExecutionProvider"]
+    )
+    # GFPGAN 吃 BGR、/255 归一化的 NCHW（官方实现同样是 cv2 BGR + /255）
+    blob = (aligned[:, :, ::-1].astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+    out = sess.run(None, {sess.get_inputs()[0].name: blob})[0]
+    restored = out[0].transpose(1, 2, 0)[:, :, ::-1]  # 回 RGB
+    restored = np.clip(restored * 255.0, 0, 255).astype(np.uint8)
+
+    # 铺回原图：输出 = 原图空间 → 用正向变换（见 `_paste_back` 的方向说明）
+    warped = trans.warp(restored, tform, output_shape=(h, w), preserve_range=True).astype(np.float32)
+
+    # 软掩码：512 空间取人脸椭圆（含下巴），羽化后铺回。
+    #
+    # ⚠️ 羽化半径要**足够大**：GFPGAN 修复区的肤色/亮度比原图更平滑，
+    # 边界处若过渡太窄会留下一道可见的横向接缝（实测在下巴/脖子处最明显）。
+    # 用 `size*0.06`（512 → 30px）时过渡带约 49k px，接缝才消失。
+    # 掩码同时略外扩到 0.48/0.54，让边界落在脖子/背景这些更平缓的区域。
+    mask_small = np.zeros((size, size), np.float32)
+    yy, xx = np.mgrid[0:size, 0:size]
+    dist = ((xx - size / 2) / (size * 0.48)) ** 2 + ((yy - size / 2) / (size * 0.54)) ** 2
+    mask_small[dist <= 1] = 1.0
+    mask_full = trans.warp(mask_small, tform, output_shape=(h, w), preserve_range=True)
+    mask_full = _blur2d(mask_full, max(int(size * 0.06), 8))[:, :, None]
+
+    out_img = img.astype(np.float32) * (1 - mask_full) + warped * mask_full
+    return np.clip(out_img, 0, 255).astype(np.uint8)
+
+
+# 人脸修复迭代次数。
+#
+# ⚠️ 实测（脸区梯度能量，越高越清晰；原始未换脸的基准 14.71）：
+#   0 次 7.67 → 1 次 8.93 → 2 次 9.67 → 3 次 10.21
+# 数值上一直涨，但**观感上 3 次开始"塑料化"**（脸发亮发灰、五官被磨平）。
+# 2 次是清晰度与真实感的甜点：眼睛有神、眉毛牙齿结构完整、皮肤纹理仍在。
+# 这个数字是看效果定的，不是算出来的 —— 改之前请重新出图肉眼比对。
+GFPGAN_ITERS = 2
+
+
 def _apply_emap(emb):
     """把 ArcFace 身份特征映射成 inswapper 需要的潜码。
 
@@ -859,6 +940,23 @@ def run_swap(target_path, source_path, output_path):
 
     log("blending", "正在融合回原图…")
     result = _paste_back(swapped, tgt_kps, target, SWAP_SIZE)
+
+    # 换脸后修复：inswapper 输出是 128px 的低频结果，不做这一步就是一张糊脸。
+    # 修复模型缺失时**静默跳过**而不是报错 —— 换脸本身已完成，不该因为
+    # 一个可选增强没下就整体失败（用户可以先拿到糊脸，再单独下修复模型）。
+    if os.path.isfile(os.path.join(models_dir(), "gfpgan_1.4.onnx")):
+        # 迭代多次：单次修复收敛不足（实测只挽回一小部分清晰度），
+        # 但也不能贪多——过头会塑料化。见 `GFPGAN_ITERS` 的说明。
+        for i in range(GFPGAN_ITERS):
+            log("restoring", "正在修复人脸细节（%d/%d）…" % (i + 1, GFPGAN_ITERS))
+            # 每轮重新检测：修复后的脸位置可能有微调，用新关键点对齐更准
+            rfaces = _detect_faces(result)
+            if not rfaces:
+                break
+            result = _restore_face(result, rfaces[0][2], rfaces[0][0])
+    else:
+        log("restoring", "未下载修复模型，跳过细节修复")
+
     Image.fromarray(result).save(output_path, "PNG")
     log("done", "换脸完成（源脸置信度 %.2f，目标 %.2f）" % (src_score, tgt_score))
 

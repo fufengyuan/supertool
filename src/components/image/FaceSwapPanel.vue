@@ -30,7 +30,7 @@
       class="bg-info/10 border border-info/25 rounded-lg p-2.5"
     >
       <p class="text-[10px] text-base-content/70 leading-relaxed mb-2">
-        换脸需下载 3 个模型（人脸检测 + 特征提取 + 换脸网络），共约
+        换脸需下载 4 个模型（人脸检测 + 特征提取 + 换脸网络 + 细节修复），共约
         {{ totalDownloadMb }}MB。这是首次使用的一次性开销。
       </p>
       <button class="btn btn-info btn-xs w-full" :disabled="downloading" @click="$emit('ensure-model')">
@@ -63,6 +63,9 @@
       <div class="bg-base-200/60 rounded-lg p-2">
         <p class="text-[10px] text-base-content/60 leading-relaxed">
           将自动替换<strong>画面中最大的人脸</strong>。想换其他脸，请先裁剪到只剩那张脸。
+          <!-- 提前说明修复环节：换脸网络只有 128px，不修就是糊脸，
+               用户不知道会以为功能有问题 -->
+          换脸后会自动做人脸细节修复（GFPGAN），因此耗时略长。
         </p>
       </div>
 
@@ -100,6 +103,9 @@ defineOptions({ name: 'FaceSwapPanel' })
 
 import { computed } from 'vue'
 
+/** 换脸全流程依赖的模型（含可选的修复模型）。 */
+const FACE_MODEL_KEYS = ['det', 'rec', 'swapper', 'gfpgan'] as const
+
 const props = defineProps<{
   /** 源脸预览（data URL 或对象 URL）。 */
   sourcePreview: string
@@ -128,18 +134,25 @@ defineEmits<{
   (e: 'ensure-model'): void
 }>()
 
-/** 换脸依赖的三个模型必须**全部就绪**才算可用。 */
+/**
+ * 换脸依赖的四个模型必须**全部就绪**才算可用。
+ *
+ * 注意 gfpgan（修复）与其余三个的关系：换脸本身只需要前三个，
+ * 修复是可选增强（后端在缺 gfpgan 时会跳过修复照常出图）。
+ * 但这里仍把它算进"就绪"，因为不修的脸是糊的 —— 与其让用户
+ * 拿到一张糊脸再自己发现要补下模型，不如一次性引导下齐。
+ */
 const modelReady = computed(() => {
   const m = props.status?.models
   if (!m) {return false}
-  return ['det', 'rec', 'swapper'].every((k) => m[k]?.ready)
+  return FACE_MODEL_KEYS.every((k) => m[k]?.ready)
 })
 
 const totalDownloadMb = computed(() => {
   const m = props.status?.models
-  if (!m) {return 745}
-  const keys = ['det', 'rec', 'swapper'].filter((k) => !m[k]?.ready)
+  if (!m) {return 1085}
+  const keys = FACE_MODEL_KEYS.filter((k) => !m[k]?.ready)
   const missing = keys.reduce((sum, k) => sum + (m[k]?.downloadMb ?? 0), 0)
-  return missing || 745
+  return missing || 1085
 })
 </script>

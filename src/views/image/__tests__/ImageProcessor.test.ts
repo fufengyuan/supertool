@@ -71,6 +71,7 @@ vi.mock('@/utils/tauri-api', () => ({
           det: { label: '人脸检测', ready: true, sizeMb: 16, downloadMb: 17 },
           rec: { label: '人脸特征', ready: true, sizeMb: 166, downloadMb: 174 },
           swapper: { label: '换脸模型', ready: true, sizeMb: 529, downloadMb: 554 },
+          gfpgan: { label: '人脸修复', ready: true, sizeMb: 340, downloadMb: 340 },
         },
       }),
     aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
@@ -352,11 +353,12 @@ describe('ImageProcessor - AI 换脸', () => {
         Promise.resolve({
           modelsDir: '/data/ai-models',
           runtime: true,
-          // 三个换脸模型全未下载
+          // 换脸全流程模型均未下载（含修复模型）
           models: {
             det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
             rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
             swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
+            gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
           },
         }),
     } as any)
@@ -380,6 +382,7 @@ describe('ImageProcessor - AI 换脸', () => {
             det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
             rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
             swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
+            gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
           },
         }),
       aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
