@@ -23,3 +23,7 @@ test_tokenizer
 
 # AI agent 本地记忆/工作目录，勿入库
 .workbuddy/
+
+# Python
+__pycache__/
+*.pyc

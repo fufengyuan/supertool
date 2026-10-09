@@ -68,6 +68,9 @@ vi.mock('@/utils/tauri-api', () => ({
         models: {
           sam: { label: 'MobileSAM', ready: true, sizeMb: 19, downloadMb: 11 },
           lama: { label: 'LaMa', ready: true, sizeMb: 198, downloadMb: 198 },
+          det: { label: '人脸检测', ready: true, sizeMb: 16, downloadMb: 17 },
+          rec: { label: '人脸特征', ready: true, sizeMb: 166, downloadMb: 174 },
+          swapper: { label: '换脸模型', ready: true, sizeMb: 529, downloadMb: 554 },
         },
       }),
     aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
@@ -75,6 +78,8 @@ vi.mock('@/utils/tauri-api', () => ({
       callInvoke('ai_sam_segment', { imageBase64, points }),
     aiLamaInpaint: (imageBase64: string, maskBase64: string | null, expand?: number) =>
       callInvoke('ai_lama_inpaint', { imageBase64, maskBase64: maskBase64 ?? null, expand: expand ?? null }),
+    aiFaceSwap: (targetBase64: string, sourceBase64: string) =>
+      callInvoke('ai_face_swap', { targetBase64, sourceBase64 }),
     aiCancel: () => callInvoke('ai_cancel', {}),
   }),
 }))
@@ -312,6 +317,81 @@ describe('ImageProcessor - 抠图入口', () => {
     await btn(w, '换背景')!.trigger('click')
     await flushPromises()
     expect(w.text()).toContain('智能抠图')
+  })
+})
+
+describe('ImageProcessor - AI 换脸', () => {
+  it('未载入图片时提示先选图片', async () => {
+    const w = await mountPage()
+    await btn(w, 'AI 换脸')!.trigger('click')
+    expect(w.text()).toContain('请先选择一张图片')
+  })
+
+  it('载入图片后显示源脸选择入口', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, 'AI 换脸')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('源脸')
+    expect(btn(w, '选择照片')).toBeDefined()
+  })
+
+  it('未选源脸时不能开始换脸', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, 'AI 换脸')!.trigger('click')
+    await flushPromises()
+    // 未选源脸 → 按钮禁用，避免点了报错
+    expect(btn(w, '开始换脸')?.attributes('disabled')).toBeDefined()
+  })
+
+  it('模型未就绪时显示下载引导（三个模型合计体积）', async () => {
+    const mod = await import('@/utils/tauri-api')
+    vi.spyOn(mod, 'getTauriAPI').mockReturnValue({
+      aiImageStatus: () =>
+        Promise.resolve({
+          modelsDir: '/data/ai-models',
+          runtime: true,
+          // 三个换脸模型全未下载
+          models: {
+            det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
+            rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
+            swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
+          },
+        }),
+    } as any)
+
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, 'AI 换脸')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('下载模型')
+    expect(btn(w, '下载模型')).toBeDefined()
+  })
+
+  it('点下载模型时用 face 分组（一次下齐三个模型）', async () => {
+    const mod = await import('@/utils/tauri-api')
+    vi.spyOn(mod, 'getTauriAPI').mockReturnValue({
+      aiImageStatus: () =>
+        Promise.resolve({
+          modelsDir: '/data/ai-models',
+          runtime: true,
+          models: {
+            det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
+            rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
+            swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
+          },
+        }),
+      aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
+    } as any)
+
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, 'AI 换脸')!.trigger('click')
+    await flushPromises()
+    await btn(w, '下载模型')!.trigger('click')
+    await flushPromises()
+    expect(invokeMock).toHaveBeenCalledWith('ai_model_ensure', { model: 'face' })
   })
 })
 

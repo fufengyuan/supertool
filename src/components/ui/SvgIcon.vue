@@ -175,6 +175,8 @@ const paths: Record<string, string> = {
 
   // === Additional icons for various tools ===
   smile: '<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/>',
+  // 换脸：两张脸叠加，示意"以脸换脸"
+  faceSwap: '<path d="M4 7a4 4 0 0 1 4-4h2"/><path d="M20 17a4 4 0 0 1-4 4h-2"/><rect x="2" y="7" width="12" height="12" rx="3"/><circle cx="6" cy="12" r="0.9"/><circle cx="10" cy="12" r="0.9"/><path d="M6 15.2c.7.6 3.3.6 4 0"/><path d="M20 9.5l1.5-1.5-1.5-1.5"/><path d="M14 8h7.5"/>',
   camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2"/><circle cx="12" cy="13" r="4"/>',
   crosshair: '<path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/>',
 

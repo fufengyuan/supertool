@@ -35,7 +35,7 @@ const AI_SCRIPT: &str = include_str!("../../resources/ai/ai_infer.py");
 const AI_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// 模型清单（与 Python 侧 `MODELS` 的 key 对应）。
-pub const AI_MODELS: [&str; 2] = ["sam", "lama"];
+pub const AI_MODELS: [&str; 3] = ["sam", "lama", "face"];
 
 /// 模型存放目录（与脚本侧约定一致）。
 fn models_dir() -> PathBuf {
@@ -111,11 +111,24 @@ fn find_ai_python() -> Option<PathBuf> {
     const PROBE: &str = "import onnxruntime, numpy, PIL; \
                          import onnxruntime as o; \
                          assert o.get_available_providers(), 'no provider'";
+    find_probe(PROBE)
+}
+
+/// 换脸额外依赖 scikit-image（相似变换对齐）与 onnx（读 emap）。
+/// 单独探测是为了给出精准提示：装了 onnxruntime 但缺 scikit-image 时，
+/// 用户该看到的是"补装 scikit-image"，而不是笼统的"环境不可用"。
+fn find_ai_python_face() -> Option<PathBuf> {
+    const PROBE: &str = "import onnxruntime, numpy, PIL, skimage.transform, onnx";
+    find_probe(PROBE)
+}
+
+fn find_probe(probe: &str) -> Option<PathBuf> {
+    use std::process::Command;
     crate::commands::python_env::candidates()
         .into_iter()
         .find(|c| {
             Command::new(c)
-                .args(["-c", PROBE])
+                .args(["-c", probe])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
@@ -301,6 +314,50 @@ pub async fn ai_lama_inpaint(
     Ok(out.to_string_lossy().to_string())
 }
 
+/// AI 换脸：把 `source_base64` 里的人脸换到 `target_base64` 的人脸上。
+///
+/// 源脸是用户另选的一张清晰正脸照（通常不在画布上），目标是编辑器当前画面。
+/// 所以这两个参数语义不同：target 是"内容"，source 是"身份"。
+///
+/// # 许可证提醒
+///
+/// 依赖的 inswapper / buffalo_l 是 InsightFace 预训练模型，**仅限非商业研究用途**。
+/// 前端在入口处已做提示；此处不重复拦截（本项目本身为非商业开源项目）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn ai_face_swap(
+    app: tauri::AppHandle,
+    target_base64: String,
+    source_base64: String,
+) -> Result<String, String> {
+    if source_base64.trim().is_empty() {
+        return Err("请先选择一张用于换脸的人脸照片".to_string());
+    }
+    // 换脸比抠图多依赖 scikit-image / onnx，单独探测以便给出精准提示
+    let python = find_ai_python_face().ok_or_else(face_install_hint)?;
+    let script = ensure_script()?;
+
+    let target = write_temp_image(&target_base64, "ai_swap_tgt")?;
+    let source = write_temp_image(&source_base64, "ai_swap_src")?;
+    let out = new_output_path("ai_swap")?;
+
+    let args: Vec<String> = vec![
+        "swap".into(),
+        target.to_string_lossy().to_string(),
+        source.to_string_lossy().to_string(),
+        out.to_string_lossy().to_string(),
+    ];
+
+    let result = run_with_progress(&app, &python, &script, args).await;
+    let _ = std::fs::remove_file(&target);
+    let _ = std::fs::remove_file(&source);
+    result?;
+
+    if !out.is_file() {
+        return Err("换脸完成但未生成输出文件".to_string());
+    }
+    Ok(out.to_string_lossy().to_string())
+}
+
 /// 取消当前 AI 任务。
 #[tauri::command(rename_all = "camelCase")]
 pub fn ai_cancel() -> bool {
@@ -393,6 +450,16 @@ async fn run_with_progress(
     Ok(())
 }
 
+/// 换脸专用引导：基础环境在但缺 scikit-image / onnx 时，直接给补装命令。
+pub fn face_install_hint() -> String {
+    format!(
+        "换脸功能需要额外的 Python 依赖（scikit-image、onnx）。\n\n\
+         请执行：\n  \
+         \"{}\" -m pip install scikit-image onnx\n",
+        crate::commands::python_env::managed_venv_python().to_string_lossy()
+    )
+}
+
 /// 未装解释器时的引导文案。
 ///
 /// 直接复用 rembg 的引导（同一个托管 venv、同样的 PEP 668 问题）——
@@ -404,7 +471,7 @@ pub fn ai_install_hint() -> String {
          （会创建独立虚拟环境，不修改系统 Python）。\n\n\
          手动安装（可选）：\n  \
          <某解释器> -m venv \"{}\"\n  \
-         \"{}\" -m pip install onnxruntime numpy pillow huggingface_hub\n",
+         \"{}\" -m pip install onnxruntime numpy pillow huggingface_hub scikit-image onnx\n",
         crate::commands::python_env::managed_venv_dir().to_string_lossy(),
         crate::commands::python_env::managed_venv_python().to_string_lossy()
     )
@@ -454,6 +521,26 @@ mod tests {
         // 白名单是防注入的第一道（模型名会被拼进命令行参数）
         assert!(AI_MODELS.contains(&"sam"));
         assert!(AI_MODELS.contains(&"lama"));
+        assert!(AI_MODELS.contains(&"face"));
         assert!(!AI_MODELS.contains(&"../etc/passwd"));
+    }
+
+    #[test]
+    fn script_supports_face_swap() {
+        // 脚本必须真带 swap 子命令与 emap 处理（否则换脸命令会静默失败）
+        assert!(AI_SCRIPT.contains("\"swap\""), "脚本缺少 swap 子命令");
+        assert!(AI_SCRIPT.contains("buff2fs") || AI_SCRIPT.contains("emap"),
+                "脚本未处理 emap（漏掉换脸结果不像源脸）");
+        assert!(AI_SCRIPT.contains("inswapper_128.onnx"), "脚本缺少换脸模型引用");
+        // face 是模型组：download 必须能展开成三个模型
+        assert!(AI_SCRIPT.contains("FACE_MODELS"), "脚本缺少换脸模型组定义");
+    }
+
+    #[test]
+    fn face_install_hint_mentions_extra_deps() {
+        // 换脸额外依赖必须出现在引导文案里，否则用户不知道要补装什么
+        let h = face_install_hint();
+        assert!(h.contains("scikit-image"), "引导缺少 scikit-image");
+        assert!(h.contains("onnx"), "引导缺少 onnx");
     }
 }

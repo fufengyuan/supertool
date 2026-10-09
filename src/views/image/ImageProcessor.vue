@@ -101,6 +101,25 @@
           />
         </div>
 
+        <!-- ============ AI 换脸 ============ -->
+        <div v-else-if="activeTool === 'faceswap'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <FaceSwapPanel
+            v-else
+            :source-preview="swapSourcePreview"
+            :source-base64="swapSourceBase64"
+            :running="swapRunning"
+            :progress-message="swapProgressMessage"
+            :done-message="swapDoneMessage"
+            :status="aiStatus"
+            :downloading="eraseDownloading"
+            @pick-source="pickSwapSource"
+            @run="runSwap"
+            @cancel="cancelSwap"
+            @ensure-model="ensureAiModel('face')"
+          />
+        </div>
+
         <!-- ============ 旋转翻转 ============ -->
         <div v-else-if="activeTool === 'geometry'">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
@@ -584,6 +603,7 @@ import PaintPanel from '@/components/image/PaintPanel.vue'
 import BeautyPanel from '@/components/image/BeautyPanel.vue'
 import LiquifyOverlay from '@/components/image/LiquifyOverlay.vue'
 import ErasePanel, { type EraseMode } from '@/components/image/ErasePanel.vue'
+import FaceSwapPanel from '@/components/image/FaceSwapPanel.vue'
 import EraseOverlay from '@/components/image/EraseOverlay.vue'
 import SamOverlay, { type SamPoint } from '@/components/image/SamOverlay.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
@@ -660,6 +680,7 @@ const hasImage = editor.hasImage
 
 type ToolId =
   | 'cutout'
+  | 'faceswap'
   | 'erase'
   | 'background'
   | 'geometry'
@@ -675,6 +696,7 @@ type ToolId =
 const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage: boolean }[] = [
   { id: 'cutout', label: '智能抠图', icon: 'sparkles', hint: 'AI 识别主体并移除背景', needsImage: true },
   { id: 'erase', label: '智能消除', icon: 'eraser', hint: '涂抹去掉物体，或向外扩图', needsImage: true },
+  { id: 'faceswap', label: 'AI 换脸', icon: 'faceSwap', hint: '把一张脸换到画面中的人脸上', needsImage: true },
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
@@ -1771,7 +1793,7 @@ async function refreshAiStatus() {
 /**
  * 确保模型已下载（幂等）。下载过程由后端推送 `ai-progress` 事件。
  */
-async function ensureAiModel(model: 'sam' | 'lama') {
+async function ensureAiModel(model: 'sam' | 'lama' | 'face') {
   if (eraseDownloading.value) { return }
   eraseDownloading.value = true
   errorMsg.value = ''
@@ -1880,6 +1902,76 @@ async function runErase() {
 }
 
 async function cancelErase() {
+  await getTauriAPI().aiCancel()
+}
+
+// ---- AI 换脸 ----
+
+/** 源脸（要换成的脸）的 base64 与预览地址。 */
+const swapSourceBase64 = ref('')
+const swapSourcePreview = ref('')
+const swapRunning = ref(false)
+const swapProgressMessage = ref('')
+const swapDoneMessage = ref('')
+
+/** 选择源脸照片（本地文件 → base64）。 */
+function pickSwapSource() {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = () => {
+    const file = input.files?.[0]
+    if (!file) { return }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '')
+      swapSourceBase64.value = dataUrl
+      swapSourcePreview.value = dataUrl
+      swapDoneMessage.value = ''
+    }
+    reader.readAsDataURL(file)
+  }
+  input.click()
+}
+
+/** 执行换脸：源脸 → 画布中最大的人脸。 */
+async function runSwap() {
+  if (swapRunning.value) { return }
+  if (!isTauri()) {
+    errorMsg.value = 'AI 换脸需要桌面端支持（依赖本地 AI 模型）'
+    return
+  }
+  if (!swapSourceBase64.value) {
+    errorMsg.value = '请先选择一张源脸照片'
+    return
+  }
+
+  swapRunning.value = true
+  errorMsg.value = ''
+  swapProgressMessage.value = ''
+  swapDoneMessage.value = ''
+
+  try {
+    const targetB64 = await currentCanvasBase64()
+    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value)
+
+    const url = await resolveImageUrl(outPath)
+    if (!url) {
+      throw new Error('无法读取处理结果')
+    }
+    await editor.loadImage(url)
+    originalFilePath.value = outPath
+    sourceUrl.value = url
+    swapDoneMessage.value = '换脸完成'
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e) || '换脸失败'
+  } finally {
+    swapRunning.value = false
+    swapProgressMessage.value = ''
+  }
+}
+
+async function cancelSwap() {
   await getTauriAPI().aiCancel()
 }
 
