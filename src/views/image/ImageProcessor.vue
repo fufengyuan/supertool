@@ -79,6 +79,28 @@
           </template>
         </div>
 
+        <!-- ============ 智能消除 / 扩图 ============ -->
+        <div v-else-if="activeTool === 'erase'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <ErasePanel
+            v-else
+            :mode="eraseMode"
+            :brush-size="eraseBrushSize"
+            :expand="eraseExpand"
+            :running="eraseRunning"
+            :progress-message="eraseProgressMessage"
+            :done-message="eraseDoneMessage"
+            :status="aiStatus"
+            :downloading="eraseDownloading"
+            @mode="onEraseMode"
+            @brush-size="eraseBrushSize = $event"
+            @expand="eraseExpand = $event"
+            @run="runErase"
+            @cancel="cancelErase"
+            @ensure-model="ensureAiModel('lama')"
+          />
+        </div>
+
         <!-- ============ 旋转翻转 ============ -->
         <div v-else-if="activeTool === 'geometry'">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
@@ -113,6 +135,90 @@
         <div v-else-if="activeTool === 'cutout'" class="space-y-2.5">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
           <template v-else>
+            <!-- 方式切换：一键抠图（rembg）/ 涂抹抠图（SAM 点选） -->
+            <div>
+              <label class="block text-[10px] font-medium text-base-content/60 mb-1">抠图方式</label>
+              <div class="grid grid-cols-2 gap-1.5">
+                <button
+                  class="btn btn-xs"
+                  :class="cutoutMode === 'auto' ? 'btn-primary' : 'btn-ghost bg-base-200'"
+                  title="AI 自动识别主体（整图分割）"
+                  @click="cutoutMode = 'auto'"
+                >
+                  自动识别
+                </button>
+                <button
+                  class="btn btn-xs"
+                  :class="cutoutMode === 'sam' ? 'btn-primary' : 'btn-ghost bg-base-200'"
+                  title="在图上点选要抠出的部分，可加正/负样本"
+                  @click="cutoutMode = 'sam'"
+                >
+                  点选涂抹
+                </button>
+              </div>
+              <p class="text-[10px] text-base-content/40 mt-1 leading-relaxed">
+                {{ cutoutMode === 'auto'
+                  ? '自动识别整个主体，适合单人/单物体'
+                  : '点选指定部分（右键排除），适合复杂画面里挑一个目标' }}
+              </p>
+            </div>
+
+            <!-- ===== 涂抹抠图（SAM）===== -->
+            <template v-if="cutoutMode === 'sam'">
+              <div
+                v-if="aiStatus && !aiStatus.runtime"
+                class="bg-warning/10 border border-warning/30 rounded-lg p-2.5"
+              >
+                <p class="text-[10px] text-warning font-medium mb-1">AI 推理环境未安装</p>
+                <p class="text-[10px] text-base-content/60 leading-relaxed">
+                  可点下方「一键安装」装好运行环境（与一键抠图共用）。
+                </p>
+              </div>
+              <div
+                v-else-if="aiStatus && !aiStatus.models?.sam?.ready"
+                class="bg-info/10 border border-info/25 rounded-lg p-2.5"
+              >
+                <p class="text-[10px] text-base-content/70 leading-relaxed mb-2">
+                  需要下载分割模型 MobileSAM（约 {{ aiStatus.models?.sam?.downloadMb || 11 }}MB，很小）。
+                </p>
+                <button
+                  class="btn btn-info btn-xs w-full"
+                  :disabled="eraseDownloading"
+                  @click="ensureAiModel('sam')"
+                >
+                  <span v-if="eraseDownloading" class="loading loading-spinner loading-xs"></span>
+                  {{ eraseDownloading ? '正在下载…' : '下载模型' }}
+                </button>
+              </div>
+              <template v-else>
+                <div class="flex items-center justify-between">
+                  <span class="text-[10px] text-base-content/60">
+                    已标记 <span class="font-medium">{{ samPoints.length }}</span> 个点
+                  </span>
+                  <button
+                    v-if="samPoints.length"
+                    class="btn btn-ghost btn-xs text-[10px]"
+                    @click="clearSamPoints"
+                  >
+                    清除标记
+                  </button>
+                </div>
+                <p class="text-[10px] text-base-content/40 leading-relaxed">
+                  左键点主体（绿色 +），右键点要排除的部分（红色 −）。多点几下更准。
+                </p>
+                <button
+                  class="btn btn-primary btn-xs w-full"
+                  :disabled="samRunning || samPoints.length === 0"
+                  @click="runSamCutout"
+                >
+                  <span v-if="samRunning" class="loading loading-spinner loading-xs"></span>
+                  {{ samRunning ? '正在分割…' : '开始抠图' }}
+                </button>
+              </template>
+            </template>
+
+            <!-- ===== 一键抠图（rembg）===== -->
+            <template v-else>
             <!-- 依赖未就绪时的引导 -->
             <div v-if="rembgAvailable === false" class="bg-warning/10 border border-warning/30 rounded-lg p-2.5">
               <p class="text-[10px] text-warning font-medium mb-1">抠图依赖未安装</p>
@@ -153,6 +259,7 @@
                 <span class="text-base-content/50 block">发丝、半透明物体边缘更自然，但明显更慢</span>
               </span>
             </label>
+            </template>
           </template>
         </div>
 
@@ -415,6 +522,24 @@
             @move="onLiquifyMove"
             @end="onLiquifyEnd"
           />
+          <!-- 智能消除：涂抹蒙版（仅消除模式需要涂；扩图模式无需交互） -->
+          <EraseOverlay
+            v-else-if="activeTool === 'erase' && eraseMode === 'erase' && displayW > 0"
+            ref="eraseOverlayRef"
+            :brush-size="eraseBrushSize"
+            :display-w="displayW"
+            :display-h="displayH"
+            :clear-token="eraseClearToken"
+            @change="eraseHasMask = $event"
+          />
+          <!-- 涂抹抠图：SAM 点选 -->
+          <SamOverlay
+            v-else-if="activeTool === 'cutout' && cutoutMode === 'sam' && displayW > 0"
+            :points="samPoints"
+            :display-w="displayW"
+            :display-h="displayH"
+            @add="onSamAddPoint"
+          />
         </template>
       </ImageEditorCanvas>
 
@@ -458,6 +583,9 @@ import PaintOverlay from '@/components/image/PaintOverlay.vue'
 import PaintPanel from '@/components/image/PaintPanel.vue'
 import BeautyPanel from '@/components/image/BeautyPanel.vue'
 import LiquifyOverlay from '@/components/image/LiquifyOverlay.vue'
+import ErasePanel, { type EraseMode } from '@/components/image/ErasePanel.vue'
+import EraseOverlay from '@/components/image/EraseOverlay.vue'
+import SamOverlay, { type SamPoint } from '@/components/image/SamOverlay.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
@@ -532,6 +660,7 @@ const hasImage = editor.hasImage
 
 type ToolId =
   | 'cutout'
+  | 'erase'
   | 'background'
   | 'geometry'
   | 'filter'
@@ -545,6 +674,7 @@ type ToolId =
 
 const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage: boolean }[] = [
   { id: 'cutout', label: '智能抠图', icon: 'sparkles', hint: 'AI 识别主体并移除背景', needsImage: true },
+  { id: 'erase', label: '智能消除', icon: 'eraser', hint: '涂抹去掉物体，或向外扩图', needsImage: true },
   { id: 'background', label: '换背景', icon: 'droplet', hint: '透明 / 纯色 / 渐变 / 图片', needsImage: true },
   { id: 'geometry', label: '旋转翻转', icon: 'rotateRight', hint: '旋转 90° 步进与镜像', needsImage: true },
   { id: 'filter', label: '滤镜', icon: 'sliders', hint: '亮度/对比度/饱和度/色温/锐化', needsImage: true },
@@ -585,20 +715,43 @@ onMounted(async () => {
       progressPhase.value = e?.payload?.phase || ''
       progressMessage.value = e?.payload?.message || ''
     })
+    // AI（消除 / 扩图 / SAM）进度。阶段文案直接透传给对应面板。
+    unlistenAiProgress = await listen('ai-progress', (e: any) => {
+      const phase = e?.payload?.phase || ''
+      const msg = e?.payload?.message || ''
+      if (eraseRunning.value) {
+        eraseProgressMessage.value = aiPhaseLabel(phase, msg)
+      }
+    })
   } catch { /* 非 Tauri 环境 */ }
 
   // 键盘快捷键：撤销 / 重做
   window.addEventListener('keydown', onKeydown)
 
   checkRembg()
+  refreshAiStatus()
 })
 
 onUnmounted(() => {
   unlistenDragDrop?.()
   unlistenRemoveBgProgress?.()
+  unlistenAiProgress?.()
   window.removeEventListener('keydown', onKeydown)
   invoke('clean_temp_dir', { maxAgeHours: 24 }).catch(() => {})
 })
+
+/** AI 阶段 → 界面文案（未识别的阶段不编造，回退到"处理中"）。 */
+function aiPhaseLabel(phase: string, fallback: string): string {
+  switch (phase) {
+    case 'downloading': return '正在下载模型…'
+    case 'extracting': return '正在解压模型…'
+    case 'model-ready': return '模型就绪'
+    case 'encoding': return '正在分析图像…'
+    case 'decoding': return '正在生成蒙版…'
+    case 'inpainting': return '正在修复…'
+    default: return fallback || '处理中…'
+  }
+}
 
 function onKeydown(e: KeyboardEvent) {
   if (!(e.ctrlKey || e.metaKey)) { return }
@@ -1594,6 +1747,248 @@ function onLiquifyRemove(id: string) {
 
 function onLiquifyClear() {
   editor.clearLiquify()
+}
+
+// ============ AI 图像（智能消除 / 扩图 / 涂抹抠图）============
+
+const aiStatus = ref<{
+  modelsDir: string
+  runtime: boolean
+  models: Record<string, { label: string; ready: boolean; sizeMb: number; downloadMb: number }>
+} | null>(null)
+const eraseDownloading = ref(false)
+let unlistenAiProgress: (() => void) | undefined
+
+/** 读取 AI 环境状态（未装解释器时也返回结构，供界面渲染引导）。 */
+async function refreshAiStatus() {
+  try {
+    aiStatus.value = await getTauriAPI().aiImageStatus()
+  } catch {
+    aiStatus.value = null
+  }
+}
+
+/**
+ * 确保模型已下载（幂等）。下载过程由后端推送 `ai-progress` 事件。
+ */
+async function ensureAiModel(model: 'sam' | 'lama') {
+  if (eraseDownloading.value) { return }
+  eraseDownloading.value = true
+  errorMsg.value = ''
+  try {
+    await getTauriAPI().aiModelEnsure(model)
+    await refreshAiStatus()
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e)
+  } finally {
+    eraseDownloading.value = false
+  }
+}
+
+// ---- 智能消除 / 扩图 ----
+
+const eraseMode = ref<EraseMode>('erase')
+const eraseBrushSize = ref(0.05)
+const eraseExpand = ref(0.25)
+const eraseRunning = ref(false)
+const eraseProgressMessage = ref('')
+const eraseDoneMessage = ref('')
+const eraseHasMask = ref(false)
+/** 数值变化即触发叠层清空（用它而非 ref<boolean>：连续清空也能触发 watch）。 */
+const eraseClearToken = ref(0)
+const eraseOverlayRef = ref<InstanceType<typeof EraseOverlay> | null>(null)
+
+function onEraseMode(m: EraseMode) {
+  eraseMode.value = m
+  eraseDoneMessage.value = ''
+}
+
+/**
+ * 把编辑器的**当前合成结果**导出成 PNG base64，供 AI 处理。
+ *
+ * # 为什么用编辑器画布而不是原始文件
+ *
+ * 用户可能已经调过滤镜/裁过图/涂过东西，AI 应该基于"他看到的画面"处理，
+ * 而不是磁盘上的原图 —— 否则消除后的结果会和当前预览对不上。
+ */
+async function currentCanvasBase64(): Promise<string> {
+  const c = editorCanvas.value
+  if (!c) {
+    throw new Error('画布未就绪')
+  }
+  return c.toDataURL('image/png')
+}
+
+/** 执行消除 / 扩图。 */
+async function runErase() {
+  if (eraseRunning.value) { return }
+  if (!isTauri()) {
+    errorMsg.value = '智能消除需要桌面端支持（依赖本地 AI 模型）'
+    return
+  }
+
+  // 消除模式必须先涂（扩图模式不需要蒙版）
+  if (eraseMode.value === 'erase' && !eraseHasMask.value) {
+    errorMsg.value = '请先在图上涂抹要消除的区域'
+    return
+  }
+
+  eraseRunning.value = true
+  errorMsg.value = ''
+  eraseProgressMessage.value = ''
+  eraseDoneMessage.value = ''
+
+  try {
+    const imageB64 = await currentCanvasBase64()
+    let maskB64: string | null = null
+    if (eraseMode.value === 'erase') {
+      maskB64 = eraseOverlayRef.value?.exportMask() ?? null
+      if (!maskB64) {
+        throw new Error('无法读取涂抹蒙版')
+      }
+    }
+
+    const outPath = await getTauriAPI().aiLamaInpaint(
+      imageB64,
+      maskB64,
+      eraseMode.value === 'expand' ? eraseExpand.value : undefined,
+    )
+
+    const url = await resolveImageUrl(outPath)
+    if (!url) {
+      throw new Error('无法读取处理结果')
+    }
+    await editor.loadImage(url)
+    // 结果作为新的"原始文件"，便于继续处理
+    originalFilePath.value = outPath
+    sourceUrl.value = url
+
+    if (eraseMode.value === 'erase') {
+      // 消除后清空涂抹（画面已经变了，旧蒙版不再对应）
+      eraseClearToken.value++
+      eraseHasMask.value = false
+      eraseDoneMessage.value = '已消除所选区域'
+    } else {
+      eraseDoneMessage.value = '已扩展画面'
+    }
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e) || '处理失败'
+  } finally {
+    eraseRunning.value = false
+    eraseProgressMessage.value = ''
+  }
+}
+
+async function cancelErase() {
+  await getTauriAPI().aiCancel()
+}
+
+// ---- 涂抹抠图（SAM 点提示）----
+
+/** 抠图方式：一键抠图（rembg）/ 涂抹抠图（SAM）。 */
+const cutoutMode = ref<'auto' | 'sam'>('auto')
+const samPoints = ref<SamPoint[]>([])
+const samRunning = ref(false)
+
+function onSamAddPoint(p: SamPoint) {
+  samPoints.value = [...samPoints.value, p]
+}
+
+function clearSamPoints() {
+  samPoints.value = []
+}
+
+/**
+ * 用 SAM 点提示抠图：把点送给后端 → 得到蒙版 → 把蒙版应用到 alpha 通道。
+ *
+ * # 为什么"蒙版应用到 alpha"而不是后端直接返回抠好的图
+ *
+ * 抠图的本质是"哪块像素保留"，即 alpha 通道。后端只负责算出蒙版
+ * （这是模型唯一的产出），把它应用到原图是**纯像素操作**，
+ * 前端 canvas 一行就能做完 —— 让后端再做一遍等于多传一次大图。
+ */
+async function runSamCutout() {
+  if (!hasImage.value || samRunning.value) { return }
+  if (!isTauri()) {
+    errorMsg.value = '涂抹抠图需要桌面端支持（依赖本地 AI 模型）'
+    return
+  }
+  if (samPoints.value.length === 0) {
+    errorMsg.value = '请先在主体上点击（右键可排除多余部分）'
+    return
+  }
+
+  samRunning.value = true
+  errorMsg.value = ''
+  progressMessage.value = ''
+
+  try {
+    const imageB64 = await currentCanvasBase64()
+    const points = samPoints.value.map((p) => [p.x, p.y, p.label] as [number, number, number])
+    const maskPath = await getTauriAPI().aiSamSegment(imageB64, points)
+
+    const maskUrl = await resolveImageUrl(maskPath)
+    if (!maskUrl) {
+      throw new Error('无法读取分割结果')
+    }
+
+    // 把蒙版作为 alpha 应用到当前画布：蒙版白处保留、黑处透明
+    const applied = await applyMaskAsAlpha(editorCanvas.value!, maskUrl)
+    if (!applied) {
+      throw new Error('应用蒙版失败')
+    }
+
+    // 合成结果已是新图，直接作为主体载入
+    await editor.loadImage(applied)
+    sourceUrl.value = applied
+    samPoints.value = []
+    cutoutDone.value = true
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e) || '分割失败'
+  } finally {
+    samRunning.value = false
+  }
+}
+
+/**
+ * 把灰度蒙版写进图片的 alpha 通道，返回 data URL。
+ *
+ * 蒙版是"白=前景"，所以 alpha 直接取蒙版的灰度值（白→255 不透明）。
+ * 先做一次**软化**（对蒙版轻微模糊）再取 alpha：SAM 的边缘是硬二值的，
+ * 直接套用会留下明显的锯齿边（人眼对轮廓锯齿极敏感）。
+ */
+function applyMaskAsAlpha(srcCanvas: HTMLCanvasElement, maskUrl: string): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => {
+      const w = srcCanvas.width
+      const h = srcCanvas.height
+      const out = document.createElement('canvas')
+      out.width = w
+      out.height = h
+      const ctx = out.getContext('2d')!
+      ctx.drawImage(srcCanvas, 0, 0)
+
+      // 蒙版缩放到画布尺寸，取灰度作 alpha
+      const mc = document.createElement('canvas')
+      mc.width = w
+      mc.height = h
+      const mctx = mc.getContext('2d')!
+      mctx.drawImage(img, 0, 0, w, h)
+
+      const src = ctx.getImageData(0, 0, w, h)
+      const mask = mctx.getImageData(0, 0, w, h)
+      for (let i = 0; i < src.data.length; i += 4) {
+        // 蒙版灰度 → alpha（保留原始 alpha 的相乘关系）
+        const m = mask.data[i]
+        src.data[i + 3] = Math.round((src.data[i + 3] * m) / 255)
+      }
+      ctx.putImageData(src, 0, 0)
+      resolve(out.toDataURL('image/png'))
+    }
+    img.onerror = () => resolve('')
+    img.src = maskUrl
+  })
 }
 
 // ============ 状态栏 ============

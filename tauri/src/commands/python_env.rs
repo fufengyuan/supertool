@@ -59,7 +59,11 @@ assert len(ort.get_available_providers()) > 0, 'onnxruntime has no available pro
 "#;
 
 /// 待探测的解释器候选列表（按优先级）。
-fn candidates() -> Vec<PathBuf> {
+///
+/// `pub` 供 AI 推理复用：它需要**同一套**候选顺序，但探测条件不同
+/// （要 `onnxruntime` 而非 `rembg`）。若各自维护一份候选列表，
+/// 两处会随时间漂移（改了这边忘了那边）。
+pub fn candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
 
     // 1) 用户显式指定（最高优先级：用户最清楚装在哪）

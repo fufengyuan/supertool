@@ -2174,6 +2174,20 @@ export interface TauriAPI {
   }>
   /** 一键安装 rembg（耗时可能很久）。 */
   rembgInstall: () => Promise<string>
+  /** AI 图像（D 档）：模型与运行时状态。 */
+  aiImageStatus: () => Promise<{
+    modelsDir: string
+    runtime: boolean
+    models: Record<string, { label: string; ready: boolean; sizeMb: number; downloadMb: number }>
+  }>
+  /** 确保某个 AI 模型已下载（幂等）。 */
+  aiModelEnsure: (model: 'sam' | 'lama') => Promise<void>
+  /** SAM 点提示分割 → 返回蒙版图片路径（白=前景）。 */
+  aiSamSegment: (imageBase64: string, points: [number, number, number][]) => Promise<string>
+  /** LaMa 局部修复（智能消除 / 扩图）→ 返回结果图片路径。 */
+  aiLamaInpaint: (imageBase64: string, maskBase64: string | null, expand?: number) => Promise<string>
+  /** 取消当前 AI 任务。 */
+  aiCancel: () => Promise<boolean>
   checkNetworkPermission: (host: string, port: number) => Promise<{ success: boolean; error?: string }>
   // Todos
   getAllTodos: () => Promise<Todo[]>
@@ -3674,6 +3688,37 @@ export function useImageAPI() {
       const res = await tauriInvoke<string>('rembg_install', {})
       if (!res.success) {throw new Error(res.error || '安装失败')}
       return res.data as string
+    },
+    aiImageStatus: async () => {
+      const res = await tauriInvoke<{
+        modelsDir: string
+        runtime: boolean
+        models: Record<string, { label: string; ready: boolean; sizeMb: number; downloadMb: number }>
+      }>('ai_image_status', {})
+      if (!res.success) {throw new Error(res.error || '无法查询 AI 环境')}
+      return res.data as any
+    },
+    aiModelEnsure: async (model: 'sam' | 'lama') => {
+      const res = await tauriInvoke<void>('ai_model_ensure', { model })
+      if (!res.success) {throw new Error(res.error || '模型下载失败')}
+    },
+    aiSamSegment: async (imageBase64: string, points: [number, number, number][]) => {
+      const res = await tauriInvoke<string>('ai_sam_segment', { imageBase64, points })
+      if (!res.success) {throw new Error(res.error || '分割失败')}
+      return res.data as string
+    },
+    aiLamaInpaint: async (imageBase64: string, maskBase64: string | null, expand?: number) => {
+      const res = await tauriInvoke<string>('ai_lama_inpaint', {
+        imageBase64,
+        maskBase64: maskBase64 ?? null,
+        expand: expand ?? null,
+      })
+      if (!res.success) {throw new Error(res.error || '修复失败')}
+      return res.data as string
+    },
+    aiCancel: async () => {
+      const res = await tauriInvoke<boolean>('ai_cancel', {})
+      return !!res.success && res.data === true
     },
   }
 }

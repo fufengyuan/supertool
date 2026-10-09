@@ -1149,6 +1149,12 @@ fn main() {
             // 抠图取消（长任务必备：首次要下 1GB 模型）
             commands::image::remove_bg_cancel,
             commands::image::clean_temp_dir,
+            // ============ AI 图像（D 档：涂抹抠图 SAM / 智能消除 LaMa）============
+            commands::ai_image::ai_image_status,
+            commands::ai_image::ai_model_ensure,
+            commands::ai_image::ai_sam_segment,
+            commands::ai_image::ai_lama_inpaint,
+            commands::ai_image::ai_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");

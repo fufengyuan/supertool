@@ -60,6 +60,22 @@ vi.mock('@/utils/tauri-api', () => ({
     removeBgCancel: () => callInvoke('remove_bg_cancel', {}),
     imageRemoveBg: (path: string, options: unknown) =>
       callInvoke('image_remove_bg', { path, options: options ?? null }),
+    // AI（D 档）：默认返回"环境就绪、模型已下载"，便于测交互而非引导分支
+    aiImageStatus: () =>
+      Promise.resolve({
+        modelsDir: '/data/ai-models',
+        runtime: true,
+        models: {
+          sam: { label: 'MobileSAM', ready: true, sizeMb: 19, downloadMb: 11 },
+          lama: { label: 'LaMa', ready: true, sizeMb: 198, downloadMb: 198 },
+        },
+      }),
+    aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
+    aiSamSegment: (imageBase64: string, points: unknown) =>
+      callInvoke('ai_sam_segment', { imageBase64, points }),
+    aiLamaInpaint: (imageBase64: string, maskBase64: string | null, expand?: number) =>
+      callInvoke('ai_lama_inpaint', { imageBase64, maskBase64: maskBase64 ?? null, expand: expand ?? null }),
+    aiCancel: () => callInvoke('ai_cancel', {}),
   }),
 }))
 
@@ -902,3 +918,146 @@ describe('ImageProcessor - 美颜（磨皮 / 液化）', () => {
   })
 })
 
+
+describe('ImageProcessor - 智能消除 / 扩图（D 档）', () => {
+  it('工具区提供「智能消除」入口', async () => {
+    const w = await mountPage()
+    expect(btn(w, '智能消除')).toBeTruthy()
+  })
+
+  it('未载入图片时不可进入', async () => {
+    const w = await mountPage()
+    expect(btn(w, '智能消除')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('载入后可进入，默认消除模式并显示两种处理方式', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+
+    expect(btn(w, '消除')).toBeTruthy()
+    expect(btn(w, '扩图')).toBeTruthy()
+    // 消除模式显示笔刷参数
+    expect(w.text()).toContain('笔刷大小')
+    expect(w.text()).toContain('开始消除')
+  })
+
+  it('切到扩图模式显示扩展比例，且不再有笔刷大小', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '扩图')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('扩展比例')
+    expect(w.text()).toContain('开始扩图')
+    expect(w.text()).not.toContain('笔刷大小')
+  })
+
+  it('未涂抹时点消除给出提示（不会白跑一次推理）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '开始消除')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('请先在图上涂抹')
+  })
+
+  it('面板不再显示「该功能正在开发中」', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('该功能正在开发中')
+  })
+
+  it('切到其他工具再回来，模式选择保留（状态提升到父级）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+    await btn(w, '扩图')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('扩展比例')
+
+    await btn(w, '滤镜')!.trigger('click')
+    await flushPromises()
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+    // 页签状态保留（子组件被卸载也不会丢）
+    expect(w.text()).toContain('扩展比例')
+  })
+
+  it('笔刷大小预设可点', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能消除')!.trigger('click')
+    await flushPromises()
+    for (const label of ['细', '中', '粗']) {
+      expect(btn(w, label)).toBeTruthy()
+    }
+  })
+})
+
+describe('ImageProcessor - 涂抹抠图（SAM，D 档）', () => {
+  it('抠图面板提供「点选涂抹」方式切换', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能抠图')!.trigger('click')
+    await flushPromises()
+    expect(btn(w, '自动识别')).toBeTruthy()
+    expect(btn(w, '点选涂抹')).toBeTruthy()
+  })
+
+  it('默认是自动识别，显示 rembg 的模型选择', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能抠图')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('bria-rmbg')
+  })
+
+  it('切到点选涂抹显示点选说明与开始按钮', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能抠图')!.trigger('click')
+    await flushPromises()
+
+    await btn(w, '点选涂抹')!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('左键点主体')
+    expect(w.text()).toContain('已标记')
+    expect(btn(w, '开始抠图')).toBeTruthy()
+    // 不再显示 rembg 的模型选择
+    expect(w.text()).not.toContain('bria-rmbg')
+  })
+
+  it('没有标记点时「开始抠图」不可用（避免空请求）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能抠图')!.trigger('click')
+    await flushPromises()
+    await btn(w, '点选涂抹')!.trigger('click')
+    await flushPromises()
+
+    expect(btn(w, '开始抠图')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('切回自动识别可恢复 rembg 界面', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, '智能抠图')!.trigger('click')
+    await flushPromises()
+    await btn(w, '点选涂抹')!.trigger('click')
+    await flushPromises()
+    await btn(w, '自动识别')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('bria-rmbg')
+  })
+})
