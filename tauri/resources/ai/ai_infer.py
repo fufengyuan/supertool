@@ -682,11 +682,23 @@ def _detect_and_embed(img, label):
 def _paste_back(swapped, kps, target_img, size):
     """把换好的 128×128 脸贴回原图对应位置。
 
-    # 为什么用"反向变换 + 软掩码"而不是直接矩形贴
+    # 为什么用"内容自适应掩码"而不是固定椭圆
 
-    直接贴会留下明显的方形接缝。用对齐时的**逆变换**把 128 的脸放大回原尺寸，
-    再配一个椭圆软掩码（中心 1、边缘羽化到 0），接缝才自然消失。
-    椭圆比矩形好：人脸大致是椭圆，矩形会连带把四周背景也换掉。
+    早期版本用固定比例的居中椭圆做掩码，**实测会溢出**：在一张仰头大笑的
+    正面上，椭圆上边界比检测框高出 46px（伸进头发），下边界又比框高 66px
+    （没盖住下巴）—— 固定比例根本不可能适配不同脸型/姿态。
+
+    改用官方 `inswapper.py` 的做法：
+      ①对齐图在 128 空间**整块都有效**（`img_white` 全是 255），映射回原图后
+        得到"这张脸实际占据的区域"；
+      ②对这个区域做 **erode（内缩）** 把边缘排除掉 —— 脸边缘是头发/背景，
+        贴上去会有鬼影；
+      ③再用**高斯羽化**让边界过渡自然。
+
+    # 为什么自己实现 erode/模糊而不是调 opencv
+
+    本模块刻意不依赖 opencv（省几十 MB）。erode 用可分离的**最小值滤波**替代
+    （盒式 min，等价于方形核腐蚀），模糊用已有的 `_blur2d`。
     """
     np = _np()
     from skimage import transform as trans
@@ -705,19 +717,45 @@ def _paste_back(swapped, kps, target_img, size):
     h, w = target_img.shape[:2]
     warped = trans.warp(swapped, tform, output_shape=(h, w), preserve_range=True).astype(np.float32)
 
-    # 软掩码：在 128 空间做椭圆，再一起变换过来（保证与贴回位置完全对齐）
-    mask_small = np.zeros((size, size), np.float32)
-    yy, xx = np.mgrid[0:size, 0:size]
-    cx, cy = size / 2.0, size / 2.0
-    rx, ry = size * 0.42, size * 0.50
-    dist = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
-    mask_small[dist <= 1] = 1.0
-    mask_full = trans.warp(mask_small, tform, output_shape=(h, w), preserve_range=True)
-    # 再模糊一下边缘（羽化），否则椭圆边界会留下可见硬边
-    mask_full = _blur2d(mask_full, 6)[:, :, None]
+    # ① 对齐图整块有效 → 映射回原图得到"脸占据的区域"
+    full_white = np.full((size, size), 255.0, dtype=np.float32)
+    mask_full = trans.warp(full_white, tform, output_shape=(h, w), preserve_range=True)
+
+    # ② 内缩：按掩码实际尺寸的 1/10 腐蚀，把脸边缘（头发/背景）排除掉
+    ys, xs = np.where(mask_full > 20)
+    if len(ys) == 0:
+        return target_img.copy()
+    mask_h = ys.max() - ys.min()
+    mask_w = xs.max() - xs.min()
+    mask_size = int(np.sqrt(max(mask_h, 1) * max(mask_w, 1)))
+    erode_k = max(mask_size // 10, 8)
+    mask_full = _min_filter2d(mask_full, erode_k)
+
+    # ③ 羽化：边界过渡自然（半径随掩码尺寸走，大脸多糊一点）
+    blur_k = max(mask_size // 20, 5)
+    mask_full = _blur2d(mask_full, blur_k)
+    mask_full = np.clip(mask_full / 255.0, 0.0, 1.0)[:, :, None]
 
     out = target_img.astype(np.float32) * (1 - mask_full) + warped * mask_full
     return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _min_filter2d(m, k):
+    """可分离最小值滤波（等价于方形核腐蚀）。O(n)，用来替代 `cv2.erode`。"""
+    np = _np()
+    if k <= 0:
+        return m
+    out = m.astype(np.float32)
+    for axis in (0, 1):
+        pad = [(k, k) if i == axis else (0, 0) for i in range(2)]
+        p = np.pad(out, pad, mode="constant", constant_values=0.0)
+        acc = np.full_like(out, np.inf)
+        for i in range(2 * k + 1):
+            sl = [slice(None)] * 2
+            sl[axis] = slice(i, i + out.shape[axis])
+            acc = np.minimum(acc, p[tuple(sl)])
+        out = acc
+    return out
 
 
 def _blur2d(m, k):
