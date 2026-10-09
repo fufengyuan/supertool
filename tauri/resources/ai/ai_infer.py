@@ -787,66 +787,6 @@ def _blur2d(m, k):
     return out
 
 
-def _restore_face(img, kps, bbox, size=512):
-    """对已定位的人脸做 GFPGAN 修复，返回修复后的整图。
-
-    # 为什么用"关键点对齐"而不是"bbox 外扩裁剪"
-
-    初版用 `bbox 长边 × 2` 的正方形裁剪，实测**上边界超出检测框 175px** ——
-    把大片额头和头发也喂给了 GFPGAN。而 GFPGAN 对"像人脸但缺细节"的区域会
-    **强行生成纹理**（这是它的已知特性），结果头顶出现一层不自然的假纹理。
-
-    改用与换脸同一套做法：**按 5 个关键点相似变换对齐到 512**。
-    这样人脸在框内占比稳定（~85%），额头/头发占比小，模型不会乱脑补。
-
-    # 掩码为什么可以用羽化的正向逆变换
-
-    修复是"增强"而非"替换"，边界只需羽化过渡，不必精确贴边。
-    用与对齐互逆的变换把修复结果铺回原图，再叠一个软掩码即可。
-    """
-    np = _np()
-    import onnxruntime as ort
-    from skimage import transform as trans
-
-    h, w = img.shape[:2]
-
-    # 按关键点对齐到 512（与 `_align_face` 同源，只是目标尺寸不同）
-    src = np.array(kps, dtype=np.float32).reshape(5, 2)
-    dst = np.array(ARCFACE_DST, dtype=np.float32) * (size / float(ARC_SIZE))
-    tform = _similarity(src, dst)
-    # 对齐图：输出 = 512 空间 → 用 inverse（见 `_align_face` 的方向说明）
-    aligned = trans.warp(img, tform.inverse, output_shape=(size, size),
-                         preserve_range=True).astype(np.uint8)
-
-    sess = ort.InferenceSession(
-        os.path.join(models_dir(), "gfpgan_1.4.onnx"), providers=["CPUExecutionProvider"]
-    )
-    # GFPGAN 吃 BGR、/255 归一化的 NCHW（官方实现同样是 cv2 BGR + /255）
-    blob = (aligned[:, :, ::-1].astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
-    out = sess.run(None, {sess.get_inputs()[0].name: blob})[0]
-    restored = out[0].transpose(1, 2, 0)[:, :, ::-1]  # 回 RGB
-    restored = np.clip(restored * 255.0, 0, 255).astype(np.uint8)
-
-    # 铺回原图：输出 = 原图空间 → 用正向变换（见 `_paste_back` 的方向说明）
-    warped = trans.warp(restored, tform, output_shape=(h, w), preserve_range=True).astype(np.float32)
-
-    # 软掩码：512 空间取人脸椭圆（含下巴），羽化后铺回。
-    #
-    # ⚠️ 羽化半径要**足够大**：GFPGAN 修复区的肤色/亮度比原图更平滑，
-    # 边界处若过渡太窄会留下一道可见的横向接缝（实测在下巴/脖子处最明显）。
-    # 用 `size*0.06`（512 → 30px）时过渡带约 49k px，接缝才消失。
-    # 掩码同时略外扩到 0.48/0.54，让边界落在脖子/背景这些更平缓的区域。
-    mask_small = np.zeros((size, size), np.float32)
-    yy, xx = np.mgrid[0:size, 0:size]
-    dist = ((xx - size / 2) / (size * 0.48)) ** 2 + ((yy - size / 2) / (size * 0.54)) ** 2
-    mask_small[dist <= 1] = 1.0
-    mask_full = trans.warp(mask_small, tform, output_shape=(h, w), preserve_range=True)
-    mask_full = _blur2d(mask_full, max(int(size * 0.06), 8))[:, :, None]
-
-    out_img = img.astype(np.float32) * (1 - mask_full) + warped * mask_full
-    return np.clip(out_img, 0, 255).astype(np.uint8)
-
-
 # 人脸修复迭代次数。
 #
 # ⚠️ 实测（脸区梯度能量，越高越清晰；原始未换脸的基准 14.71）：
@@ -855,6 +795,155 @@ def _restore_face(img, kps, bbox, size=512):
 # 2 次是清晰度与真实感的甜点：眼睛有神、眉毛牙齿结构完整、皮肤纹理仍在。
 # 这个数字是看效果定的，不是算出来的 —— 改之前请重新出图肉眼比对。
 GFPGAN_ITERS = 2
+
+# 关键点几何漂移上限（以眼距为单位）。超过就**回退到上一轮**。
+#
+# # 为什么需要这个守卫
+#
+# GFPGAN 是在"标准正脸"上训练的。目标脸**侧脸 + 夸张表情**（如 3/4 侧 + 大笑）
+# 时，它会强行把五官掰成正面闭嘴上扬 —— 实测每迭代一次偏差累积，嘴角被拉出
+# 不自然的沟、整脸发灰，越修越糟（这是模型的训练分布限制，不是参数问题）。
+#
+# 与其事前猜姿态（换脸后关键点已被归正，猜不准），不如**事后验效果**：
+# 迭代后重新检测，比较关键点相对几何（除以眼距归一化，消除尺度影响）。
+#
+# ⚠️ **专盯嘴角，不看整体平均**。实测拆解第 1 轮的逐点位移：
+#     眼 0.005 / 0.011，鼻 0.008，**嘴角 0.039 / 0.033**
+#   嘴角是眼睛的 7 倍 —— GFPGAN 正是在"掰嘴"（把大笑改成闭嘴）。
+#   用整体均值会被眼睛的小位移稀释掉，抓不住真正的病灶。
+GFPGAN_MAX_MOUTH_DRIFT = 0.020
+
+
+def _kps_geometry(kps):
+    """关键点的**尺度无关**几何表示：以质心为原点、眼距为单位。"""
+    np = _np()
+    k = np.array(kps, dtype=np.float32).reshape(5, 2)
+    eye = np.linalg.norm(k[0] - k[1])
+    return (k - k.mean(axis=0)) / max(eye, 1e-6)
+
+
+def _restore_with_guard(img):
+    """迭代修复，但用"嘴角几何漂移"守住表情不变形。
+
+    返回修复后的图。若某轮把嘴角掰动过多，**回退到该轮之前**的结果
+    （宁可少修一点也不要表情被改写）。
+    """
+    np = _np()
+
+    faces = _detect_faces(img)
+    if not faces:
+        return img
+    base_geo = _kps_geometry(faces[0][2])
+
+    best = img
+    for i in range(GFPGAN_ITERS):
+        log("restoring", "正在修复人脸细节（%d/%d）…" % (i + 1, GFPGAN_ITERS))
+        cur_faces = _detect_faces(best)
+        if not cur_faces:
+            break
+        candidate = _restore_face(best, cur_faces[0][2], cur_faces[0][0])
+
+        # 校验：修复后脸还在吗？嘴角被掰歪了吗？
+        new_faces = _detect_faces(candidate)
+        if not new_faces:
+            log("restoring", "修复后检测不到人脸，已回退")
+            break
+        new_geo = _kps_geometry(new_faces[0][2])
+        # 角标 3/4 是左右嘴角（见 ARCFACE_DST 的顺序）
+        mouth_drift = float(np.linalg.norm(new_geo[3] - base_geo[3]) +
+                            np.linalg.norm(new_geo[4] - base_geo[4])) / 2.0
+        if mouth_drift > GFPGAN_MAX_MOUTH_DRIFT:
+            log("restoring", "修复会改写表情（嘴角漂移 %.4f），已保留上一轮结果" % mouth_drift)
+            break
+        best = candidate
+
+    return best
+
+
+def _restore_face(img, kps, bbox, size=512):
+    """对已定位的人脸做 GFPGAN 修复，返回修复后的整图。
+
+    # ⚠️ 为什么不能用"关键点相似变换对齐"（踩过的大坑）
+
+    曾用与换脸同一套做法：把脸按 5 点相似变换塞进 **512 正方形**，跑 GFPGAN，
+    再反向铺回。结果**脸被纵向拉长、肤色发灰、还出现方形边界**。
+
+    根因：人脸检测框的宽高比约 **0.65**（窄高），相似变换硬把它压进 1.0 的
+    正方形 —— GFPGAN 会在正方形的**边缘生成内容**，反向铺回时这些内容被再次
+    非等比拉伸，就成了"马脸 + 拼接方框"。
+    相似变换自己正反是互逆的，但 GFPGAN **在中途改写了边缘像素**，
+    这个改写被拉伸后就露馅了。
+
+    # 正确做法：按 bbox 等比裁出正方形 + 留边
+
+    以人脸中心取**正方形**区域（边长 = bbox 长边 × 1.7），直接 resize 到 512。
+    这样 GFPGAN 看到的画面比例与人脸真实比例一致，全程无非等比变形。
+    """
+    np = _np()
+    import onnxruntime as ort
+
+    h, w = img.shape[:2]
+    bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+
+    # 边长取长边 × 1.7：留出额头/下巴/耳朵，给 GFPGAN 足够上下文。
+    # 太小 → 脸贴边容易被拉伸；太大 → 喂进过多头发/背景，模型会脑补假纹理。
+    side = max(bw, bh) * 1.7
+    half = side / 2.0
+    x1, y1 = int(round(cx - half)), int(round(cy - half))
+    x2, y2 = int(round(cx + half)), int(round(cy + half))
+
+    # 越界用边缘复制补齐（黑边会让模型误判为"脸的边界"）
+    pad_l, pad_t = max(0, -x1), max(0, -y1)
+    pad_r, pad_b = max(0, x2 - w), max(0, y2 - h)
+    crop = img[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+    if crop.size == 0:
+        return img
+    if pad_l or pad_t or pad_r or pad_b:
+        crop = np.pad(crop, ((pad_t, pad_b), (pad_l, pad_r), (0, 0)), mode="edge")
+
+    src_h, src_w = crop.shape[:2]
+    # ⚠️ 必须正方形 resize（GFPGAN 定尺 512×512）。crop 已按正方形取，
+    # 所以这里是**等比**缩放，不引入变形。
+    resized = _resize(crop, (size, size))
+
+    sess = ort.InferenceSession(
+        os.path.join(models_dir(), "gfpgan_1.4.onnx"), providers=["CPUExecutionProvider"]
+    )
+    # GFPGAN 吃 BGR、/255 归一化的 NCHW（官方实现同样是 cv2 BGR + /255）
+    blob = (resized[:, :, ::-1].astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+    out = sess.run(None, {sess.get_inputs()[0].name: blob})[0]
+    restored = out[0].transpose(1, 2, 0)[:, :, ::-1]  # 回 RGB
+    restored = np.clip(restored * 255.0, 0, 255).astype(np.uint8)
+
+    # 缩回裁剪尺寸，去掉补边后贴回（正方形 → 无变形）
+    back = _resize(restored, (src_w, src_h))
+    valid_h = min(h, y2) - max(0, y1)
+    valid_w = min(w, x2) - max(0, x1)
+    if valid_h <= 0 or valid_w <= 0:
+        return img
+    valid = back[pad_t:pad_t + valid_h, pad_l:pad_l + valid_w]
+
+    oy1, ox1 = max(0, y1), max(0, x1)
+    if valid.shape[0] == 0 or valid.shape[1] == 0:
+        return img
+
+    # ⚠️ 用**软掩码**而不是整块硬贴：GFPGAN 修复区的肤色/亮度比原图更均匀，
+    # 硬贴会在方形边界留下可见接缝（实测就是"能看到拼接框"）。
+    # 椭圆略小于裁剪块 + 大羽化，让过渡落在脖子/背景这些平缓区域。
+    out_img = img.astype(np.float32).copy()
+    ey, ex = np.mgrid[0:valid.shape[0], 0:valid.shape[1]]
+    mcx, mcy = valid.shape[1] / 2.0, valid.shape[0] / 2.0
+    dist = ((ex - mcx) / (valid.shape[1] * 0.44)) ** 2 + \
+           ((ey - mcy) / (valid.shape[0] * 0.46)) ** 2
+    mask = np.zeros((valid.shape[0], valid.shape[1]), np.float32)
+    mask[dist <= 1] = 1.0
+    mask = _blur2d(mask, max(int(valid.shape[1] * 0.06), 8))[:, :, None]
+
+    region = out_img[oy1:oy1 + valid.shape[0], ox1:ox1 + valid.shape[1]]
+    out_img[oy1:oy1 + valid.shape[0], ox1:ox1 + valid.shape[1]] = \
+        region * (1 - mask) + valid.astype(np.float32) * mask
+    return np.clip(out_img, 0, 255).astype(np.uint8)
 
 
 def _apply_emap(emb):
@@ -945,15 +1034,7 @@ def run_swap(target_path, source_path, output_path):
     # 修复模型缺失时**静默跳过**而不是报错 —— 换脸本身已完成，不该因为
     # 一个可选增强没下就整体失败（用户可以先拿到糊脸，再单独下修复模型）。
     if os.path.isfile(os.path.join(models_dir(), "gfpgan_1.4.onnx")):
-        # 迭代多次：单次修复收敛不足（实测只挽回一小部分清晰度），
-        # 但也不能贪多——过头会塑料化。见 `GFPGAN_ITERS` 的说明。
-        for i in range(GFPGAN_ITERS):
-            log("restoring", "正在修复人脸细节（%d/%d）…" % (i + 1, GFPGAN_ITERS))
-            # 每轮重新检测：修复后的脸位置可能有微调，用新关键点对齐更准
-            rfaces = _detect_faces(result)
-            if not rfaces:
-                break
-            result = _restore_face(result, rfaces[0][2], rfaces[0][0])
+        result = _restore_with_guard(result)
     else:
         log("restoring", "未下载修复模型，跳过细节修复")
 

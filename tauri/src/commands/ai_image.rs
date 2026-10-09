@@ -548,6 +548,17 @@ mod tests {
     }
 
     #[test]
+    fn restore_guards_against_expression_rewrite() {
+        // GFPGAN 对侧脸+大笑会把五官掰成正面闭嘴上扬 → 越修越糟。
+        // 必须有守卫：检测嘴角漂移，超限就回退。
+        assert!(AI_SCRIPT.contains("_restore_with_guard"), "脚本缺少修复守卫");
+        assert!(AI_SCRIPT.contains("GFPGAN_MAX_MOUTH_DRIFT"), "脚本缺少嘴角漂移阈值");
+        assert!(AI_SCRIPT.contains("_kps_geometry"), "脚本缺少尺度无关几何函数");
+        // 守卫生效时的日志文案（也说明确实做了回退而不是静默失败）
+        assert!(AI_SCRIPT.contains("已保留上一轮结果"), "守卫未实现回退分支");
+    }
+
+    #[test]
     fn restore_model_is_optional() {
         // 缺修复模型时应跳过修复而不是整体失败 —— 换脸已经完成，
         // 不该因为一个可选增强没下就让用户拿不到任何结果。
