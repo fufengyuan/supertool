@@ -113,10 +113,14 @@
             :done-message="swapDoneMessage"
             :status="aiStatus"
             :downloading="eraseDownloading"
+            :restore="swapRestore"
+            :restore-ready="swapRestoreReady"
             @pick-source="pickSwapSource"
             @run="runSwap"
             @cancel="cancelSwap"
             @ensure-model="ensureAiModel('face')"
+            @ensure-restore-model="ensureAiModel('gfpgan')"
+            @toggle-restore="onToggleSwapRestore"
           />
         </div>
 
@@ -1793,7 +1797,7 @@ async function refreshAiStatus() {
 /**
  * 确保模型已下载（幂等）。下载过程由后端推送 `ai-progress` 事件。
  */
-async function ensureAiModel(model: 'sam' | 'lama' | 'face') {
+async function ensureAiModel(model: 'sam' | 'lama' | 'face' | 'gfpgan') {
   if (eraseDownloading.value) { return }
   eraseDownloading.value = true
   errorMsg.value = ''
@@ -1910,6 +1914,9 @@ async function cancelErase() {
 /** 源脸（要换成的脸）的 base64 与预览地址。 */
 const swapSourceBase64 = ref('')
 const swapSourcePreview = ref('')
+/** 细节修复开关。**默认关**：GFPGAN 会把结果修成蜡像（两轮实测负优化）。 */
+const swapRestore = ref(false)
+const swapRestoreReady = computed(() => !!aiStatus.value?.models?.gfpgan?.ready)
 const swapRunning = ref(false)
 const swapProgressMessage = ref('')
 const swapDoneMessage = ref('')
@@ -1934,6 +1941,14 @@ function pickSwapSource() {
   input.click()
 }
 
+/** 切换修复开关。开启时若修复模型未下载，自动触发下载。 */
+async function onToggleSwapRestore(on: boolean) {
+  swapRestore.value = on
+  if (on && !swapRestoreReady.value) {
+    await ensureAiModel('gfpgan')
+  }
+}
+
 /** 执行换脸：源脸 → 画布中最大的人脸。 */
 async function runSwap() {
   if (swapRunning.value) { return }
@@ -1953,7 +1968,7 @@ async function runSwap() {
 
   try {
     const targetB64 = await currentCanvasBase64()
-    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value)
+    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value, swapRestore.value)
 
     const url = await resolveImageUrl(outPath)
     if (!url) {

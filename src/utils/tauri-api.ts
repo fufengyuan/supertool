@@ -2181,13 +2181,14 @@ export interface TauriAPI {
     models: Record<string, { label: string; ready: boolean; sizeMb: number; downloadMb: number }>
   }>
   /** 确保某个 AI 模型已下载（幂等）。`face` 会一次下齐换脸所需的三个模型。 */
-  aiModelEnsure: (model: 'sam' | 'lama' | 'face') => Promise<void>
+  aiModelEnsure: (model: 'sam' | 'lama' | 'face' | 'gfpgan') => Promise<void>
   /** SAM 点提示分割 → 返回蒙版图片路径（白=前景）。 */
   aiSamSegment: (imageBase64: string, points: [number, number, number][]) => Promise<string>
   /** LaMa 局部修复（智能消除 / 扩图）→ 返回结果图片路径。 */
   aiLamaInpaint: (imageBase64: string, maskBase64: string | null, expand?: number) => Promise<string>
-  /** AI 换脸：把 source 里的人脸换到 target 上 → 返回结果图片路径。 */
-  aiFaceSwap: (targetBase64: string, sourceBase64: string) => Promise<string>
+  /** AI 换脸：把 source 里的人脸换到 target 上 → 返回结果图片路径。
+   * restore 默认关（GFPGAN 会蜡像化），开启需已下载修复模型。 */
+  aiFaceSwap: (targetBase64: string, sourceBase64: string, restore?: boolean) => Promise<string>
   /** 取消当前 AI 任务。 */
   aiCancel: () => Promise<boolean>
   checkNetworkPermission: (host: string, port: number) => Promise<{ success: boolean; error?: string }>
@@ -3700,7 +3701,7 @@ export function useImageAPI() {
       if (!res.success) {throw new Error(res.error || '无法查询 AI 环境')}
       return res.data as any
     },
-    aiModelEnsure: async (model: 'sam' | 'lama' | 'face') => {
+    aiModelEnsure: async (model: 'sam' | 'lama' | 'face' | 'gfpgan') => {
       const res = await tauriInvoke<void>('ai_model_ensure', { model })
       if (!res.success) {throw new Error(res.error || '模型下载失败')}
     },
@@ -3718,8 +3719,8 @@ export function useImageAPI() {
       if (!res.success) {throw new Error(res.error || '修复失败')}
       return res.data as string
     },
-    aiFaceSwap: async (targetBase64: string, sourceBase64: string) => {
-      const res = await tauriInvoke<string>('ai_face_swap', { targetBase64, sourceBase64 })
+    aiFaceSwap: async (targetBase64: string, sourceBase64: string, restore?: boolean) => {
+      const res = await tauriInvoke<string>('ai_face_swap', { targetBase64, sourceBase64, restore: restore ?? null })
       if (!res.success) {throw new Error(res.error || '换脸失败')}
       return res.data as string
     },

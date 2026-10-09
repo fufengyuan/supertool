@@ -323,11 +323,19 @@ pub async fn ai_lama_inpaint(
 ///
 /// 依赖的 inswapper / buffalo_l 是 InsightFace 预训练模型，**仅限非商业研究用途**。
 /// 前端在入口处已做提示；此处不重复拦截（本项目本身为非商业开源项目）。
+///
+/// # `restore` 为什么默认关（2026-10-09 两轮实测的结论）
+///
+/// GFPGAN 修复对换脸结果是**负优化**：它按自己的人脸先验重生成整张脸，
+/// 皮肤塑料化、发际线改写、肤色发灰 —— 换脸本身肤色/结构都对，糊一点
+/// 也比蜡像强。几何守卫只能拦"五官被掰歪"，拦不住"质感被毁"。
+/// 所以后端只认显式传入的开关，模型未下载时静默跳过。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn ai_face_swap(
     app: tauri::AppHandle,
     target_base64: String,
     source_base64: String,
+    restore: Option<bool>,
 ) -> Result<String, String> {
     if source_base64.trim().is_empty() {
         return Err("请先选择一张用于换脸的人脸照片".to_string());
@@ -340,12 +348,15 @@ pub async fn ai_face_swap(
     let source = write_temp_image(&source_base64, "ai_swap_src")?;
     let out = new_output_path("ai_swap")?;
 
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "swap".into(),
         target.to_string_lossy().to_string(),
         source.to_string_lossy().to_string(),
         out.to_string_lossy().to_string(),
     ];
+    if restore.unwrap_or(false) {
+        args.push("--restore".into());
+    }
 
     let result = run_with_progress(&app, &python, &script, args).await;
     let _ = std::fs::remove_file(&target);
@@ -538,13 +549,30 @@ mod tests {
 
     #[test]
     fn script_supports_face_restore() {
-        // 换脸输出是 128px 低频结果，必须带 GFPGAN 修复环节
+        // 修复是**显式可选**（默认关）：GFPGAN 会把换脸结果修成蜡像，
+        // 两轮实测都是负优化。脚本必须支持 --restore 开关而非默认执行。
         assert!(AI_SCRIPT.contains("gfpgan_1.4.onnx"), "脚本缺少修复模型引用");
         assert!(AI_SCRIPT.contains("_restore_face"), "脚本缺少修复函数");
-        // 修复模型必须在 face 组里（否则用户下不到）
-        assert!(AI_SCRIPT.contains("\"gfpgan\""), "face 组未包含 gfpgan");
+        assert!(AI_SCRIPT.contains("--restore"), "脚本缺少 restore 开关");
+        // gfpgan **不在** face 下载组里（不让用户默认白下 340MB）
+        let group_pos = AI_SCRIPT.find("FACE_MODELS = [").expect("缺少 FACE_MODELS");
+        let group_line = &AI_SCRIPT[group_pos..AI_SCRIPT.len().min(group_pos + 200)];
+        assert!(!group_line.contains("gfpgan"), "gfpgan 不应默认进 face 组");
         // 迭代次数是可调常量（实测 2 次是甜点，3 次塑料化）
         assert!(AI_SCRIPT.contains("GFPGAN_ITERS"), "脚本缺少修复迭代常量");
+    }
+
+    #[test]
+    fn restore_defaults_off() {
+        // run_swap 的 restore 参数必须默认 false（否则等于没改）。
+        // 签名跨多行且含中文（按字节切片会切在多字节字符中间 panic），
+        // 所以不做窗口切片，直接全量搜签名形态。
+        assert!(
+            AI_SCRIPT.contains("output_path, restore=False"),
+            "run_swap 的 restore 未默认关"
+        );
+        // Rust 侧 Option<bool> + unwrap_or(false)
+        // （上面 ai_face_swap 已体现，这里锁脚本侧契约）
     }
 
     #[test]

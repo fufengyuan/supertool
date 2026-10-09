@@ -30,7 +30,7 @@
       class="bg-info/10 border border-info/25 rounded-lg p-2.5"
     >
       <p class="text-[10px] text-base-content/70 leading-relaxed mb-2">
-        换脸需下载 4 个模型（人脸检测 + 特征提取 + 换脸网络 + 细节修复），共约
+        换脸需下载 3 个模型（人脸检测 + 特征提取 + 换脸网络），共约
         {{ totalDownloadMb }}MB。这是首次使用的一次性开销。
       </p>
       <button class="btn btn-info btn-xs w-full" :disabled="downloading" @click="$emit('ensure-model')">
@@ -63,10 +63,33 @@
       <div class="bg-base-200/60 rounded-lg p-2">
         <p class="text-[10px] text-base-content/60 leading-relaxed">
           将自动替换<strong>画面中最大的人脸</strong>。想换其他脸，请先裁剪到只剩那张脸。
-          <!-- 提前说明修复环节：换脸网络只有 128px，不修就是糊脸，
-               用户不知道会以为功能有问题 -->
-          换脸后会自动做人脸细节修复（GFPGAN），因此耗时略长。
         </p>
+      </div>
+
+      <!-- 细节修复开关（实验性，默认关） -->
+      <div>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            class="checkbox checkbox-xs"
+            :checked="restore"
+            @change="$emit('toggle-restore', ($event.target as HTMLInputElement).checked)"
+          />
+          <span class="text-[10px] text-base-content/70">细节修复（实验性）</span>
+        </label>
+        <p class="text-[10px] text-base-content/40 mt-1 leading-relaxed">
+          ⚠️ 实测会把皮肤修成"蜡像"（塑料感、发际线改写），默认关闭。
+          开启需额外下载约 340MB 修复模型，耗时也会增加。
+        </p>
+        <button
+          v-if="restore && !restoreReady"
+          class="btn btn-info btn-xs w-full mt-1.5"
+          :disabled="downloading"
+          @click="$emit('ensure-restore-model')"
+        >
+          <span v-if="downloading" class="loading loading-spinner loading-xs"></span>
+          {{ downloading ? '正在下载…' : '下载修复模型（340MB）' }}
+        </button>
       </div>
 
       <!-- 非商业用途提示 -->
@@ -103,8 +126,9 @@ defineOptions({ name: 'FaceSwapPanel' })
 
 import { computed } from 'vue'
 
-/** 换脸全流程依赖的模型（含可选的修复模型）。 */
-const FACE_MODEL_KEYS = ['det', 'rec', 'swapper', 'gfpgan'] as const
+/** 换脸必需的模型。gfpgan（修复）是显式可选项，不在此列 ——
+ * 它会把结果修成蜡像（两轮实测负优化），默认不启用也不默认下载。 */
+const FACE_MODEL_KEYS = ['det', 'rec', 'swapper'] as const
 
 const props = defineProps<{
   /** 源脸预览（data URL 或对象 URL）。 */
@@ -125,6 +149,10 @@ const props = defineProps<{
   } | null
   /** 是否正在下载模型。 */
   downloading: boolean
+  /** 是否启用细节修复（实验性，默认关：GFPGAN 会蜡像化）。 */
+  restore: boolean
+  /** 修复模型是否已就绪。 */
+  restoreReady: boolean
 }>()
 
 defineEmits<{
@@ -132,16 +160,11 @@ defineEmits<{
   (e: 'run'): void
   (e: 'cancel'): void
   (e: 'ensure-model'): void
+  (e: 'ensure-restore-model'): void
+  (e: 'toggle-restore', on: boolean): void
 }>()
 
-/**
- * 换脸依赖的四个模型必须**全部就绪**才算可用。
- *
- * 注意 gfpgan（修复）与其余三个的关系：换脸本身只需要前三个，
- * 修复是可选增强（后端在缺 gfpgan 时会跳过修复照常出图）。
- * 但这里仍把它算进"就绪"，因为不修的脸是糊的 —— 与其让用户
- * 拿到一张糊脸再自己发现要补下模型，不如一次性引导下齐。
- */
+/** 换脸依赖的三个模型必须**全部就绪**才算可用（修复是可选项，不算）。 */
 const modelReady = computed(() => {
   const m = props.status?.models
   if (!m) {return false}
@@ -150,9 +173,9 @@ const modelReady = computed(() => {
 
 const totalDownloadMb = computed(() => {
   const m = props.status?.models
-  if (!m) {return 1085}
+  if (!m) {return 745}
   const keys = FACE_MODEL_KEYS.filter((k) => !m[k]?.ready)
   const missing = keys.reduce((sum, k) => sum + (m[k]?.downloadMb ?? 0), 0)
-  return missing || 1085
+  return missing || 745
 })
 </script>

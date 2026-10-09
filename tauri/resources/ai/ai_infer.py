@@ -105,7 +105,12 @@ MODELS = {
 
 # 换脸依赖的模型组（一次性全部下载）。顺序即下载顺序：先下小的，
 # 让用户尽早看到进展而不是盯着一个 554MB 的进度条干等。
-FACE_MODELS = ["det", "rec", "swapper", "gfpgan"]
+#
+# ⚠️ gfpgan **不在组内**（2026-10-09 两轮实测后移除）：GFPGAN 会把换脸结果
+# 修成"蜡像"（皮肤塑料化、发际线改写、肤色发灰），两轮用户实测都是负优化。
+# 默认流程 = 纯换脸（质量已可接受）。修复保留为**显式开关**（前端勾选），
+# 需要时单独 `download gfpgan`。
+FACE_MODELS = ["det", "rec", "swapper"]
 
 # inswapper 的 emap 矩阵（512×512）。解析一次后常驻，避免每次换脸重读 554MB ONNX。
 _EMAP_CACHE = None
@@ -977,8 +982,16 @@ def _apply_emap(emb):
     return (latent / max(norm, 1e-6)).astype(np.float32)
 
 
-def run_swap(target_path, source_path, output_path):
+def run_swap(target_path, source_path, output_path, restore=False):
     """把 source 图里的人脸换到 target 图的人脸上。
+
+    # restore 为什么默认关（2026-10-09 两轮实测的结论）
+
+    GFPGAN 修复对换脸结果是**负优化**：它按自己的人脸先验重生成整张脸，
+    皮肤塑料化、发际线改写、肤色发灰 —— 换脸本身肤色/结构都对（实测
+    脸区 RGB [184,143,120] vs 原图 [183,141,117]），糊一点也比蜡像强。
+    几何守卫只能拦"五官被掰歪"，拦不住"质感被毁"。所以改为显式开关，
+    由用户自己权衡。
 
     # 为什么是两个文件而不是"当前画布 + 一张源脸"
 
@@ -1030,13 +1043,13 @@ def run_swap(target_path, source_path, output_path):
     log("blending", "正在融合回原图…")
     result = _paste_back(swapped, tgt_kps, target, SWAP_SIZE)
 
-    # 换脸后修复：inswapper 输出是 128px 的低频结果，不做这一步就是一张糊脸。
-    # 修复模型缺失时**静默跳过**而不是报错 —— 换脸本身已完成，不该因为
-    # 一个可选增强没下就整体失败（用户可以先拿到糊脸，再单独下修复模型）。
-    if os.path.isfile(os.path.join(models_dir(), "gfpgan_1.4.onnx")):
-        result = _restore_with_guard(result)
-    else:
-        log("restoring", "未下载修复模型，跳过细节修复")
+    # 修复是**显式可选**（见 run_swap 的 docstring）：默认纯换脸。
+    # 模型缺失时静默跳过 —— 不该因为可选增强没下就整体失败。
+    if restore:
+        if os.path.isfile(os.path.join(models_dir(), "gfpgan_1.4.onnx")):
+            result = _restore_with_guard(result)
+        else:
+            log("restoring", "未下载修复模型，跳过细节修复")
 
     Image.fromarray(result).save(output_path, "PNG")
     log("done", "换脸完成（源脸置信度 %.2f，目标 %.2f）" % (src_score, tgt_score))
@@ -1101,6 +1114,8 @@ def main():
     p_swap.add_argument("target")   # 被换脸的目标图（编辑器当前画面）
     p_swap.add_argument("source")   # 提供人脸的身份图
     p_swap.add_argument("output")
+    p_swap.add_argument("--restore", action="store_true",
+                        help="换脸后做人脸细节修复（默认关：GFPGAN 会蜡像化）")
 
     args = ap.parse_args()
 
@@ -1120,7 +1135,7 @@ def main():
         elif args.cmd == "inpaint":
             run_inpaint(args.image, args.mask, args.output, expand=args.expand)
         elif args.cmd == "swap":
-            run_swap(args.target, args.source, args.output)
+            run_swap(args.target, args.source, args.output, restore=args.restore)
     except Exception as e:  # noqa: BLE001 —— 顶层兜底：把异常变成可读的一行
         log("error", "%s: %s" % (type(e).__name__, e))
         sys.exit(1)

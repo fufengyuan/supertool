@@ -71,7 +71,7 @@ vi.mock('@/utils/tauri-api', () => ({
           det: { label: '人脸检测', ready: true, sizeMb: 16, downloadMb: 17 },
           rec: { label: '人脸特征', ready: true, sizeMb: 166, downloadMb: 174 },
           swapper: { label: '换脸模型', ready: true, sizeMb: 529, downloadMb: 554 },
-          gfpgan: { label: '人脸修复', ready: true, sizeMb: 340, downloadMb: 340 },
+          gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
         },
       }),
     aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
@@ -79,8 +79,8 @@ vi.mock('@/utils/tauri-api', () => ({
       callInvoke('ai_sam_segment', { imageBase64, points }),
     aiLamaInpaint: (imageBase64: string, maskBase64: string | null, expand?: number) =>
       callInvoke('ai_lama_inpaint', { imageBase64, maskBase64: maskBase64 ?? null, expand: expand ?? null }),
-    aiFaceSwap: (targetBase64: string, sourceBase64: string) =>
-      callInvoke('ai_face_swap', { targetBase64, sourceBase64 }),
+    aiFaceSwap: (targetBase64: string, sourceBase64: string, restore?: boolean) =>
+      callInvoke('ai_face_swap', { targetBase64, sourceBase64, restore: restore ?? null }),
     aiCancel: () => callInvoke('ai_cancel', {}),
   }),
 }))
@@ -369,6 +369,16 @@ describe('ImageProcessor - AI 换脸', () => {
     await flushPromises()
     expect(w.text()).toContain('下载模型')
     expect(btn(w, '下载模型')).toBeDefined()
+  })
+
+  it('默认不勾选细节修复（GFPGAN 会蜡像化，负优化）', async () => {
+    const w = await mountPage()
+    await dropImage(w)
+    await btn(w, 'AI 换脸')!.trigger('click')
+    await flushPromises()
+    const box = w.find('input[type="checkbox"]')
+    expect(box.exists()).toBe(true)
+    expect((box.element as HTMLInputElement).checked).toBe(false)
   })
 
   it('点下载模型时用 face 分组（一次下齐三个模型）', async () => {
