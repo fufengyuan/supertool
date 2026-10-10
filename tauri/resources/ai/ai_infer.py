@@ -90,6 +90,28 @@ MODELS = {
         "files": ["inswapper_128.onnx"],
         "size_mb": 554,
     },
+    # HyperSwap 1c：FaceFusion 2025 自研，256×256 原生（inswapper 是 128），
+    # 社区当前首选。⚠️ 不在 models-3.0.0 仓库，在 **models-3.3.0**（实测踩过：
+    # 3.0.0/3.4.0 都 404）。预处理与 inswapper 完全不同，见 `_run_swapper`。
+    # 许可证 ResearchRAIL：**禁商用**（本项目非商业开源，允许；面板已提示）。
+    "swapper_hyperswap_1a": {
+        # FaceFusion 2025 自研系列。1a 主打**身份保持**（默认档），1c 主打画质。
+        # 两者结构一致（256 输入 + 归一化 embedding 直入），只差权重。
+        "label": "换脸模型（HyperSwap 1a，保身份）",
+        "repo": "facefusion/models-3.3.0",
+        "archive": None,
+        "single": "hyperswap_1a_256.onnx",
+        "files": ["hyperswap_1a_256.onnx"],
+        "size_mb": 384,
+    },
+    "swapper_hyperswap": {
+        "label": "换脸模型（HyperSwap 1c，更清晰）",
+        "repo": "facefusion/models-3.3.0",
+        "archive": None,
+        "single": "hyperswap_1c_256.onnx",
+        "files": ["hyperswap_1c_256.onnx"],
+        "size_mb": 260,
+    },
     # 人脸修复：inswapper 只在 128×128 上换脸，输出天然是低频的（实测换出脸
     # 梯度能量 21.78 vs 对齐输入 22.38），不修就是一张糊脸。GFPGAN 负责把
     # 五官细节"猜"回来 —— 这是业界换脸流程的标准收尾步骤。
@@ -165,9 +187,13 @@ def download_model(name):
     它把文件放进 HF 缓存（`~/.cache/huggingface`），我们再**拷贝**到模型目录：
     直接 symlink 会在用户清理缓存后变成死链，拷贝更稳（模型总共才 200MB）。
     """
-    if name == "face":
-        # 换脸要三个模型协同，一次全下（前面的先下完，用户能尽早看到进展）
-        for m in FACE_MODELS:
+    if name.startswith("face"):
+        # 换脸要三个模型协同（det+rec+所选换脸网络），一次全下。
+        # 组名支持后缀：face=inswapper（默认）/ face-hyperswap / face-hyperswap_1a，
+        # 用户选了哪个模型就只下对应网络，不白下别的（每个网络 260~554MB）。
+        swapper = {"face": "swapper", "face-hyperswap": "swapper_hyperswap",
+                   "face-hyperswap_1a": "swapper_hyperswap_1a"}.get(name, "swapper")
+        for m in ["det", "rec", swapper]:
             _download_one(m)
         return
     _download_one(name)
@@ -467,6 +493,17 @@ def _feather(mask01):
 # 人脸才被"摆正"到模型期望的姿态。数值来自 ArcFace 官方实现
 # （`arcface.py` 的 `src` 常量），**不是随便凑的**：换错模板会让识别特征
 # 完全跑偏（换脸结果脸歪/身份不像）。
+# hyperswap 专用对齐模板（facefusion `arcface_128`，归一化 0..1 坐标，乘画布尺寸用）。
+# ⚠️ 不能拿 ARCFACE_DST(=arcface_112_v2 像素值) 缩放代替 —— 两者眼睛 y 位置差 10%，
+# 用错模板对齐，脸会整体偏移，模型看到的是"错位的脸"（输出质量明显下降且不报错）。
+ARCFACE_128_DST = [
+    [0.36167656, 0.40387734],
+    [0.63696719, 0.40235469],
+    [0.50019687, 0.56044219],
+    [0.38710391, 0.72160547],
+    [0.61507734, 0.72034453],
+]
+
 ARCFACE_DST = [
     [38.2946, 51.6963],
     [73.5318, 51.5014],
@@ -498,7 +535,7 @@ def _similarity(src, dst):
     return t
 
 
-def _align_face(img, landmarks, size):
+def _align_face(img, landmarks, size, template="arcface"):
     """按 5 个关键点把人脸对齐成 size×size（相似变换：旋转+等比缩放+平移）。
 
     # 为什么用相似变换而不是仿射
@@ -506,11 +543,16 @@ def _align_face(img, landmarks, size):
     仿射允许"拉伸"（x/y 方向不等比），会把人脸压扁或拉长。人脸姿态差异
     主要是旋转和尺度，用相似变换（4 自由度）足够，且**不会引入形变**。
     这也正是 ArcFace 官方的做法。
+
+    template: "arcface"（112 像素值模板，inswapper 用）或
+    "arcface_128"（facefusion 归一化模板，hyperswap 用，乘 size 得像素）。
     """
     np = _np()
     from skimage import transform as trans
 
-    if size == ARC_SIZE:
+    if template == "arcface_128":
+        dst = np.array(ARCFACE_128_DST, dtype=np.float32) * size
+    elif size == ARC_SIZE:
         dst = np.array(ARCFACE_DST, dtype=np.float32)
     else:
         # 128 用同一个模板等比放大（保持比例）
@@ -695,8 +737,8 @@ def _detect_and_embed(img, label):
     return _face_embedding(img, kps), bbox, kps, score
 
 
-def _paste_back(swapped, kps, target_img, size):
-    """把换好的 128×128 脸贴回原图对应位置。
+def _paste_back(swapped, kps, target_img, size, template="arcface"):
+    """把换好的 128/256 脸贴回原图对应位置。
 
     # 为什么用"内容自适应掩码"而不是固定椭圆
 
@@ -726,8 +768,10 @@ def _paste_back(swapped, kps, target_img, size):
     # 用 `.inverse` 会让所有采样点落到图外 → 掩码全 0 → 结果与原图逐像素相同
     # （实测就是这个症状：变化像素数 0）。
     src = np.array(kps, dtype=np.float32).reshape(5, 2)
-    ratio = size / float(ARC_SIZE)
-    dst = np.array(ARCFACE_DST, dtype=np.float32) * ratio
+    if template == "arcface_128":
+        dst = np.array(ARCFACE_128_DST, dtype=np.float32) * size
+    else:
+        dst = np.array(ARCFACE_DST, dtype=np.float32) * (size / float(ARC_SIZE))
     tform = _similarity(src, dst)
 
     h, w = target_img.shape[:2]
@@ -982,7 +1026,49 @@ def _apply_emap(emb):
     return (latent / max(norm, 1e-6)).astype(np.float32)
 
 
-def run_swap(target_path, source_path, output_path, restore=False):
+def _run_swapper(aligned, src_emb, model_key):
+    """按模型跑换脸网络，返回 128/256 的 RGB uint8 脸。
+
+    # 为什么不能共用一条预处理链（每个模型一个坑，全部实测核对过 facefusion 源码）
+
+    | 模型 | 对齐模板 | 输入归一化 | source 特征 | 输出还原 |
+    |---|---|---|---|---|
+    | inswapper_128 | arcface（ARCFACE_DST，112 基准像素值） | /255 | **过 emap**（模型内 `buff2fs`） | clip(0,1)*255 |
+    | hyperswap_256 | **arcface_128**（归一化模板，与 112_v2 数值不同！） | (x/255-0.5)/0.5 | **normed 特征直入**（不过 emap！） | x*0.5+0.5 → clip → *255 |
+
+    两个最阴的坑：
+    - **hyperswap 吃 L2 归一化后的原始 ArcFace 特征**。照搬 inswapper 的 emap
+      处理会把特征映射到错误的潜空间，换出来完全不像源脸（还不报错）。
+    - hyperswap 是 **fp16 导出**，输出仍是 0..1 float32；输入名是 `target`/`source`
+      与 inswapper 相同（实测核对过 graph IO）。
+    """
+    np = _np()
+    import onnxruntime as ort
+
+    path = os.path.join(models_dir(), MODELS[model_key]["single"])
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+
+    if model_key == "swapper":
+        # inswapper：/255 直入；特征过 emap（模型内最后一个初始化器）
+        blob_t = (aligned.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+        latent = _apply_emap(src_emb)
+        out = sess.run(None, {"target": blob_t, "source": latent})[0]
+        return np.clip(out[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+
+    # hyperswap：官方 mean=std=0.5 → (x/255 - 0.5)/0.5 = x/127.5 - 1。
+    # ⚠️ 只做 /255 是实测踩过的坑：输入分布整体偏移，输出画面发灰、相似度虚低。
+    blob_t = (aligned.astype(np.float32) / 127.5 - 1.0).transpose(2, 0, 1)[None]
+    # 特征：normed 直入（w600k_r50 出来的本来就是 L2 归一化的，不过 emap）
+    latent = src_emb.reshape(1, -1).astype(np.float32)
+    norm = np.linalg.norm(latent)
+    latent = (latent / max(norm, 1e-6)).astype(np.float32)
+    out = sess.run(None, {"target": blob_t, "source": latent})[0]
+    # 输出还原：x*0.5+0.5 → clip → *255（官方 normalize_crop_frame 同序）
+    o = out[0].transpose(1, 2, 0) * 0.5 + 0.5
+    return np.clip(o * 255.0, 0, 255).astype(np.uint8)
+
+
+def run_swap(target_path, source_path, output_path, restore=False, model="inswapper"):
     """把 source 图里的人脸换到 target 图的人脸上。
 
     # restore 为什么默认关（2026-10-09 两轮实测的结论）
@@ -1022,26 +1108,28 @@ def run_swap(target_path, source_path, output_path, restore=False):
     _, tgt_score, tgt_kps = tgt_faces[0]
 
     log("swapping", "正在换脸…")
-    aligned = _align_face(target, tgt_kps, SWAP_SIZE)
-    sess = ort.InferenceSession(
-        os.path.join(models_dir(), "inswapper_128.onnx"), providers=["CPUExecutionProvider"]
-    )
-    # 预处理严格照抄官方 `inswapper.py`：
-    #   ① target 归一化是 **/255**（官方 input_mean=0.0, input_std=255.0），
-    #      **不是** ArcFace 那套 (x-127.5)/128。用错会让输出整片死黑
-    #      （实测 mean 0.073 vs 正确 0.549）。
-    #   ② source 特征要先乘 **emap**（模型内最后一个初始化器，512×512）再 L2 归一化。
-    #      emap 是"身份特征 → 换脸潜码"的映射，**不在 ONNX 图内**（图里标为未使用），
-    #      必须由调用方施加。漏掉它换出来的人不像源脸。
-    #   ③ 输入是 RGB（官方 cv2 BGR + swapRB=True 等价于 RGB 直入）。
-    blob_t = (aligned.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
-    latent = _apply_emap(src_emb)
-    out = sess.run(None, {"target": blob_t, "source": latent})[0]
-    # 输出是 0..1，乘 255 即得 RGB（官方在 BGR 空间做 ::-1，我们全程 RGB 故不翻）
-    swapped = np.clip(out[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+    # 模型选择：inswapper（默认，快） / hyperswap（256 原生，更清晰）。
+    # ⚠️ 对齐画布尺寸由模型决定：hyperswap 输入是 256×256，喂 128 直接
+    # INVALID_ARGUMENT。模板同为 arcface（比例一致），只是画布放大。
+    swap_size = {"inswapper": SWAP_SIZE, "hyperswap": 256, "hyperswap_1a": 256}[model]
+    # hyperswap 官方对齐模板是 arcface_128（归一化坐标），与 inswapper 的
+    # arcface_112_v2 数值不同（眼睛 y 差 10%），必须分模板对齐。
+    template = "arcface_128" if model != "inswapper" else "arcface"
+    aligned = _align_face(target, tgt_kps, swap_size, template)
+    model_key = {
+        "inswapper": "swapper",
+        "hyperswap": "swapper_hyperswap",
+        "hyperswap_1a": "swapper_hyperswap_1a",
+    }.get(model)
+    if model_key is None:
+        raise RuntimeError("未知换脸模型：%s（可选 inswapper / hyperswap）" % model)
+    if not os.path.isfile(os.path.join(models_dir(), MODELS[model_key]["single"])):
+        raise RuntimeError("%s 模型未就绪，请先下载（%s）" % (
+            MODELS[model_key]["label"], MODELS[model_key]["single"]))
+    swapped = _run_swapper(aligned, src_emb, model_key)
 
     log("blending", "正在融合回原图…")
-    result = _paste_back(swapped, tgt_kps, target, SWAP_SIZE)
+    result = _paste_back(swapped, tgt_kps, target, swap_size, template)
 
     # 修复是**显式可选**（见 run_swap 的 docstring）：默认纯换脸。
     # 模型缺失时静默跳过 —— 不该因为可选增强没下就整体失败。
@@ -1094,8 +1182,9 @@ def main():
     sub.add_parser("status")
 
     p_dl = sub.add_parser("download")
-    # "face" 是模型组（一次下齐换脸所需的三个模型）
-    p_dl.add_argument("model", choices=list(MODELS.keys()) + ["face"])
+    # "face*" 是模型组：face=inswapper / face-hyperswap / face-hyperswap_1a
+    p_dl.add_argument("model",
+                      choices=list(MODELS.keys()) + ["face", "face-hyperswap", "face-hyperswap_1a"])
 
     p_sam = sub.add_parser("sam")
     p_sam.add_argument("image")
@@ -1116,6 +1205,9 @@ def main():
     p_swap.add_argument("output")
     p_swap.add_argument("--restore", action="store_true",
                         help="换脸后做人脸细节修复（默认关：GFPGAN 会蜡像化）")
+    p_swap.add_argument("--model", default="inswapper",
+                        choices=["inswapper", "hyperswap", "hyperswap_1a"],
+                        help="换脸模型：inswapper=128 基线（快）/ hyperswap=256 原生（更清晰）")
 
     args = ap.parse_args()
 
@@ -1135,7 +1227,7 @@ def main():
         elif args.cmd == "inpaint":
             run_inpaint(args.image, args.mask, args.output, expand=args.expand)
         elif args.cmd == "swap":
-            run_swap(args.target, args.source, args.output, restore=args.restore)
+            run_swap(args.target, args.source, args.output, restore=args.restore, model=args.model)
     except Exception as e:  # noqa: BLE001 —— 顶层兜底：把异常变成可读的一行
         log("error", "%s: %s" % (type(e).__name__, e))
         sys.exit(1)

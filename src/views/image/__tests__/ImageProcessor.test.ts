@@ -71,6 +71,8 @@ vi.mock('@/utils/tauri-api', () => ({
           det: { label: '人脸检测', ready: true, sizeMb: 16, downloadMb: 17 },
           rec: { label: '人脸特征', ready: true, sizeMb: 166, downloadMb: 174 },
           swapper: { label: '换脸模型', ready: true, sizeMb: 529, downloadMb: 554 },
+          swapper_hyperswap: { label: '换脸模型（HyperSwap 1c）', ready: false, sizeMb: 0, downloadMb: 260 },
+          swapper_hyperswap_1a: { label: '换脸模型（HyperSwap 1a）', ready: true, sizeMb: 384, downloadMb: 384 },
           gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
         },
       }),
@@ -79,8 +81,8 @@ vi.mock('@/utils/tauri-api', () => ({
       callInvoke('ai_sam_segment', { imageBase64, points }),
     aiLamaInpaint: (imageBase64: string, maskBase64: string | null, expand?: number) =>
       callInvoke('ai_lama_inpaint', { imageBase64, maskBase64: maskBase64 ?? null, expand: expand ?? null }),
-    aiFaceSwap: (targetBase64: string, sourceBase64: string, restore?: boolean) =>
-      callInvoke('ai_face_swap', { targetBase64, sourceBase64, restore: restore ?? null }),
+    aiFaceSwap: (targetBase64: string, sourceBase64: string, restore?: boolean, model?: string) =>
+      callInvoke('ai_face_swap', { targetBase64, sourceBase64, restore: restore ?? null, model: model ?? null }),
     aiCancel: () => callInvoke('ai_cancel', {}),
   }),
 }))
@@ -358,6 +360,8 @@ describe('ImageProcessor - AI 换脸', () => {
             det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
             rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
             swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
+            swapper_hyperswap: { label: '换脸模型（HyperSwap 1c）', ready: false, sizeMb: 0, downloadMb: 260 },
+            swapper_hyperswap_1a: { label: '换脸模型（HyperSwap 1a）', ready: false, sizeMb: 0, downloadMb: 384 },
             gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
           },
         }),
@@ -381,7 +385,7 @@ describe('ImageProcessor - AI 换脸', () => {
     expect((box.element as HTMLInputElement).checked).toBe(false)
   })
 
-  it('点下载模型时用 face 分组（一次下齐三个模型）', async () => {
+  it('点下载模型时按所选模型分组下载（默认 1a 组）', async () => {
     const mod = await import('@/utils/tauri-api')
     vi.spyOn(mod, 'getTauriAPI').mockReturnValue({
       aiImageStatus: () =>
@@ -392,6 +396,8 @@ describe('ImageProcessor - AI 换脸', () => {
             det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
             rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
             swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
+            swapper_hyperswap: { label: '换脸模型（HyperSwap 1c）', ready: false, sizeMb: 0, downloadMb: 260 },
+            swapper_hyperswap_1a: { label: '换脸模型（HyperSwap 1a）', ready: false, sizeMb: 0, downloadMb: 384 },
             gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
           },
         }),
@@ -404,7 +410,8 @@ describe('ImageProcessor - AI 换脸', () => {
     await flushPromises()
     await btn(w, '下载模型')!.trigger('click')
     await flushPromises()
-    expect(invokeMock).toHaveBeenCalledWith('ai_model_ensure', { model: 'face' })
+    // 默认模型是 hyperswap_1a → 只下 det+rec+1a（不白下 554MB 的 inswapper）
+    expect(invokeMock).toHaveBeenCalledWith('ai_model_ensure', { model: 'face-hyperswap_1a' })
   })
 })
 

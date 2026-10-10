@@ -35,7 +35,9 @@ const AI_SCRIPT: &str = include_str!("../../resources/ai/ai_infer.py");
 const AI_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// 模型清单（与 Python 侧 `MODELS` 的 key 对应）。
-pub const AI_MODELS: [&str; 3] = ["sam", "lama", "face"];
+/// 可下载模型/模型组白名单。face* 是换脸组：按用户所选换脸网络展开下载
+/// （face=inswapper / face-hyperswap=1c / face-hyperswap_1a=1a），不白下别的网络。
+pub const AI_MODELS: [&str; 5] = ["sam", "lama", "face", "face-hyperswap", "face-hyperswap_1a"];
 
 /// 模型存放目录（与脚本侧约定一致）。
 fn models_dir() -> PathBuf {
@@ -336,6 +338,9 @@ pub async fn ai_face_swap(
     target_base64: String,
     source_base64: String,
     restore: Option<bool>,
+    // model：inswapper（128 基线）/ hyperswap（1c，256 高画质）/ hyperswap_1a（256 保身份）。
+    // 缺省 inswapper —— 老前端不传该参数时行为不变。
+    model: Option<String>,
 ) -> Result<String, String> {
     if source_base64.trim().is_empty() {
         return Err("请先选择一张用于换脸的人脸照片".to_string());
@@ -356,6 +361,13 @@ pub async fn ai_face_swap(
     ];
     if restore.unwrap_or(false) {
         args.push("--restore".into());
+    }
+    // model 白名单校验放脚本侧（choices），这里只透传合法值
+    if let Some(m) = model.as_deref() {
+        if matches!(m, "hyperswap" | "hyperswap_1a") {
+            args.push("--model".into());
+            args.push(m.into());
+        }
     }
 
     let result = run_with_progress(&app, &python, &script, args).await;

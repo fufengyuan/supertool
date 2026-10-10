@@ -115,10 +115,12 @@
             :downloading="eraseDownloading"
             :restore="swapRestore"
             :restore-ready="swapRestoreReady"
+            v-model:model="swapModel"
             @pick-source="pickSwapSource"
             @run="runSwap"
             @cancel="cancelSwap"
             @ensure-model="ensureAiModel('face')"
+            @ensure-face-model="ensureAiModel"
             @ensure-restore-model="ensureAiModel('gfpgan')"
             @toggle-restore="onToggleSwapRestore"
           />
@@ -1797,7 +1799,7 @@ async function refreshAiStatus() {
 /**
  * 确保模型已下载（幂等）。下载过程由后端推送 `ai-progress` 事件。
  */
-async function ensureAiModel(model: 'sam' | 'lama' | 'face' | 'gfpgan') {
+async function ensureAiModel(model: 'sam' | 'lama' | 'face' | 'face-hyperswap' | 'face-hyperswap_1a' | 'gfpgan') {
   if (eraseDownloading.value) { return }
   eraseDownloading.value = true
   errorMsg.value = ''
@@ -1916,6 +1918,8 @@ const swapSourceBase64 = ref('')
 const swapSourcePreview = ref('')
 /** 细节修复开关。**默认关**：GFPGAN 会把结果修成蜡像（两轮实测负优化）。 */
 const swapRestore = ref(false)
+/** 换脸模型。inswapper 默认；hyperswap 系列 256 原生（相似度实测更高，速度也更快）。 */
+const swapModel = ref<'inswapper' | 'hyperswap' | 'hyperswap_1a'>('hyperswap_1a')
 const swapRestoreReady = computed(() => !!aiStatus.value?.models?.gfpgan?.ready)
 const swapRunning = ref(false)
 const swapProgressMessage = ref('')
@@ -1968,7 +1972,7 @@ async function runSwap() {
 
   try {
     const targetB64 = await currentCanvasBase64()
-    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value, swapRestore.value)
+    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value, swapRestore.value, swapModel.value)
 
     const url = await resolveImageUrl(outPath)
     if (!url) {

@@ -33,7 +33,7 @@
         换脸需下载 3 个模型（人脸检测 + 特征提取 + 换脸网络），共约
         {{ totalDownloadMb }}MB。这是首次使用的一次性开销。
       </p>
-      <button class="btn btn-info btn-xs w-full" :disabled="downloading" @click="$emit('ensure-model')">
+      <button class="btn btn-info btn-xs w-full" :disabled="downloading" @click="$emit('ensure-face-model', model === 'inswapper' ? 'face' : model === 'hyperswap' ? 'face-hyperswap' : 'face-hyperswap_1a')">
         <span v-if="downloading" class="loading loading-spinner loading-xs"></span>
         {{ downloading ? '正在下载…' : '下载模型' }}
       </button>
@@ -92,6 +92,23 @@
         </button>
       </div>
 
+      <!-- 模型选择（三选一，各需单独下载） -->
+      <div>
+        <label class="block text-[10px] font-medium text-base-content/60 mb-1">换脸模型</label>
+        <select
+          class="select select-bordered select-xs w-full text-[11px]"
+          :value="model"
+          @change="$emit('update:model', ($event.target as HTMLSelectElement).value as any)"
+        >
+          <option value="hyperswap_1a">HyperSwap 1a · 256px 保身份（推荐）</option>
+          <option value="hyperswap">HyperSwap 1c · 256px 高画质</option>
+          <option value="inswapper">InSwapper · 128px 经典</option>
+        </select>
+        <p class="text-[10px] text-base-content/40 mt-1 leading-relaxed">
+          {{ model === 'inswapper' ? '经典模型，实测相似度略低、最慢。' : '256 原生分辨率：相似度与速度均优于 128 老模型，换模型需另下 ' + (model === 'hyperswap' ? '260' : '384') + 'MB。' }}
+        </p>
+      </div>
+
       <!-- 非商业用途提示 -->
       <div class="bg-warning/10 border border-warning/25 rounded-lg p-2">
         <p class="text-[10px] text-base-content/60 leading-relaxed">
@@ -127,8 +144,9 @@ defineOptions({ name: 'FaceSwapPanel' })
 import { computed } from 'vue'
 
 /** 换脸必需的模型。gfpgan（修复）是显式可选项，不在此列 ——
- * 它会把结果修成蜡像（两轮实测负优化），默认不启用也不默认下载。 */
-const FACE_MODEL_KEYS = ['det', 'rec', 'swapper'] as const
+ * 它会把结果修成蜡像（两轮实测负优化），默认不启用也不默认下载。
+ * swapper 由所选模型决定（inswapper → 'swapper'，hyperswap → 'swapper_hyperswap'）。 */
+const FACE_MODEL_KEYS = ['det', 'rec'] as const
 
 const props = defineProps<{
   /** 源脸预览（data URL 或对象 URL）。 */
@@ -153,6 +171,8 @@ const props = defineProps<{
   restore: boolean
   /** 修复模型是否已就绪。 */
   restoreReady: boolean
+  /** 换脸模型选择。 */
+  model: 'inswapper' | 'hyperswap' | 'hyperswap_1a'
 }>()
 
 defineEmits<{
@@ -160,21 +180,31 @@ defineEmits<{
   (e: 'run'): void
   (e: 'cancel'): void
   (e: 'ensure-model'): void
+  (e: 'ensure-face-model', group: 'face' | 'face-hyperswap' | 'face-hyperswap_1a'): void
   (e: 'ensure-restore-model'): void
   (e: 'toggle-restore', on: boolean): void
+  (e: 'update:model', m: 'inswapper' | 'hyperswap' | 'hyperswap_1a'): void
 }>()
 
-/** 换脸依赖的三个模型必须**全部就绪**才算可用（修复是可选项，不算）。 */
+/** 所选模型对应的模型 key（status.models 里的名字）。 */
+const MODEL_STATUS_KEY: Record<string, string> = {
+  inswapper: 'swapper',
+  hyperswap: 'swapper_hyperswap',
+  hyperswap_1a: 'swapper_hyperswap_1a',
+}
+const modelStatusKey = computed(() => MODEL_STATUS_KEY[props.model] ?? 'swapper')
+
+/** 换脸依赖的模型（det/rec + 所选换脸网络）必须**全部就绪**才算可用（修复是可选项，不算）。 */
 const modelReady = computed(() => {
   const m = props.status?.models
   if (!m) {return false}
-  return FACE_MODEL_KEYS.every((k) => m[k]?.ready)
+  return [...FACE_MODEL_KEYS, modelStatusKey.value].every((k) => m[k]?.ready)
 })
 
 const totalDownloadMb = computed(() => {
   const m = props.status?.models
   if (!m) {return 745}
-  const keys = FACE_MODEL_KEYS.filter((k) => !m[k]?.ready)
+  const keys = [...FACE_MODEL_KEYS, modelStatusKey.value].filter((k) => !m[k]?.ready)
   const missing = keys.reduce((sum, k) => sum + (m[k]?.downloadMb ?? 0), 0)
   return missing || 745
 })
