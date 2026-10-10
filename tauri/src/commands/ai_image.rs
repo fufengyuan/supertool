@@ -36,8 +36,8 @@ const AI_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// 模型清单（与 Python 侧 `MODELS` 的 key 对应）。
 /// 可下载模型/模型组白名单。face* 是换脸组：按用户所选换脸网络展开下载
-/// （face=inswapper / face-hyperswap=1c / face-hyperswap_1a=1a），不白下别的网络。
-pub const AI_MODELS: [&str; 5] = ["sam", "lama", "face", "face-hyperswap", "face-hyperswap_1a"];
+/// （face-hyperswap_1a=保身份默认 / face-hyperswap=1c 画质档），不白下别的网络。
+pub const AI_MODELS: [&str; 4] = ["sam", "lama", "face-hyperswap", "face-hyperswap_1a"];
 
 /// 模型存放目录（与脚本侧约定一致）。
 fn models_dir() -> PathBuf {
@@ -323,23 +323,16 @@ pub async fn ai_lama_inpaint(
 ///
 /// # 许可证提醒
 ///
-/// 依赖的 inswapper / buffalo_l 是 InsightFace 预训练模型，**仅限非商业研究用途**。
-/// 前端在入口处已做提示；此处不重复拦截（本项目本身为非商业开源项目）。
-///
-/// # `restore` 为什么默认关（2026-10-09 两轮实测的结论）
-///
-/// GFPGAN 修复对换脸结果是**负优化**：它按自己的人脸先验重生成整张脸，
-/// 皮肤塑料化、发际线改写、肤色发灰 —— 换脸本身肤色/结构都对，糊一点
-/// 也比蜡像强。几何守卫只能拦"五官被掰歪"，拦不住"质感被毁"。
-/// 所以后端只认显式传入的开关，模型未下载时静默跳过。
+/// 依赖的 buffalo_l 是 InsightFace 预训练模型（仅非商业研究），HyperSwap 是
+/// FaceFusion 自研（ResearchRAIL 禁商用）。前端在入口处已做提示；此处不重复
+/// 拦截（本项目本身为非商业开源项目）。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn ai_face_swap(
     app: tauri::AppHandle,
     target_base64: String,
     source_base64: String,
-    restore: Option<bool>,
-    // model：inswapper（128 基线）/ hyperswap（1c，256 高画质）/ hyperswap_1a（256 保身份）。
-    // 缺省 inswapper —— 老前端不传该参数时行为不变。
+    // model：hyperswap_1a（默认，保身份）/ hyperswap（1c，画质档）。
+    // 缺省 hyperswap_1a —— 老前端不传该参数时行为不变。
     model: Option<String>,
 ) -> Result<String, String> {
     if source_base64.trim().is_empty() {
@@ -359,9 +352,6 @@ pub async fn ai_face_swap(
         source.to_string_lossy().to_string(),
         out.to_string_lossy().to_string(),
     ];
-    if restore.unwrap_or(false) {
-        args.push("--restore".into());
-    }
     // model 白名单校验放脚本侧（choices），这里只透传合法值
     if let Some(m) = model.as_deref() {
         if matches!(m, "hyperswap" | "hyperswap_1a") {
@@ -544,66 +534,34 @@ mod tests {
         // 白名单是防注入的第一道（模型名会被拼进命令行参数）
         assert!(AI_MODELS.contains(&"sam"));
         assert!(AI_MODELS.contains(&"lama"));
-        assert!(AI_MODELS.contains(&"face"));
+        assert!(AI_MODELS.contains(&"face-hyperswap_1a"));
+        assert!(AI_MODELS.contains(&"face-hyperswap"));
+        // 2026-10-10 移除的 inswapper 组不应再能下载
+        assert!(!AI_MODELS.contains(&"face"));
         assert!(!AI_MODELS.contains(&"../etc/passwd"));
     }
 
     #[test]
     fn script_supports_face_swap() {
-        // 脚本必须真带 swap 子命令与 emap 处理（否则换脸命令会静默失败）
+        // 脚本必须真带 swap 子命令（否则换脸命令会静默失败）
         assert!(AI_SCRIPT.contains("\"swap\""), "脚本缺少 swap 子命令");
-        assert!(AI_SCRIPT.contains("buff2fs") || AI_SCRIPT.contains("emap"),
-                "脚本未处理 emap（漏掉换脸结果不像源脸）");
-        assert!(AI_SCRIPT.contains("inswapper_128.onnx"), "脚本缺少换脸模型引用");
-        // face 是模型组：download 必须能展开成四个模型（含修复）
+        assert!(AI_SCRIPT.contains("hyperswap_1a_256.onnx"), "脚本缺少 HyperSwap 1a 引用");
+        assert!(AI_SCRIPT.contains("hyperswap_1c_256.onnx"), "脚本缺少 HyperSwap 1c 引用");
+        // 2026-10-10 移除的旧模型/修复：不应再出现（防"复活"半删状态）
+        assert!(!AI_SCRIPT.contains("inswapper_128.onnx"), "InSwapper 应已移除");
+        assert!(!AI_SCRIPT.contains("gfpgan"), "GFPGAN 应已移除");
+        assert!(!AI_SCRIPT.contains("--restore"), "restore 开关应已移除");
+        // face* 是模型组：download 按所选网络展开
         assert!(AI_SCRIPT.contains("FACE_MODELS"), "脚本缺少换脸模型组定义");
     }
 
     #[test]
-    fn script_supports_face_restore() {
-        // 修复是**显式可选**（默认关）：GFPGAN 会把换脸结果修成蜡像，
-        // 两轮实测都是负优化。脚本必须支持 --restore 开关而非默认执行。
-        assert!(AI_SCRIPT.contains("gfpgan_1.4.onnx"), "脚本缺少修复模型引用");
-        assert!(AI_SCRIPT.contains("_restore_face"), "脚本缺少修复函数");
-        assert!(AI_SCRIPT.contains("--restore"), "脚本缺少 restore 开关");
-        // gfpgan **不在** face 下载组里（不让用户默认白下 340MB）
-        let group_pos = AI_SCRIPT.find("FACE_MODELS = [").expect("缺少 FACE_MODELS");
-        let group_line = &AI_SCRIPT[group_pos..AI_SCRIPT.len().min(group_pos + 200)];
-        assert!(!group_line.contains("gfpgan"), "gfpgan 不应默认进 face 组");
-        // 迭代次数是可调常量（实测 2 次是甜点，3 次塑料化）
-        assert!(AI_SCRIPT.contains("GFPGAN_ITERS"), "脚本缺少修复迭代常量");
-    }
-
-    #[test]
-    fn restore_defaults_off() {
-        // run_swap 的 restore 参数必须默认 false（否则等于没改）。
-        // 签名跨多行且含中文（按字节切片会切在多字节字符中间 panic），
-        // 所以不做窗口切片，直接全量搜签名形态。
-        assert!(
-            AI_SCRIPT.contains("output_path, restore=False"),
-            "run_swap 的 restore 未默认关"
-        );
-        // Rust 侧 Option<bool> + unwrap_or(false)
-        // （上面 ai_face_swap 已体现，这里锁脚本侧契约）
-    }
-
-    #[test]
-    fn restore_guards_against_expression_rewrite() {
-        // GFPGAN 对侧脸+大笑会把五官掰成正面闭嘴上扬 → 越修越糟。
-        // 必须有守卫：检测嘴角漂移，超限就回退。
-        assert!(AI_SCRIPT.contains("_restore_with_guard"), "脚本缺少修复守卫");
-        assert!(AI_SCRIPT.contains("GFPGAN_MAX_MOUTH_DRIFT"), "脚本缺少嘴角漂移阈值");
-        assert!(AI_SCRIPT.contains("_kps_geometry"), "脚本缺少尺度无关几何函数");
-        // 守卫生效时的日志文案（也说明确实做了回退而不是静默失败）
-        assert!(AI_SCRIPT.contains("已保留上一轮结果"), "守卫未实现回退分支");
-    }
-
-    #[test]
-    fn restore_model_is_optional() {
-        // 缺修复模型时应跳过修复而不是整体失败 —— 换脸已经完成，
-        // 不该因为一个可选增强没下就让用户拿不到任何结果。
-        assert!(AI_SCRIPT.contains("未下载修复模型，跳过细节修复"),
-                "脚本未处理修复模型缺失的情况");
+    fn script_uses_hyperswap_preprocessing() {
+        // HyperSwap 预处理两坑（2026-10-10 实测）：归一化与对齐模板都与 inswapper 不同
+        assert!(AI_SCRIPT.contains("127.5"), "缺少 (x/255-0.5)/0.5 归一化");
+        assert!(AI_SCRIPT.contains("ARCFACE_128_DST"), "缺少 arcface_128 模板");
+        // 识别模型仍需 112_v2 模板（两者眼睛 y 差 10%，不能混用）
+        assert!(AI_SCRIPT.contains("ARCFACE_DST"), "识别模型缺少 112_v2 模板");
     }
 
     #[test]

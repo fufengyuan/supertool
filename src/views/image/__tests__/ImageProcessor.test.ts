@@ -70,10 +70,8 @@ vi.mock('@/utils/tauri-api', () => ({
           lama: { label: 'LaMa', ready: true, sizeMb: 198, downloadMb: 198 },
           det: { label: '人脸检测', ready: true, sizeMb: 16, downloadMb: 17 },
           rec: { label: '人脸特征', ready: true, sizeMb: 166, downloadMb: 174 },
-          swapper: { label: '换脸模型', ready: true, sizeMb: 529, downloadMb: 554 },
           swapper_hyperswap: { label: '换脸模型（HyperSwap 1c）', ready: false, sizeMb: 0, downloadMb: 260 },
           swapper_hyperswap_1a: { label: '换脸模型（HyperSwap 1a）', ready: true, sizeMb: 384, downloadMb: 384 },
-          gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
         },
       }),
     aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
@@ -359,10 +357,8 @@ describe('ImageProcessor - AI 换脸', () => {
           models: {
             det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
             rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
-            swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
             swapper_hyperswap: { label: '换脸模型（HyperSwap 1c）', ready: false, sizeMb: 0, downloadMb: 260 },
             swapper_hyperswap_1a: { label: '换脸模型（HyperSwap 1a）', ready: false, sizeMb: 0, downloadMb: 384 },
-            gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
           },
         }),
     } as any)
@@ -375,16 +371,6 @@ describe('ImageProcessor - AI 换脸', () => {
     expect(btn(w, '下载模型')).toBeDefined()
   })
 
-  it('默认不勾选细节修复（GFPGAN 会蜡像化，负优化）', async () => {
-    const w = await mountPage()
-    await dropImage(w)
-    await btn(w, 'AI 换脸')!.trigger('click')
-    await flushPromises()
-    const box = w.find('input[type="checkbox"]')
-    expect(box.exists()).toBe(true)
-    expect((box.element as HTMLInputElement).checked).toBe(false)
-  })
-
   it('点下载模型时按所选模型分组下载（默认 1a 组）', async () => {
     const mod = await import('@/utils/tauri-api')
     vi.spyOn(mod, 'getTauriAPI').mockReturnValue({
@@ -395,10 +381,8 @@ describe('ImageProcessor - AI 换脸', () => {
           models: {
             det: { label: '人脸检测', ready: false, sizeMb: 0, downloadMb: 17 },
             rec: { label: '人脸特征', ready: false, sizeMb: 0, downloadMb: 174 },
-            swapper: { label: '换脸模型', ready: false, sizeMb: 0, downloadMb: 554 },
             swapper_hyperswap: { label: '换脸模型（HyperSwap 1c）', ready: false, sizeMb: 0, downloadMb: 260 },
             swapper_hyperswap_1a: { label: '换脸模型（HyperSwap 1a）', ready: false, sizeMb: 0, downloadMb: 384 },
-            gfpgan: { label: '人脸修复', ready: false, sizeMb: 0, downloadMb: 340 },
           },
         }),
       aiModelEnsure: (model: string) => callInvoke('ai_model_ensure', { model }),
@@ -410,7 +394,7 @@ describe('ImageProcessor - AI 换脸', () => {
     await flushPromises()
     await btn(w, '下载模型')!.trigger('click')
     await flushPromises()
-    // 默认模型是 hyperswap_1a → 只下 det+rec+1a（不白下 554MB 的 inswapper）
+    // 默认模型是 hyperswap_1a → 只下 det+rec+1a
     expect(invokeMock).toHaveBeenCalledWith('ai_model_ensure', { model: 'face-hyperswap_1a' })
   })
 })

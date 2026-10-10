@@ -113,16 +113,12 @@
             :done-message="swapDoneMessage"
             :status="aiStatus"
             :downloading="eraseDownloading"
-            :restore="swapRestore"
-            :restore-ready="swapRestoreReady"
             v-model:model="swapModel"
             @pick-source="pickSwapSource"
             @run="runSwap"
             @cancel="cancelSwap"
-            @ensure-model="ensureAiModel('face')"
+            @ensure-model="ensureAiModel('face-hyperswap_1a')"
             @ensure-face-model="ensureAiModel"
-            @ensure-restore-model="ensureAiModel('gfpgan')"
-            @toggle-restore="onToggleSwapRestore"
           />
         </div>
 
@@ -1799,7 +1795,7 @@ async function refreshAiStatus() {
 /**
  * 确保模型已下载（幂等）。下载过程由后端推送 `ai-progress` 事件。
  */
-async function ensureAiModel(model: 'sam' | 'lama' | 'face' | 'face-hyperswap' | 'face-hyperswap_1a' | 'gfpgan') {
+async function ensureAiModel(model: 'sam' | 'lama' | 'face-hyperswap' | 'face-hyperswap_1a') {
   if (eraseDownloading.value) { return }
   eraseDownloading.value = true
   errorMsg.value = ''
@@ -1916,11 +1912,8 @@ async function cancelErase() {
 /** 源脸（要换成的脸）的 base64 与预览地址。 */
 const swapSourceBase64 = ref('')
 const swapSourcePreview = ref('')
-/** 细节修复开关。**默认关**：GFPGAN 会把结果修成蜡像（两轮实测负优化）。 */
-const swapRestore = ref(false)
-/** 换脸模型。inswapper 默认；hyperswap 系列 256 原生（相似度实测更高，速度也更快）。 */
-const swapModel = ref<'inswapper' | 'hyperswap' | 'hyperswap_1a'>('hyperswap_1a')
-const swapRestoreReady = computed(() => !!aiStatus.value?.models?.gfpgan?.ready)
+/** 换脸模型。1a 保身份（默认）/ 1c 高画质，均为 256 原生。 */
+const swapModel = ref<'hyperswap_1a' | 'hyperswap'>('hyperswap_1a')
 const swapRunning = ref(false)
 const swapProgressMessage = ref('')
 const swapDoneMessage = ref('')
@@ -1945,14 +1938,6 @@ function pickSwapSource() {
   input.click()
 }
 
-/** 切换修复开关。开启时若修复模型未下载，自动触发下载。 */
-async function onToggleSwapRestore(on: boolean) {
-  swapRestore.value = on
-  if (on && !swapRestoreReady.value) {
-    await ensureAiModel('gfpgan')
-  }
-}
-
 /** 执行换脸：源脸 → 画布中最大的人脸。 */
 async function runSwap() {
   if (swapRunning.value) { return }
@@ -1972,7 +1957,7 @@ async function runSwap() {
 
   try {
     const targetB64 = await currentCanvasBase64()
-    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value, swapRestore.value, swapModel.value)
+    const outPath = await getTauriAPI().aiFaceSwap(targetB64, swapSourceBase64.value, false, swapModel.value)
 
     const url = await resolveImageUrl(outPath)
     if (!url) {
