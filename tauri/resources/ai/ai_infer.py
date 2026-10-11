@@ -161,18 +161,135 @@ def download_model(name):
     而 venv 里已装的 `huggingface_hub` 自带重试、断点续传、镜像适配 ——
     实测同一网络下 208MB 稳定下完（1 分钟）。**别重造轮子**。
 
-    它把文件放进 HF 缓存（`~/.cache/huggingface`），我们再**拷贝**到模型目录：
-    直接 symlink 会在用户清理缓存后变成死链，拷贝更稳（模型总共才 200MB）。
+    它自带的重试/断点续传/镜像适配都是自己写不出来的。
+
+    # ⚠️ 必须传 `local_dir`（实测 2026-10-11）
+
+    不传的话文件先落在 `~/.cache/huggingface`，我们再拷到模型目录 ——
+    **530MB 的模型要写两遍磁盘、占双份空间**。传 `local_dir` 直接落到
+    `<模型目录>/.staging`，落的是真实文件（非 symlink），清缓存不会死链。
     """
     if name.startswith("face"):
         # 换脸要三个模型协同（det+rec+所选换脸网络），一次全下。
         # 组名支持后缀：face-hyperswap_1a（默认，保身份）/ face-hyperswap（1c，画质档）。
         swapper = {"face-hyperswap": "swapper_hyperswap",
                    "face-hyperswap_1a": "swapper_hyperswap_1a"}.get(name, "swapper_hyperswap_1a")
-        for m in ["det", "rec", swapper]:
+        members = ["det", "rec", swapper]
+        # 组级进度：已就绪的先算完成（支持断点续传后再来一次）。
+        # 这是 Xet 后端下**唯一可靠**的进度信号（拿不到字节级百分比）。
+        done = sum(1 for m in members if model_ready(m))
+        total = len(members)
+        total_mb = sum(MODELS[m]["size_mb"] for m in members)
+        log("downloading", "换脸模型共 %d 个（合计约 %d MB），已就绪 %d 个"
+            % (total, total_mb, done))
+        for i, m in enumerate(members, start=1):
+            if model_ready(m):
+                continue
+            log("downloading", "第 %d/%d 个：%s" % (i, total, MODELS[m]["label"]))
             _download_one(m)
         return
     _download_one(name)
+
+
+class _progress_watcher:
+    """后台轮询下载目录，按百分比输出进度行。
+
+    # 为什么不用 huggingface_hub 的 tqdm_class（踩过的坑）
+
+    新版 huggingface_hub（实测 1.33）默认走 **Xet** 传输后端，它把 `tqdm_class`
+    透传给 Rust 扩展，Python 侧的回调**不会被调用**；且 Xet 的 `.incomplete`
+    临时文件大小**恒为 0**（不是顺序写），靠文件大小也算不出进度。
+    禁用 Xet 换回传统 http 是可行的，但实测**慢到不可用**
+    （同一镜像下 curl 只有 ~100B/s，而 Xet 跑满），所以必须保留 Xet。
+
+    # 因此改为轮询，兼容两种后端
+
+    - 传统 http：`.incomplete` 大小递增 → 能给出真实百分比
+    - Xet：大小恒为 0 → 检测到后**不再输出百分比**（避免刷一堆 0%）
+      此时由调用方给的组级进度（"第 n/共 m 个"）承担反馈
+
+    不管哪种后端，**结束与失败都会输出一行**，前端不会永远停在"下载中"。
+    """
+
+    INTERVAL = 0.5
+
+    def __init__(self, staging, filename, label, size_mb):
+        self.staging = staging
+        self.filename = filename
+        self.label = label
+        self.total = max(int(size_mb) * 1048576, 1)
+        self._stop = None
+        self._thread = None
+        self._last_pct = -1
+        self._t0 = None
+        self.saw_progress = False   # 是否真的观测到过字节增长
+
+    def _downloaded_bytes(self):
+        """当前已落盘的字节数。
+
+        # ⚠️ Xet 是**分块并行**下载，会同时存在多个 `.incomplete`
+        # （实测下一个 384MB 模型下有 2 个：0MB 与 40MB）。必须**求和**，
+        # 取 max 会把进度严重低估（40/384 报成 10%）。已完成的目标文件与
+        # 分块总和取较大者，避免"文件已就位但分块临时文件未清理"时重复计数。
+        """
+        import glob
+        target = os.path.join(self.staging, os.path.basename(self.filename))
+        chunks = 0
+        for f in glob.glob(os.path.join(self.staging, ".cache", "**", "*.incomplete"),
+                           recursive=True):
+            try:
+                chunks += os.path.getsize(f)
+            except OSError:
+                pass
+        try:
+            done = os.path.getsize(target)
+        except OSError:
+            done = 0
+        return max(done, chunks)
+
+    def _run(self):
+        import time
+        self._t0 = time.time()
+        while not self._stop.is_set():
+            if self._stop.wait(self.INTERVAL):
+                break
+            got = self._downloaded_bytes()
+            if got <= 0:
+                continue
+            self.saw_progress = True
+            pct = int(got * 100 / self.total)
+            if pct - self._last_pct < 2 and pct < 100:
+                continue
+            self._last_pct = pct
+            elapsed = max(time.time() - self._t0, 0.001)
+            speed = max(got, 1) / elapsed / 1048576.0
+            eta = (self.total - got) / max(got / elapsed, 1.0)
+            log("downloading", "%s %d%%（%.0f/%.0f MB，%.1f MB/s，约 %.0f 秒）"
+                % (self.label, pct, got / 1048576.0, self.total / 1048576.0, speed, eta))
+
+    def __enter__(self):
+        import threading
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        import time
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if exc_type is None:
+            if not self.saw_progress:
+                # Xet 后端拿不到字节进度：明确告知"已完成"，别让进度条卡在原地
+                log("downloading", "%s 下载完成（%.0f MB）"
+                    % (self.label, self.total / 1048576.0))
+            else:
+                # `self._t0` 可能还是 None（轮询线程没来得及启动就被打断）
+                used = time.time() - self._t0 if self._t0 else 0.0
+                log("downloading", "%s 100%%（%.0f MB，用时 %.0f 秒）"
+                    % (self.label, self.total / 1048576.0, used))
+        return False
 
 
 def _download_one(name):
@@ -184,25 +301,55 @@ def _download_one(name):
         log("model-ready", "%s 已就绪" % spec["label"])
         return
 
+    # 镜像源：外部已设 HF_ENDPOINT 时尊重外部（境外/有 VPN 的用户可直连官方源）。
     os.environ.setdefault("HF_ENDPOINT", hf_endpoint())
+    # 大文件常在握手阶段就慢，默认 10 秒超时会误杀正常下载（实测大仓库首字节常 >10s）。
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     from huggingface_hub import hf_hub_download
 
     filename = spec.get("single") or spec["archive"]
-    log("downloading", "正在下载 %s（约 %d MB）…" % (spec["label"], spec["size_mb"]))
-    cached = hf_hub_download(repo_id=spec["repo"], filename=filename)
+    log("downloading", "正在下载 %s（约 %d MB，可用 Ctrl+C 中断后重试续传）…"
+        % (spec["label"], spec["size_mb"]))
+
+    # ⚠️ `local_dir` 让文件**直接落在模型目录**，而不是先下到 `~/.cache/huggingface`
+    # 再拷回来。旧写法对 530MB 的模型要写两遍磁盘、占双份空间（实测一次换脸模型
+    # 就是 530MB 白写一遍）。local_dir 模式下落的是真实文件而非 symlink
+    # （`local_dir_use_symlinks` 在本版本已移除），用户清缓存也不会死链。
+    staging = os.path.join(d, ".staging")
+    os.makedirs(staging, exist_ok=True)
+    with _progress_watcher(staging, filename, spec["label"], spec["size_mb"]):
+        fetched = hf_hub_download(
+            repo_id=spec["repo"],
+            filename=filename,
+            local_dir=staging,
+        )
 
     if spec.get("single"):
-        _copy_into(cached, os.path.join(d, spec["single"]))
+        target = os.path.join(d, spec["single"])
+        if os.path.abspath(fetched) != os.path.abspath(target):
+            _copy_into(fetched, target)
+        try:
+            os.remove(fetched)
+        except OSError:
+            pass
     else:
         log("extracting", "正在解压模型…")
-        with zipfile.ZipFile(cached) as z:
+        import shutil as _sh
+        with zipfile.ZipFile(fetched) as z:
             # 只取需要的文件，避免把 zip 里的杂项也铺开
             for member in z.namelist():
                 base = os.path.basename(member)
                 if base in spec["files"]:
-                    # 用 basename 落地：zip 内可能带子目录
+                    # 用 basename 落地：zip 内可能带子目录。
+                    # ⚠️ 必须**流式**拷贝：`z.read()` 会把整个成员读进内存，
+                    # 384MB 的 zip 会让峰值内存翻几倍。
                     with z.open(member) as src, open(os.path.join(d, base), "wb") as dst:
-                        dst.write(src.read())
+                        _sh.copyfileobj(src, dst, length=1048576)
+        try:
+            os.remove(fetched)
+        except OSError:
+            pass
 
     if not model_ready(name):
         raise RuntimeError("下载完成但文件不齐，请重试")

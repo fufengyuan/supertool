@@ -401,6 +401,16 @@ async fn run_with_progress(
         .arg(script)
         .args(&args)
         .env("SUPERTOOL_AI_MODELS_DIR", models_dir())
+        // 镜像源可覆盖：脚本内默认用 hf-mirror（国内直连 huggingface.co 基本不可用），
+        // 但境外/有代理的用户可以设 `HF_ENDPOINT=https://huggingface.co` 直连官方源。
+        // 这里只**继承宿主已有的**变量，没设就不注入（保持脚本默认值）。
+        .envs(
+            std::env::vars()
+                .filter(|(k, _)| {
+                    k == "HF_ENDPOINT" || k == "HF_TOKEN" || k == "HTTPS_PROXY" || k == "HTTP_PROXY"
+                })
+                .collect::<Vec<_>>(),
+        )
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -413,6 +423,7 @@ async fn run_with_progress(
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut lines = BufReader::new(stderr).lines();
         let mut last_phase = String::new();
+        let mut last_msg: Option<String> = None;
         loop {
             if cancel.is_cancelled() {
                 let _ = child.kill().await;
@@ -422,9 +433,16 @@ async fn run_with_progress(
             {
                 Ok(Ok(Some(line))) => {
                     if let Some((phase, msg)) = parse_phase(&line) {
-                        // 同一阶段只推一次（下载进度会刷很多行）
-                        if phase != last_phase {
+                        // 阶段切换时必推；**同一阶段内**只有内容变化才推。
+                        //
+                        // 为什么不能像以前那样"同阶段只推一次"：下载进度是
+                        // 同一个 `downloading` 阶段里不断变化的百分比/速度/ETA，
+                        // 只推一次等于前端进度条永远停在第一帧（用户以为卡死）。
+                        // 按内容去重既能挡住重复行，又不丢进度变化。
+                        let changed = phase != last_phase || last_msg.as_deref() != Some(msg);
+                        if changed {
                             last_phase = phase.to_string();
+                            last_msg = Some(msg.to_string());
                             emit(phase, msg);
                         }
                     }
@@ -562,6 +580,22 @@ mod tests {
         assert!(AI_SCRIPT.contains("ARCFACE_128_DST"), "缺少 arcface_128 模板");
         // 识别模型仍需 112_v2 模板（两者眼睛 y 差 10%，不能混用）
         assert!(AI_SCRIPT.contains("ARCFACE_DST"), "识别模型缺少 112_v2 模板");
+    }
+
+    #[test]
+    fn script_download_reports_progress() {
+        // 下载必须输出百分比/速度/ETA，否则前端进度条永远停在第一帧
+        // （2026-10-11 用户反馈：进度条不动，像卡死）。
+        assert!(
+            AI_SCRIPT.contains("downloaded_bytes") || AI_SCRIPT.contains("_downloaded_bytes"),
+            "脚本缺少下载进度计算"
+        );
+        assert!(AI_SCRIPT.contains("MB/s"), "进度行缺少速度信息");
+        assert!(AI_SCRIPT.contains("local_dir="), "未传 local_dir：大模型会被写两遍磁盘");
+        assert!(AI_SCRIPT.contains("copyfileobj"), "zip 解压未流式化（大文件峰值内存翻倍）");
+        assert!(AI_SCRIPT.contains("HF_HUB_DOWNLOAD_TIMEOUT"), "未放宽下载超时（大仓库首字节常 >10s）");
+        // 组级进度：Xet 后端拿不到字节进度，只能靠"第 n/m 个"
+        assert!(AI_SCRIPT.contains("第 %d/%d 个"), "缺少组级进度输出");
     }
 
     #[test]

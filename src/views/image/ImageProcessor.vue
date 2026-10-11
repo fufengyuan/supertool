@@ -394,9 +394,18 @@
             <span class="font-medium">{{ progressPhase ? phaseLabel(progressPhase) : '处理中…' }}</span>
           </div>
           <p v-if="progressMessage" class="text-[10px] text-base-content/40 mt-0.5 truncate" :title="progressMessage">{{ progressMessage }}</p>
-          <p v-if="progressPhase === 'downloading-model'" class="text-[10px] text-warning/80 mt-1 leading-relaxed">
-            模型较大（{{ currentModelSize }}），下载期间请保持网络畅通。仅需一次，之后会缓存复用。
-          </p>
+          <!-- 下载进度条：Rust 侧同一阶段内容变化时也会持续推送（2026-10-11 改） -->
+          <div v-if="progressPhase === 'downloading' || progressPhase === 'downloading-model'" class="mt-1.5">
+            <progress
+              class="progress progress-info w-full h-1.5"
+              :value="downloadPct"
+              max="100"
+            ></progress>
+            <p class="text-[10px] text-base-content/45 mt-1 leading-relaxed">
+              <span v-if="downloadPct > 0">{{ downloadPct }}% · </span>
+              下载期间请保持网络畅通。仅需一次，之后会缓存复用。
+            </p>
+          </div>
         </div>
 
         <!-- 拼图：导出由通用导出按钮处理，这里只提示状态 -->
@@ -610,6 +619,7 @@ import EraseOverlay from '@/components/image/EraseOverlay.vue'
 import SamOverlay, { type SamPoint } from '@/components/image/SamOverlay.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { parseDownloadPercent } from '@/utils/downloadProgress'
 import { invoke } from '@tauri-apps/api/core'
 import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useImageEditor } from '@/composables/useImageEditor'
@@ -906,6 +916,8 @@ const cutoutDone = ref(false)
 const processing = ref(false)
 const errorMsg = ref('')
 const progressPhase = ref('')
+/** 下载百分比：解析不出时为 0（progress 退化为不确定态，不假装有进度）。 */
+const downloadPct = computed(() => parseDownloadPercent(progressMessage.value))
 const progressMessage = ref('')
 
 let unlistenRemoveBgProgress: (() => void) | undefined
@@ -932,7 +944,11 @@ const currentModelSize = computed(() => BG_MODELS.find((m) => m.value === bgMode
 function phaseLabel(phase: string): string {
   switch (phase) {
     case 'starting': return '正在启动…'
+    case 'downloading': return '正在下载 AI 模型'
+    // 兼容旧名（Rust 的 parse_phase 白名单里实际是 downloading）
     case 'downloading-model': return '正在下载 AI 模型'
+    case 'extracting': return '正在解压模型'
+    case 'model-ready': return '模型已就绪'
     case 'loading-model': return '正在加载模型'
     case 'error': return '出错了'
     case 'done': return '完成'
