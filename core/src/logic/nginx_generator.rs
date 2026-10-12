@@ -623,12 +623,16 @@ fn append_upstream(conn: &Connection, u: &NginxUpstream, out: &mut String) -> Re
         if srv.weight_explicit || srv.weight > 1 {
             out.push_str(&format!(" weight={}", srv.weight));
         }
-        if srv.max_fails_explicit || srv.max_fails != 3 {
-            out.push_str(&format!(" max_fails={}", srv.max_fails));
-        }
+        // 参数顺序对齐原版 ConfService.buildNodeStr：
+        //   weight → fail_timeout → max_fails → max_conns
+        // nginx 本身不关心并列参数顺序，但与原版逐字符一致可让「配置对比」
+        // 不产生伪差异（曾被对照测试发现顺序不同，见 compare_upstream_node_line_with_reference）。
         if !srv.fail_timeout.is_empty() && (srv.fail_timeout_explicit || srv.fail_timeout != "10s")
         {
             out.push_str(&format!(" fail_timeout={}", srv.fail_timeout));
+        }
+        if srv.max_fails_explicit || srv.max_fails != 3 {
+            out.push_str(&format!(" max_fails={}", srv.max_fails));
         }
         if srv.max_conns_explicit || srv.max_conns > 0 {
             out.push_str(&format!(" max_conns={}", srv.max_conns));
@@ -1698,6 +1702,122 @@ mod tests {
         assert!(result.contains("weight=3"), "weight 3");
         assert!(result.contains("backup"), "backup flag");
         assert!(result.contains("max_conns=100"), "max_conns 100");
+    }
+
+
+    /// 与原版 `ConfServiceNodeStrTest`（nginxWebUI）**同一组用例**的输出对照。
+    ///
+    /// 原版的期望值是运行其单元测试得到的地面真值；本测试打印 supertool 对
+    /// 相同输入的实际输出，便于逐条比对格式差异（字段顺序 / 边界值）。
+    #[test]
+    fn compare_upstream_node_line_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        let upstream_id = "cmp-ups";
+        crate::db::nginx::add_nginx_upstream(
+            &conn,
+            &NginxUpstream {
+                id: upstream_id.into(),
+                preset_id: preset_id.clone(),
+                name: "cmp".into(),
+                proxy_type: 0,
+                strategy: "".into(),
+                descr: "".into(),
+                param_json: "".into(),
+                sort: 0,
+                monitor: false,
+                created_at: now.into(),
+                updated_at: now.into(),
+            },
+        )
+        .unwrap();
+
+        let mk = |id: &str,
+                  addr: &str,
+                  port: i64,
+                  weight: i64,
+                  w_exp: bool,
+                  max_fails: i64,
+                  mf_exp: bool,
+                  fail_timeout: &str,
+                  ft_exp: bool,
+                  max_conns: i64,
+                  mc_exp: bool,
+                  backup: bool,
+                  down: bool,
+                  param: &str| NginxUpstreamServer {
+            id: id.into(),
+            upstream_id: upstream_id.into(),
+            address: addr.into(),
+            port,
+            weight,
+            max_fails,
+            fail_timeout: fail_timeout.into(),
+            max_conns,
+            backup,
+            down,
+            sort: 0,
+            enabled: true,
+            param: param.into(),
+            weight_explicit: w_exp,
+            max_fails_explicit: mf_exp,
+            fail_timeout_explicit: ft_exp,
+            max_conns_explicit: mc_exp,
+            monitor_status: -1,
+        };
+
+        // 与原版测试同名同义的 10 个用例
+        let cases: Vec<(&str, NginxUpstreamServer)> = vec![
+            ("minimalNode", mk("c1", "10.0.0.1", 8080, 1, false, 3, false, "10s", false, 0, false, false, false, "")),
+            ("ipv6GetsBrackets", mk("c2", "::1", 8080, 1, false, 3, false, "10s", false, 0, false, false, false, "")),
+            ("weightHasNoUnit", mk("c3", "10.0.0.1", 8080, 3, true, 3, false, "10s", false, 0, false, false, false, "")),
+            ("failTimeoutHasSecondsUnit", mk("c4", "10.0.0.1", 8080, 1, false, 3, false, "30s", true, 0, false, false, false, "")),
+            ("fieldOrderIsStable", mk("c5", "10.0.0.1", 8080, 3, true, 2, true, "30s", true, 100, true, false, false, "")),
+            ("statusDownAppendedAfterParams", mk("c6", "10.0.0.1", 8080, 1, true, 3, false, "10s", false, 0, false, false, true, "")),
+            ("statusBackup", mk("c7", "10.0.0.1", 8080, 1, false, 3, false, "10s", false, 0, false, true, false, "")),
+            ("paramAppendedLast", mk("c8", "10.0.0.1", 8080, 1, false, 2, true, "10s", false, 0, false, false, true, "resolve")),
+            ("zeroWeightIsEmitted", mk("c9", "10.0.0.1", 8080, 0, true, 3, false, "10s", false, 0, false, false, false, "")),
+        ];
+        for (_, srv) in &cases {
+            crate::db::nginx::add_nginx_upstream_server(&conn, srv).unwrap();
+        }
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        let lines: Vec<&str> = conf.lines().filter(|l| l.trim_start().starts_with("server ")).collect();
+
+        // 原版 ConfServiceNodeStrTest 的期望值（去除缩进/serve 前缀/尾分号后的核心部分）。
+        // 本断言即「与原版逐字符一致」的回归防线。
+        let expected: Vec<(&str, &str)> = vec![
+            ("minimalNode", "10.0.0.1:8080"),
+            ("ipv6GetsBrackets", "[::1]:8080"),
+            ("weightHasNoUnit", "10.0.0.1:8080 weight=3"),
+            ("failTimeoutHasSecondsUnit", "10.0.0.1:8080 fail_timeout=30s"),
+            (
+                "fieldOrderIsStable",
+                "10.0.0.1:8080 weight=3 fail_timeout=30s max_fails=2 max_conns=100",
+            ),
+            ("statusDownAppendedAfterParams", "10.0.0.1:8080 weight=1 down"),
+            ("statusBackup", "10.0.0.1:8080 backup"),
+            ("paramAppendedLast", "10.0.0.1:8080 max_fails=2 down resolve"),
+            ("zeroWeightIsEmitted", "10.0.0.1:8080 weight=0"),
+        ];
+        assert_eq!(lines.len(), expected.len(), "应生成同样数量的 server 行");
+
+        for ((name, exp), line) in expected.iter().zip(lines.iter()) {
+            // supertool 输出形如 "    server <core> ;" —— 取核心部分比对
+            let core = line
+                .trim()
+                .trim_start_matches("server ")
+                .trim_end_matches(';')
+                .trim_end();
+            assert_eq!(
+                core,
+                *exp,
+                "用例 {} 的输出与原版不一致：supertool=[{}] 原版=[{}]",
+                name,
+                core,
+                exp
+            );
+        }
     }
 
     #[test]

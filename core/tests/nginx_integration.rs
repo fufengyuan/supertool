@@ -3036,3 +3036,63 @@ async fn test_nginx_deploy_gate_enforced_in_core() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&db_path);
 }
+
+/// 主键兜底：CLI / 任何后端调用方传空 id 时，db 层必须自动生成。
+///
+/// 背景：GUI 由前端生成 id，掩盖了「db 层不生成 id」的事实；CLI 的
+/// `nginx add` 传 `id: String::new()`，记录会以**空主键**落库——
+/// 表现为无法编辑/删除，也无法按 id 关联子表（实际发生过）。
+#[test]
+fn test_add_functions_generate_id_when_empty() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    supertool_core::db::init_db(&conn).unwrap();
+
+    // 需要 &mut Database，这里用文件库
+    let path = std::env::temp_dir().join(format!("ngid_{}.db", uuid::Uuid::new_v4()));
+    let mut db = supertool_core::db::Database::new(&path).unwrap();
+
+    let now = "2025-01-01T00:00:00Z".to_string();
+    let preset = supertool_core::db::nginx::NginxPreset {
+        id: String::new(), // 模拟 CLI 传空
+        name: "空id预设".into(),
+        server_id: "s1".into(),
+        config_path: "/etc/nginx/nginx.conf".into(),
+        description: String::new(),
+        group_name: String::new(),
+        is_active: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let resp = supertool_core::db::nginx::add_nginx_preset(&mut db, preset);
+    assert!(resp.success, "插入应成功: {:?}", resp.error);
+    let saved = resp.data.expect("应回传生成的记录");
+    assert!(
+        !saved.id.trim().is_empty(),
+        "预设 id 不应为空（空主键会导致无法编辑/删除）"
+    );
+
+    // 库中确实落了非空 id
+    let stored: String = db
+        .conn()
+        .query_row("SELECT id FROM nginx_presets LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, saved.id, "落库 id 应与返回值一致");
+    assert!(!stored.trim().is_empty());
+
+    // 配置版本同样兜底
+    let ver = supertool_core::db::nginx::NginxConfigVersion {
+        id: String::new(),
+        preset_id: saved.id.clone(),
+        content: "worker_processes 1;".into(),
+        checksum: "x".into(),
+        comment: String::new(),
+        is_current: true,
+        created_at: now,
+    };
+    let vresp = supertool_core::db::nginx::add_config_version(&mut db, ver);
+    assert!(vresp.success, "版本插入应成功: {:?}", vresp.error);
+    let vsaved = vresp.data.expect("应回传版本");
+    assert!(!vsaved.id.trim().is_empty(), "版本 id 不应为空");
+
+    let _ = std::fs::remove_file(&path);
+}

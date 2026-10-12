@@ -961,7 +961,13 @@ pub fn get_all_nginx_presets(db: &mut Database) -> ApiResponse<Vec<NginxPreset>>
     }
 }
 
-pub fn add_nginx_preset(db: &mut Database, preset: NginxPreset) -> ApiResponse<NginxPreset> {
+pub fn add_nginx_preset(db: &mut Database, mut preset: NginxPreset) -> ApiResponse<NginxPreset> {
+    // 主键由本层兜底生成：GUI 由前端生成 id（不经过这里），但 CLI / MCP /
+    // 任何后端调用方传的 id 是空串，会让记录以空主键落库（无法编辑/删除，
+    // 也无法按 id 关联子表）。约定：本层不假设调用方填了 id。
+    if preset.id.trim().is_empty() {
+        preset.id = format!("np_{}", uuid::Uuid::new_v4().simple());
+    }
     let result = db.conn_mut().execute(
         "INSERT INTO nginx_presets (id, name, serverId, configPath, description, groupName, isActive, createdAt, updatedAt)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1124,8 +1130,12 @@ pub fn get_config_versions(
 
 pub fn add_config_version(
     db: &mut Database,
-    version: NginxConfigVersion,
+    mut version: NginxConfigVersion,
 ) -> ApiResponse<NginxConfigVersion> {
+    // 同 add_nginx_preset：不假设调用方填了 id，空则本层生成
+    if version.id.trim().is_empty() {
+        version.id = format!("nv_{}", uuid::Uuid::new_v4().simple());
+    }
     let result = db.conn_mut().execute(
         "INSERT INTO nginx_config_versions (id, presetId, content, checksum, comment, isCurrent, createdAt)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
