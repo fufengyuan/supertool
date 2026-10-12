@@ -357,6 +357,44 @@ pub async fn run_alert_check(core: &CoreService) -> Vec<serde_json::Value> {
         results.push(json_result);
     }
 
+    // Check nginx upstream node health（对齐 nginxWebUI 节点监控）
+    // 仅探测；状态变化时产出告警并走同一套 历史+邮件 通道
+    let upstream_results = core.check_nginx_upstream_health_alerts(3).await;
+    for result in upstream_results {
+        let json_result = serde_json::json!({
+            "alertType": result.alert_type,
+            "refId": result.ref_id,
+            "refName": result.ref_name,
+            "host": result.host,
+            "port": result.port,
+            "category": result.category,
+            "message": result.message,
+        });
+
+        let history = AlertHistory {
+            id: Uuid::new_v4().to_string(),
+            alert_type: result.alert_type.clone(),
+            ref_id: result.ref_id.clone(),
+            ref_name: result.ref_name.clone(),
+            message: result.message.clone(),
+            sent_at: String::new(),
+        };
+        if let Err(e) = core.insert_alert_history(history).await {
+            log::error!("[Alert] Failed to insert upstream alert history: {}", e);
+        }
+
+        let subject = match result.alert_type.as_str() {
+            "upstream_down" => format!("[告警] 负载节点 {} 无法连接", result.ref_name),
+            "upstream_recovered" => format!("[恢复] 负载节点 {} 已恢复", result.ref_name),
+            _ => format!("[告警] {}", result.ref_name),
+        };
+        if let Err(e) = send_alert_email(core, &subject, &result.message).await {
+            log::error!("[Alert] Failed to send upstream alert email: {}", e);
+        }
+
+        results.push(json_result);
+    }
+
     // Check resources 3x per day (9:00, 13:00, 20:00)
     let hour = chrono::Local::now().hour();
     let should_check_resources = matches!(hour, 9 | 13 | 20);

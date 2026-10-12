@@ -1336,6 +1336,8 @@ impl CoreService {
                     descr: up.descr.clone(),
                     param_json: if up.extra_params.is_empty() { String::new() } else { serde_json::to_string(&up.extra_params).unwrap_or_default() },
                     sort: 0,
+                    // 导入的 upstream 默认不开启节点监控（避免对未授权节点探测）
+                    monitor: false,
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 }).map_err(|e| e.to_string())?;

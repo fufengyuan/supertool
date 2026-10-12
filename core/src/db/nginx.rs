@@ -136,6 +136,10 @@ pub struct NginxUpstream {
     #[serde(rename = "paramJson")]
     pub param_json: String,
     pub sort: i64,
+    /// 节点监控开关：0=关（默认） 1=开。开启后周期 TCP 探测节点，
+    /// 状态变化时发告警邮件。默认关，避免对用户未授权的节点发起探测。
+    #[serde(rename = "monitor", default)]
+    pub monitor: bool,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     #[serde(rename = "updatedAt")]
@@ -410,6 +414,7 @@ pub fn row_to_nginx_upstream(row: &rusqlite::Row<'_>) -> rusqlite::Result<NginxU
         descr: row.get("descr")?,
         param_json: row.get("paramJson")?,
         sort: row.get("sort")?,
+        monitor: row.get::<_, Option<i64>>("monitor")?.unwrap_or(0) == 1,
         created_at: row.get("createdAt")?,
         updated_at: row.get("updatedAt")?,
     })
@@ -976,9 +981,9 @@ pub fn get_upstream_by_id(
 
 pub fn add_nginx_upstream(conn: &rusqlite::Connection, u: &NginxUpstream) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO nginx_upstreams (id, presetId, name, proxyType, strategy, descr, paramJson, sort, createdAt, updatedAt)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        params![u.id, u.preset_id, u.name, u.proxy_type, u.strategy, u.descr, u.param_json, u.sort, u.created_at, u.updated_at],
+        "INSERT INTO nginx_upstreams (id, presetId, name, proxyType, strategy, descr, paramJson, sort, monitor, createdAt, updatedAt)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![u.id, u.preset_id, u.name, u.proxy_type, u.strategy, u.descr, u.param_json, u.sort, bool_int(u.monitor), u.created_at, u.updated_at],
     )?;
     Ok(())
 }
@@ -988,8 +993,8 @@ pub fn update_nginx_upstream(
     u: &NginxUpstream,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE nginx_upstreams SET name=?2, proxyType=?3, strategy=?4, descr=?5, paramJson=?6, sort=?7, updatedAt=?8 WHERE id=?1",
-        params![u.id, u.name, u.proxy_type, u.strategy, u.descr, u.param_json, u.sort, u.updated_at],
+        "UPDATE nginx_upstreams SET name=?2, proxyType=?3, strategy=?4, descr=?5, paramJson=?6, sort=?7, monitor=?8, updatedAt=?9 WHERE id=?1",
+        params![u.id, u.name, u.proxy_type, u.strategy, u.descr, u.param_json, u.sort, bool_int(u.monitor), u.updated_at],
     )?;
     Ok(())
 }

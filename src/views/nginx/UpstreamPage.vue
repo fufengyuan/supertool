@@ -28,6 +28,7 @@
             <th>名称</th>
             <th>策略</th>
             <th>描述</th>
+            <th class="text-center">节点监控</th>
             <th class="w-28 text-center">操作</th>
           </tr>
         </thead>
@@ -43,6 +44,16 @@
               <span class="badge badge-sm badge-ghost">{{ strategyLabel(upstream.strategy) }}</span>
             </td>
             <td class="text-base-content/60 text-sm">{{ upstream.descr || '-' }}</td>
+            <td class="text-center">
+              <!-- 节点监控开关：开启后周期 TCP 探测节点，状态变化发告警邮件 -->
+              <input
+                type="checkbox"
+                class="toggle toggle-xs"
+                :checked="upstream.monitor === true || upstream.monitor === 1"
+                @change="toggleMonitor(upstream, ($event.target as HTMLInputElement).checked)"
+                title="开启后周期探测该 upstream 的节点，异常时发告警邮件"
+              />
+            </td>
             <td class="text-center">
               <div class="flex items-center justify-center gap-0.5">
                 <button @click="openEditDialog(upstream)" class="btn btn-ghost btn-xs btn-square" title="编辑">
@@ -142,6 +153,7 @@
                     <th>超时</th>
                     <th>最大连接</th>
                     <th class="text-center">状态</th>
+                    <th class="text-center">节点健康</th>
                     <th class="w-16 text-center">操作</th>
                   </tr>
                 </thead>
@@ -165,6 +177,20 @@
                         <option value="backup">备用</option>
                         <option value="down">下线</option>
                       </select>
+                    </td>
+                    <td class="text-center">
+                      <!-- 节点健康：-1 未检测 / 0 不可达 / 1 可达（由监控探测回写） -->
+                      <span
+                        v-if="svr.monitorStatus === 1"
+                        class="badge badge-xs badge-success"
+                        title="最近一次探测可达"
+                      >可达</span>
+                      <span
+                        v-else-if="svr.monitorStatus === 0"
+                        class="badge badge-xs badge-error"
+                        title="最近一次探测不可达"
+                      >不可达</span>
+                      <span v-else class="text-base-content/40 text-xs" title="尚未探测（需开启节点监控）">—</span>
                     </td>
                     <td class="text-center">
                       <button @click="removeUpstreamServer(idx)" class="btn btn-ghost btn-xs btn-square text-error" title="删除">
@@ -232,6 +258,7 @@ const form = ref({
   strategy: 'polling',
   descr: '',
   paramJson: '',
+  monitor: false,
   createdAt: '',
   updatedAt: '',
 })
@@ -273,6 +300,7 @@ function resetForm() {
     strategy: 'polling',
     descr: '',
     paramJson: '',
+    monitor: false,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   }
@@ -430,6 +458,23 @@ function parseServerLine(line: string): { address: string; port: number; weight?
 
   if (!address) {return null}
   return { address, port, weight, maxFails, failTimeout, maxConns, backup, down }
+}
+
+/// 切换节点监控开关（开启后周期探测该 upstream 的节点并发告警邮件）
+async function toggleMonitor(upstream: any, enabled: boolean) {
+  try {
+    const updated = {
+      ...upstream,
+      monitor: enabled,
+      updatedAt: new Date().toISOString(),
+    }
+    await api.updateNginxUpstream(updated)
+    const idx = upstreams.value.findIndex(u => u.id === updated.id)
+    if (idx !== -1) { upstreams.value[idx] = updated }
+    toast.success(enabled ? '已开启节点监控' : '已关闭节点监控')
+  } catch (err: any) {
+    toast.error('切换节点监控失败: ' + (err?.message || err))
+  }
 }
 
 async function onSave() {

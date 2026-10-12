@@ -2369,3 +2369,29 @@ fn test_upstream_monitor_status_round_trip() {
     let servers = supertool_core::db::nginx::get_upstream_servers(&conn, "up-1").unwrap();
     assert_eq!(servers[0].monitor_status, -1, "NULL 应映射为 -1");
 }
+
+// ============================================================================
+// 节点监控开关（对齐 nginxWebUI Upstream.monitor）：默认关，开启后才探测
+// ============================================================================
+
+/// monitor 默认 false，且能持久化为 true（防止对未授权节点发起探测）
+#[test]
+fn test_upstream_monitor_flag_default_and_persist() {
+    let (conn, _preset_id) = setup_full_db();
+
+    // 默认应为 0（关）—— monitor 是 upstream 级开关
+    let ups = supertool_core::db::nginx::get_upstreams_by_preset(&conn, "integration-test-preset")
+        .unwrap();
+    assert!(
+        ups.iter().all(|u| !u.monitor),
+        "新建的 upstream 默认不应开启节点监控（避免对未授权节点发起探测）"
+    );
+
+    // 开启后持久化
+    conn.execute("UPDATE nginx_upstreams SET monitor=1 WHERE id='up-1'", [])
+        .unwrap();
+    let ups = supertool_core::db::nginx::get_upstreams_by_preset(&conn, "integration-test-preset")
+        .unwrap();
+    let up1 = ups.iter().find(|u| u.id == "up-1").expect("应有 up-1");
+    assert!(up1.monitor, "monitor=1 应被读回为 true");
+}

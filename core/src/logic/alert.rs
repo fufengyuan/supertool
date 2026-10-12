@@ -256,26 +256,30 @@ impl super::CoreService {
         results
     }
 
-    /// 检查 nginx upstream 节点健康（对齐 nginxWebUI 的节点监控）。
+    /// 检查 nginx upstream 节点健康并产出告警（对齐 nginxWebUI 的节点监控）。
     ///
-    /// 参考端每 30s 用 TelnetUtils.isRunning 探测 upstream 节点，把结果写入
-    /// UpstreamServer.monitorStatus（0/1），并按 Upstream.monitor 开关发邮件
-    /// （ScheduleTree.java:152-175）。本实现复用既有的 check_tcp_port 原语，
-    /// 结果写入 nginx_upstream_servers.monitorStatus，由调用方决定是否告警。
+    /// 参考端每 30s 用 TelnetUtils.isRunning 探测节点，回写 monitorStatus(0/1)，
+    /// 并按 Upstream.monitor 开关发邮件（nginxWebUI ScheduleTask.java:152-175）。
     ///
-    /// 返回 (upstream_server_id, 是否可达) 列表。
-    pub async fn check_nginx_upstream_health(
+    /// 本实现复用既有的 check_tcp_port 原语，并沿用 supertool 告警模块的状态机：
+    /// 仅在**状态发生变化**时产出告警（由不可达恢复也告警一次），
+    /// 避免每轮探测都重复发邮件。
+    ///
+    /// 返回 dns/upstream 节点的 AlertResult 列表（供 run_alert_check 落库 + 发信）。
+    pub async fn check_nginx_upstream_health_alerts(
         &self,
         timeout_secs: u64,
-    ) -> Vec<(String, bool, String)> {
-        // 1. 取出所有启用的 upstream 节点（含所属 upstream 名称，便于告警描述）
-        let targets: Vec<(String, String, i64, bool)> = self
+    ) -> Vec<AlertResult> {
+        // 1. 取启用节点及其上一次的状态与所属 upstream 名
+        //    仅探测 monitor=1 的 upstream —— 未开启监控的不做任何网络探测，
+        //    避免对用户未授权的目标发起连接（对齐参考端 Upstream.monitor 开关语义）。
+        let targets: Vec<(String, String, i64, i64, String)> = self
             .db_read(|conn| {
                 let mut stmt = match conn.prepare(
-                    "SELECT us.id, us.address, us.port, us.enabled
+                    "SELECT us.id, us.address, us.port, COALESCE(us.monitorStatus,-1), u.name
                      FROM nginx_upstream_servers us
                      JOIN nginx_upstreams u ON u.id = us.upstreamId
-                     WHERE us.enabled = 1",
+                     WHERE us.enabled = 1 AND u.monitor = 1",
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -288,7 +292,8 @@ impl super::CoreService {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)? == 1,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 });
                 match rows {
@@ -305,10 +310,11 @@ impl super::CoreService {
             return Vec::new();
         }
 
-        // 2. 逐个 TCP 探测（阻塞 IO 放 spawn_blocking，避免卡住运行时）
-        let mut results = Vec::with_capacity(targets.len());
-        for (id, host, port, enabled) in targets {
-            if !enabled || port <= 0 || port > 65535 {
+        let mut results = Vec::new();
+        let mut updates: Vec<(String, i64)> = Vec::new();
+
+        for (id, host, port, prev_status, upstream_name) in targets {
+            if port <= 0 || port > 65535 {
                 continue;
             }
             let h = host.clone();
@@ -317,25 +323,132 @@ impl super::CoreService {
             })
             .await
             .unwrap_or(false);
-            results.push((id, reachable, format!("{}:{}", host, port)));
+            let now_status: i64 = if reachable { 1 } else { 0 };
+
+            // 状态变化才告警（-1 未检测 → 首次探测不告警，避免启动时误报）
+            let changed = prev_status != now_status && prev_status != -1;
+            let recovered = prev_status == 0 && now_status == 1;
+
+            if changed {
+                let node = format!("{}:{}", host, port);
+                let (alert_type, message) = if reachable {
+                    (
+                        "upstream_recovered".to_string(),
+                        format!("负载节点 {}（upstream {}）已恢复", node, upstream_name),
+                    )
+                } else {
+                    (
+                        "upstream_down".to_string(),
+                        format!("负载节点 {}（upstream {}）无法连接", node, upstream_name),
+                    )
+                };
+                results.push(AlertResult {
+                    alert_type,
+                    ref_id: id.clone(),
+                    ref_name: format!("{}/{}", upstream_name, node),
+                    host: Some(host.clone()),
+                    port: Some(port),
+                    category: Some("nginx_upstream".to_string()),
+                    message,
+                });
+                let _ = recovered; // 语义已在 alert_type 中体现
+            }
+
+            if prev_status != now_status {
+                updates.push((id, now_status));
+            }
         }
 
-        // 3. 回写 monitorStatus（1=可达，0=不可达）
-        let statuses: Vec<(String, bool)> =
-            results.iter().map(|(id, ok, _)| (id.clone(), *ok)).collect();
-        let _ = self.db_write(move |conn| -> Result<(), String> {
-            for (id, ok) in &statuses {
-                if let Err(e) = conn.execute(
-                    "UPDATE nginx_upstream_servers SET monitorStatus=?1 WHERE id=?2",
-                    rusqlite::params![if *ok { 1 } else { 0 }, id],
-                ) {
-                    log::warn!("[Alert] 回写 monitorStatus 失败 {}: {}", id, e);
+        // 2. 回写 monitorStatus（仅在变化时写，减少无谓 IO）
+        if !updates.is_empty() {
+            let _ = self.db_write(move |conn| -> Result<(), String> {
+                for (id, st) in &updates {
+                    if let Err(e) = conn.execute(
+                        "UPDATE nginx_upstream_servers SET monitorStatus=?1 WHERE id=?2",
+                        rusqlite::params![st, id],
+                    ) {
+                        log::warn!("[Alert] 回写 monitorStatus 失败 {}: {}", id, e);
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
 
         results
+    }
+
+    /// 探测 nginx upstream 节点并回写 monitorStatus，**不产生告警**。
+    ///
+    /// 供 UI「手动刷新节点状态」使用（用户主动看当前 up/down）。
+    /// 周期性告警走 `check_nginx_upstream_health_alerts`。
+    ///
+    /// 返回 (upstream_server_id, 是否可达, "host:port") 列表。
+    pub async fn check_nginx_upstream_health(
+        &self,
+        timeout_secs: u64,
+    ) -> Vec<(String, bool, String)> {
+        let targets: Vec<(String, String, i64)> = self
+            .db_read(|conn| {
+                let mut stmt = match conn.prepare(
+                    "SELECT us.id, us.address, us.port
+                     FROM nginx_upstream_servers us
+                     JOIN nginx_upstreams u ON u.id = us.upstreamId
+                     WHERE us.enabled = 1 AND u.monitor = 1",
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!("[Alert] 查询 nginx upstream 节点失败: {}", e);
+                        return Vec::new();
+                    }
+                };
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                });
+                match rows {
+                    Ok(r) => r.filter_map(|x| x.ok()).collect(),
+                    Err(e) => {
+                        log::error!("[Alert] 解析 nginx upstream 节点失败: {}", e);
+                        Vec::new()
+                    }
+                }
+            })
+            .unwrap_or_default();
+
+        let mut out = Vec::with_capacity(targets.len());
+        let mut updates: Vec<(String, i64)> = Vec::new();
+        for (id, host, port) in targets {
+            if port <= 0 || port > 65535 {
+                continue;
+            }
+            let h = host.clone();
+            let reachable = tokio::task::spawn_blocking(move || {
+                check_tcp_port(&h, port as u16, timeout_secs)
+            })
+            .await
+            .unwrap_or(false);
+            out.push((id.clone(), reachable, format!("{}:{}", host, port)));
+            updates.push((id, if reachable { 1 } else { 0 }));
+        }
+
+        if !updates.is_empty() {
+            let _ = self.db_write(move |conn| -> Result<(), String> {
+                for (id, st) in &updates {
+                    if let Err(e) = conn.execute(
+                        "UPDATE nginx_upstream_servers SET monitorStatus=?1 WHERE id=?2",
+                        rusqlite::params![st, id],
+                    ) {
+                        log::warn!("[Alert] 回写 monitorStatus 失败 {}: {}", id, e);
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        out
     }
 
     /// Check all enabled resources for upcoming expiry dates.

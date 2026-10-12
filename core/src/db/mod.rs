@@ -484,6 +484,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             descr TEXT NOT NULL DEFAULT '',
             paramJson TEXT NOT NULL DEFAULT '',
             sort INTEGER NOT NULL DEFAULT 0,
+            monitor INTEGER NOT NULL DEFAULT 0,
             createdAt TEXT NOT NULL DEFAULT (datetime('now')),
             updatedAt TEXT NOT NULL DEFAULT (datetime('now')),
             FOREIGN KEY (presetId) REFERENCES nginx_presets(id) ON DELETE CASCADE
@@ -799,6 +800,11 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     );
     let _ = conn.execute(
         "ALTER TABLE nginx_upstreams ADD COLUMN sort INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    // Migration: 节点监控开关（0=关 1=开，默认关，对齐 nginxWebUI Upstream.monitor）
+    let _ = conn.execute(
+        "ALTER TABLE nginx_upstreams ADD COLUMN monitor INTEGER NOT NULL DEFAULT 0",
         [],
     );
     let _ = conn.execute(
