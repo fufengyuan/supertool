@@ -12,10 +12,15 @@ PATTERN='旅投|积分商城|哆瑞咪|预付卡|shoptnt|duormi|jshop|code\.tenc
 IP_PATTERN='\b(203\.56|222\.213|47\.1[0-9][0-9]|1\.1[0-9][0-9])\.[0-9]+\.[0-9]+'
 
 # 只检查本次暂存的改动，避免历史遗留（历史需 filter-repo 处理）影响日常提交
-# 必须排除本脚本自身：它的 PATTERN 定义里当然含有那些词，
-# 否则无法检测 —— 加这条排除前，第一次提交这个钩子就被它自己拦住了。
-SELF='scripts/hooks/pre-commit'
-HITS=$(git diff --cached -U0 -- . ":(exclude)$SELF" \
+# 必须排除「定义检查规则的文件」自身：它们的 PATTERN 里当然含有那些词，
+# 否则无法检测 —— 加这条排除前，第一次提交这个钩子就被它自己拦住了；
+# 后来提交 CI 配置（含同一套正则）又被拦了第二次。
+SELF_PATHS=(
+  ':(exclude)scripts/hooks/pre-commit'
+  ':(exclude).github/workflows/ci.yml'
+  ':(exclude)docs/installed-vs-repo-gap.md'
+)
+HITS=$(git diff --cached -U0 -- . "${SELF_PATHS[@]}" \
         | grep -E '^\+' | grep -vE '^\+\+\+' | grep -nIE "$PATTERN|$IP_PATTERN")
 
 if [[ -n "$HITS" ]]; then

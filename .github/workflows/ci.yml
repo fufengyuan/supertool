@@ -1,0 +1,79 @@
+name: CI
+
+# 存在的理由：2026-10-13 发现仓库**没有 CI**，
+# 导致 core/tests/test_real_import.rs 因结构体演进失配而长期编译失败，
+# 整个 workspace 的测试一个都跑不了，却无人察觉
+# （同一问题 2026-09-01 修过一次，之后又坏了）。
+#
+# 设计取舍：只测能在 Linux 上编译的包。
+# tauri 包依赖 macOS 专属特性（macos-private-api），在 ubuntu runner 上
+# 必然失败 —— 与其造一个注定红的 CI（很快就会被忽略），
+# 不如先把「核心逻辑 + CLI」这条链路守住。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: 测试（core + cli）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 缓存 cargo
+        uses: Swatinem/rust-cache@v2
+
+      # 只编译 core 与 cli：tauri 包需 macOS 专属特性
+      - name: 编译
+        run: cargo check -p supertool-core -p stool --all-targets
+
+      - name: 测试
+        run: cargo test -p supertool-core -p stool
+
+      - name: Clippy（仅报错级）
+        run: cargo clippy -p supertool-core -p stool -- -D warnings
+        continue-on-error: true
+
+  desensitize:
+    name: 开源脱敏检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 与本地 scripts/hooks/pre-commit 同一套规则：
+      # 本地钩子可被 --no-verify 绕过，CI 是最后一道。
+      - name: 检查内部真实标识
+        run: |
+          PATTERN='旅投|积分商城|哆瑞咪|预付卡|shoptnt|duormi|jshop|code\\.tencent|tencentcloud'
+          IP='\\b(203\\.56|222\\.213|47\\.1[0-9][0-9]|1\\.1[0-9][0-9])\\.[0-9]+\\.[0-9]+'
+          if git grep -nIE "$PATTERN|$IP" -- docs/ core/ cli/ webserver/ tauri/ ; then
+            echo '::error::检测到内部真实标识（AGENTS.md 第 136 行「开源脱敏（硬性）」）'
+            exit 1
+          fi
+          echo '✓ 未发现内部真实标识'
+
+  desensitize-history:
+    name: 历史脱敏（仅记录，不阻断）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # 已知：历史提交中仍含少量标识（需 filter-repo 重写才能移除）。
+      # 这里只统计并提示，不阻断 —— 阻断会让所有提交变红而失去意义。
+      - name: 统计历史命中
+        run: |
+          N=$(git log --all -p --format= 2>/dev/null | grep -cE '^\+.*(旅投|积分商城|哆瑞咪|预付卡|duormi|shoptnt)' || true)
+          echo "历史改动中含疑似标识的行数：$N"
+          echo "::notice::$N 行疑似标识存在于历史中（需 filter-repo 处理，见 docs/）"
