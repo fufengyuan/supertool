@@ -1077,6 +1077,16 @@ impl CoreService {
 
     /// 申请证书（DNS 验证）：执行 acme.sh 并把产出路径写回证书记录。
     pub async fn issue_nginx_cert(&self, cert_id: &str) -> Result<ApiResponse<serde_json::Value>, String> {
+        // 同证书串行：防止定时续签与手动签发同时操作同一张证书
+        // （重复提交 ACME 订单可能触发速率限制，并发写会损坏 acme.sh 状态目录）
+        let _guard = match crate::logic::nginx_acme::try_begin_issuance(cert_id) {
+            Some(g) => g,
+            None => {
+                return Ok(ApiResponse::err(
+                    "该证书有一次签发/续签正在进行中，请等待其完成后再试".to_string(),
+                ))
+            }
+        };
         let cid = cert_id.to_string();
         let cid2 = cid.clone();
         let cert = self
@@ -1131,6 +1141,15 @@ impl CoreService {
 
     /// 续签证书：执行 `acme.sh --renew --force`，刷新签发时间。
     pub async fn renew_nginx_cert(&self, cert_id: &str) -> Result<ApiResponse<serde_json::Value>, String> {
+        // 与 issue 共用同一把按证书粒度的锁（两者不可同时跑）
+        let _guard = match crate::logic::nginx_acme::try_begin_issuance(cert_id) {
+            Some(g) => g,
+            None => {
+                return Ok(ApiResponse::err(
+                    "该证书有一次签发/续签正在进行中，请等待其完成后再试".to_string(),
+                ))
+            }
+        };
         let cid = cert_id.to_string();
         let cid2 = cid.clone();
         let cert = self

@@ -291,6 +291,49 @@ pub fn build_renew_cmd(cert: &NginxCert, acme_sh: &str) -> Result<String, String
     ))
 }
 
+/// 同一证书的签发/续签并发守卫。
+///
+/// 背景：存在两条并发路径——定时任务（`acme_renew_loop`，每 2h 扫到期证书）与
+/// 用户手动签发/续签。两者可能同时操作同一证书，后果：
+/// - 向 Let's Encrypt 重复提交同一订单，可能触发速率限制；
+/// - 并发写 `~/.acme.sh/<domain>` 状态目录，可能损坏 acme.sh 自身状态。
+///
+/// 参考端用一个全局 `isInApply` 串行化全部签发；这里做成**按证书 id** 粒度更细，
+/// 不同证书仍可并行（一台机器多个域名时不至于互相阻塞）。
+///
+/// 采用 RAII：drop 时自动释放，任何 `?` 提前返回或 panic 都不会漏锁
+/// （漏锁会让该证书永久无法再签发）。
+pub struct IssuanceGuard {
+    cert_id: String,
+}
+
+impl Drop for IssuanceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = in_flight().lock() {
+            set.remove(&self.cert_id);
+        }
+    }
+}
+
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    use std::sync::OnceLock;
+    static SET: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 尝试取得某证书的签发权；已有进行中的操作则返回 None。
+/// 返回值持有期间该证书不会被再次受理，drop 即释放。
+pub fn try_begin_issuance(cert_id: &str) -> Option<IssuanceGuard> {
+    let mut set = in_flight().lock().ok()?;
+    if set.contains(cert_id) {
+        return None;
+    }
+    set.insert(cert_id.to_string());
+    Some(IssuanceGuard {
+        cert_id: cert_id.to_string(),
+    })
+}
+
 /// 签发/续签成功后，计算要回写到证书记录的字段。
 ///
 /// 抽成纯函数以便单测——原实现内联在 SSH 执行之后，无法脱离网络测试，
@@ -609,6 +652,54 @@ mod tests {
         assert_eq!(updated.make_time, 999);
         assert_eq!(updated.pem, "/old/fullchain.cer", "续签不应改动路径");
         assert_eq!(updated.key, "/old/a.key");
+    }
+
+    /// 并发守卫：同证书串行、不同证书互不阻塞、且任何路径都会释放。
+    #[test]
+    fn test_issuance_guard_serializes_per_cert() {
+        let id_a = "cert-A";
+        let id_b = "cert-B";
+
+        let g1 = try_begin_issuance(id_a);
+        assert!(g1.is_some(), "首次应取得签发权");
+
+        // 同证书第二次必须被拒
+        assert!(
+            try_begin_issuance(id_a).is_none(),
+            "同一证书不应被并发受理（会重复提交 ACME 订单）"
+        );
+
+        // 不同证书应可并行
+        let g2 = try_begin_issuance(id_b);
+        assert!(g2.is_some(), "不同证书不应互相阻塞");
+
+        // drop 后可重新取得（RAII 释放）
+        drop(g1);
+        assert!(
+            try_begin_issuance(id_a).is_some(),
+            "释放后应能重新取得签发权"
+        );
+        if let Ok(mut set) = in_flight().lock() {
+            set.clear();
+        }
+    }
+
+    /// 守卫必须在 panic 时也释放，否则该证书永久无法再签发
+    #[test]
+    fn test_issuance_guard_released_on_panic() {
+        let id = "cert-panic";
+        let r = std::panic::catch_unwind(|| {
+            let _g = try_begin_issuance(id).expect("应能取得");
+            panic!("模拟签发过程中出错");
+        });
+        assert!(r.is_err(), "内部应确实 panic");
+        assert!(
+            try_begin_issuance(id).is_some(),
+            "panic 后守卫应已释放（否则该证书永久无法签发）"
+        );
+        if let Ok(mut set) = in_flight().lock() {
+            set.clear();
+        }
     }
 
     #[test]
