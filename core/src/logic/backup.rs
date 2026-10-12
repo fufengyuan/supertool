@@ -1,5 +1,48 @@
 use serde_json::{Value, json};
 
+/// 通用导出的表清单（导出与导入**必须**一致，见 IMPORT_TABLES）。
+///
+/// 抽为 `pub const` 而非函数内局部变量，是为了让测试能断言
+/// 「所有 `nginx_*` 表都被覆盖」——本清单曾因新增表未同步而静默丢数据：
+/// 2026-10 加了 `nginx_preset_targets`/`nginx_www_dirs`/`nginx_logs` 三张表，
+/// 但导出与导入清单都是硬编码，遗漏后「备份→恢复」会丢掉这些数据，
+/// 且没有任何报错。新增任何带持久化的表时，务必同步这两个常量。
+pub const EXPORT_TABLES: &[&str] = &[
+    "wireguard_configs",
+    "git_repos",
+    "calculator_history",
+    "api_requests",
+    "nginx_presets",
+    "nginx_config_versions",
+    "nginx_servers",
+    "nginx_locations",
+    "nginx_upstreams",
+    "nginx_upstream_servers",
+    "nginx_http_params",
+    "nginx_streams",
+    "nginx_certs",
+    "nginx_templates",
+    "nginx_basic_settings",
+    "nginx_params",
+    "nginx_deny_allows",
+    "nginx_passwords",
+    // 2026-10 新增（一键同步目标 / 静态站点 / 日志登记）
+    "nginx_preset_targets",
+    "nginx_www_dirs",
+    "nginx_logs",
+    "alert_email_config",
+    "alert_services",
+    "alert_resources",
+    "alert_history",
+    // 数据库管理连接（遗留表；GUI 实际走 settings.db_connections，但该表仍有
+    // 完整 CRUD，纳入导出以免将来写入了数据却静默丢失）
+    "db_connections",
+    // 局域网设置：含 my_user_id / 同事备注 peer_remark，丢了要重新备注一遍
+    "lan_settings",
+    // 审计日志
+    "audit_logs",
+];
+
 /// snake_case → camelCase（nginx_servers → nginxServers）
 /// 仅用于备份导出/导入的固定表名集合转换（表名不含连续/首下划线，边界缺陷不会命中），
 /// 不要用于任意 key（settings 等用户自定义 key 保持原样）
@@ -245,26 +288,7 @@ impl super::CoreService {
                 result.insert("settings".to_string(), json!(settings));
             }
 
-            // Generic table export
-            let tables = [
-                "wireguard_configs", "git_repos",
-                "calculator_history", "api_requests",
-                "nginx_presets", "nginx_config_versions", "nginx_servers",
-                "nginx_locations", "nginx_upstreams", "nginx_upstream_servers",
-                "nginx_http_params", "nginx_streams", "nginx_certs",
-                "nginx_templates", "nginx_basic_settings", "nginx_params",
-                "nginx_deny_allows", "nginx_passwords",
-                "alert_email_config", "alert_services", "alert_resources", "alert_history",
-                // 数据库管理连接（遗留表；GUI 实际走 settings.db_connections，但该表仍有
-                // 完整 CRUD，纳入导出以免将来写入了数据却静默丢失）
-                "db_connections",
-                // 局域网设置：含 my_user_id / 同事备注 peer_remark，丢了要重新备注一遍
-                "lan_settings",
-                // 审计日志
-                "audit_logs",
-            ];
-
-            for &table in &tables {
+            for &table in EXPORT_TABLES {
                 if let Some(v) = export_table_rows(conn, table)? {
                     // key 统一驼峰（与导入端一致；旧格式下划线由导入端归一化兼容）
                     result.insert(snake_to_camel(table).to_string(), v);
@@ -376,6 +400,10 @@ impl super::CoreService {
             ("nginxParams", "nginx_params", "id", &[]),
             ("nginxDenyAllows", "nginx_deny_allows", "id", &[]),
             ("nginxPasswords", "nginx_passwords", "id", &[]),
+            // 2026-10 新增表（与导出清单保持一致，漏一处即丢失）
+            ("nginxPresetTargets", "nginx_preset_targets", "id", &[]),
+            ("nginxWwwDirs", "nginx_www_dirs", "id", &[]),
+            ("nginxLogs", "nginx_logs", "id", &[]),
             ("alertEmailConfig", "alert_email_config", "id", &[]),
             ("alertServices", "alert_services", "id", &[]),
             ("alertResources", "alert_resources", "id", &[]),

@@ -245,3 +245,136 @@ fn merge_import_merges_db_connections_in_settings() {
     assert!(ids.contains(&"local-1"), "本地连接 local-1 应保留");
     assert!(ids.contains(&"pg-new"), "备份新增的 PostgreSQL 连接 pg-new 应被合并进来");
 }
+
+/// 不变量：**所有** `nginx_*` 表都必须出现在导出清单里。
+///
+/// 这条测试的存在理由：导出与导入清单是硬编码的，2026-10 新增了
+/// `nginx_preset_targets`/`nginx_www_dirs`/`nginx_logs` 三张表却漏加，
+/// 导致「备份→恢复」后这些数据静默丢失且无任何报错。
+/// 该测试直接对比「库里实际存在的 nginx_* 表」与「导出清单」，
+/// 新增表若忘记登记会立即失败。
+#[test]
+fn test_all_nginx_tables_are_covered_by_backup_export() {
+    let db_path = std::env::temp_dir().join(format!("bk_cov_{}.db", uuid::Uuid::new_v4()));
+    let db = supertool_core::db::Database::new(&db_path).expect("create db");
+
+    // 1. 取库中实际存在的 nginx_* 表（stmt 需在块内释放，否则 db 无法 move）
+    let actual: Vec<String> = {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'nginx_%'")
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .expect("query");
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    assert!(!actual.is_empty(), "应能列出 nginx_* 表");
+
+    // 2. 逐个断言在导出清单中
+    let exported = supertool_core::logic::backup::EXPORT_TABLES;
+    let mut missing: Vec<&String> = actual
+        .iter()
+        .filter(|t| !exported.contains(&t.as_str()))
+        .collect();
+    missing.sort();
+
+    assert!(
+        missing.is_empty(),
+        "以下 nginx 表未被备份导出清单覆盖，备份→恢复会静默丢数据: {:?}\n\
+         （请同时更新 backup.rs 的 EXPORT_TABLES 与导入端的 IMPORT_TABLES）",
+        missing
+    );
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+/// 端到端：新增的 3 张 nginx 表经「导出 → 清空 → 导入」后数据必须完好。
+///
+/// 仅断言清单含表名是不够的——导入端的 key 映射（驼峰）若漏配，
+/// 清单里有表也导不回来。本测试真正走一遍往返。
+#[tokio::test]
+async fn test_new_nginx_tables_survive_backup_round_trip() {
+    use supertool_core::logic::CoreService;
+
+    let db_path = std::env::temp_dir().join(format!("bk_rt_{}.db", uuid::Uuid::new_v4()));
+    let db = supertool_core::db::Database::new(&db_path).expect("create db");
+    let dir = std::env::temp_dir().join(format!("bk_rt_dir_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = CoreService::new(db, dir.clone());
+
+    // 造数据：preset + 三张新表各一行
+    svc.db_write(|conn| -> Result<(), String> {
+        let inserts = [
+            "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+             VALUES ('p1','t','s1','/etc/nginx/nginx.conf','','',1,'n','n')",
+            "INSERT INTO nginx_preset_targets (id,presetId,serverId,configPath,sort,createdAt)
+             VALUES ('t1','p1','s2','/etc/nginx/nginx.conf',0,'n')",
+            "INSERT INTO nginx_www_dirs (id,presetId,name,dir,descr,serverId,lastUploadAt,sort,createdAt)
+             VALUES ('w1','p1','站点','/var/www/site','','s1','',0,'n')",
+            "INSERT INTO nginx_logs (id,presetId,name,path,logType,descr,serverId,sort,createdAt)
+             VALUES ('l1','p1','访问日志','/var/log/nginx/access.log','access','','s1',0,'n')",
+        ];
+        for sql in inserts {
+            conn.execute(sql, []).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .expect("db_write 加锁失败")
+    .expect("造数据失败");
+
+    // 导出
+    let exported = svc.export_all_tables().await.expect("export");
+    let obj = exported.as_object().expect("object");
+    for key in ["nginxPresetTargets", "nginxWwwDirs", "nginxLogs"] {
+        assert!(
+            obj.contains_key(key),
+            "导出结果应含 {}（否则备份丢数据）。实际 keys: {:?}",
+            key,
+            obj.keys().filter(|k| k.starts_with("nginx")).collect::<Vec<_>>()
+        );
+        assert!(
+            obj[key].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+            "{} 应含至少一行数据",
+            key
+        );
+    }
+
+    // 清空三张表，模拟恢复到空库
+    svc.db_write(|conn| -> Result<(), String> {
+        for t in ["nginx_preset_targets", "nginx_www_dirs", "nginx_logs"] {
+            conn.execute(&format!("DELETE FROM {}", t), [])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .expect("db_write 加锁失败")
+    .expect("清空失败");
+
+    // 导入
+    let (_ins, _skip, errs, _) = svc.import_all_tables(exported, "replace").await.expect("import");
+    assert!(errs.is_empty(), "导入不应有错误: {:?}", errs);
+
+    // 校验数据回来
+    for (t, id) in [
+        ("nginx_preset_targets", "t1"),
+        ("nginx_www_dirs", "w1"),
+        ("nginx_logs", "l1"),
+    ] {
+        let n: i64 = svc
+            .db_read(|conn| {
+                conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {} WHERE id = ?1", t),
+                    rusqlite::params![id],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap() // 外层 Result（加锁）
+            .unwrap_or(-1); // 内层 Result（查询失败→-1，断言会失败）
+        assert_eq!(n, 1, "{} 的记录 {} 应在导入后恢复（备份往返丢数据）", t, id);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db_path);
+}
