@@ -1328,7 +1328,10 @@ impl CoreService {
     /// 解析「一键同步」的完整目标列表：主目标（preset.serverId）+ 额外目标，去重。
     ///
     /// 主目标排在最前，保证默认先更新原目标机；主目标为空（未绑定）时跳过。
-    fn resolve_sync_targets(
+    ///
+    /// `pub`：CLI 需在真正执行前拿到**与实际部署完全相同**的目标列表来逐个做
+    /// 服务器级审批检查——自行重复解析会与执行路径漂移（漏检某台即形同虚设）。
+    pub fn resolve_sync_targets(
         &self,
         preset_id: &str,
     ) -> Result<Vec<(String, String)>, String> {

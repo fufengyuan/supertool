@@ -160,6 +160,10 @@ pub async fn cmd_nginx(
                     "Nginx 已开启部署审批（生产环境），CLI 禁止部署。请在 GUI 中操作。",
                 ));
             }
+
+            // 服务器级审批（servers.requiresApproval）：与上面的模块级开关是两个独立层次。
+            // 只查模块级会让「已标记为生产」的服务器仍被 CLI 写入（2026-10 实际发生过）。
+            crate::commands::server::check_server_approval(runtime, server_id).await?;
             let resp = runtime
                 .core
                 .deploy_nginx_config(server_id, config_path, content)
@@ -206,6 +210,19 @@ pub async fn cmd_nginx(
                     output::EXIT_UNAUTHORIZED,
                     "Nginx 已开启部署审批（生产环境），CLI 禁止同步。请在 GUI 中操作。",
                 ));
+            }
+
+            // 服务器级审批：sync 会写入**多台**服务器，必须先把所有目标逐个检查完，
+            // 任一台需审批就整体拒绝——否则会出现「部署了一半」的中间状态。
+            // 用 core 的 resolve_sync_targets 取目标，确保与实际部署的集合一致。
+            {
+                let targets = runtime
+                    .core
+                    .resolve_sync_targets(preset_id)
+                    .map_err(|e| anyhow!(e))?;
+                for (sid, _path) in &targets {
+                    crate::commands::server::check_server_approval(runtime, sid).await?;
+                }
             }
 
             // 未显式传内容时，用该预设的最新版本内容（与 GUI「生成并同步」语义对齐）

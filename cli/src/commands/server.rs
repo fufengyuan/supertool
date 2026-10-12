@@ -7,7 +7,14 @@ use anyhow::Result;
 
 /// 生产环境护栏：服务器开启审批（requiresApproval=true）时，CLI 完全禁止操作（读写都不行）。
 /// 命中返回 exit code 3（未授权），供 AI/脚本识别后转 GUI。
-async fn check_server_approval(rt: &mut CliRuntime, id: &str) -> Result<()> {
+/// 服务器级审批门禁：`servers.requiresApproval = 1` 表示「生产环境，CLI 禁操作」。
+///
+/// 与 nginx 模块级的 `nginx_requires_approval` 是**两个独立层次**：
+/// 前者按服务器标记（用户显式声明"这台是生产"），后者按模块总开关。
+/// 所有会**写入远端**的 CLI 命令都应过本检查——nginx 的 deploy/sync 曾只查
+/// 模块级开关，导致对已标记审批的生产机依然写入成功（2026-10 实际发生过）。
+/// 检查放在 CLI 层而非 core：GUI 有交互式审批流程，core 硬拦会破坏它。
+pub(crate) async fn check_server_approval(rt: &mut CliRuntime, id: &str) -> Result<()> {
     let servers: serde_json::Value = rt
         .core
         .get_all_servers()
