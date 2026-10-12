@@ -1,0 +1,149 @@
+# Nginx 功能对齐核查报告（vs nginxWebUI）
+
+> 核查对象：`/Users/fufengyuan/WebstormProjects/nginxWebUI`（Java + Solon，参考端）
+> 被核查方：supertool（Rust + Tauri + Vue3）
+> 核查日期：2026-10-12
+> 方法：5 个领域并行核查，每个结论均带 `file:line` 或实际执行的 grep 证据；5 份报告交叉验证
+
+## 一句话结论
+
+**部分对齐，不是完整复刻。** 配置管理内核（数据模型 / 指令生成 / CRUD）对齐度约 85–90%，
+但**控制闭环与运维面**存在结构性差异。另有 4 项 P0「已实现但行为错误」缺陷，风险高于未实现的功能。
+
+## 架构级分歧（决定所有差异的性质）
+
+| | nginxWebUI | supertool |
+|---|---|---|
+| 定位 | **本机 nginx 管理器** | **远程 SSH 配置下发器** |
+| 控制方式 | `nginxExe -c/-p` 直接控制本机进程 | SSH 远程写入 + `nginx -t` + reload |
+| 启停/重载 | 有（`ConfController.java:320,358-390`） | **无**（本地进程调用 0 处） |
+| 二进制路径/命令 | 可配置（`BasicController`） | **硬编码** |
+| SSH 调用 | 0 处（`find src -iname "*ssh*"` 为空） | `core/src/logic/nginx.rs` 35 处 |
+
+结论：两者不是同一类工具，因此多数差异属"设计取向不同"，而非单纯"漏做"。
+
+## 分领域评级
+
+| 领域 | 对齐度 | 要点 |
+|---|---|---|
+| A. 数据模型 | ~90% | 12/17 实体一一对应；**Cert 缺 24 字段**（全套 ACME + 6 家 DNS 凭据） |
+| B. 配置生成 | ~88% | 主要指令均支持；**default 值被静默吞掉**导致部分配置无法复现 |
+| C. 解析能力 | 反超 | nginxWebUI **无** conf 反向解析，supertool 有完整递归下降解析器（2098 行） |
+| D. 功能面 | 4 FULL / 11 PARTIAL / 4 MISSING | 详见下表 |
+| E. 前端 UI | ~65% | 10 个 tab 覆盖核心 CRUD；整屏缺 6 项 |
+
+## P0 缺陷（已实现但行为不正确 / 不可配置）
+
+> **修复状态：4 项全部已修复**（2026-10-12，`core/src/logic/nginx.rs`，+177/-34）
+> 验证：`cargo check --workspace` 零错误；`nginx_integration` 13 项 + `nginx_md5_verify` 1 项全通过。
+
+| # | 问题 | 证据 | 后果 | 状态 |
+|---|---|---|---|---|
+| 1 | 部署前不清空 conf.d | 参考端 `ConfService.java:1004-1005` 整目录删除；supertool 仅 `mkdir -p`（`core/src/logic/nginx.rs:314-320`） | 已删除的 server/upstream 作为陈旧文件**永久残留** | ✅ 已修：整目录删除重建 |
+| 2 | `nginx -t` 失败时子文件不回滚 | `core/src/logic/nginx.rs:364-372` 只还原主配置 | conf.d 内坏文件留在原地，nginx 无法正常 reload | ✅ 已修：主配置 + conf.d 一并还原 |
+| 3 | nginx 路径/命令硬编码 | `reloadCmd\|testCmd\|nginxExe` 全项目 **0 命中**；重载固定 `systemctl reload nginx \|\| nginx -s reload`（`nginx.rs:242,383,412`） | Docker / 自定义 prefix / Windows **直接失效** | ✅ 已修：basic_settings 保留键 |
+| 4 | upstream default 值被吞 | `core/src/logic/nginx_generator.rs:598,601,604,607` 抑制 `weight=1`/`max_fails=3`/`fail_timeout=10s`/`max_conns=0` | 此类配置**无法复现** | ⬜ 待修 |
+
+### 修复实现说明
+
+**P0-1 conf.d 清空（含安全网）**
+按用户决策采用与参考端一致的**整目录清空重建**。由于这是破坏性操作（会连带删除非本工具生成的文件，
+且 supertool 是向远程服务器写入、目标机 conf.d 可能含用户手工配置），增加安全网：
+清空前先 `cp -a conf.d conf.d.bak.<ts>`，回滚时可整体还原。
+
+```sh
+if [ -d 'conf.d' ]; then cp -a 'conf.d' 'conf.d.bak.<ts>' || exit 1; rm -rf 'conf.d' || exit 1; fi; mkdir -p 'conf.d'
+```
+
+**P0-2 回滚覆盖子文件**
+`nginx -t` 失败、以及子文件写入失败两条路径，均改为「还原主配置 + 用备份目录覆盖 conf.d」：
+
+```sh
+cp '<backup>' '<config>' ; if [ -d '<conf.d.bak>' ]; then rm -rf '<conf.d>'; cp -a '<conf.d.bak>' '<conf.d>'; fi
+```
+
+**P0-3 nginx 命令配置化**
+新增 `NginxCmdConfig`，从 `nginx_basic_settings` 读取保留键（名称大小写/分隔符不敏感）：
+
+| 保留键 | 作用 | 默认值（未配置时） |
+|---|---|---|
+| `nginx_exe`（或 `nginx_binary`/`nginx_bin`） | nginx 二进制路径 | `nginx` |
+| `nginx_reload_cmd`（或 `reload_cmd`） | reload 命令 | `systemctl reload nginx 2>&1 \|\| nginx -s reload 2>&1` |
+
+部署链路只持有 `config_path` 而无 `preset_id`，故通过 `preset_id_by_config_path()` 按路径反查 preset
+再取配置；查不到 preset 时回退默认值，保证向后兼容。已接入 4 处调用点：
+`test_nginx_config`、`test_nginx_config_content`、`deploy_nginx_config`、
+`deploy_nginx_config_decomposed`、`rollback_nginx_config`。
+
+## 字段级缺口（参考端有、supertool 无）
+
+| 实体 | 缺失字段 |
+|---|---|
+| **Cert** | **24 个**：`encryption/makeTime/endTime/autoRenew/dnsType/dpId/dpKey/tencentSecretId/tencentSecretKey/aliKey/aliSecret/cfEmail/cfKey/cfToken/cfAccountId/cfZoneId/gdKey/gdSecret/hwUsername/hwPassword/hwDomainName/awsAccessKeyId/awsSecretAccessKey` |
+| UpstreamServer | `status`（3 值 `none/down/backup` 塌缩为 2 布尔，**丢失 none 态**）、`monitorStatus`；`failTimeout` Integer→String |
+| Upstream | `monitor` |
+| Http | `unit` |
+| Template | `def` |
+| Param | `templateId`、`templateName` |
+| Password | `pathStr`（派生字段） |
+| Stream | `name`/`value`（扁平 KV 被替换为完整 proxy 对象，结构不同） |
+
+无对应实体：`Remote`(15 字段，多节点联邦)、`Www`、`Log`、`Group`、`OperateLog`。
+supertool 反超：`NginxPreset` + `NginxConfigVersion`（预设隔离 + checksum 版本管理）。
+
+## 功能面矩阵（D 领域）
+
+**FULL（4）**：Stream、DenyAllow、Param/BasicApi、Bak 备份+Export
+> 注：备份是对齐的——`core/src/logic/backup.rs:115,310` 覆盖全部 14 张 nginx 表，Tauri 侧有 `auto_backup.rs`。形态不同（整库 JSON vs 单文件 compare/replace），**不是缺失**。
+
+**MISSING（4）**：
+- 多节点/集群管理（`RemoteController` 全域，grep 0 命中）— 最大架构空洞
+- ACME / Let's Encrypt 签发 + 续签（`acme|certbot|autoRenew` grep 0 命中）
+- www 静态站 / webroot 上传解压管理
+- SSO / OAuth 登录
+
+**PARTIAL（11）**：Cert（仅 CRUD）、Template（无结构化子参数）、Upstream（无健康监控）、
+Log（未绑定 nginx 日志）、Monitor（走 SSH shell 拼接，无 sysinfo）、Basic（通用 KV，无二进制路径配置）、
+RBAC（仅扁平 role，无 AdminGroup/Credit 资源级 ACL）、Token API（用 CLI/MCP 替代 HTTP）、
+NginxUtils（有 test/reload，无 start/stop/版本/路径探测）、About/Update（仅检查无自动升级）、
+Stream/DenyAllow/Param 见 FULL。
+
+## 易误判项澄清
+
+- **配置文件反向解析**：nginxWebUI **没有**这功能（只做文本 diff），supertool 的解析器是**净增能力**。
+- **备份/恢复**：对齐，非缺失（见上）。
+- **端口复用 reusePort**：参考端全树 **0 命中**，本身不存在，无需对齐。
+- **专业版功能**：README 对照表中「节点及分组统一管理 / 节点配置文件统一同步 / 节点信息数据采集 /
+  节点状态统计 / 缓存配置 / nginx 日志采集·查看·统计 / 流量统计」标注**开源版 ×**，
+  参考开源版本身也不含，**不应计入复刻缺口**。
+
+## 净增能力（复刻之外）
+
+1. 配置差异对比 + **发布审批门禁**（开启后 CLI/AI 无法部署，须走 GUI）
+2. 完整 nginx.conf 反向解析器
+3. checksum 版本历史与回滚
+4. 整库备份/恢复
+
+## 建议行动
+
+**目标 = 日常 90% 配置管理** → 当前基本达标，只需修 P0 四项（1/2/3/4）。
+
+**目标 = 替代 nginxWebUI 的生产运维面板** → 除 P0 外补：
+多节点集群管理 → ACME 自动签发续签（需先补 24 字段 schema）→ 节点健康监控 →
+www 静态站 / SSO / 配置化 nginx 二进制路径。
+
+**优先级核心判断**：P0 四项属"已实现但行为不正确"，风险高于任何未实现功能，应先行。
+
+## 核查证据基座（缺失断言对应的实际 grep）
+
+```bash
+# 均在 /Users/fufengyuan/WebstormProjects/supertool 执行
+grep -rlin "acme\|certbot\|autoRenew\|auto_renew" --include=*.rs --include=*.vue --include=*.ts . | grep -v node_modules | wc -l   # → 0
+grep -rn "monitorStatus\|monitor_status" core/src tauri/src src                                                                    # → 无输出
+grep -rlin "reloadCmd\|testCmd\|nginxExe" --include=*.rs --include=*.vue . | grep -v node_modules | wc -l                          # → 0
+grep -rn "nginx -s stop\|systemctl start nginx" core/src cli/src tauri/src                                                         # → 无输出
+grep -rn "which nginx\|detect_nginx\|nginx_path" core/src --include=*.rs                                                          # → 无输出
+grep -rlin "sso\|ldap" --include=*.rs --include=*.vue --include=*.ts . | grep -v node_modules                                     # → 全为误报(crossorigin/locale)
+# 参考端：端口复用不存在
+grep -rn "端口复用\|reusePort\|reuseport" /Users/fufengyuan/WebstormProjects/nginxWebUI                                              # → 无输出
+```

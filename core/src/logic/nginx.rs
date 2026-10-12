@@ -26,7 +26,98 @@ fn shell_escape_path(path: &str) -> String {
     path.replace('\'', "'\\''")
 }
 
+// ============ Nginx 命令配置（P0-3）============
+//
+// nginx 二进制路径 / nginx -t / reload 命令原先硬编码在 nginx.rs 中，
+// 导致 Docker、自定义 prefix、Windows 等非标准安装无法使用。
+// 这里改用 nginx_basic_settings 的保留键（大小写/分隔符不敏感），
+// 未配置时回退到原有硬编码默认值，保证向后兼容。
+
+/// nginx 命令配置（含默认值回退）
+#[derive(Debug, Clone)]
+struct NginxCmdConfig {
+    /// reload 命令；空 → 默认 "systemctl reload nginx 2>&1 || nginx -s reload 2>&1"
+    reload_cmd: String,
+    /// nginx -t 命令前缀（二进制路径）；空 → 默认 "nginx"
+    exe: String,
+}
+
+impl NginxCmdConfig {
+    fn from_settings(settings: &[NginxBasicSetting]) -> Self {
+        let lookup = |keys: &[&str]| -> Option<String> {
+            settings
+                .iter()
+                .find(|s| {
+                    let norm: String = s
+                        .name
+                        .trim()
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    keys.iter().any(|k| norm == *k)
+                })
+                .map(|s| s.value.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        Self {
+            reload_cmd: lookup(&["nginxreloadcmd", "reloadcmd"])
+                .unwrap_or_else(|| "systemctl reload nginx 2>&1 || nginx -s reload 2>&1".to_string()),
+            exe: lookup(&["nginxexe", "nginxbinary", "nginxbin"]).unwrap_or_else(|| "nginx".to_string()),
+        }
+    }
+
+    /// 构造 nginx -t 命令
+    fn test_cmd(&self, safe_path: &str) -> String {
+        format!("{} -t -c '{}' 2>&1", self.exe, safe_path)
+    }
+
+    /// 主文件 + conf.d 启用时的 reload 命令
+    fn reload(&self) -> &str {
+        &self.reload_cmd
+    }
+}
+
 impl CoreService {
+    /// 读取指定 preset 的 nginx 命令配置（未配置则回退默认值）
+    fn nginx_cmd_config(&self, preset_id: &str) -> NginxCmdConfig {
+        let pid = preset_id.to_string();
+        let settings = self
+            .db_read(move |conn| crate::db::nginx::get_basic_settings_by_preset(conn, &pid))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        NginxCmdConfig::from_settings(&settings)
+    }
+
+    /// 从 config_path 反查 preset（部署链路只有 path，没有 preset_id）
+    fn preset_id_by_config_path(&self, server_id: &str, config_path: &str) -> Option<String> {
+        if config_path.is_empty() {
+            return None;
+        }
+        let sid = server_id.to_string();
+        let path = config_path.to_string();
+        let presets = self.with_db(crate::db::nginx::get_all_nginx_presets);
+        presets
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| {
+                p.config_path == path
+                    && (p.server_id.is_empty() || p.server_id == sid || sid.is_empty())
+            })
+            .map(|p| p.id)
+    }
+
+    /// 按 config_path 取命令配置；查不到 preset 时用默认值
+    fn nginx_cmd_config_for_path(&self, server_id: &str, config_path: &str) -> NginxCmdConfig {
+        match self.preset_id_by_config_path(server_id, config_path) {
+            Some(pid) => self.nginx_cmd_config(&pid),
+            None => NginxCmdConfig::from_settings(&[]),
+        }
+    }
+
     /// Fetch nginx config content from remote server
     pub async fn fetch_nginx_config(
         &self,
@@ -65,7 +156,7 @@ impl CoreService {
         let server = self.get_server_by_id(server_id).await?;
         let config = Self::value_to_ssh_config(server_id, &server)?;
         let safe_path = shell_escape_path(config_path);
-        let cmd = format!("nginx -t -c '{}' 2>&1", safe_path);
+        let cmd = self.nginx_cmd_config_for_path(server_id, config_path).test_cmd(&safe_path);
 
         let ssh = self.ssh.clone();
         let cmds = vec![cmd.clone()];
@@ -97,7 +188,7 @@ impl CoreService {
 
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, content);
         let cmd_write = format!("printf '%s' '{}' | base64 -d > '{}' 2>&1", encoded, safe_test_path);
-        let cmd_test = format!("nginx -t -c '{}' 2>&1", safe_test_path);
+        let cmd_test = self.nginx_cmd_config_for_path(server_id, config_path).test_cmd(&safe_test_path);
         let cmd_clean = format!("rm -f '{}' 2>&1", safe_test_path);
 
         let ssh = self.ssh.clone();
@@ -204,13 +295,13 @@ impl CoreService {
             )));
         }
 
-        // 3. Test new config
+        // 3. Test new config（二进制路径可配置）
+        let cmd_cfg = self.nginx_cmd_config_for_path(server_id, config_path);
+        let test_cmd = cmd_cfg.test_cmd(&safe_path);
         let sid4 = sid.clone();
-        let sp4 = safe_path.clone();
+        let tc4 = test_cmd.clone();
         let test_result = self
-            .run_ssh_with_retry(server_id, move |ssh| {
-                ssh.exec_command(&sid4, &format!("nginx -t -c '{}' 2>&1", sp4))
-            })
+            .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid4, &tc4))
             .await?;
         if !test_result.output.contains("syntax is ok")
             && !test_result.output.contains("test is successful")
@@ -235,12 +326,11 @@ impl CoreService {
             )));
         }
 
-        // 4. Reload nginx (try systemctl first, fallback to nginx -s)
+        // 4. Reload nginx（命令可配置，默认 systemctl 优先、回退 nginx -s）
+        let reload_cmd = cmd_cfg.reload().to_string();
         let sid6 = sid.clone();
         let reload_result = self
-            .run_ssh_with_retry(server_id, move |ssh| {
-                ssh.exec_command(&sid6, "systemctl reload nginx 2>&1 || nginx -s reload 2>&1")
-            })
+            .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid6, &reload_cmd))
             .await?;
 
         Ok(ApiResponse::ok(NginxDeployResult {
@@ -310,18 +400,35 @@ impl CoreService {
             )));
         }
 
-        // 3. Create conf.d/ directory and write sub-files
+        // 3. 清空并重建 conf.d（与 nginxWebUI 一致：整目录删除重建）
+        //
+        // 必要性：若只覆盖写入新文件，已删除的 server/upstream 会作为陈旧文件
+        // 永久残留在目标机 conf.d 中，导致 nginx 继续加载已废弃的配置。
+        //
+        // 安全网：整目录清空是破坏性操作（会连带删除非本工具生成的文件），
+        // 因此清空前先把 conf.d 整体备份到同级 conf.d.bak.<ts>/，回滚时可还原。
+        let conf_d_backup = format!("{}.bak.{}", conf_d_dir, ts);
+        let safe_conf_d_backup = shell_escape_path(&conf_d_backup);
         let sid3 = sid.clone();
         let sc3 = safe_conf_d.clone();
-        let mkdir_result = self
+        let scb3 = safe_conf_d_backup.clone();
+        let prep_result = self
             .run_ssh_with_retry(server_id, move |ssh| {
-                ssh.exec_command(&sid3, &format!("mkdir -p '{}' 2>&1", sc3))
+                ssh.exec_command(
+                    &sid3,
+                    &format!(
+                        "if [ -d '{d}' ]; then cp -a '{d}' '{b}' 2>&1 || exit 1; rm -rf '{d}' 2>&1 || exit 1; fi; mkdir -p '{d}' 2>&1",
+                        d = sc3,
+                        b = scb3
+                    ),
+                )
             })
             .await?;
-        if !mkdir_result.success {
+        if !prep_result.success {
             return Ok(ApiResponse::err(format!(
-                "创建 conf.d 目录失败: {}",
-                mkdir_result.output.trim()
+                "重建 conf.d 失败（已尝试备份到 {}）: {}",
+                conf_d_backup,
+                prep_result.output.trim()
             )));
         }
 
@@ -342,46 +449,78 @@ impl CoreService {
                 })
                 .await?;
             if !write_sub.success {
+                // 子文件写入失败：回滚主配置 + conf.d，避免半成品残留
+                let sid_rb = sid.clone();
+                let sb_rb = safe_backup.clone();
+                let sp_rb = safe_path.clone();
+                let sc_rb = safe_conf_d.clone();
+                let scb_rb = safe_conf_d_backup.clone();
+                let _ = self
+                    .run_ssh_blocking(move |ssh| {
+                        ssh.exec_command(
+                            &sid_rb,
+                            &format!(
+                                "cp '{sb}' '{sp}' 2>&1; if [ -d '{scb}' ]; then rm -rf '{sc}' 2>&1; cp -a '{scb}' '{sc}' 2>&1; fi",
+                                sb = sb_rb,
+                                sp = sp_rb,
+                                scb = scb_rb,
+                                sc = sc_rb
+                            ),
+                        )
+                    })
+                    .await;
                 return Ok(ApiResponse::err(format!(
-                    "写入子文件 {} 失败: {}",
+                    "写入子文件 {} 失败: {}（已回滚）",
                     sub.filename,
                     write_sub.output.trim()
                 )));
             }
         }
 
-        // 4. Test with nginx -t
+        // 4. Test with nginx -t（二进制路径可配置）
+        let cmd_cfg = self.nginx_cmd_config_for_path(server_id, config_path);
+        let test_cmd = cmd_cfg.test_cmd(&safe_path);
         let sid4 = sid.clone();
-        let sp4 = safe_path.clone();
+        let tc4 = test_cmd.clone();
         let test_result = self
-            .run_ssh_with_retry(server_id, move |ssh| {
-                ssh.exec_command(&sid4, &format!("nginx -t -c '{}' 2>&1", sp4))
-            })
+            .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid4, &tc4))
             .await?;
         if !test_result.output.contains("syntax is ok")
             && !test_result.output.contains("test is successful")
         {
-            // Rollback
+            // Rollback: 主配置 + conf.d 一并还原（子文件不回滚会导致坏配置残留）
             let sid5 = sid.clone();
             let sb5 = safe_backup.clone();
             let sp5 = safe_path.clone();
-            let _ = self
+            let sc5 = safe_conf_d.clone();
+            let scb5 = safe_conf_d_backup.clone();
+            let rb = self
                 .run_ssh_blocking(move |ssh| {
-                    ssh.exec_command(&sid5, &format!("cp '{}' '{}' 2>&1", sb5, sp5))
+                    ssh.exec_command(
+                        &sid5,
+                        &format!(
+                            "cp '{sb}' '{sp}' 2>&1; if [ -d '{scb}' ]; then rm -rf '{sc}' 2>&1; cp -a '{scb}' '{sc}' 2>&1; fi",
+                            sb = sb5,
+                            sp = sp5,
+                            scb = scb5,
+                            sc = sc5
+                        ),
+                    )
                 })
                 .await;
+            let rb_ok = rb.map(|r| r.success).unwrap_or(false);
             return Ok(ApiResponse::err(format!(
-                "nginx -t 检测失败: {}. 已回滚.",
-                test_result.output.trim()
+                "nginx -t 检测失败: {}. 回滚(主配置+conf.d): {}",
+                test_result.output.trim(),
+                if rb_ok { "成功" } else { "失败，请手工检查" }
             )));
         }
 
-        // 5. Reload nginx
+        // 5. Reload nginx（命令可配置）
+        let reload_cmd = cmd_cfg.reload().to_string();
         let sid6 = sid.clone();
         let reload_result = self
-            .run_ssh_with_retry(server_id, move |ssh| {
-                ssh.exec_command(&sid6, "systemctl reload nginx 2>&1 || nginx -s reload 2>&1")
-            })
+            .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid6, &reload_cmd))
             .await?;
 
         Ok(ApiResponse::ok(NginxDeployResult {
@@ -408,9 +547,13 @@ impl CoreService {
         let sid = server_id.to_string();
         let safe_path = shell_escape_path(config_path);
         let safe_backup = shell_escape_path(backup_path);
+        // nginx -t / reload 命令均可配置
+        let cmd_cfg = self.nginx_cmd_config_for_path(server_id, config_path);
+        let test_cmd = cmd_cfg.test_cmd(&safe_path);
+        let reload_cmd = cmd_cfg.reload();
         let cmd = format!(
-            "cp '{}' '{}' 2>&1 && nginx -t -c '{}' 2>&1 && (systemctl reload nginx 2>&1 || nginx -s reload 2>&1)",
-            safe_backup, safe_path, safe_path
+            "cp '{}' '{}' 2>&1 && {} && ({})",
+            safe_backup, safe_path, test_cmd, reload_cmd
         );
         let result = self
             .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid, &cmd))
