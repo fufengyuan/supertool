@@ -277,7 +277,22 @@ stool nginx fetch <server_id> <config_path>
 stool nginx test <server_id> <config_path>
 stool nginx deploy <server_id> <config_path> <content>
 stool nginx versions <preset_id> [-j]
+stool nginx sync <preset_id> [--content TEXT] [-j]     # 一键同步到所有目标服务器
+stool nginx targets <preset_id> [--set SID1,SID2] [-j] # 查看/设置同步目标
+stool nginx issue <cert_id> [-j]                       # ACME 申请证书
+stool nginx renew <cert_id> [-j]                       # 续签证书
+stool nginx acme-check <server_id> [-j]                # 探测目标机 acme.sh
 ```
+
+> **审批门禁**：`deploy` 与 `sync` 会写入远程服务器，当设置
+> `nginx_requires_approval=true` 时两者均返回 `EXIT_UNAUTHORIZED(3)`，
+> 需在 GUI 中操作。`fetch`/`test`/`versions` 等只读命令不受限。
+>
+> **sync 的内容来源**：未传 `--content` 时取该预设的最新版本内容；
+> 若该预设从未生成过配置则报错，提示先指定内容或先在 GUI 生成。
+>
+> **ACME 前提**：目标服务器需已安装 `acme.sh`（`acme-check` 可探测）。
+> 证书的 DNS 服务商凭据在 GUI 中配置（加密存储）。
 
 ---
 
