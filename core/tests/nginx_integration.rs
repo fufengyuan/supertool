@@ -491,10 +491,26 @@ fn test_round_trip_decomposed() {
 
     // Parse the full combined config (main + all subfiles) to verify it's valid
     // Stream sub-files need to be wrapped in stream { } to be parsed correctly
+    // 判断某子文件属于 stream 还是 http：看它的 include 行出现在主配置的
+    // 哪个区块内。原先按文件名前缀 "stream-" 判断——但该前缀已按原版改为
+    // "{tcp|udp}.{listen}.conf"，前缀判断会失效（且 "upstreams." 前缀被
+    // http/stream 共用，无法仅凭文件名区分）。
+    let stream_includes: Vec<String> = {
+        let mut set = Vec::new();
+        if let Some(pos) = result.main_config.find("stream {") {
+            for line in result.main_config[pos..].lines() {
+                if let Some(rest) = line.trim().strip_prefix("include conf.d/") {
+                    set.push(rest.trim_end_matches(';').to_string());
+                }
+            }
+        }
+        set
+    };
+
     let mut full_config = result.main_config.clone();
     for sf in &result.sub_files {
         full_config.push_str("\n");
-        if sf.filename.starts_with("stream-") {
+        if stream_includes.contains(&sf.filename) {
             full_config.push_str(&format!("stream {{\n{}\n}}\n", sf.content));
         } else {
             full_config.push_str(&sf.content);

@@ -498,7 +498,8 @@ fn append_http_block_decomposed(
         }
         let mut sub = String::new();
         append_upstream(conn, u, &mut sub)?;
-        let filename = sanitize_filename(&format!("http-upstream-{}.conf", u.name));
+        // 原版：addConfFile("upstreams." + name + ".conf")
+        let filename = sanitize_filename(&format!("upstreams.{}.conf", u.name));
         add_sub_file(sub_files, &filename, &sub);
         out.push_str(&format!("    include conf.d/{};\n", filename));
     }
@@ -514,10 +515,11 @@ fn append_http_block_decomposed(
         }
         let mut sub = String::new();
         append_server_block(conn, s, &mut sub)?;
+        // 原版：无 serverName 时 fallback 为字面量 "all"
         let name = if !s.server_name.is_empty() {
             s.server_name.clone()
         } else {
-            format!("http-{}", s.listen)
+            "all".to_string()
         };
         let filename = sanitize_filename(&format!("{}.conf", name));
         add_sub_file(sub_files, &filename, &sub);
@@ -1467,7 +1469,8 @@ fn append_stream_block_decomposed(
         }
         let mut sub = String::new();
         append_upstream(conn, u, &mut sub)?;
-        let filename = sanitize_filename(&format!("stream-upstream-{}.conf", u.name));
+        // 原版：stream upstream 同样用 "upstreams." 前缀（与 http 一致）
+        let filename = sanitize_filename(&format!("upstreams.{}.conf", u.name));
         add_sub_file(sub_files, &filename, &sub);
         stream_upstream_includes.push(filename);
     }
@@ -1521,8 +1524,25 @@ fn append_stream_block_decomposed(
         append_stream_param_json_prepend(conn, s, &mut sub);
         sub.push_str("    }\n\n");
 
-        let name = format!("stream-{}", s.listen);
-        let filename = sanitize_filename(&format!("{}.conf", name));
+        // 原版："{type}.{listen}.conf"，type 由 proxyType 决定
+        //   0→http  1→tcp  2→udp  （其他值原版留空字符串，此处同样处理）
+        let proxy_type = {
+            let pt: i64 = conn
+                .query_row(
+                    "SELECT proxyType FROM nginx_servers WHERE id = ?1",
+                    rusqlite::params![s.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            pt
+        };
+        let type_str = match proxy_type {
+            0 => "http",
+            1 => "tcp",
+            2 => "udp",
+            _ => "",
+        };
+        let filename = sanitize_filename(&format!("{}.{}.conf", type_str, s.listen));
         add_sub_file(sub_files, &filename, &sub);
         out.push_str(&format!("    include conf.d/{};\n", filename));
     }
@@ -2528,6 +2548,126 @@ mod tests {
             assert!(
                 sf.content.contains("server {"),
                 "subfile should contain server block"
+            );
+        }
+    }
+
+    /// conf.d 子文件名**逐条对齐原版** `ConfService` 的四处命名规则：
+    ///
+    /// | 场景            | 原版                              | 出处            |
+    /// |-----------------|-----------------------------------|-----------------|
+    /// | HTTP upstream   | `upstreams.{name}.conf`           | ConfService:172 |
+    /// | HTTP server     | `{serverName}.conf` 或 `all.conf` | ConfService:196 |
+    /// | STREAM upstream | `upstreams.{name}.conf`           | ConfService:243 |
+    /// | STREAM server   | `{http|tcp|udp}.{listen}.conf`    | ConfService:264 |
+    ///
+    /// supertool 原先四处都用了自定义前缀（`http-upstream-` / `http-{listen}` /
+    /// `stream-upstream-` / `stream-{listen}`），与原版不一致——这会让同一份
+    /// 配置生成不同的文件名与 include 行，影响与原版的可比性与平滑迁移。
+    #[test]
+    fn compare_sub_file_naming_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+
+        // HTTP server（有 serverName）
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "a.example.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // HTTP server（无 serverName → fallback "all"）
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s2".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "8080".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 1, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // STREAM server（proxyType=1 → tcp）
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s3".into(), preset_id: preset_id.clone(), proxy_type: 1,
+            listen: "9000".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 2, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // HTTP upstream（proxyType=0）——同样是 "upstreams.{name}.conf"
+        crate::db::nginx::add_nginx_upstream(&conn, &NginxUpstream {
+            id: "u1".into(), preset_id: preset_id.clone(), name: "httpup".into(),
+            proxy_type: 0, strategy: "".into(), descr: "".into(),
+            param_json: "".into(), sort: 0, monitor: false,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // STREAM upstream（proxyType=1）
+        crate::db::nginx::add_nginx_upstream(&conn, &NginxUpstream {
+            id: "u2".into(), preset_id: preset_id.clone(), name: "tcpup".into(),
+            proxy_type: 1, strategy: "".into(), descr: "".into(),
+            param_json: "".into(), sort: 0, monitor: false,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // stream 块的生成以 nginx_streams 非空为前提（原版同样按 stream 表驱动）
+        crate::db::nginx::add_nginx_stream(&conn, &NginxStream {
+            id: "st1".into(), preset_id: preset_id.clone(),
+            listen: "9000".into(), proxy_upstream_id: "u2".into(),
+            proxy_pass: "".into(), ssl: false, cert_id: "".into(),
+            protocol: "".into(), descr: "".into(), enabled: true,
+            param_json: "".into(), sort: 0,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        let result = generate_nginx_config_decomposed(&conn, &preset_id).unwrap();
+        let names: Vec<&str> = result.sub_files.iter().map(|f| f.filename.as_str()).collect();
+
+        for expected in [
+            "a.example.com.conf",   // HTTP server
+            "all.conf",             // HTTP server 无 serverName 的 fallback
+            "tcp.9000.conf",        // STREAM server（proxyType=1 → tcp）
+            "upstreams.tcpup.conf", // STREAM upstream
+            "upstreams.httpup.conf", // HTTP upstream（与 stream 同规则）
+        ] {
+            assert!(
+                names.contains(&expected),
+                "conf.d 子文件名应含 {:?}（对齐原版），实际: {:?}",
+                expected,
+                names
+            );
+        }
+
+        // 反向断言：不应再出现自定义前缀
+        for bad in ["http-upstream-", "stream-upstream-", "stream-9000", "http-8080"] {
+            assert!(
+                !names.iter().any(|n| n.contains(bad)),
+                "不应再使用自定义命名前缀 {:?}，实际: {:?}",
+                bad,
+                names
+            );
+        }
+
+        // include 行必须与实际文件名一致
+        for n in &names {
+            assert!(
+                result.main_config.contains(&format!("include conf.d/{};", n)),
+                "主配置应 include 子文件 {:?}",
+                n
             );
         }
     }
