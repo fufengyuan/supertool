@@ -441,3 +441,83 @@ async fn test_new_nginx_tables_survive_backup_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&db_path);
 }
+
+/// 服务器级审批：CICD 配置的**目标服务器**标记 requiresApproval 时，
+/// deploy_core 必须拒绝启动部署——即使配置自身的 requires_approval=0。
+///
+/// 这是「服务器是生产」与「本次部署要不要人工确认」两个独立维度；
+/// 原先只查了配置级，导致被标记为生产的机器只要没用在开启审批的配置里
+/// 仍可被自动部署（2026-10 在 nginx 路径上实际发生过同类缺口）。
+///
+/// 断言的是 core 返回的**原始消息**（不经 CLI 文案覆盖），因此能区分
+/// 命中的是「配置级」还是「服务器级」检查。
+#[tokio::test]
+async fn test_cicd_deploy_gate_blocks_server_level_approval() {
+    use supertool_core::logic::CoreService;
+
+    let db_path = std::env::temp_dir().join(format!("cicd_gate_{}.db", uuid::Uuid::new_v4()));
+    let db = supertool_core::db::Database::new(&db_path).expect("create db");
+    let dir = std::env::temp_dir().join(format!("cicd_gate_dir_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = CoreService::new(db, dir.clone());
+
+    // 一台标记为生产的服务器
+    svc.db_write(|conn| -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO servers (id,name,host,port,username,requiresApproval,createdAt,updatedAt)
+             VALUES ('srv-prod','生产机','127.0.0.1',22,'root',1,'n','n')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        // 配置自身**未**开审批，只引用生产服务器
+        conn.execute(
+            "INSERT INTO cicd_configs (id,name,requiresApproval,servers,createdAt,updatedAt)
+             VALUES ('cfg-1','测试配置',0,'[{\"serverId\":\"srv-prod\",\"deployDir\":\"/opt/app\"}]','n','n')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .expect("db_write")
+    .expect("insert");
+
+    // 前提：配置级审批为关（只靠服务器级生效）
+    let cfg_appr: i64 = svc
+        .db_read(|conn| {
+            conn.query_row(
+                "SELECT requiresApproval FROM cicd_configs WHERE id='cfg-1'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("read")
+        .expect("query");
+    assert_eq!(cfg_appr, 0, "前提：配置级审批应为关");
+
+    let resp = supertool_core::commands_cicd::deploy_core(
+        &svc,
+        "cfg-1".to_string(),
+        None,
+        None,
+        None,
+        supertool_core::commands_cicd::DeploySink::default(),
+    )
+    .await
+    .expect("deploy_core 应返回结果而非 panic");
+
+    assert_eq!(
+        resp.get("requiresApproval").and_then(|v| v.as_bool()),
+        Some(true),
+        "目标是生产机时必须要求审批，实际: {}",
+        resp
+    );
+    let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        msg.contains("目标服务器") && msg.contains("生产机"),
+        "应命中**服务器级**检查并指出是哪台机（而非配置级），实际消息: {:?}",
+        msg
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db_path);
+}

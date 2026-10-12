@@ -645,6 +645,25 @@ pub async fn deploy_core(
         }));
     }
 
+    // 服务器级审批（servers.requiresApproval）：与上面的「配置级 requires_approval」
+    // 是两个独立维度——配置级是「这次部署要不要人工确认」，服务器级是「这台机器
+    // 是生产、不许自动碰」。原来只查了配置级：把服务器标记为生产后，只要它没有被
+    // 用在开启审批的配置里，仍可被部署（2026-10 在 nginx 路径上实际发生过同类缺口）。
+    //
+    // 放在 deploy_core 而非各调用方（CLI/GUI/MCP）里：调用方会漏，这里不会。
+    // 只拦「未显式确认」的情况——GUI 的交互式确认（confirmed=Some(true)）仍可通过。
+    let gated = server_level_approval_gate(core, &cicd_config)?;
+    if let Some(msg) = gated {
+        if confirmed != Some(true) {
+            return Ok(serde_json::json!({
+                "success": false,
+                "requiresApproval": true,
+                "message": msg,
+                "configName": cicd_config.name
+            }));
+        }
+    }
+
     let modules =
         core.db_read(|conn| cicd_get_modules(conn, &config_id).map_err(|e| e.to_string()))??;
 
@@ -2198,4 +2217,61 @@ mod module_dir_normalize_tests {
         let got = normalize_module_dir(base, "../common");
         assert_eq!(got.to_string_lossy(), "/no/such/common");
     }
+}
+
+/// 检查 CICD 配置引用的服务器里是否有「已标记生产审批」的机器。
+///
+/// 返回 `Some(提示消息)` 表示存在需审批的服务器；`None` 表示全部放行。
+/// 多个命中时只报第一台（足以让用户去 GUI 处理），但会带上总数便于判断影响面。
+fn server_level_approval_gate(
+    core: &CoreService,
+    cicd_config: &CicdConfig,
+) -> Result<Option<String>, String> {
+    let Some(ref servers_str) = cicd_config.servers else {
+        return Ok(None);
+    };
+    #[derive(Deserialize)]
+    struct ServerRef {
+        #[serde(rename = "serverId")]
+        server_id: String,
+    }
+    let refs: Vec<ServerRef> = match serde_json::from_str(servers_str) {
+        Ok(v) => v,
+        // 解析失败不在这里报错：后续 build_deploy_config 会给出更准确的错误
+        Err(_) => return Ok(None),
+    };
+    if refs.is_empty() {
+        return Ok(None);
+    }
+
+    let ids: Vec<String> = refs.into_iter().map(|r| r.server_id).collect();
+
+    let mut blocked: Vec<(String, String)> = Vec::new(); // (显示名, id)
+    for id in &ids {
+        // 与 resolve_deploy_servers 同样的直查方式（db_read 给的是 &Connection）
+        let found: Option<(String, bool)> = core.db_read(|conn| {
+            conn.query_row(
+                "SELECT name, requiresApproval FROM servers WHERE id = ?1",
+                rusqlite::params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .ok()
+        })?;
+        if let Some((name, true)) = found {
+            blocked.push((name, id.clone()));
+        }
+    }
+    if blocked.is_empty() {
+        return Ok(None);
+    }
+    let (first_name, _) = &blocked[0];
+    let extra = if blocked.len() > 1 {
+        format!("（共 {} 台需审批）", blocked.len())
+    } else {
+        String::new()
+    };
+    Ok(Some(format!(
+        "目标服务器「{}」已标记为生产环境需审批{}，CLI/自动部署禁止操作。请在 GUI 中确认后部署。",
+        first_name, extra
+    )))
 }
