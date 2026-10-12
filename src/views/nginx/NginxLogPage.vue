@@ -194,6 +194,22 @@ let unlistenEnd: (() => void) | null = null
 let unlistenErr: (() => void) | null = null
 const MAX_TAIL_LINES = 5000
 
+/// tail 会话令牌。
+///
+/// 必要性：onTail 内有多个 await（建命令、挂监听、启动流）。若用户在 await
+/// 期间关闭弹窗，closeTail 时 streamId 仍为空、监听器仍为 null，什么都清不掉；
+/// 而 onTail 会继续往下走并**启动一条没人会停的流**——远端 SSH 连接与三个
+/// 事件监听器永久泄漏，且 UI 已不可见。
+/// 每次开启/关闭都推进令牌；await 之后校验令牌未变才继续，否则自行清理。
+let tailSession = 0
+
+/// 摘掉已注册的事件监听器（幂等）
+function detachTailListeners() {
+  unlistenLine?.(); unlistenLine = null
+  unlistenEnd?.(); unlistenEnd = null
+  unlistenErr?.(); unlistenErr = null
+}
+
 function serverLabel(id: string) {
   const s = servers.value.find(x => x.id === id)
   return s ? (s.name || s.host) : id
@@ -331,8 +347,11 @@ async function onDownload(l: any) {
 
 /// 实时 tail：复用既有的 logs_start_stream + logs:line 事件
 async function onTail(l: any) {
+  // 开启新会话即令旧会话作废（重复点击/切换日志时不会残留旧流）
+  const session = ++tailSession
   try {
     const built = await api.buildNginxLogTailCmd(l.id, 200)
+    if (session !== tailSession) { return }
     if (built?.success === false) {
       toast.error((built?.error || '无法启动 tail') as string)
       return
@@ -341,7 +360,8 @@ async function onTail(l: any) {
     tailLines.value = []
     tailUserScrolledUp.value = false
     showTail.value = true
-    streamId = `nginx-log-${l.id}-${Date.now()}`
+    // UUID 而非时间戳：同一毫秒打开两个 tail 不会碰撞导致串流
+    streamId = `nginx-log-${l.id}-${crypto.randomUUID()}`
 
     // 事件监听必须在启动流之前挂好，避免丢首行
     unlistenLine = await api.onLogsLine((payload: any) => {
@@ -362,30 +382,49 @@ async function onTail(l: any) {
       tailLines.value.push(`✗ ${payload?.error ?? '未知错误'}`)
     })
 
+    // 挂监听期间可能已被关闭/重开
+    if (session !== tailSession) {
+      detachTailListeners()
+      return
+    }
+
+    const startingId = streamId
     const result = await api.logsStartStream({
-      streamId,
+      streamId: startingId,
       serverIds: [built.serverId],
       command: built.command,
     })
+
+    // 启动期间被关闭：必须停掉刚启动的流，否则远端流与 SSH 连接永久泄漏
+    if (session !== tailSession) {
+      detachTailListeners()
+      if (result?.success) {
+        try { await api.logsStopStream(startingId) } catch { /* 已尽力清理 */ }
+      }
+      return
+    }
+
     if (!result?.success) {
       toast.error(result?.error || '启动日志流失败')
       await closeTail()
     }
   } catch (e: any) {
     toast.error('启动 tail 失败: ' + (e?.message || e))
-    await closeTail()
+    detachTailListeners()
+    if (session === tailSession) { await closeTail() }
   }
 }
 
 async function closeTail() {
+  // 先推进令牌，让任何在途的 onTail 知道自己已作废并自行清理
+  tailSession++
   showTail.value = false
-  if (streamId) {
-    try { await api.logsStopStream(streamId) } catch { /* 忽略停止失败 */ }
-    streamId = ''
+  const stopping = streamId
+  streamId = ''
+  if (stopping) {
+    try { await api.logsStopStream(stopping) } catch { /* 忽略停止失败 */ }
   }
-  unlistenLine?.(); unlistenLine = null
-  unlistenEnd?.(); unlistenEnd = null
-  unlistenErr?.(); unlistenErr = null
+  detachTailListeners()
   tailLines.value = []
   tailUserScrolledUp.value = false
 }
