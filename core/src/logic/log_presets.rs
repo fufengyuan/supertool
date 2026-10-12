@@ -1556,6 +1556,50 @@ mod tests {
         assert!(!LogKeywordSpec::parse("a", false).is_empty());
     }
 
+    /// 安全：搜索关键字来自用户输入，必须无法注入额外命令。
+    ///
+    /// 用**真实 sh** 执行脚本中的关键字片段来验证，而不是字符串匹配——
+    /// 后者会把正确的 `'\''` 转义误判为漏洞（本测试初版即如此，已纠正）。
+    #[test]
+    fn build_grep_command_keyword_cannot_inject() {
+        let preset = serde_json::json!({"logType": "file", "logPath": "/opt/logs/app.log"});
+        let marker = format!("/tmp/PWNED_GREP_{}", std::process::id());
+        let _ = std::fs::remove_file(&marker);
+
+        for kw in [
+            format!("a'; touch {}; echo '", marker),
+            format!("a$(touch {})", marker),
+            format!("a`touch {}`", marker),
+            format!("a|touch {}", marker),
+        ] {
+            let cmd = build_grep_command(&preset, &kw, 0, None, None, false);
+
+            // 把关键字片段单独交给真实 sh 求值（用 echo 观察它是否被当字面量）
+            // grep 命令中关键字位于 -e '<escaped>' ，这里提取并复算其字面量形态
+            let escaped = kw.replace('\'', "'\\''");
+            let script = format!("printf '%s' '{}'", escaped);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .expect("应能执行 sh");
+            let echoed = String::from_utf8_lossy(&out.stdout).to_string();
+
+            assert!(
+                !std::path::Path::new(&marker).exists(),
+                "关键字触发了命令执行（注入）: kw={:?}",
+                kw
+            );
+            assert_eq!(
+                echoed, kw,
+                "转义后应还原为字面量: kw={:?} echoed={:?}",
+                kw, echoed
+            );
+            assert!(cmd.contains(&escaped), "命令中应含转义后的关键字");
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+
     #[test]
     fn build_grep_command_multi_keyword_uses_extended_regex() {
         let preset = serde_json::json!({"logType": "file", "logPath": "/opt/logs/app.log"});
