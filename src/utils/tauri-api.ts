@@ -1877,6 +1877,10 @@ export function useNginxAPI() {
       tauriCall('sync_nginx_preset_to_servers', { presetId, content, comment, confirmed: confirmed || undefined }),
     syncNginxPresetDecomposed: async (presetId: string, mainContent: string, subFiles: Array<{filename: string; content: string}>, comment: string, confirmed?: boolean): Promise<any> =>
       tauriCall('sync_nginx_preset_decomposed', { presetId, mainContent, subFiles, comment, confirmed: confirmed || undefined }),
+    // ACME 证书
+    detectAcmeSh: async (serverId: string): Promise<any> => tauriCall('detect_acme_sh', { serverId }),
+    issueNginxCert: async (certId: string): Promise<any> => tauriCall('issue_nginx_cert', { certId }),
+    renewNginxCert: async (certId: string): Promise<any> => tauriCall('renew_nginx_cert', { certId }),
   };
 }
 
@@ -2669,6 +2673,9 @@ export interface TauriAPI {
   setNginxPresetTargets: (presetId: string, targets: Array<{ id?: string; serverId: string; configPath?: string; sort?: number }>) => Promise<any>
   syncNginxPresetToServers: (presetId: string, content: string, comment: string, confirmed?: boolean) => Promise<any>
   syncNginxPresetDecomposed: (presetId: string, mainContent: string, subFiles: Array<{filename: string; content: string}>, comment: string, confirmed?: boolean) => Promise<any>
+  detectAcmeSh: (serverId: string) => Promise<any>
+  issueNginxCert: (certId: string) => Promise<any>
+  renewNginxCert: (certId: string) => Promise<any>
   // Alert
   getEmailConfig: () => Promise<any>
   saveEmailConfig: (config: any) => Promise<any>
@@ -3082,6 +3089,9 @@ export function getTauriAPI(): TauriAPI {
     setNginxPresetTargets: nginx.setNginxPresetTargets,
     syncNginxPresetToServers: nginx.syncNginxPresetToServers,
     syncNginxPresetDecomposed: nginx.syncNginxPresetDecomposed,
+    detectAcmeSh: nginx.detectAcmeSh,
+    issueNginxCert: nginx.issueNginxCert,
+    renewNginxCert: nginx.renewNginxCert,
     // Alert
     getEmailConfig: alert.getEmailConfig,
     saveEmailConfig: alert.saveEmailConfig,
