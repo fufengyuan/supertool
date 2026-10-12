@@ -1,0 +1,51 @@
+# 升级包已构建就绪（2026-10-13）
+
+> 承接 [upgrade-backup.md](upgrade-backup.md)。
+> **构建已完成、系统未被改动、备份就绪** —— 只剩「装或不装」的决定。
+
+## 已完成的三步
+
+### 1. 备份 ✓
+
+    ~/stool-backups/stool-v7.32.2-20261013-033036
+    21,199,360 bytes · sha256 6bbd2df910d1ffa9c6b532e2...
+
+### 2. 安全检查 ✓
+
+93 个提交：命令 140 → 145，无删除，数据库无破坏性 DDL，无需迁移。
+
+### 3. 构建 ✓
+
+    ./build.sh pkg native        # 耗时 5m21s
+    → target/release/SuperTool-7.60.2.pkg   （25,051,462 bytes）
+    → target/release/bundle/macos/SuperTool.app
+
+    包内 CLI: Contents/Resources/_up_/target/release/stool (21,540,672 bytes)
+
+**关键验证：构建过程未改动系统**
+
+    /usr/local/bin/stool  仍为 v7.32.2
+    大小 21,199,360 bytes、sha256 与备份一致
+
+原因：`build.sh pkg` 只生成安装包；写入 /usr/local/bin 是包的
+**postinstall 脚本**在做，只有实际安装 .pkg 时才触发。
+
+## 剩下的唯一动作（需你执行或授权）
+
+    # 方式一：打开安装包（GUI）
+    open target/release/SuperTool-7.60.2.pkg
+
+    # 方式二：命令行安装（需 sudo）
+    sudo installer -pkg target/release/SuperTool-7.60.2.pkg -target /
+
+    验证：stool --help | head -1     # 应显示 v7.60.2
+
+## 回退（若安装后有问题）
+
+    cp ~/stool-backups/stool-v7.32.2-20261013-033036 /usr/local/bin/stool
+    chmod +x /usr/local/bin/stool
+
+## 附注
+
+target/release/ 下还有历史 pkg（7.24.0 / 7.31.1 / 7.32.2 / 7.46.1）——
+说明这是既有流程，非本次首次构建。
