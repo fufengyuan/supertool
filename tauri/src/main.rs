@@ -1102,6 +1102,11 @@ fn main() {
             commands::nginx::generate_nginx_config_decomposed,
             commands::nginx::import_nginx_config,
             commands::nginx::get_nginx_preset_stats,
+            // 多服务器同步（一键同步）
+            commands::nginx::get_nginx_preset_targets,
+            commands::nginx::set_nginx_preset_targets,
+            commands::nginx::sync_nginx_preset_to_servers,
+            commands::nginx::sync_nginx_preset_decomposed,
             // Disk cleaner commands
             commands::disk_cleaner::get_home_dir,
             commands::disk_cleaner::get_disk_info,

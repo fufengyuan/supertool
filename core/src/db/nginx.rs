@@ -22,6 +22,25 @@ pub struct NginxPreset {
     pub updated_at: String,
 }
 
+/// 一键同步目标：preset 的配置要额外同步到哪些服务器。
+///
+/// `nginx_presets.serverId` 仍是主目标（历史行为不变）；
+/// 本表保存「额外同步目标」，同步时合并两者并去重。
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+pub struct NginxPresetTarget {
+    pub id: String,
+    #[serde(rename = "presetId")]
+    pub preset_id: String,
+    #[serde(rename = "serverId")]
+    pub server_id: String,
+    /// 覆盖目标机上的配置路径；空则用 preset 的 configPath
+    #[serde(rename = "configPath", default)]
+    pub config_path: String,
+    pub sort: i64,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub struct NginxConfigVersion {
     pub id: String,
@@ -716,6 +735,7 @@ pub fn delete_nginx_preset(db: &mut Database, id: &str) -> ApiResponse<()> {
     // Delete all related records
     for table in &[
         "nginx_config_versions",
+        "nginx_preset_targets",
         "nginx_basic_settings",
         "nginx_servers",
         "nginx_upstreams",
@@ -745,6 +765,64 @@ pub fn delete_nginx_preset(db: &mut Database, id: &str) -> ApiResponse<()> {
             ApiResponse::err(format!("Delete failed: {}", e))
         }
     }
+}
+
+// ============ NginxPresetTarget CRUD（一键同步目标）============
+
+pub fn get_preset_targets(
+    conn: &rusqlite::Connection,
+    preset_id: &str,
+) -> rusqlite::Result<Vec<NginxPresetTarget>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, presetId, serverId, configPath, sort, createdAt
+         FROM nginx_preset_targets WHERE presetId = ?1 ORDER BY sort ASC, createdAt ASC",
+    )?;
+    let rows = stmt.query_map(params![preset_id], |row| {
+        Ok(NginxPresetTarget {
+            id: row.get(0)?,
+            preset_id: row.get(1)?,
+            server_id: row.get(2)?,
+            config_path: row.get(3)?,
+            sort: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 整体替换某 preset 的同步目标（事务内先删后插，保证与前端多选一致）
+pub fn set_preset_targets(
+    conn: &rusqlite::Connection,
+    preset_id: &str,
+    targets: &[NginxPresetTarget],
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM nginx_preset_targets WHERE presetId = ?1",
+        params![preset_id],
+    )?;
+    for (i, t) in targets.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO nginx_preset_targets (id, presetId, serverId, configPath, sort, createdAt)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                if t.id.is_empty() {
+                    format!("pt_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    t.id.clone()
+                },
+                preset_id,
+                t.server_id,
+                t.config_path,
+                if t.sort != 0 { t.sort } else { i as i64 },
+                if t.created_at.is_empty() {
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+                } else {
+                    t.created_at.clone()
+                },
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn get_config_versions(

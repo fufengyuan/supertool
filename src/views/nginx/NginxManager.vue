@@ -127,6 +127,15 @@
                 <template v-if="loading"><SvgIcon name="clock" size="14" /></template>
                 <template v-else><SvgIcon name="rocket" size="14" /> 发布</template>
               </button>
+              <button
+                @click="onSyncToServers"
+                :disabled="!currentPreset || loading || syncTargetIds.length === 0"
+                class="btn btn-outline btn-sm"
+                :title="syncTargetIds.length === 0 ? '请先在编辑预设中添加同步目标服务器' : '把当前配置一并部署到所有同步目标'"
+              >
+                <template v-if="syncing"><SvgIcon name="clock" size="14" /> 同步中...</template>
+                <template v-else><SvgIcon name="layers" size="14" /> 一键同步 ({{ syncTargetIds.length }})</template>
+              </button>
             </div>
           </div>
         </div>
@@ -280,6 +289,19 @@
         <div class="flex flex-col gap-1 mt-2">
           <label class="text-xs font-medium text-base-content/80">描述</label>
           <textarea v-model="presetForm.description" placeholder="可选描述信息" class="textarea textarea-bordered w-full text-xs" rows="2"></textarea>
+        </div>
+        <div class="flex flex-col gap-1 mt-2">
+          <label class="text-xs font-medium text-base-content/80">
+            同步到其他服务器
+            <span class="text-base-content/50 font-normal">（可选，一键同步时一并部署；已选 {{ syncTargetIds.length }} 台）</span>
+          </label>
+          <GroupedServerSelector
+            :servers="servers"
+            :groups="serverGroups"
+            v-model="syncTargetIds"
+            mode="multi"
+          />
+          <span class="text-xs text-base-content/50">目标机默认使用与上方相同的配置文件路径。</span>
         </div>
         <div class="modal-action">
           <button @click="showPresetForm = false" class="btn btn-ghost">取消</button>
@@ -622,6 +644,22 @@ const presetForm = ref({
   groupName: '默认',
 })
 
+// 一键同步的额外目标服务器（多选）
+const syncTargetIds = ref<string[]>([])
+const syncing = ref(false)
+
+async function loadSyncTargets(presetId: string) {
+  try {
+    const result = await getTauriAPI().getNginxPresetTargets(presetId)
+    const list = result?.data ?? result ?? []
+    syncTargetIds.value = Array.isArray(list)
+      ? list.map((t: any) => t.serverId).filter(Boolean)
+      : []
+  } catch {
+    syncTargetIds.value = []
+  }
+}
+
 // Group presets by groupName
 const groupedPresets = computed(() => {
   const groups = new Map<string, any[]>()
@@ -655,18 +693,33 @@ function openNewPresetForm() {
     description: '',
     groupName: '默认',
   }
+  syncTargetIds.value = []
   showPresetForm.value = true
 }
 
 function openEditPresetForm(preset: any) {
   editingPreset.value = preset
   presetForm.value = { ...preset }
+  void loadSyncTargets(preset.id)
   showPresetForm.value = true
 }
 
 async function onSavePreset() {
   const result = await savePreset({ ...presetForm.value })
   if (result) {
+    // 保存同步目标（多选 → 目标表整体替换）
+    const pid = (result?.data?.id ?? result?.id ?? presetForm.value.id) as string
+    if (pid) {
+      try {
+        const now = new Date().toISOString()
+        await getTauriAPI().setNginxPresetTargets(
+          pid,
+          syncTargetIds.value.map((serverId, i) => ({ serverId, sort: i, createdAt: now })),
+        )
+      } catch (e) {
+        console.warn('[NginxManager] 保存同步目标失败', e)
+      }
+    }
     showPresetForm.value = false
   }
 }
@@ -953,6 +1006,74 @@ async function onDeploy() {
     toast.warning(result.message || 'Nginx 已开启部署审批，请确认后再次部署', 5000)
   } else {
     toast.error(result?.error || result?.data?.error || '部署失败，请检查服务器连接和配置')
+  }
+}
+
+/// 一键同步：把当前配置一并部署到所有同步目标服务器。
+/// 顺序执行，单台失败不中断其余目标；审批门禁与单机发布一致（否则会成为绕过通道）。
+async function onSyncToServers() {
+  if (!currentPreset.value) { return }
+  if (syncTargetIds.value.length === 0) {
+    toast.warning('请先在编辑预设中添加同步目标服务器')
+    return
+  }
+  if (deployApproval.value) {
+    const proceed = await showApprovalConfirm()
+    if (!proceed) { return }
+  }
+
+  syncing.value = true
+  try {
+    // 用最新生成的配置；没有生成过则先按需生成
+    let content = generatedNewConfig.value || configContent.value
+    if (!content) {
+      const gen = await getTauriAPI().generateNginxConfig(currentPreset.value.id)
+      content = gen?.data ?? gen ?? ''
+      if (!content) {
+        toast.error('生成配置为空，无法同步')
+        return
+      }
+    }
+
+    const p = currentPreset.value
+    let result: any
+    if (decomposeMode.value && decomposedSubFiles.value.length > 0) {
+      result = await getTauriAPI().syncNginxPresetDecomposed(
+        p.id, content, decomposedSubFiles.value, '一键同步', deployApproval.value || undefined,
+      )
+    } else {
+      result = await getTauriAPI().syncNginxPresetToServers(
+        p.id, content, '一键同步', deployApproval.value || undefined,
+      )
+    }
+
+    if (result?.requiresApproval) {
+      toast.warning(result.message || 'Nginx 已开启部署审批，请确认后再同步', 5000)
+      return
+    }
+
+    const data = result?.data ?? result
+    if (result?.success === false) {
+      toast.error(result?.error || data?.error || '同步失败')
+      return
+    }
+
+    const total = data?.total ?? 0
+    const ok = data?.succeeded ?? 0
+    const failed = data?.failed ?? 0
+    if (failed > 0) {
+      const names = (data?.results || [])
+        .filter((r: any) => !r.success)
+        .map((r: any) => `${r.serverId}: ${r.message}`)
+        .join('; ')
+      toast.warning(`同步完成：成功 ${ok}/${total}，失败 ${failed}（${names}）`, 8000)
+    } else {
+      toast.success(`同步完成：成功 ${ok}/${total} 台服务器`)
+    }
+  } catch (e: any) {
+    toast.error('同步失败: ' + (e?.message || e))
+  } finally {
+    syncing.value = false
   }
 }
 

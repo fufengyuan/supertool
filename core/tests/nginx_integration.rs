@@ -2395,3 +2395,88 @@ fn test_upstream_monitor_flag_default_and_persist() {
     let up1 = ups.iter().find(|u| u.id == "up-1").expect("应有 up-1");
     assert!(up1.monitor, "monitor=1 应被读回为 true");
 }
+
+// ============================================================================
+// 多服务器同步（一键同步）：目标解析与去重
+// ============================================================================
+
+/// set/get preset targets 往返，且删除 preset 时级联清理
+#[test]
+fn test_preset_targets_crud_and_cascade() {
+    let (conn, preset_id) = setup_full_db();
+
+    // 初始为空
+    let t0 = supertool_core::db::nginx::get_preset_targets(&conn, &preset_id).unwrap();
+    assert!(t0.is_empty(), "初始不应有同步目标");
+
+    // 写入两个目标
+    let now = "2025-06-01T00:00:00Z";
+    let targets = vec![
+        supertool_core::db::nginx::NginxPresetTarget {
+            id: "pt-1".into(),
+            preset_id: preset_id.to_string(),
+            server_id: "srv-2".into(),
+            config_path: String::new(),
+            sort: 0,
+            created_at: now.into(),
+        },
+        supertool_core::db::nginx::NginxPresetTarget {
+            id: "pt-2".into(),
+            preset_id: preset_id.to_string(),
+            server_id: "srv-3".into(),
+            config_path: "/etc/nginx/nginx.conf".into(),
+            sort: 1,
+            created_at: now.into(),
+        },
+    ];
+    supertool_core::db::nginx::set_preset_targets(&conn, &preset_id, &targets).unwrap();
+
+    let got = supertool_core::db::nginx::get_preset_targets(&conn, &preset_id).unwrap();
+    assert_eq!(got.len(), 2, "应读回 2 个目标");
+    assert_eq!(got[0].server_id, "srv-2");
+    assert_eq!(got[1].config_path, "/etc/nginx/nginx.conf");
+
+    // 整体替换：只留一个
+    let one = vec![supertool_core::db::nginx::NginxPresetTarget {
+        id: "pt-3".into(),
+        preset_id: preset_id.to_string(),
+        server_id: "srv-9".into(),
+        config_path: String::new(),
+        sort: 0,
+        created_at: now.into(),
+    }];
+    supertool_core::db::nginx::set_preset_targets(&conn, &preset_id, &one).unwrap();
+    let got = supertool_core::db::nginx::get_preset_targets(&conn, &preset_id).unwrap();
+    assert_eq!(got.len(), 1, "整体替换后应只剩 1 个");
+    assert_eq!(got[0].server_id, "srv-9");
+
+    // 级联：删 preset 后目标应一并清除（preset 删除是手动级联，新增表必须列进去）
+    // 注意 delete_nginx_preset 走 Database（含事务），需用临时库文件
+    drop(conn);
+    let tmp = std::env::temp_dir().join(format!("nginx_targets_{}.db", uuid::Uuid::new_v4()));
+    let mut db = supertool_core::db::Database::new(&tmp).expect("建库");
+    db.conn()
+        .execute(
+            "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+             VALUES (?1,'t','srv-1','/etc/nginx/nginx.conf','','',1,'t','t')",
+            rusqlite::params![preset_id],
+        )
+        .unwrap();
+    supertool_core::db::nginx::set_preset_targets(db.conn(), &preset_id, &one).unwrap();
+    assert_eq!(
+        supertool_core::db::nginx::get_preset_targets(db.conn(), &preset_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let resp = supertool_core::db::nginx::delete_nginx_preset(&mut db, &preset_id);
+    assert!(resp.success, "删除 preset 应成功");
+    let after = supertool_core::db::nginx::get_preset_targets(db.conn(), &preset_id).unwrap();
+    assert!(
+        after.is_empty(),
+        "删除 preset 后同步目标必须级联清理（否则残留孤儿行）"
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&tmp);
+}

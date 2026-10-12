@@ -763,3 +763,79 @@ pub async fn import_nginx_config(
     let result = core.import_nginx_config(&preset_id, &config_text).await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
+
+// ============ 多服务器同步（一键同步）============
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_nginx_preset_targets(
+    core: State<'_, CoreService>,
+    preset_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] get_nginx_preset_targets() called");
+    let result = core.get_nginx_preset_targets(&preset_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn set_nginx_preset_targets(
+    core: State<'_, CoreService>,
+    preset_id: String,
+    targets: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] set_nginx_preset_targets() called");
+    let parsed: Vec<supertool_core::db::nginx::NginxPresetTarget> = targets
+        .into_iter()
+        .map(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let result = core.set_nginx_preset_targets(&preset_id, parsed).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn sync_nginx_preset_to_servers(
+    core: State<'_, CoreService>,
+    preset_id: String,
+    content: String,
+    _comment: String,
+    confirmed: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] sync_nginx_preset_to_servers() called");
+    // 审批门禁必须与单机部署一致，否则「同步」会成为绕过审批的旁路
+    let approval = core.get_setting("nginx_requires_approval").await?;
+    let approval_enabled = approval.as_str().map(|s| s == "true").unwrap_or(false);
+    if approval_enabled && confirmed != Some(true) {
+        return Ok(serde_json::json!({
+            "success": false,
+            "requiresApproval": true,
+            "message": "Nginx 已开启部署审批，请确认后再同步"
+        }));
+    }
+    let result = core.sync_nginx_preset_to_servers(&preset_id, &content).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn sync_nginx_preset_decomposed(
+    core: State<'_, CoreService>,
+    preset_id: String,
+    main_content: String,
+    sub_files: Vec<NginxSubFile>,
+    _comment: String,
+    confirmed: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] sync_nginx_preset_decomposed() called");
+    // 同上：审批门禁不可绕过
+    let approval = core.get_setting("nginx_requires_approval").await?;
+    let approval_enabled = approval.as_str().map(|s| s == "true").unwrap_or(false);
+    if approval_enabled && confirmed != Some(true) {
+        return Ok(serde_json::json!({
+            "success": false,
+            "requiresApproval": true,
+            "message": "Nginx 已开启部署审批，请确认后再同步"
+        }));
+    }
+    let result = core
+        .sync_nginx_preset_decomposed(&preset_id, &main_content, sub_files)
+        .await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}

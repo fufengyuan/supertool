@@ -619,6 +619,221 @@ impl CoreService {
         }
     }
 
+    // ============ 多服务器同步（一键同步）============
+
+    /// 读取 preset 的额外同步目标
+    pub async fn get_nginx_preset_targets(
+        &self,
+        preset_id: &str,
+    ) -> Result<ApiResponse<Vec<crate::db::nginx::NginxPresetTarget>>, String> {
+        let pid = preset_id.to_string();
+        let result = self.db_read(move |conn| {
+            crate::db::nginx::get_preset_targets(conn, &pid).map_err(|e| e.to_string())
+        })??;
+        Ok(ApiResponse::ok(result))
+    }
+
+    /// 覆盖设置 preset 的同步目标
+    pub async fn set_nginx_preset_targets(
+        &self,
+        preset_id: &str,
+        targets: Vec<crate::db::nginx::NginxPresetTarget>,
+    ) -> Result<ApiResponse<()>, String> {
+        let pid = preset_id.to_string();
+        self.db_write(move |conn| {
+            crate::db::nginx::set_preset_targets(conn, &pid, &targets)
+                .map_err(|e| e.to_string())
+        })??;
+        Ok(ApiResponse::ok(()))
+    }
+
+    /// 解析「一键同步」的完整目标列表：主目标（preset.serverId）+ 额外目标，去重。
+    ///
+    /// 主目标排在最前，保证默认先更新原目标机；主目标为空（未绑定）时跳过。
+    fn resolve_sync_targets(
+        &self,
+        preset_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let pid = preset_id.to_string();
+        let (preset, extras) = self.with_db(|db| {
+            let presets = crate::db::nginx::get_all_nginx_presets(db);
+            let p = presets
+                .data
+                .unwrap_or_default()
+                .into_iter()
+                .find(|x| x.id == pid);
+            let extras = db
+                .conn()
+                .prepare(
+                    "SELECT serverId, configPath FROM nginx_preset_targets
+                     WHERE presetId = ?1 ORDER BY sort ASC",
+                )
+                .and_then(|mut st| {
+                    let rows = st.query_map(rusqlite::params![pid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    Ok(rows.filter_map(|x| x.ok()).collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            (p, extras)
+        });
+
+        let preset = preset.ok_or_else(|| format!("preset {} 不存在", preset_id))?;
+
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+
+        // 主目标优先（configPath 用 preset 自身的）
+        if !preset.server_id.is_empty() {
+            seen.push(preset.server_id.clone());
+            out.push((preset.server_id.clone(), preset.config_path.clone()));
+        }
+        // 额外目标（可覆盖 configPath，空则回落到 preset 的）
+        for (sid, cpath) in extras {
+            if sid.is_empty() || seen.contains(&sid) {
+                continue;
+            }
+            seen.push(sid.clone());
+            let path = if cpath.is_empty() {
+                preset.config_path.clone()
+            } else {
+                cpath
+            };
+            out.push((sid, path));
+        }
+        Ok(out)
+    }
+
+    /// 一键同步（整体配置）：把同一份配置依次部署到所有目标服务器。
+    ///
+    /// 顺序执行（沿用 CICD 部署的 fan-out 形态）：单台失败不中断其余目标，
+    /// 每台独立返回结果，由调用方汇总展示。
+    pub async fn sync_nginx_preset_to_servers(
+        &self,
+        preset_id: &str,
+        content: &str,
+    ) -> Result<ApiResponse<serde_json::Value>, String> {
+        let targets = self.resolve_sync_targets(preset_id)?;
+        if targets.is_empty() {
+            return Ok(ApiResponse::err(
+                "没有可同步的目标服务器（请先绑定服务器或添加同步目标）".to_string(),
+            ));
+        }
+
+        let mut results = Vec::new();
+        let mut ok_count = 0usize;
+        for (server_id, config_path) in &targets {
+            let outcome = self
+                .deploy_nginx_config(server_id, config_path, content)
+                .await;
+            let entry = match outcome {
+                Ok(resp) if resp.success => {
+                    ok_count += 1;
+                    let backup = resp
+                        .data
+                        .as_ref()
+                        .map(|d| d.backup_path.clone())
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "serverId": server_id,
+                        "configPath": config_path,
+                        "success": true,
+                        "backupPath": backup,
+                        "message": resp.data.map(|d| d.message).unwrap_or_default(),
+                    })
+                }
+                Ok(resp) => serde_json::json!({
+                    "serverId": server_id,
+                    "configPath": config_path,
+                    "success": false,
+                    "message": resp.error.unwrap_or_else(|| "部署失败".to_string()),
+                }),
+                Err(e) => serde_json::json!({
+                    "serverId": server_id,
+                    "configPath": config_path,
+                    "success": false,
+                    "message": e,
+                }),
+            };
+            results.push(entry);
+        }
+
+        Ok(ApiResponse::ok(serde_json::json!({
+            "total": targets.len(),
+            "succeeded": ok_count,
+            "failed": targets.len() - ok_count,
+            "results": results,
+        })))
+    }
+
+    /// 一键同步（分解部署）：把主配置 + 子文件依次部署到所有目标服务器。
+    pub async fn sync_nginx_preset_decomposed(
+        &self,
+        preset_id: &str,
+        main_content: &str,
+        sub_files: Vec<NginxSubFile>,
+    ) -> Result<ApiResponse<serde_json::Value>, String> {
+        let targets = self.resolve_sync_targets(preset_id)?;
+        if targets.is_empty() {
+            return Ok(ApiResponse::err(
+                "没有可同步的目标服务器（请先绑定服务器或添加同步目标）".to_string(),
+            ));
+        }
+
+        let mut results = Vec::new();
+        let mut ok_count = 0usize;
+        for (server_id, config_path) in &targets {
+            // 每个目标独立克隆子文件（deploy 会消费所有权）
+            let subs: Vec<NginxSubFile> = sub_files
+                .iter()
+                .map(|s| NginxSubFile {
+                    filename: s.filename.clone(),
+                    content: s.content.clone(),
+                })
+                .collect();
+            let outcome = self
+                .deploy_nginx_config_decomposed(server_id, config_path, main_content, subs)
+                .await;
+            let entry = match outcome {
+                Ok(resp) if resp.success => {
+                    ok_count += 1;
+                    let backup = resp
+                        .data
+                        .as_ref()
+                        .map(|d| d.backup_path.clone())
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "serverId": server_id,
+                        "configPath": config_path,
+                        "success": true,
+                        "backupPath": backup,
+                        "message": resp.data.map(|d| d.message).unwrap_or_default(),
+                    })
+                }
+                Ok(resp) => serde_json::json!({
+                    "serverId": server_id,
+                    "configPath": config_path,
+                    "success": false,
+                    "message": resp.error.unwrap_or_else(|| "部署失败".to_string()),
+                }),
+                Err(e) => serde_json::json!({
+                    "serverId": server_id,
+                    "configPath": config_path,
+                    "success": false,
+                    "message": e,
+                }),
+            };
+            results.push(entry);
+        }
+
+        Ok(ApiResponse::ok(serde_json::json!({
+            "total": targets.len(),
+            "succeeded": ok_count,
+            "failed": targets.len() - ok_count,
+            "results": results,
+        })))
+    }
+
     // ============ Nginx DB Operations ============
 
     pub async fn get_all_nginx_presets(

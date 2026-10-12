@@ -412,6 +412,18 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             FOREIGN KEY (presetId) REFERENCES nginx_presets(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS nginx_preset_targets (
+            id TEXT PRIMARY KEY,
+            presetId TEXT NOT NULL,
+            serverId TEXT NOT NULL,
+            configPath TEXT NOT NULL DEFAULT '',
+            sort INTEGER NOT NULL DEFAULT 0,
+            createdAt TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (presetId) REFERENCES nginx_presets(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_nginx_preset_targets_preset ON nginx_preset_targets(presetId);
+
         CREATE INDEX IF NOT EXISTS idx_nginx_config_versions_preset ON nginx_config_versions(presetId);
         CREATE INDEX IF NOT EXISTS idx_nginx_config_versions_current ON nginx_config_versions(presetId, isCurrent);
         CREATE INDEX IF NOT EXISTS idx_nginx_presets_server ON nginx_presets(serverId);

@@ -1869,6 +1869,14 @@ export function useNginxAPI() {
     // Import config
     importNginxConfig: async (presetId: string, configText: string): Promise<any> => tauriCall('import_nginx_config', { presetId, configText }),
     getNginxPresetStats: async (presetId: string): Promise<any> => tauriCall('get_nginx_preset_stats', { presetId }),
+    // 多服务器同步（一键同步）
+    getNginxPresetTargets: async (presetId: string): Promise<any> => tauriCall('get_nginx_preset_targets', { presetId }),
+    setNginxPresetTargets: async (presetId: string, targets: Array<{ id?: string; serverId: string; configPath?: string; sort?: number }>): Promise<any> =>
+      tauriCall('set_nginx_preset_targets', { presetId, targets }),
+    syncNginxPresetToServers: async (presetId: string, content: string, comment: string, confirmed?: boolean): Promise<any> =>
+      tauriCall('sync_nginx_preset_to_servers', { presetId, content, comment, confirmed: confirmed || undefined }),
+    syncNginxPresetDecomposed: async (presetId: string, mainContent: string, subFiles: Array<{filename: string; content: string}>, comment: string, confirmed?: boolean): Promise<any> =>
+      tauriCall('sync_nginx_preset_decomposed', { presetId, mainContent, subFiles, comment, confirmed: confirmed || undefined }),
   };
 }
 
@@ -2657,6 +2665,10 @@ export interface TauriAPI {
   deleteNginxPassword: (id: string) => Promise<any>
   importNginxConfig: (presetId: string, configText: string) => Promise<any>
   getNginxPresetStats: (presetId: string) => Promise<any>
+  getNginxPresetTargets: (presetId: string) => Promise<any>
+  setNginxPresetTargets: (presetId: string, targets: Array<{ id?: string; serverId: string; configPath?: string; sort?: number }>) => Promise<any>
+  syncNginxPresetToServers: (presetId: string, content: string, comment: string, confirmed?: boolean) => Promise<any>
+  syncNginxPresetDecomposed: (presetId: string, mainContent: string, subFiles: Array<{filename: string; content: string}>, comment: string, confirmed?: boolean) => Promise<any>
   // Alert
   getEmailConfig: () => Promise<any>
   saveEmailConfig: (config: any) => Promise<any>
@@ -3066,6 +3078,10 @@ export function getTauriAPI(): TauriAPI {
     deleteNginxPassword: nginx.deleteNginxPassword,
     importNginxConfig: nginx.importNginxConfig,
     getNginxPresetStats: nginx.getNginxPresetStats,
+    getNginxPresetTargets: nginx.getNginxPresetTargets,
+    setNginxPresetTargets: nginx.setNginxPresetTargets,
+    syncNginxPresetToServers: nginx.syncNginxPresetToServers,
+    syncNginxPresetDecomposed: nginx.syncNginxPresetDecomposed,
     // Alert
     getEmailConfig: alert.getEmailConfig,
     saveEmailConfig: alert.saveEmailConfig,
