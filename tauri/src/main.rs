@@ -1132,6 +1132,13 @@ fn main() {
             commands::nginx::delete_nginx_www_dir,
             commands::nginx::upload_nginx_www_dir,
             commands::nginx::clean_nginx_www_dir,
+            // nginx 日志登记
+            commands::nginx::get_nginx_logs_by_preset,
+            commands::nginx::add_nginx_log,
+            commands::nginx::update_nginx_log,
+            commands::nginx::delete_nginx_log,
+            commands::nginx::resolve_nginx_log_server,
+            commands::nginx::build_nginx_log_tail_cmd,
             // Disk cleaner commands
             commands::disk_cleaner::get_home_dir,
             commands::disk_cleaner::get_disk_info,

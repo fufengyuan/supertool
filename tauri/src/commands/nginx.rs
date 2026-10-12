@@ -938,3 +938,91 @@ pub async fn clean_nginx_www_dir(
     let result = core.clean_nginx_www_dir(&id).await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
+
+// ============ nginx 日志登记 ============
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_nginx_logs_by_preset(
+    core: State<'_, CoreService>,
+    preset_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] get_nginx_logs_by_preset() called");
+    let result = core.get_logs_by_preset(&preset_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn add_nginx_log(
+    core: State<'_, CoreService>,
+    item: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] add_nginx_log() called");
+    let l: supertool_core::db::nginx::NginxLogEntry =
+        serde_json::from_value(item).map_err(|e| e.to_string())?;
+    let result = core.add_nginx_log(&l).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn update_nginx_log(
+    core: State<'_, CoreService>,
+    item: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] update_nginx_log() called");
+    let l: supertool_core::db::nginx::NginxLogEntry =
+        serde_json::from_value(item).map_err(|e| e.to_string())?;
+    let result = core.update_nginx_log(&l).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn delete_nginx_log(
+    core: State<'_, CoreService>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] delete_nginx_log() called");
+    let result = core.delete_nginx_log(&id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn resolve_nginx_log_server(
+    core: State<'_, CoreService>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] resolve_nginx_log_server() called");
+    let result = core.resolve_nginx_log_server(&id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn build_nginx_log_tail_cmd(
+    core: State<'_, CoreService>,
+    id: String,
+    max_lines: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] build_nginx_log_tail_cmd() called");
+    // 返回 {serverId, command}，前端用它调用既有的 logs_start_stream
+    let resolved = core.resolve_nginx_log_server(&id).await?;
+    let data = match resolved.data {
+        Some(v) => v,
+        None => return Ok(serde_json::json!({"success": false, "error": resolved.error})),
+    };
+    let server_id = data
+        .get("resolvedServerId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let path = data
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let command = core.build_nginx_log_tail_cmd(&path, max_lines.unwrap_or(200));
+    Ok(serde_json::json!({
+        "success": true,
+        "serverId": server_id,
+        "command": command,
+        "logName": data.get("name"),
+    }))
+}

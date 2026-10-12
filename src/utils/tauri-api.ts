@@ -1888,6 +1888,14 @@ export function useNginxAPI() {
     deleteNginxWwwDir: async (id: string): Promise<any> => tauriCall('delete_nginx_www_dir', { id }),
     uploadNginxWwwDir: async (id: string, localDir: string): Promise<any> => tauriCall('upload_nginx_www_dir', { id, localDir }),
     cleanNginxWwwDir: async (id: string): Promise<any> => tauriCall('clean_nginx_www_dir', { id }),
+    // nginx 日志登记
+    getNginxLogsByPreset: async (presetId: string): Promise<any> => tauriCall('get_nginx_logs_by_preset', { presetId }),
+    addNginxLog: async (item: any): Promise<any> => tauriCall('add_nginx_log', { item }),
+    updateNginxLog: async (item: any): Promise<any> => tauriCall('update_nginx_log', { item }),
+    deleteNginxLog: async (id: string): Promise<any> => tauriCall('delete_nginx_log', { id }),
+    resolveNginxLogServer: async (id: string): Promise<any> => tauriCall('resolve_nginx_log_server', { id }),
+    buildNginxLogTailCmd: async (id: string, maxLines?: number): Promise<any> =>
+      tauriCall('build_nginx_log_tail_cmd', { id, maxLines: maxLines || undefined }),
   };
 }
 
@@ -2689,6 +2697,12 @@ export interface TauriAPI {
   deleteNginxWwwDir: (id: string) => Promise<any>
   uploadNginxWwwDir: (id: string, localDir: string) => Promise<any>
   cleanNginxWwwDir: (id: string) => Promise<any>
+  getNginxLogsByPreset: (presetId: string) => Promise<any>
+  addNginxLog: (item: any) => Promise<any>
+  updateNginxLog: (item: any) => Promise<any>
+  deleteNginxLog: (id: string) => Promise<any>
+  resolveNginxLogServer: (id: string) => Promise<any>
+  buildNginxLogTailCmd: (id: string, maxLines?: number) => Promise<any>
   // Alert
   getEmailConfig: () => Promise<any>
   saveEmailConfig: (config: any) => Promise<any>
@@ -3111,6 +3125,12 @@ export function getTauriAPI(): TauriAPI {
     deleteNginxWwwDir: nginx.deleteNginxWwwDir,
     uploadNginxWwwDir: nginx.uploadNginxWwwDir,
     cleanNginxWwwDir: nginx.cleanNginxWwwDir,
+    getNginxLogsByPreset: nginx.getNginxLogsByPreset,
+    addNginxLog: nginx.addNginxLog,
+    updateNginxLog: nginx.updateNginxLog,
+    deleteNginxLog: nginx.deleteNginxLog,
+    resolveNginxLogServer: nginx.resolveNginxLogServer,
+    buildNginxLogTailCmd: nginx.buildNginxLogTailCmd,
     // Alert
     getEmailConfig: alert.getEmailConfig,
     saveEmailConfig: alert.saveEmailConfig,

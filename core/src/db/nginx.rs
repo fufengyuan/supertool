@@ -452,6 +452,32 @@ impl NginxCert {
     }
 }
 
+/// nginx 日志登记（对齐 nginxWebUI Log）：记录 access/error 日志路径，
+/// 支持实时 tail 与下载。
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+pub struct NginxLogEntry {
+    pub id: String,
+    #[serde(rename = "presetId", default)]
+    pub preset_id: String,
+    pub name: String,
+    /// 日志文件在目标机上的路径（可多行，每行一个路径）
+    pub path: String,
+    /// access / error / custom（仅作展示分类）
+    #[serde(rename = "logType", default = "default_log_type")]
+    pub log_type: String,
+    pub descr: String,
+    /// 目标服务器 id；空则回落 preset 的 serverId
+    #[serde(rename = "serverId", default)]
+    pub server_id: String,
+    pub sort: i64,
+    #[serde(rename = "createdAt", default)]
+    pub created_at: String,
+}
+
+fn default_log_type() -> String {
+    "access".to_string()
+}
+
 /// 静态站点目录（对齐 nginxWebUI Www）：记录 webroot 路径 + 服务器，
 /// 支持把本地目录打包上传并解压到该路径。
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -994,6 +1020,7 @@ pub fn delete_nginx_preset(db: &mut Database, id: &str) -> ApiResponse<()> {
         "nginx_deny_allows",
         "nginx_passwords",
         "nginx_www_dirs",
+        "nginx_logs",
     ] {
         let sql = format!("DELETE FROM {} WHERE presetId = ?1", table);
         if let Err(e) = tx.execute(&sql, params![id]) {
@@ -1512,6 +1539,69 @@ pub fn update_nginx_cert(conn: &rusqlite::Connection, c: &NginxCert) -> rusqlite
 
 pub fn delete_nginx_cert(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
     delete_by_id(conn, "nginx_certs", id)
+}
+
+// ============ NginxLogEntry CRUD ============
+
+pub fn row_to_nginx_log_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<NginxLogEntry> {
+    Ok(NginxLogEntry {
+        id: row.get("id")?,
+        preset_id: row.get::<_, Option<String>>("presetId")?.unwrap_or_default(),
+        name: row.get::<_, Option<String>>("name")?.unwrap_or_default(),
+        path: row.get::<_, Option<String>>("path")?.unwrap_or_default(),
+        log_type: row
+            .get::<_, Option<String>>("logType")?
+            .unwrap_or_else(|| "access".to_string()),
+        descr: row.get::<_, Option<String>>("descr")?.unwrap_or_default(),
+        server_id: row.get::<_, Option<String>>("serverId")?.unwrap_or_default(),
+        sort: row.get::<_, Option<i64>>("sort")?.unwrap_or(0),
+        created_at: row.get::<_, Option<String>>("createdAt")?.unwrap_or_default(),
+    })
+}
+
+pub fn get_logs_by_preset(
+    conn: &rusqlite::Connection,
+    preset_id: &str,
+) -> rusqlite::Result<Vec<NginxLogEntry>> {
+    get_all_by_preset(conn, "nginx_logs", preset_id, row_to_nginx_log_entry)
+}
+
+pub fn get_log_by_id(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<NginxLogEntry>> {
+    get_by_id_internal(conn, "nginx_logs", id, row_to_nginx_log_entry)
+}
+
+pub fn add_nginx_log(conn: &rusqlite::Connection, l: &NginxLogEntry) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO nginx_logs (id, presetId, name, path, logType, descr, serverId, sort, createdAt)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            l.id,
+            l.preset_id,
+            l.name,
+            l.path,
+            l.log_type,
+            l.descr,
+            l.server_id,
+            l.sort,
+            l.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_nginx_log(conn: &rusqlite::Connection, l: &NginxLogEntry) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE nginx_logs SET name=?2, path=?3, logType=?4, descr=?5, serverId=?6, sort=?7 WHERE id=?1",
+        params![l.id, l.name, l.path, l.log_type, l.descr, l.server_id, l.sort],
+    )?;
+    Ok(())
+}
+
+pub fn delete_nginx_log(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
+    delete_by_id(conn, "nginx_logs", id)
 }
 
 // ============ NginxWwwDir CRUD ============

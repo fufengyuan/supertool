@@ -714,6 +714,104 @@ impl CoreService {
         )))
     }
 
+    // ============ nginx 日志登记 ============
+
+    pub async fn get_logs_by_preset(
+        &self,
+        preset_id: &str,
+    ) -> Result<ApiResponse<Vec<crate::db::nginx::NginxLogEntry>>, String> {
+        let pid = preset_id.to_string();
+        let result = self.db_read(move |conn| {
+            crate::db::nginx::get_logs_by_preset(conn, &pid).map_err(|e| e.to_string())
+        })??;
+        Ok(ApiResponse::ok(result))
+    }
+
+    pub async fn add_nginx_log(
+        &self,
+        l: &crate::db::nginx::NginxLogEntry,
+    ) -> Result<ApiResponse<()>, String> {
+        let item = l.clone();
+        Ok(self.db_write(move |conn| {
+            crate::db::nginx::add_nginx_log(conn, &item).map_err(|e| e.to_string())
+        })??)
+        .map(|_| ApiResponse::ok(()))
+    }
+
+    pub async fn update_nginx_log(
+        &self,
+        l: &crate::db::nginx::NginxLogEntry,
+    ) -> Result<ApiResponse<()>, String> {
+        let item = l.clone();
+        Ok(self.db_write(move |conn| {
+            crate::db::nginx::update_nginx_log(conn, &item).map_err(|e| e.to_string())
+        })??)
+        .map(|_| ApiResponse::ok(()))
+    }
+
+    pub async fn delete_nginx_log(&self, id: &str) -> Result<ApiResponse<()>, String> {
+        let lid = id.to_string();
+        Ok(self.db_write(move |conn| {
+            crate::db::nginx::delete_nginx_log(conn, &lid).map_err(|e| e.to_string())
+        })??)
+        .map(|_| ApiResponse::ok(()))
+    }
+
+    /// 解析日志条目对应的服务器（自身 serverId 优先，空则回落 preset）
+    pub async fn resolve_nginx_log_server(
+        &self,
+        log_id: &str,
+    ) -> Result<ApiResponse<serde_json::Value>, String> {
+        let lid = log_id.to_string();
+        let item = self
+            .db_read(move |conn| crate::db::nginx::get_log_by_id(conn, &lid))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or_else(|| "日志条目不存在".to_string())?;
+        let server_id = if !item.server_id.trim().is_empty() {
+            item.server_id.clone()
+        } else {
+            let pid = item.preset_id.clone();
+            self.with_db(move |db| {
+                crate::db::nginx::get_all_nginx_presets(db)
+                    .data
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.server_id)
+                    .unwrap_or_default()
+            })
+        };
+        if server_id.trim().is_empty() {
+            return Ok(ApiResponse::err(
+                "未指定服务器：请在日志条目上选择服务器，或为所属预设绑定服务器".to_string(),
+            ));
+        }
+        Ok(ApiResponse::ok(serde_json::json!({
+            "id": item.id,
+            "name": item.name,
+            "path": item.path,
+            "logType": item.log_type,
+            "descr": item.descr,
+            "serverId": item.server_id,
+            "resolvedServerId": server_id,
+            "sort": item.sort,
+        })))
+    }
+
+    /// 构造实时 tail 命令。
+    ///
+    /// **直接复用 `log_stream::build_stream_command`**（传入 file 类型的预设形状），
+    /// 避免两处各自实现路径引号与 `~` 展开规则而出现不一致。
+    pub fn build_nginx_log_tail_cmd(&self, path: &str, max_lines: i64) -> String {
+        crate::logic::log_stream::build_stream_command(&serde_json::json!({
+            "logType": "file",
+            "logPath": path,
+            "maxLines": max_lines.max(1),
+        }))
+    }
+
     // ============ 静态站点目录（www）============
 
     pub async fn get_www_dirs_by_preset(

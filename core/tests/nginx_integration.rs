@@ -2685,3 +2685,88 @@ fn test_www_dir_crud_and_cascade() {
     drop(db);
     let _ = std::fs::remove_file(&tmp);
 }
+
+// ============================================================================
+// nginx 日志登记
+// ============================================================================
+
+#[test]
+fn test_nginx_log_crud_and_cascade() {
+    let tmp = std::env::temp_dir().join(format!("nginx_log_{}.db", uuid::Uuid::new_v4()));
+    let mut db = supertool_core::db::Database::new(&tmp).expect("建库");
+    let pid = "log-preset";
+    db.conn()
+        .execute(
+            "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+             VALUES (?1,'t','srv-1','/etc/nginx/nginx.conf','','',1,'t','t')",
+            rusqlite::params![pid],
+        )
+        .unwrap();
+
+    let item = supertool_core::db::nginx::NginxLogEntry {
+        id: "log-1".into(),
+        preset_id: pid.into(),
+        name: "access".into(),
+        path: "/var/log/nginx/access.log".into(),
+        log_type: "access".into(),
+        descr: "主站访问日志".into(),
+        server_id: String::new(),
+        sort: 0,
+        created_at: "t".into(),
+    };
+    supertool_core::db::nginx::add_nginx_log(db.conn(), &item).unwrap();
+
+    let got = supertool_core::db::nginx::get_logs_by_preset(db.conn(), pid).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].path, "/var/log/nginx/access.log");
+    assert_eq!(got[0].log_type, "access");
+
+    // 更新
+    let mut upd = item.clone();
+    upd.log_type = "error".into();
+    upd.path = "/var/log/nginx/error.log".into();
+    supertool_core::db::nginx::update_nginx_log(db.conn(), &upd).unwrap();
+    let one = supertool_core::db::nginx::get_log_by_id(db.conn(), "log-1")
+        .unwrap()
+        .expect("应存在");
+    assert_eq!(one.log_type, "error");
+    assert_eq!(one.path, "/var/log/nginx/error.log");
+
+    // 级联
+    let resp = supertool_core::db::nginx::delete_nginx_preset(&mut db, pid);
+    assert!(resp.success);
+    let after = supertool_core::db::nginx::get_logs_by_preset(db.conn(), pid).unwrap();
+    assert!(after.is_empty(), "删除 preset 后日志登记必须级联清理");
+    drop(db);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// tail 命令构造：路径引号与 ~ 展开必须与 log_stream 一致（复用同一实现）
+#[test]
+fn test_nginx_log_tail_cmd_quoting() {
+    // nginx 侧的 build_nginx_log_tail_cmd 直接复用本函数，
+    // 故此处校验的即是 nginx 日志 tail 的实际命令形状。
+    let cmd = supertool_core::logic::log_stream::build_stream_command(&serde_json::json!({
+        "logType": "file",
+        "logPath": "/var/log/nginx/access.log",
+        "maxLines": 200,
+    }));
+    assert!(cmd.starts_with("tail -n 200 -f"), "应生成 tail 命令: {}", cmd);
+    assert!(cmd.contains("'/var/log/nginx/access.log'"), "路径应被单引号包裹");
+
+    // 多路径（每行一个）
+    let cmd2 = supertool_core::logic::log_stream::build_stream_command(&serde_json::json!({
+        "logType": "file",
+        "logPath": "/var/log/nginx/access.log\n/var/log/nginx/error.log",
+        "maxLines": 50,
+    }));
+    assert!(cmd2.contains("access.log") && cmd2.contains("error.log"), "多路径都应包含");
+
+    // 含单引号的路径必须被正确转义（防注入）
+    let cmd3 = supertool_core::logic::log_stream::build_stream_command(&serde_json::json!({
+        "logType": "file",
+        "logPath": "/tmp/a'b.log",
+        "maxLines": 10,
+    }));
+    assert!(cmd3.contains("'\\''"), "单引号应被转义: {}", cmd3);
+}
