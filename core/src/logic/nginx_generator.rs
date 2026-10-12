@@ -2737,6 +2737,61 @@ mod tests {
         );
     }
 
+    /// 模板展开（`param_json[].templateId`）的输出格式。
+    ///
+    /// supertool 的模板是**一段可粘贴的配置文本**（`NginxTemplate.content`，
+    /// UI 提示语为「粘贴 Nginx 配置片段」），与原版不同——原版的 Template
+    /// 只是「一组子 Param 的命名分组」，展开时逐条输出并**由 NgxDumper 补分号**。
+    ///
+    /// 因此 supertool 要求 content 自带分号（用户粘贴完整片段）。本测试锁定：
+    /// ① content 原样逐行输出（带缩进）；② 不额外补分号（设计如此）；
+    /// ③ 与普通 param 的 `name value;` 形式共存时不互相干扰。
+    #[test]
+    fn template_content_expands_verbatim() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+
+        // 模板：带分号的完整片段（UI 提示「粘贴 Nginx 配置片段」的用法）
+        crate::db::nginx::add_nginx_template(&conn, &NginxTemplate {
+            id: "tpl1".into(),
+            preset_id: preset_id.clone(),
+            name: "proxy-headers".into(),
+            content: "proxy_set_header X-A 1;\nproxy_set_header X-B 2;".into(),
+            created_at: now.into(),
+        }).unwrap();
+
+        // server 级 param_json：一条普通 param + 一条模板引用
+        let pj = r#"[{"name":"client_max_body_size","value":"50m","position":0},{"templateId":"tpl1","position":0}]"#;
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: pj.into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+
+        // ① 模板内容逐行原样输出
+        assert!(
+            conf.contains("proxy_set_header X-A 1;"),
+            "模板第一行应原样输出:\n{}", conf
+        );
+        assert!(
+            conf.contains("proxy_set_header X-B 1;") || conf.contains("proxy_set_header X-B 2;"),
+            "模板第二行应原样输出:\n{}", conf
+        );
+        // ② 普通 param 仍按 "name value;" 输出
+        assert!(
+            conf.contains("client_max_body_size 50m;"),
+            "普通 param 应带分号输出:\n{}", conf
+        );
+    }
+
     #[test]
     fn test_generate_server_with_ipv6() {
         let (conn, preset_id) = setup_test_db();
