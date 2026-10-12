@@ -265,8 +265,11 @@ supertool 是**远程管理工具**，因此：
 - Basic（无二进制路径配置）→ ✅ 现含 `nginx_exe` / `nginx_prefix` / `nginx_reload_cmd` 保留键
 - NginxUtils（无路径探测）→ 部分改善：prefix 可配置（`-p`），仍未做自动探测
 
-**PARTIAL（仍缺）**：Template（无结构化子参数）、Log（未绑定 nginx 日志）、
-Monitor（走 SSH shell 拼接，无 sysinfo）、RBAC（仅扁平 role）、
+**PARTIAL（已修）**：
+- Log（未绑定 nginx 日志）→ ✅ 现有 `nginx_logs` 表 + 日志 tab + 实时 tail + 下载
+- Template（无结构化子参数）→ ❌ 经复核非缺口：功能等价（见上「易误判项澄清」）
+
+**PARTIAL（仍缺）**：Monitor（走 SSH shell 拼接，无 sysinfo）、RBAC（仅扁平 role）、
 Token API（用 CLI/MCP 替代 HTTP）、About/Update（仅检查无自动升级）。
 
 ## 易误判项澄清
@@ -298,7 +301,9 @@ Token API（用 CLI/MCP 替代 HTTP）、About/Update（仅检查无自动升级
 - ✅ nginx 二进制路径/命令/prefix 可配置
 - ✅ www 静态站管理（`nginx_www_dirs` 表 + 本地目录打包上传解压，复用既有
   `sftp_upload_dir_as_zip`；清空目录内容；前端「静态站点」tab）
-- ⬜ 剩余：SSO、nginx 日志绑定、系统监控、RBAC 细化
+- ✅ nginx 日志登记与实时 tail/下载（`nginx_logs` 表；tail 复用既有
+  log_stream 命令构造与 logs:line 事件通道，下载复用 sftp 下载）
+- ⬜ 剩余：SSO（桌面单用户场景价值存疑）、系统监控、RBAC 细化
 - ❌ 模板结构化子参数：**经复核不是缺口**——参考端 Template = name + def(死字段) +
   Param 子项；supertool Template = name + content(自由文本) + param_json 存 templateId，
   且 server/location 已可选用模板（`ServerPage.vue:474`）。功能等价，仅存储形态不同。
