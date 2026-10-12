@@ -34,15 +34,17 @@ jobs:
       - name: 缓存 cargo
         uses: Swatinem/rust-cache@v2
 
-      # 只编译 core 与 cli：tauri 包需 macOS 专属特性
+      # 只编译 core / webserver / cli 三个包：tauri 包需 macOS 专属特性
+      # （macos-private-api），在 ubuntu runner 上必然失败。
+      # webserver 起初被漏掉，但 cli 依赖它，且实测它能跨平台编译。
       - name: 编译
-        run: cargo check -p supertool-core -p stool --all-targets
+        run: cargo check -p supertool-core -p supertool-webserver -p stool --all-targets
 
       - name: 测试
-        run: cargo test -p supertool-core -p stool
+        run: cargo test -p supertool-core -p supertool-webserver -p stool
 
       - name: Clippy（仅报错级）
-        run: cargo clippy -p supertool-core -p stool -- -D warnings
+        run: cargo clippy -p supertool-core -p supertool-webserver -p stool -- -D warnings
         continue-on-error: true
 
   desensitize:
