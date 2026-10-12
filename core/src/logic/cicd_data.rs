@@ -126,13 +126,27 @@ impl super::CoreService {
                 .map_err(|e| e.to_string())?;
 
             // deploy_step_logs
+            //
+            // 两处与 db::cicd::get_deploy_step_logs 对齐（那里的注释记录了原因）：
+            //
+            //   1. **排序用 rowid 而非 id** —— 本表的 id 列实际全为 NULL
+            //      （写入语句漏了 id，见 db/cicd.rs 的 INSERT）；
+            //      按 id 排序等于没排序。SQLite 的 TEXT PRIMARY KEY 不隐含
+            //      NOT NULL，所以主键约束没能挡住这些 NULL。
+            //   2. **id 用 Option<String> 读取** —— 历史行就是 NULL，
+            //      用 String 读会在第一行就报
+            //      「Invalid column type Null at index: 0, name: id」，
+            //      导致整个 get_all_cicd_data（MCP cicd_list 的数据源）失败。
+            //
+            // 这个问题在 CLI 路径上不可见：stool cicd list 走的是另一套查询，
+            // 不碰本表 —— 只有 MCP/AI 路径会撞上。
             let mut stmt5 = conn
-                .prepare("SELECT * FROM deploy_step_logs ORDER BY id DESC LIMIT 1000")
+                .prepare("SELECT * FROM deploy_step_logs ORDER BY rowid DESC LIMIT 1000")
                 .map_err(|e| e.to_string())?;
             let steps: Vec<Value> = stmt5
                 .query_map([], |row| {
                     Ok(json!({
-                        "id": row.get::<_, String>("id")?,
+                        "id": row.get::<_, Option<String>>("id")?,
                         "deployLogId": row.get::<_, String>("deployLogId")?,
                         "stage": row.get::<_, String>("stage")?,
                         "status": row.get::<_, String>("status")?,
