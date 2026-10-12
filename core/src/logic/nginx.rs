@@ -40,6 +40,14 @@ struct NginxCmdConfig {
     reload_cmd: String,
     /// nginx -t 命令前缀（二进制路径）；空 → 默认 "nginx"
     exe: String,
+    /// nginx prefix（`-p` 参数）。为空则不加 `-p`。
+    ///
+    /// 关键：`include mime.types;` 这类相对路径，nginx 是按 **prefix**
+    /// 解析的（编译时 `--prefix`，默认 /usr/local/nginx），不是按 `-c` 所在目录。
+    /// 自编译安装 / Docker / 自定义 prefix 场景下，若不显式传 `-p`，
+    /// 相对 include 会指向错误位置导致 `nginx -t` 失败。
+    /// 参考端即通过 `-p nginxDir` 规避（ConfController.java:186,244,337）。
+    prefix: Option<String>,
 }
 
 impl NginxCmdConfig {
@@ -65,17 +73,26 @@ impl NginxCmdConfig {
             reload_cmd: lookup(&["nginxreloadcmd", "reloadcmd"])
                 .unwrap_or_else(|| "systemctl reload nginx 2>&1 || nginx -s reload 2>&1".to_string()),
             exe: lookup(&["nginxexe", "nginxbinary", "nginxbin"]).unwrap_or_else(|| "nginx".to_string()),
+            prefix: lookup(&["nginxprefix", "nginxdir", "nginxhome"]),
         }
     }
 
     /// 构造 nginx -t 命令
     fn test_cmd(&self, safe_path: &str) -> String {
-        format!("{} -t -c '{}' 2>&1", self.exe, safe_path)
+        format!("{} -t -c '{}'{} 2>&1", self.exe, safe_path, self.prefix_arg())
     }
 
     /// 主文件 + conf.d 启用时的 reload 命令
     fn reload(&self) -> &str {
         &self.reload_cmd
+    }
+
+    /// `-p <prefix>` 参数（含前导空格）；未配置则返回空串
+    fn prefix_arg(&self) -> String {
+        match &self.prefix {
+            Some(p) => format!(" -p '{}'", shell_escape_path(p)),
+            None => String::new(),
+        }
     }
 }
 
@@ -430,6 +447,40 @@ impl CoreService {
                 conf_d_backup,
                 prep_result.output.trim()
             )));
+        }
+
+        // 3.5 铺设 nginx 周边基础设施文件（B-3）
+        //
+        // 生成配置会输出 `include mime.types;`，但此前从不铺设该文件。
+        // 全新 / 精简环境（自编译安装、Docker 空镜像）下 nginx -t 会因找不到
+        // mime.types 失败。参考端解压 conf.zip 铺 8 个文件（ConfService.java:1019-1021）。
+        //
+        // 策略：**不存在才写**——已存在则跳过，避免覆盖用户/发行版自定义内容。
+        // 单个文件失败不中断部署（辅助文件缺失只影响特定指令可用性）。
+        {
+            let aux_dir = {
+                let idx = config_path.rfind('/').unwrap_or(0);
+                if idx > 0 {
+                    config_path[..idx].to_string()
+                } else {
+                    "/etc/nginx".to_string()
+                }
+            };
+            let aux_cmd = crate::logic::nginx_aux::NGINX_AUX_FILES
+                .iter()
+                .map(|(name, content)| {
+                    let dest = shell_escape_path(&format!("{}/{}", aux_dir, name));
+                    crate::logic::nginx_aux::write_if_absent_cmd(&dest, content)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+
+            let sid_aux = sid.clone();
+            let _ = self
+                .run_ssh_with_retry(server_id, move |ssh| {
+                    ssh.exec_command(&sid_aux, &aux_cmd)
+                })
+                .await;
         }
 
         for sub in &sub_files {

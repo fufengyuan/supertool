@@ -124,17 +124,29 @@ cp '<backup>' '<config>' ; if [ -d '<conf.d.bak>' ]; then rm -rf '<conf.d>'; cp 
 修复：生成端改为「非空即原样输出（去尾分号）」；解析端完整保留带参数的策略文本，
 并新增 `hash` 指令识别。
 
-### B-3 输出 `include mime.types;` 但不提供该文件 ⬜ 未修
+### B-3 输出 `include mime.types;` 但不提供该文件 ✅ 已修
+
 生成器无条件输出 `include mime.types;`（`nginx_generator.rs:239,431`），
 但部署链路从不铺设该文件。参考端会解压 `conf.zip` 把 8 个基础设施文件
-（mime.types / fastcgi_params / scgi_params / uwsgi_params / fastcgi.conf / koi-* / win-utf）
 铺到 nginx 目录（`ConfService.java:1019-1021`）。
 
-**影响取决于环境**：目标机若已有 nginx 标准安装，`mime.types` 通常已存在于 conf 目录，
-无影响；若是全新/精简环境，`nginx -t` 会因找不到文件而失败。
+**排查中发现更深一层问题**：`include mime.types;` 这类相对路径，
+nginx 是按 **prefix** 解析的（编译时 `--prefix`，默认 `/usr/local/nginx`），
+**不是按 `-c` 所在目录**。而 supertool 跑的是裸 `nginx -t -c <path>`，未传 `-p`；
+参考端则始终带 `-p nginxDir`（`ConfController.java:186,244,337`）规避。
+因此自编译安装 / Docker / 自定义 prefix 场景下，相对 include 会指向错误位置。
 
-**建议**：优先级低于 B-1/B-2。若要修，需内置这 8 个文件（约 18KB）并在部署时按
-「不存在才写」铺设，避免覆盖用户已有配置。
+**修复（两部分）**：
+1. 新增 `core/src/logic/nginx_aux.rs`：用 `include_str!` **内嵌** 8 个辅助文件
+   （mime.types / fastcgi_params / scgi_params / uwsgi_params / fastcgi.conf / koi-* / win-utf，
+   共 36KB）。内嵌而非随包分发，保持 CLI 独立可执行。
+   部署时以 **「不存在才写」** 铺设（`[ -f X ] || ...`），避免覆盖用户/发行版自定义内容
+   （很多发行版的 mime.types 含本地扩充条目）。单个文件失败不中断部署。
+2. `NginxCmdConfig` 新增 `prefix` 字段（保留键 `nginx_prefix` / `nginx_dir`），
+   配置后 `nginx -t` 自动带 `-p '<prefix>'`。
+
+**验证**：8 个文件的 shell 命令已实测——已存在时跳过（用户内容保留）、
+缺失时正确写入（字节数与源文件一致）。
 
 ### B-4 测试基建掩盖真实能力：`insert_parsed_to_db` 丢弃 server 的 paramJson ✅ 已修
 

@@ -1649,6 +1649,10 @@ mod tests {
                 sort: 0,
                 enabled: true,
                 param: "".into(),
+                weight_explicit: false,
+                max_fails_explicit: false,
+                fail_timeout_explicit: false,
+                max_conns_explicit: false,
             },
         )
         .unwrap();
@@ -1668,6 +1672,10 @@ mod tests {
                 sort: 1,
                 enabled: true,
                 param: "".into(),
+                weight_explicit: false,
+                max_fails_explicit: false,
+                fail_timeout_explicit: false,
+                max_conns_explicit: false,
             },
         )
         .unwrap();
