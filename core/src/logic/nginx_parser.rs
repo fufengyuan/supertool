@@ -54,6 +54,11 @@ pub struct ParsedUpstreamServer {
     pub backup: bool,
     pub down: bool,
     pub param: String,
+    /// P0-4: 该参数是否在源配置中显式出现（用于忠实复现 max_fails=3 这类等于默认值的写法）
+    pub weight_explicit: bool,
+    pub max_fails_explicit: bool,
+    pub fail_timeout_explicit: bool,
+    pub max_conns_explicit: bool,
 }
 
 /// An unrecognized directive captured as an extra parameter entry.
@@ -587,6 +592,10 @@ fn parse_upstream(d: &Directive) -> Option<ParsedUpstream> {
                     backup: false,
                     down: false,
                     param: String::new(),
+                    weight_explicit: false,
+                    max_fails_explicit: false,
+                    fail_timeout_explicit: false,
+                    max_conns_explicit: false,
                 };
                 // Parse extra params (both "key=value" and "key value" formats)
                 let mut i = 1;
@@ -597,10 +606,22 @@ fn parse_upstream(d: &Directive) -> Option<ParsedUpstream> {
                         let key = &p[..eq_idx];
                         let val = &p[eq_idx + 1..];
                         match key {
-                            "weight" => srv.weight = val.parse().unwrap_or(1),
-                            "max_fails" => srv.max_fails = val.parse().unwrap_or(3),
-                            "fail_timeout" => srv.fail_timeout = val.to_string(),
-                            "max_conns" => srv.max_conns = val.parse().unwrap_or(0),
+                            "weight" => {
+                                srv.weight = val.parse().unwrap_or(1);
+                                srv.weight_explicit = true;
+                            }
+                            "max_fails" => {
+                                srv.max_fails = val.parse().unwrap_or(3);
+                                srv.max_fails_explicit = true;
+                            }
+                            "fail_timeout" => {
+                                srv.fail_timeout = val.to_string();
+                                srv.fail_timeout_explicit = true;
+                            }
+                            "max_conns" => {
+                                srv.max_conns = val.parse().unwrap_or(0);
+                                srv.max_conns_explicit = true;
+                            }
                             _ => {
                                 if !srv.param.is_empty() {
                                     srv.param.push(' ');
@@ -614,15 +635,19 @@ fn parse_upstream(d: &Directive) -> Option<ParsedUpstream> {
                         srv.down = true;
                     } else if *p == "weight" && i + 1 < params.len() {
                         srv.weight = params[i + 1].parse().unwrap_or(1);
+                        srv.weight_explicit = true;
                         i += 1;
                     } else if *p == "max_fails" && i + 1 < params.len() {
                         srv.max_fails = params[i + 1].parse().unwrap_or(3);
+                        srv.max_fails_explicit = true;
                         i += 1;
                     } else if *p == "fail_timeout" && i + 1 < params.len() {
                         srv.fail_timeout = params[i + 1].clone();
+                        srv.fail_timeout_explicit = true;
                         i += 1;
                     } else if *p == "max_conns" && i + 1 < params.len() {
                         srv.max_conns = params[i + 1].parse().unwrap_or(0);
+                        srv.max_conns_explicit = true;
                         i += 1;
                     } else {
                         if !srv.param.is_empty() {

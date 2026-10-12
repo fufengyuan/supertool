@@ -1305,6 +1305,11 @@ impl CoreService {
                         sort: 0,
                         enabled: true,
                         param: us.param.clone(),
+                        // P0-4: 保留源配置中参数是否显式出现，保证 max_fails=3 等可忠实复现
+                        weight_explicit: us.weight_explicit,
+                        max_fails_explicit: us.max_fails_explicit,
+                        fail_timeout_explicit: us.fail_timeout_explicit,
+                        max_conns_explicit: us.max_conns_explicit,
                     }).map_err(|e| e.to_string())?;
                 }
             }

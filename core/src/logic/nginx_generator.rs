@@ -595,16 +595,20 @@ fn append_upstream(conn: &Connection, u: &NginxUpstream, out: &mut String) -> Re
             continue;
         }
         out.push_str(&format!("    server {}:{}", srv.address, srv.port));
-        if srv.weight > 1 {
+        // P0-4: 输出条件 = 「用户显式填写过」或「值本身非默认」。
+        // 旧逻辑只看 `!= 默认值`，会把用户显式写的 max_fails=3（恰等于默认值）
+        // 静默丢弃，导致配置无法忠实复现。*_explicit 为 false 时退回旧行为。
+        if srv.weight_explicit || srv.weight > 1 {
             out.push_str(&format!(" weight={}", srv.weight));
         }
-        if srv.max_fails != 3 {
+        if srv.max_fails_explicit || srv.max_fails != 3 {
             out.push_str(&format!(" max_fails={}", srv.max_fails));
         }
-        if !srv.fail_timeout.is_empty() && srv.fail_timeout != "10s" {
+        if !srv.fail_timeout.is_empty() && (srv.fail_timeout_explicit || srv.fail_timeout != "10s")
+        {
             out.push_str(&format!(" fail_timeout={}", srv.fail_timeout));
         }
-        if srv.max_conns > 0 {
+        if srv.max_conns_explicit || srv.max_conns > 0 {
             out.push_str(&format!(" max_conns={}", srv.max_conns));
         }
         if srv.backup {

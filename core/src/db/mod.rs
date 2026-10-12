@@ -503,6 +503,10 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             sort INTEGER NOT NULL DEFAULT 0,
             enabled INTEGER NOT NULL DEFAULT 1,
             param TEXT NOT NULL DEFAULT '',
+            weightExplicit INTEGER DEFAULT 0,
+            maxFailsExplicit INTEGER DEFAULT 0,
+            failTimeoutExplicit INTEGER DEFAULT 0,
+            maxConnsExplicit INTEGER DEFAULT 0,
             FOREIGN KEY (upstreamId) REFERENCES nginx_upstreams(id) ON DELETE CASCADE
         );
 
@@ -807,6 +811,25 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     // Migration: add pem and key columns to nginx_servers for databases created before these fields were added
     let _ = conn.execute(
         "ALTER TABLE nginx_servers ADD COLUMN pem TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // Migration (P0-4): 记录 upstream server 各参数是否由用户显式填写。
+    // 旧逻辑用「值 != 默认值」判断是否输出，会把显式的 max_fails=3 静默丢弃。
+    // NULL/0 → 退回旧行为，保证既有数据不变。
+    let _ = conn.execute(
+        "ALTER TABLE nginx_upstream_servers ADD COLUMN weightExplicit INTEGER DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE nginx_upstream_servers ADD COLUMN maxFailsExplicit INTEGER DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE nginx_upstream_servers ADD COLUMN failTimeoutExplicit INTEGER DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE nginx_upstream_servers ADD COLUMN maxConnsExplicit INTEGER DEFAULT 0",
         [],
     );
     let _ = conn.execute(

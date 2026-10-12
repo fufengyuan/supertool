@@ -150,10 +150,10 @@
                   <tr v-for="(svr, idx) in upstreamServers" :key="svr._key || idx">
                     <td><input v-model="svr.address" placeholder="127.0.0.1" class="input input-bordered input-xs w-28" /></td>
                     <td><input v-model.number="svr.port" type="number" placeholder="80" class="input input-bordered input-xs w-16" /></td>
-                    <td><input v-model.number="svr.weight" type="number" placeholder="1" class="input input-bordered input-xs w-14" /></td>
-                    <td><input v-model.number="svr.maxFails" type="number" placeholder="3" class="input input-bordered input-xs w-14" /></td>
-                    <td><input v-model="svr.failTimeout" placeholder="10s" class="input input-bordered input-xs w-16" /></td>
-                    <td><input v-model.number="svr.maxConns" type="number" placeholder="0" class="input input-bordered input-xs w-14" /></td>
+                    <td><input v-model.number="svr.weight" type="number" placeholder="1" class="input input-bordered input-xs w-14" @input="markExplicit(svr, 'weightExplicit')" /></td>
+                    <td><input v-model.number="svr.maxFails" type="number" placeholder="3" class="input input-bordered input-xs w-14" @input="markExplicit(svr, 'maxFailsExplicit')" /></td>
+                    <td><input v-model="svr.failTimeout" placeholder="10s" class="input input-bordered input-xs w-16" @input="markExplicit(svr, 'failTimeoutExplicit')" /></td>
+                    <td><input v-model.number="svr.maxConns" type="number" placeholder="0" class="input input-bordered input-xs w-14" @input="markExplicit(svr, 'maxConnsExplicit')" /></td>
                     <td class="text-center"><input type="checkbox" v-model="svr.backup" class="checkbox checkbox-xs" /></td>
                     <td class="text-center"><input type="checkbox" v-model="svr.down" class="checkbox checkbox-xs" /></td>
                     <td class="text-center">
@@ -310,6 +310,12 @@ function onAddUpstreamServer() {
   })
 }
 
+/// P0-4: 用户手动改过该字段后标记为显式填写，后端据此原样输出
+/// （否则 max_fails=3 这类「恰好等于默认值」的写法会被静默丢弃）
+function markExplicit(svr: any, flag: string) {
+  svr[flag] = true
+}
+
 function onBatchAddServers() {
   const lines = batchAddText.value.trim().split('\n').filter(l => l.trim())
   let added = 0
@@ -326,6 +332,11 @@ function onBatchAddServers() {
         maxConns: parsed.maxConns ?? 0,
         backup: parsed.backup ?? false,
         down: parsed.down ?? false,
+        // 批量粘贴时，源文本里出现过的参数即为显式填写
+        weightExplicit: parsed.weight !== undefined,
+        maxFailsExplicit: parsed.maxFails !== undefined,
+        failTimeoutExplicit: parsed.failTimeout !== undefined,
+        maxConnsExplicit: parsed.maxConns !== undefined,
         _key: crypto.randomUUID(),
         _isNew: true,
       })

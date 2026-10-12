@@ -161,6 +161,22 @@ pub struct NginxUpstreamServer {
     pub sort: i64,
     pub enabled: bool,
     pub param: String,
+    /// 以下 4 个 `*_explicit` 字段用于区分「用户未填写」与「用户显式填了默认值」。
+    ///
+    /// 背景：生成器原先用 `!= 默认值` 判断是否输出，导致用户显式写的
+    /// `max_fails=3`（恰等于默认值）被静默丢弃，配置无法忠实复现。
+    /// 现改为：只要 `*_explicit` 为 true（或值本身非默认），就输出该参数。
+    ///
+    /// 旧数据该列为 NULL → 反序列化为 false，行为等同旧的 `!= 默认值` 判断，
+    /// 保证向后兼容。
+    #[serde(rename = "weightExplicit", default)]
+    pub weight_explicit: bool,
+    #[serde(rename = "maxFailsExplicit", default)]
+    pub max_fails_explicit: bool,
+    #[serde(rename = "failTimeoutExplicit", default)]
+    pub fail_timeout_explicit: bool,
+    #[serde(rename = "maxConnsExplicit", default)]
+    pub max_conns_explicit: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -408,6 +424,11 @@ pub fn row_to_nginx_upstream_server(
         sort: row.get("sort")?,
         enabled: row.get::<_, i64>("enabled")? == 1,
         param: row.get("param")?,
+        // 旧库该列为 NULL → 0 → false，退回「!= 默认值」的旧行为
+        weight_explicit: row.get::<_, Option<i64>>("weightExplicit")?.unwrap_or(0) == 1,
+        max_fails_explicit: row.get::<_, Option<i64>>("maxFailsExplicit")?.unwrap_or(0) == 1,
+        fail_timeout_explicit: row.get::<_, Option<i64>>("failTimeoutExplicit")?.unwrap_or(0) == 1,
+        max_conns_explicit: row.get::<_, Option<i64>>("maxConnsExplicit")?.unwrap_or(0) == 1,
     })
 }
 
@@ -989,10 +1010,12 @@ pub fn add_nginx_upstream_server(
     s: &NginxUpstreamServer,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO nginx_upstream_servers (id, upstreamId, address, port, weight, maxFails, failTimeout, maxConns, backup, down, sort, enabled, param)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        "INSERT INTO nginx_upstream_servers (id, upstreamId, address, port, weight, maxFails, failTimeout, maxConns, backup, down, sort, enabled, param, weightExplicit, maxFailsExplicit, failTimeoutExplicit, maxConnsExplicit)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![s.id, s.upstream_id, s.address, s.port, s.weight, s.max_fails, s.fail_timeout,
-                s.max_conns, bool_int(s.backup), bool_int(s.down), s.sort, bool_int(s.enabled), s.param],
+                s.max_conns, bool_int(s.backup), bool_int(s.down), s.sort, bool_int(s.enabled), s.param,
+                bool_int(s.weight_explicit), bool_int(s.max_fails_explicit),
+                bool_int(s.fail_timeout_explicit), bool_int(s.max_conns_explicit)],
     )?;
     Ok(())
 }
@@ -1002,8 +1025,10 @@ pub fn update_nginx_upstream_server(
     s: &NginxUpstreamServer,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE nginx_upstream_servers SET address=?2, port=?3, weight=?4, maxFails=?5, failTimeout=?6, maxConns=?7, backup=?8, down=?9, sort=?10, enabled=?11, param=?12 WHERE id=?1",
-        params![s.id, s.address, s.port, s.weight, s.max_fails, s.fail_timeout, s.max_conns, bool_int(s.backup), bool_int(s.down), s.sort, bool_int(s.enabled), s.param],
+        "UPDATE nginx_upstream_servers SET address=?2, port=?3, weight=?4, maxFails=?5, failTimeout=?6, maxConns=?7, backup=?8, down=?9, sort=?10, enabled=?11, param=?12, weightExplicit=?13, maxFailsExplicit=?14, failTimeoutExplicit=?15, maxConnsExplicit=?16 WHERE id=?1",
+        params![s.id, s.address, s.port, s.weight, s.max_fails, s.fail_timeout, s.max_conns, bool_int(s.backup), bool_int(s.down), s.sort, bool_int(s.enabled), s.param,
+                bool_int(s.weight_explicit), bool_int(s.max_fails_explicit),
+                bool_int(s.fail_timeout_explicit), bool_int(s.max_conns_explicit)],
     )?;
     Ok(())
 }

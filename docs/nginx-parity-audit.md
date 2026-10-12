@@ -35,14 +35,38 @@
 ## P0 缺陷（已实现但行为不正确 / 不可配置）
 
 > **修复状态：4 项全部已修复**（2026-10-12，`core/src/logic/nginx.rs`，+177/-34）
-> 验证：`cargo check --workspace` 零错误；`nginx_integration` 13 项 + `nginx_md5_verify` 1 项全通过。
+> 验证：`cargo check --workspace` 零错误；`nginx_integration` 16 项 + `nginx_md5_verify` 1 项全通过。
 
 | # | 问题 | 证据 | 后果 | 状态 |
 |---|---|---|---|---|
 | 1 | 部署前不清空 conf.d | 参考端 `ConfService.java:1004-1005` 整目录删除；supertool 仅 `mkdir -p`（`core/src/logic/nginx.rs:314-320`） | 已删除的 server/upstream 作为陈旧文件**永久残留** | ✅ 已修：整目录删除重建 |
 | 2 | `nginx -t` 失败时子文件不回滚 | `core/src/logic/nginx.rs:364-372` 只还原主配置 | conf.d 内坏文件留在原地，nginx 无法正常 reload | ✅ 已修：主配置 + conf.d 一并还原 |
 | 3 | nginx 路径/命令硬编码 | `reloadCmd\|testCmd\|nginxExe` 全项目 **0 命中**；重载固定 `systemctl reload nginx \|\| nginx -s reload`（`nginx.rs:242,383,412`） | Docker / 自定义 prefix / Windows **直接失效** | ✅ 已修：basic_settings 保留键 |
-| 4 | upstream default 值被吞 | `core/src/logic/nginx_generator.rs:598,601,604,607` 抑制 `weight=1`/`max_fails=3`/`fail_timeout=10s`/`max_conns=0` | 此类配置**无法复现** | ⬜ 待修 |
+| 4 | upstream default 值被吞 | `core/src/logic/nginx_generator.rs:601` 抑制 `max_fails=3` 等 | 此类配置**无法复现** | ✅ 已修：`*_explicit` 标记 |
+
+### P0-4 修复实证（重要）
+
+该缺陷**曾被长期掩盖**：13 项既有集成测试只校验「生成结果可解析回同结构」，
+不校验「生成文本是否忠实于输入」，而抑制阈值 `!= 3` 恰好命中测试数据里的值。
+
+实测证据（`testdata/nginx.conf:43` → `testdata/nginx_generated.conf:28`）：
+
+```
+输入：server 10.0.0.1:8080 weight=5 max_fails=3 fail_timeout=30s;
+输出：server 10.0.0.1:8080 weight=5 fail_timeout=30s ;     ← max_fails=3 静默消失
+```
+
+修复方式：新增 4 个 `*_explicit` 列（`weightExplicit`/`maxFailsExplicit`/
+`failTimeoutExplicit`/`maxConnsExplicit`），区分「用户未填写」与「用户显式填了默认值」。
+输出条件改为 `explicit || 值 != 默认值`。旧库该列为 NULL → false，**退回旧行为**，向后兼容。
+
+新增 3 项回归测试，并已验证其有效性——临时还原旧逻辑时其中 2 项会失败：
+
+| 测试 | 断言 |
+|---|---|
+| `test_p04_explicit_default_max_fails_is_emitted` | 显式 `max_fails=3` 必须输出 |
+| `test_p04_non_explicit_default_max_fails_is_suppressed` | 未显式且等于默认值时不输出（保持简洁） |
+| `test_p04_round_trip_preserves_explicit_default` | 解析 → 生成 往返不丢失 |
 
 ### 修复实现说明
 

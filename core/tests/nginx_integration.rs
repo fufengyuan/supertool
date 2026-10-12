@@ -2056,3 +2056,120 @@ fn test_all_nginx_configs() {
 
     eprintln!("\n========== All configs tested ==========");
 }
+
+// ============================================================================
+// P0-4 回归测试：upstream server 参数「显式等于默认值」必须被忠实复现
+// ============================================================================
+//
+// 背景：生成器原先用 `值 != 默认值` 决定是否输出参数，导致用户显式写的
+// `max_fails=3`（恰等于默认值 3）被静默丢弃，配置无法忠实复现。
+// 该缺陷曾长期未被发现：既有集成测试只校验「生成结果可解析回同结构」，
+// 不校验「生成文本是否忠实于输入」。
+//
+// 修复：引入 *_explicit 标记，区分「用户没填」与「用户填了默认值」。
+
+/// 显式填写 max_fails=3（等于默认值）时，必须原样输出
+#[test]
+fn test_p04_explicit_default_max_fails_is_emitted() {
+    let (conn, preset_id) = setup_full_db();
+
+    // 模拟「用户显式填了 max_fails=3」：值与默认值相同，但 explicit=true
+    conn.execute(
+        "UPDATE nginx_upstream_servers SET maxFails = 3, maxFailsExplicit = 1 WHERE id = 'us-1'",
+        [],
+    )
+    .unwrap();
+
+    let generated =
+        supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id).unwrap();
+
+    // 找到 us-1 对应的 server 行并断言 max_fails=3 出现
+    let line = generated
+        .lines()
+        .find(|l| l.contains("max_fails=3"))
+        .unwrap_or_else(|| {
+            panic!(
+                "P0-4 回归：显式的 max_fails=3 被丢弃。生成内容:\n{}",
+                generated
+            )
+        });
+    assert!(
+        line.contains("max_fails=3"),
+        "max_fails=3 未出现在行内: {}",
+        line
+    );
+}
+
+/// 未显式填写且等于默认值时，不应输出（保持配置简洁，行为不变）
+#[test]
+fn test_p04_non_explicit_default_max_fails_is_suppressed() {
+    let (conn, preset_id) = setup_full_db();
+
+    conn.execute(
+        "UPDATE nginx_upstream_servers SET maxFails = 3, maxFailsExplicit = 0 WHERE id = 'us-1'",
+        [],
+    )
+    .unwrap();
+
+    let generated =
+        supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id).unwrap();
+
+    // 逐行检查：us-1 是 10.0.0.1:8080，未显式时不应输出 max_fails=3
+    let offending: Vec<&str> = generated
+        .lines()
+        .filter(|l| {
+            l.trim_start().starts_with("server ")
+                && l.contains("10.0.0.1:8080")
+                && l.contains("max_fails=3")
+        })
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "非显式的默认 max_fails 不应输出，但出现了: {:?}",
+        offending
+    );
+}
+
+/// 完整往返：解析含 max_fails=3 的配置 → 生成 → 仍含 max_fails=3
+#[test]
+fn test_p04_round_trip_preserves_explicit_default() {
+    let src = r#"
+events { worker_connections 1024; }
+http {
+    upstream backend {
+        server 10.0.0.1:8080 weight=5 max_fails=3 fail_timeout=30s;
+    }
+    server {
+        listen 80;
+        server_name example.com;
+        location / {
+            proxy_pass http://backend;
+        }
+    }
+}
+"#;
+
+    let parsed = supertool_core::logic::nginx_parser::parse_nginx_config(src).unwrap();
+    let srv = &parsed.upstreams[0].servers[0];
+    assert!(
+        srv.max_fails_explicit,
+        "解析器应标记 max_fails 为显式填写"
+    );
+    assert_eq!(srv.max_fails, 3);
+
+    // 存入库后再生成，确认往返不丢失
+    let (conn, preset_id) = setup_full_db();
+    conn.execute(
+        "UPDATE nginx_upstream_servers SET maxFails = ?1, maxFailsExplicit = ?2 WHERE id = 'us-1'",
+        rusqlite::params![srv.max_fails, srv.max_fails_explicit as i64],
+    )
+    .unwrap();
+
+    let generated =
+        supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id).unwrap();
+    assert!(
+        generated.contains("max_fails=3"),
+        "往返后 max_fails=3 丢失。生成内容:\n{}",
+        generated
+    );
+}
