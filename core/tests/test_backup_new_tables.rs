@@ -494,6 +494,7 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
         .expect("query");
     assert_eq!(cfg_appr, 0, "前提：配置级审批应为关");
 
+    // 1) 非交互路径（CLI / MCP / 自动化）：必须被服务器级门禁拒绝
     let resp = supertool_core::commands_cicd::deploy_core(
         &svc,
         "cfg-1".to_string(),
@@ -508,7 +509,7 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
     assert_eq!(
         resp.get("requiresApproval").and_then(|v| v.as_bool()),
         Some(true),
-        "目标是生产机时必须要求审批，实际: {}",
+        "非交互路径下，目标是生产机时必须要求审批，实际: {}",
         resp
     );
     let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -516,6 +517,28 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
         msg.contains("目标服务器") && msg.contains("生产机"),
         "应命中**服务器级**检查并指出是哪台机（而非配置级），实际消息: {:?}",
         msg
+    );
+
+    // 2) 交互路径（GUI，人在操作）：**不应**被服务器级门禁拦下。
+    //    该标记拦的是自动化；若连 GUI 也拦，用户会看到「请去 GUI 确认」而 GUI
+    //    同样拒绝，形成死循环——2026-10 曾引入过这个回归，此处专门锁定。
+    let gui = supertool_core::commands_cicd::deploy_core_ex(
+        &svc,
+        "cfg-1".to_string(),
+        None,
+        None,
+        None,
+        supertool_core::commands_cicd::DeploySink::default(),
+        true, // interactive
+    )
+    .await
+    .expect("deploy_core_ex 应返回结果而非 panic");
+
+    assert_ne!(
+        gui.get("requiresApproval").and_then(|v| v.as_bool()),
+        Some(true),
+        "交互路径（GUI）不应被服务器级审批拦下（否则用户无法部署），实际: {}",
+        gui
     );
 
     let _ = std::fs::remove_dir_all(&dir);

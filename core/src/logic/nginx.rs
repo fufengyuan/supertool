@@ -214,8 +214,25 @@ impl CoreService {
         &self,
         server_ids: &[String],
         confirmed: Option<bool>,
+        interactive: bool,
     ) -> Result<(), String> {
         if confirmed == Some(true) {
+            return Ok(());
+        }
+        // 交互路径（GUI，人在操作）只受模块级开关约束，不受服务器级标记约束——
+        // 后者语义是「禁止**自动化**碰生产机」。若连 GUI 一起拦，用户会看到
+        // 「请在 GUI 中确认」而 GUI 同样拒绝，形成无法部署的死循环
+        // （2026-10 在 CICD 路径上引入过该回归，此处一并规避）。
+        if interactive {
+            let module_on = self
+                .get_setting("nginx_requires_approval")
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(|s| s == "true"))
+                .unwrap_or(false);
+            if module_on {
+                return Err("Nginx 已开启部署审批（生产环境），请确认后重试。".to_string());
+            }
             return Ok(());
         }
         // 第 1 层：模块级总开关
@@ -406,8 +423,22 @@ impl CoreService {
         content: &str,
         confirmed: Option<bool>,
     ) -> Result<ApiResponse<NginxDeployResult>, String> {
+        self.deploy_nginx_config_ex(server_id, config_path, content, confirmed, false)
+            .await
+    }
+
+    /// `deploy_nginx_config` 的完整版，`interactive` 表示「调用方是人工交互路径」
+    /// （GUI）。服务器级审批只拦非交互调用方，详见 `ensure_nginx_write_allowed`。
+    pub async fn deploy_nginx_config_ex(
+        &self,
+        server_id: &str,
+        config_path: &str,
+        content: &str,
+        confirmed: Option<bool>,
+        interactive: bool,
+    ) -> Result<ApiResponse<NginxDeployResult>, String> {
         // 审批门禁必须在任何写入之前（校验不过不产生任何副作用）
-        self.ensure_nginx_write_allowed(&[server_id.to_string()], confirmed)
+        self.ensure_nginx_write_allowed(&[server_id.to_string()], confirmed, interactive)
             .await?;
         // Ensure SSH connection before operation
         self.ensure_ssh_connected(server_id).await?;
@@ -1451,10 +1482,22 @@ impl CoreService {
         content: &str,
         confirmed: Option<bool>,
     ) -> Result<ApiResponse<serde_json::Value>, String> {
+        self.sync_nginx_preset_to_servers_ex(preset_id, content, confirmed, false)
+            .await
+    }
+
+    /// `sync_nginx_preset_to_servers` 的完整版（含 `interactive` 语义）。
+    pub async fn sync_nginx_preset_to_servers_ex(
+        &self,
+        preset_id: &str,
+        content: &str,
+        confirmed: Option<bool>,
+        interactive: bool,
+    ) -> Result<ApiResponse<serde_json::Value>, String> {
         let targets = self.resolve_sync_targets(preset_id)?;
         // 全部目标逐个过门禁：任一需审批即整体拒绝，避免「部署了一半」
         let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-        self.ensure_nginx_write_allowed(&ids, confirmed).await?;
+        self.ensure_nginx_write_allowed(&ids, confirmed, interactive).await?;
         if targets.is_empty() {
             return Ok(ApiResponse::err(
                 "没有可同步的目标服务器（请先绑定服务器或添加同步目标）".to_string(),

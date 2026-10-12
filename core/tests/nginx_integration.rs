@@ -2993,6 +2993,21 @@ async fn test_nginx_deploy_gate_enforced_in_core() {
         err
     );
 
+    // 1b) 交互路径（GUI，interactive=true）**不应**被服务器级门禁拦下。
+    //     该标记拦的是自动化；若连 GUI 也拦，用户会看到「请去 GUI 确认」而 GUI
+    //     同样拒绝，形成无法部署的死循环——2026-10 在 CICD 路径上引入过该回归，
+    //     nginx 此处一并锁定。
+    let gui = svc
+        .deploy_nginx_config_ex("srv-prod", "/etc/nginx/nginx.conf", "x", None, true)
+        .await;
+    if let Err(e) = gui {
+        assert!(
+            !e.contains("服务器") && !e.contains("生产环境需审批"),
+            "交互路径（GUI）不应被服务器级审批拦下（否则用户无法部署），实际: {}",
+            e
+        );
+    }
+
     // 2) confirmed=true（GUI 二次确认）应放行——放行后会因 SSH 连不上而失败，
     //    但错误不应再是审批相关（证明门禁已通过）
     let later = svc

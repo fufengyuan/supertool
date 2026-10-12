@@ -630,6 +630,27 @@ pub async fn deploy_core(
     environment: Option<String>,
     sink: DeploySink,
 ) -> Result<serde_json::Value, String> {
+    deploy_core_ex(core, config_id, confirmed, branch, environment, sink, false).await
+}
+
+/// `deploy_core` 的完整版，多一个 `interactive` 参数表示「调用方是人工交互路径」。
+///
+/// 为什么需要它：**服务器级审批**（`servers.requiresApproval`，语义是
+/// 「这台是生产，禁止**自动化**碰」）只应拦非交互调用方。GUI 是人在操作、
+/// 且已有自己的确认流程，若一并拦下会导致「提示去 GUI 确认」而 GUI 又拦——
+/// 用户彻底无法部署（2026-10 引入过一次该回归）。
+///
+/// 不能用 `confirmed` 反推调用方类型：GUI 的 confirmed 只回显配置级开关
+/// （配置级为关时传 None），与「是否人工路径」无关。
+pub async fn deploy_core_ex(
+    core: &CoreService,
+    config_id: String,
+    confirmed: Option<bool>,
+    branch: Option<String>,
+    environment: Option<String>,
+    sink: DeploySink,
+    interactive: bool,
+) -> Result<serde_json::Value, String> {
     // Get config from DB
     let cicd_config = core
         .db_read(|conn| cicd_get_config_by_id(conn, &config_id).map_err(|e| e.to_string()))??
@@ -654,7 +675,8 @@ pub async fn deploy_core(
     // 只拦「未显式确认」的情况——GUI 的交互式确认（confirmed=Some(true)）仍可通过。
     let gated = server_level_approval_gate(core, &cicd_config)?;
     if let Some(msg) = gated {
-        if confirmed != Some(true) {
+        // 交互路径（GUI，人在操作）放行：该标记拦的是自动化
+        if !interactive && confirmed != Some(true) {
             return Ok(serde_json::json!({
                 "success": false,
                 "requiresApproval": true,
