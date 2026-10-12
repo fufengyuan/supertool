@@ -452,6 +452,26 @@ impl NginxCert {
     }
 }
 
+/// 静态站点目录（对齐 nginxWebUI Www）：记录 webroot 路径 + 服务器，
+/// 支持把本地目录打包上传并解压到该路径。
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+pub struct NginxWwwDir {
+    pub id: String,
+    #[serde(rename = "presetId", default)]
+    pub preset_id: String,
+    pub name: String,
+    /// 目标机上的静态目录（webroot）
+    pub dir: String,
+    pub descr: String,
+    /// 目标服务器 id；空则回落 preset 的 serverId
+    #[serde(rename = "serverId", default)]
+    pub server_id: String,
+    #[serde(rename = "lastUploadAt", default)]
+    pub last_upload_at: String,
+    #[serde(rename = "createdAt", default)]
+    pub created_at: String,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub struct NginxTemplate {
     pub id: String,
@@ -973,6 +993,7 @@ pub fn delete_nginx_preset(db: &mut Database, id: &str) -> ApiResponse<()> {
         "nginx_params",
         "nginx_deny_allows",
         "nginx_passwords",
+        "nginx_www_dirs",
     ] {
         let sql = format!("DELETE FROM {} WHERE presetId = ?1", table);
         if let Err(e) = tx.execute(&sql, params![id]) {
@@ -1491,6 +1512,69 @@ pub fn update_nginx_cert(conn: &rusqlite::Connection, c: &NginxCert) -> rusqlite
 
 pub fn delete_nginx_cert(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
     delete_by_id(conn, "nginx_certs", id)
+}
+
+// ============ NginxWwwDir CRUD ============
+
+pub fn row_to_nginx_www_dir(row: &rusqlite::Row<'_>) -> rusqlite::Result<NginxWwwDir> {
+    Ok(NginxWwwDir {
+        id: row.get("id")?,
+        preset_id: row.get::<_, Option<String>>("presetId")?.unwrap_or_default(),
+        name: row.get("name")?,
+        dir: row.get("dir")?,
+        descr: row.get::<_, Option<String>>("descr")?.unwrap_or_default(),
+        server_id: row.get::<_, Option<String>>("serverId")?.unwrap_or_default(),
+        last_upload_at: row
+            .get::<_, Option<String>>("lastUploadAt")?
+            .unwrap_or_default(),
+        created_at: row
+            .get::<_, Option<String>>("createdAt")?
+            .unwrap_or_default(),
+    })
+}
+
+pub fn get_www_dirs_by_preset(
+    conn: &rusqlite::Connection,
+    preset_id: &str,
+) -> rusqlite::Result<Vec<NginxWwwDir>> {
+    get_all_by_preset(conn, "nginx_www_dirs", preset_id, row_to_nginx_www_dir)
+}
+
+pub fn get_www_dir_by_id(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<NginxWwwDir>> {
+    get_by_id_internal(conn, "nginx_www_dirs", id, row_to_nginx_www_dir)
+}
+
+pub fn add_nginx_www_dir(conn: &rusqlite::Connection, w: &NginxWwwDir) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO nginx_www_dirs (id, presetId, name, dir, descr, serverId, lastUploadAt, createdAt)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            w.id,
+            w.preset_id,
+            w.name,
+            w.dir,
+            w.descr,
+            w.server_id,
+            w.last_upload_at,
+            w.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_nginx_www_dir(conn: &rusqlite::Connection, w: &NginxWwwDir) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE nginx_www_dirs SET name=?2, dir=?3, descr=?4, serverId=?5, lastUploadAt=?6 WHERE id=?1",
+        params![w.id, w.name, w.dir, w.descr, w.server_id, w.last_upload_at],
+    )?;
+    Ok(())
+}
+
+pub fn delete_nginx_www_dir(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
+    delete_by_id(conn, "nginx_www_dirs", id)
 }
 
 // ============ NginxTemplate CRUD ============

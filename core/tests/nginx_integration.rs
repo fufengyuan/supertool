@@ -2628,3 +2628,60 @@ fn test_cert_loads_decrypted_for_acme_command() {
     assert!(!argv_part.contains("PLAIN_SECRET_456"), "凭据泄露进 acme.sh 参数: {}", argv_part);
     assert!(cmd.contains("Ali_Secret=PLAIN_SECRET_456"), "凭据应以明文进 heredoc");
 }
+
+// ============================================================================
+// 静态站点目录（www）
+// ============================================================================
+
+#[test]
+fn test_www_dir_crud_and_cascade() {
+    let tmp = std::env::temp_dir().join(format!("nginx_www_{}.db", uuid::Uuid::new_v4()));
+    let mut db = supertool_core::db::Database::new(&tmp).expect("建库");
+    let pid = "www-preset";
+    db.conn()
+        .execute(
+            "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+             VALUES (?1,'t','srv-1','/etc/nginx/nginx.conf','','',1,'t','t')",
+            rusqlite::params![pid],
+        )
+        .unwrap();
+
+    let item = supertool_core::db::nginx::NginxWwwDir {
+        id: "www-1".into(),
+        preset_id: pid.into(),
+        name: "官网".into(),
+        dir: "/var/www/example".into(),
+        descr: "静态站".into(),
+        server_id: String::new(), // 跟随预设
+        last_upload_at: String::new(),
+        created_at: "t".into(),
+    };
+    supertool_core::db::nginx::add_nginx_www_dir(db.conn(), &item).unwrap();
+
+    let got = supertool_core::db::nginx::get_www_dirs_by_preset(db.conn(), pid).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].dir, "/var/www/example");
+    assert!(got[0].server_id.is_empty(), "未指定服务器时应为空（由预设回落）");
+
+    // 更新
+    let mut upd = item.clone();
+    upd.name = "官网 v2".into();
+    upd.last_upload_at = "2026-10-12 12:00:00".into();
+    supertool_core::db::nginx::update_nginx_www_dir(db.conn(), &upd).unwrap();
+    let one = supertool_core::db::nginx::get_www_dir_by_id(db.conn(), "www-1")
+        .unwrap()
+        .expect("应存在");
+    assert_eq!(one.name, "官网 v2");
+    assert_eq!(one.last_upload_at, "2026-10-12 12:00:00");
+
+    // 级联：删除 preset 时静态站点记录一并清理
+    let resp = supertool_core::db::nginx::delete_nginx_preset(&mut db, pid);
+    assert!(resp.success, "删除 preset 应成功");
+    let after = supertool_core::db::nginx::get_www_dirs_by_preset(db.conn(), pid).unwrap();
+    assert!(
+        after.is_empty(),
+        "删除 preset 后静态站点记录必须级联清理（否则残留孤儿行）"
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&tmp);
+}

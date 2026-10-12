@@ -1125,6 +1125,13 @@ fn main() {
             commands::nginx::detect_acme_sh,
             commands::nginx::issue_nginx_cert,
             commands::nginx::renew_nginx_cert,
+            // 静态站点目录（www）
+            commands::nginx::get_www_dirs_by_preset,
+            commands::nginx::add_nginx_www_dir,
+            commands::nginx::update_nginx_www_dir,
+            commands::nginx::delete_nginx_www_dir,
+            commands::nginx::upload_nginx_www_dir,
+            commands::nginx::clean_nginx_www_dir,
             // Disk cleaner commands
             commands::disk_cleaner::get_home_dir,
             commands::disk_cleaner::get_disk_info,

@@ -1,0 +1,308 @@
+340	</div>
+341	</div>
+342	      3	
+343	<div class="layui-col-md8 pemDiv">
+344	<div class="layui-form-item">
+345	<label class="layui-form-label">&nbsp;</label>
+346	<div class="layui-input-block">
+347	<button type="button" class="layui-btn layui-btn-normal" onclick="selectCert()">${serverStr.selectCert}</button>
+348	</div>
+349	</div>
+350	     11	
+351	     12	
+352	<div class="layui-form-item" style="margin-bottom: 0px;">
+353	<label class="layui-form-label">${serverStr.pemPath}</label>
+354	<div class="layui-input-block">
+355	<button type="button" class="layui-btn layui-btn-sm liteBtn" id="pemBtn">${serverStr.uploadPem}</button>
+356	     17	
+357	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal liteBtn" style="width: 120px;" onclick="selectPem()">${commonStr.selectPath}</button>
+358	     19	
+359	<input type="hidden" name="pem" id="pem" class="layui-input">
+360	<div class="layui-form-mid layui-word-aux ellipsis" id="pemPath"></div>
+361	     22	
+362	</div>
+363	</div>
+364	<div class="layui-form-item" style="margin-bottom: 5px;">
+365	<label class="layui-form-label">${serverStr.keyPath}</label>
+366	<div class="layui-input-block">
+367	<button type="button" class="layui-btn layui-btn-sm liteBtn" id="keyBtn">${serverStr.uploadKey}</button>
+368	     29	
+369	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal liteBtn" style="width: 120px;" onclick="selectKey()">${commonStr.selectPath}</button>
+370	     31	
+371	<input type="hidden" name="key" id="key" class="layui-input">
+372	<div class="layui-form-mid layui-word-aux ellipsis" id="keyPath"></div>
+373	</div>
+374	</div>
+375	     36	
+376	<div class="layui-form-item">
+377	     38	
+378	<label class="layui-form-label">${serverStr.http2}</label>
+379	<div class="layui-input-inline" style="width: 250px;">
+380	<select name="http2" id="http2">
+381	<option value="2">${commonStr.yes} (${serverStr.http2New})</option>
+382	<option value="1">${commonStr.yes} (${serverStr.http2Old})</option>
+383	<option value="0">${commonStr.no}</option>
+384	</select>
+385	</div>
+386	</div>
+387	     48	
+388	<div class="layui-form-item">
+389	<label class="layui-form-label">${serverStr.protocols}</label>
+390	     51	
+391	<div class="layui-input-inline" style="width: 400px;">
+392	<input type="checkbox" class="protocols" id="TLSv1" lay-skin="primary" value="TLSv1" title="TLSv1">
+393	<input type="checkbox" class="protocols" id="TLSv1_1" lay-skin="primary" value="TLSv1.1" title="TLSv1.1">
+394	<input type="checkbox" class="protocols" id="TLSv1_2" lay-skin="primary" value="TLSv1.2" title="TLSv1.2">
+395	<input type="checkbox" class="protocols" id="TLSv1_3" lay-skin="primary" value="TLSv1.3" title="TLSv1.3">
+396	</div>
+397	</div>
+398	     59	
+399	<div class="layui-form-item proxyHttp">
+400	<label class="layui-form-label">${serverStr.httpToHttps}</label>
+401	<div class="layui-input-inline" style="width: 100px;">
+402	<select name="rewrite" id="rewrite" lay-filter="rewrite">
+403	<option value="1">${commonStr.yes}</option>
+404	<option value="0">${commonStr.no}</option>
+405	</select>
+406	</div>
+407	     68	
+408	<div id="rewriteListenDiv">
+409	<label class="layui-form-label">${serverStr.rewriteListen}</label>
+410	<div class="layui-input-inline">
+411	<input type="text" name="rewriteIp" id="rewriteIp" class="layui-input" style="width: 125px; display: inline-block;" placeholder="${serverStr.ipDefault}">
+412	<input type="text" name="rewriteListen" id="rewriteListen" style="width: 60px; display: inline-block;" class="layui-input" placeholder="${serverStr.port}">
+413	</div>
+414	</div>
+415	</div>
+416	     77	
+417	</div>
+418	</div>
+419	</div>
+420	     81	
+421	<div class="layui-container" style="margin-left: 0px;">
+422	<div style="width: 50px; display: inline-block;"></div>
+423	<div class="layui-inline">
+424	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal proxyHttp" onclick="addItem()">${serverStr.addLocation}</button>
+425	</div>
+426	<div class="layui-inline">
+427	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="setDenyAllow()">${serverStr.ipDenyAllow}</button>
+428	</div>
+429	<div class="layui-inline">
+430	<button type="button" class="layui-btn layui-btn-sm" onclick="serverParam()">${serverStr.extParm}</button>
+431	</div>
+432	     93						
+433	<textarea style="display: none;" id="serverParamJson" name="serverParamJson"></textarea>
+434	     95	
+435	<input type="hidden" id="denyAllow" name="denyAllow">
+436	<input type="hidden" id="denyId" name="denyId">
+437	<input type="hidden" id="allowId" name="allowId">
+438	</div>
+439	    100	
+440	    101	
+441	<div class="proxyHttp">
+442	<table class="layui-table" lay-size="sm">
+443	<thead>
+444	<tr>
+445	<th>${serverStr.status}</th>
+446	<th>${serverStr.listenPath}</th>
+447	<th>${serverStr.proxyType}</th>
+448	<th>${serverStr.proxyTarget}</th>
+449	<th style="width: 242px">${commonStr.operation}</th>
+450	</tr>
+451	</thead>
+452	<tbody id="itemList" class="itemList">
+453	    114	
+454	</tbody>
+455	</table>
+456	</div>
+457	    118	
+458	    119	
+459	<div class="layui-form-item center">
+460	<button type="button" class="layui-btn layui-btn-normal" onclick="addOver()">${commonStr.submit}</button>
+461	<button type="button" class="layui-btn" onclick="layer.closeAll()">${commonStr.close}</button>
+462	</div>
+463	</form>
+464	</div>
+465	    126	
+466	<div id="paramJsonDiv" style="display: none; padding: 15px;">
+467	<div >
+468	<div class="layui-inline">
+469	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="addParam()">${serverStr.addParm}</button>
+470	</div>
+471	<div class="layui-inline">
+472	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="selectTemplate('paramList')">${serverStr.addTemplate}</button>
+473	</div>
+474	<div class="layui-inline">
+475	<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="selectTemplateAsParam('paramList')">${serverStr.addTemplateAsParam}</button>
+476	</div>
+477	</div>
+478	<div>
+479	<input type="hidden" id="targertId">
+480	<table class="layui-table layui-form" lay-size="sm">
+481	<thead>
+482	<tr>
+483	<th>${commonStr.name}</th>
+484	<th>${commonStr.value}</th>
+485	<th style="width: 120px;">${serverStr.paramPosition}</th>
+486	<th style="width: 170px;">${commonStr.operation}</th>
+487	</tr>
+488	</thead>
+489	<tbody id="paramList">
+490	    151	
+491	</tbody>
+492	</table>
+493	</div>
+494	    155	
+495	<div class="layui-form-item center">
+496	<button type="button" class="layui-btn layui-btn-normal" onclick="addParamOver()">${commonStr.submit}</button>
+497	<button type="button" class="layui-btn" onclick="layer.close(paramIndex)">${commonStr.close}</button>
+498	</div>
+499	</div>
+500	    161	
+501	<div id="upstreamSelect" style="display: none;">
+502	<div class="layui-inline" style="width: 90px;">
+503	<select name="upstreamType">
+504	<option value="http">http</option>
+505	<option value="https">https</option>
+506	</select>
+507	</div>
+508	<div class="layui-inline" style="width: 90px;">
+509	<select name="upstreamId">
+510	<#list upstreamList as upstream>
+511	<option value="${upstream.id}">${upstream.name}</option>
+512	</#list>
+513	    174	
+514	<#if upstreamList?size==0>
+515	<option value="">${serverStr.noUpstream}</option>
+516	</#if>
+517	</select>
+518	</div>
+519	<div class="layui-inline" style="width: 90px;">
+520	<input type="text" name="upstreamPath" class="layui-input" placeholder="${serverStr.extPathTips}">
+521	</div>
+522	</div>
+523	    184	
+524	<div id="certDiv" style="padding: 15px; display: none">
+525	<div class="layui-form">
+526	<div class="layui-form-item">
+527	<label class="layui-form-label">${serverStr.selectCert}</label>
+528	<div class="layui-input-inline">
+529	<select name="certId" id="certId" lay-search>
+530	<#if certList?size==0>
+531	<option value="">${commonStr.pleaseSelect}</option>
+532	</#if>
+533	    194	
+534	<#list certList as cert>
+535	<option value="${cert.id}">${cert.domain}</option>
+536	</#list>
+537	</select>
+538	</div>
+539	</div>
+540	    201	
+541	<div class="layui-form-item center">
+542	<button type="button" class="layui-btn layui-btn-normal" onclick="selectCertOver()">${commonStr.submit}</button>
+543	<button type="button" class="layui-btn" onclick="layer.close(certIndex)">${commonStr.close}</button>
+544	</div>
+545	</div>
+546	</div>
+547	<!-- 选择导入文件弹出框 -->
+548	<div class="layui-form" id="importDiv" style="padding: 15px; display: none">
+549	    210	
+550	<div class="layui-form-item">
+551	<div class="layui-input-inline" style="width: 400px;">
+552	<div class="layui-form-mid layui-word-aux">${serverStr.importMsg}</div>
+553	</div>
+554	</div>
+555	    216	
+556	<div class="layui-form-item">
+557	<div class="layui-input-inline">
+558	<input type="text" id="nginxPath" name="nginxPath" class="layui-input" placeholder="${commonStr.filePath}">
+559	</div>
+560	    221	
+561	<div class="layui-input-inline">
+562	<i class="layui-icon layui-icon-export" onclick="selectRootCustom('nginxPath')"></i>
+563	</div>
+564	</div>
+565	    226	
+566	    227	
+567	<div class="layui-form-item center">
+568	<button type="button" class="layui-btn layui-btn-normal" onclick="importServer()">${serverStr.importServer}</button>
+569	<button type="button" class="layui-btn" onclick="layer.close(importIndex)">${commonStr.close}</button>
+570	</div>
+571	</div>
+572	    233	
+573	    234	
+574	<div class="layui-form" id="descrDiv" style="padding: 15px; display: none">
+575	<input type="hidden" id="serverId" name="serverId">
+576	<div class="layui-form-item">
+577	<div class="layui-input-inline" style="width: 100%;">
+578	<textarea id="descr" name="descr" class="layui-textarea" style="height: 200px;"></textarea>
+579	</div>
+580	</div>
+581	<div class="layui-form-item center">
+582	<button type="button" class="layui-btn layui-btn-normal" onclick="editDescrOver()">${commonStr.ok}</button>
+583	<button type="button" class="layui-btn" onclick="layer.closeAll()">${commonStr.close}</button>
+584	</div>
+585	</div>
+586	    247	
+587	    248	
+588	<div class="layui-form" id="denyAllowDiv" style="padding: 15px; display: none">
+589	<div class="layui-form-item">
+590	<label class="layui-form-label">${serverStr.denyAllowModel}</label>
+591	<div class="layui-input-inline" style="width: 250px;">
+592	<select id="denyAllowValue" lay-filter="denyAllowValue">
+593	<option value="0">${serverStr.normalMode}</option>
+594	<option value="1">${serverStr.blackMode}</option>
+595	<option value="2">${serverStr.whiteMode}</option>
+596	<option value="3">${serverStr.blackWhiteMode}</option>
+597	</select>
+598	</div>
+599	</div>
+600	    261	
+601	<div class="layui-form-item" id="denyDiv">
+602	<label class="layui-form-label">${serverStr.blacklist}</label>
+603	<div class="layui-input-inline" style="width: 250px;">
+604	<select id="denyIdValue">
+605	<#if denyAllowList?size==0>
+606	<option value="">${commonStr.pleaseSelect}</option>
+607	</#if>
+608	    269	
+609	<#list denyAllowList as denyAllow>
+610	<option value="${denyAllow.id}">${denyAllow.name}</option>
+611	</#list>
+612	</select>
+613	</div>
+614	</div>
+615	    276	
+616	<div class="layui-form-item" id="allowDiv">
+617	<label class="layui-form-label">${serverStr.whitelist}</label>
+618	<div class="layui-input-inline" style="width: 250px;">
+619	<select id="allowIdValue">
+620	<#if denyAllowList?size==0>
+621	<option value="">${commonStr.pleaseSelect}</option>
+622	</#if>
+623	    284	
+624	<#list denyAllowList as denyAllow>
+625	<option value="${denyAllow.id}">${denyAllow.name}</option>
+626	</#list>
+627	</select>
+628	</div>
+629	</div>
+630	    291	
+631	    292	
+632	<div class="layui-form-item center">
+633	<button type="button" class="layui-btn layui-btn-normal" onclick="setDenyAllowOver()">${commonStr.ok}</button>
+634	<button type="button" class="layui-btn" onclick="layer.close(denyAllowIndex)">${commonStr.close}</button>
+635	</div>
+636	</div>
+637	    298	
+638	</div>
+639	    300	
+640	<#include '/adminPage/script.html'/>
+641	<#include '/adminPage/select_root.html'/>
+642	<#include '/adminPage/select_template.html'/>
+643	<#include '/adminPage/select_preview.html'/>
+644	<script src="${ctx}/js/adminPage/server/index.js?v=${jsrandom}" type="text/javascript"></script>
+645	</body>
+646	    307	
+647	    308	

@@ -1,0 +1,269 @@
+533	fn append_upstream(conn: &Connection, u: &NginxUpstream, out: &mut String) -> Result<(), String> {
+534	    // Description as comments - BEFORE the block starts (matching nginxWebUI)
+535	    // nginxWebUI uses 2-space indent for http block first level
+536	    if !u.descr.is_empty() {
+537	        for line in u.descr.lines() {
+538	            if !line.trim().is_empty() {
+539	                out.push_str(&format!("  # {}\n", line.trim()));
+540	            }
+541	        }
+542	    }
+543	
+544	    out.push_str(&format!("  upstream {} {{\n", u.name));
+545	
+546	    // Strategy
+547	    if u.strategy == "ip_hash" {
+548	        out.push_str("        ip_hash;\n");
+549	    } else if u.strategy == "least_conn" {
+550	        out.push_str("        least_conn;\n");
+551	    } else if u.strategy == "random" {
+552	        out.push_str("        random;\n");
+553	    } else if u.strategy == "sticky" {
+554	        out.push_str("        sticky;\n");
+555	    } else if u.strategy == "least_time" {
+556	        out.push_str("        least_time;\n");
+557	    }
+558	
+559	    // Custom params - prepend mode (position=1, matching nginxWebUI HTTP upstream)
+560	    if !u.param_json.is_empty() {
+561	        if let Ok(extras) = serde_json::from_str::<Vec<serde_json::Value>>(&u.param_json) {
+562	            for extra in &extras {
+563	                let pos = extra.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
+564	                if pos == 1 {
+565	                    // Check if this entry references a template
+566	                    if let Some(tid) = extra.get("templateId").and_then(|v| v.as_str()) {
+567	                        if !tid.is_empty() {
+568	                            if let Ok(Some(tpl)) = get_nginx_template_by_id(conn, tid) {
+569	                                for line in tpl.content.lines() {
+570	                                    out.push_str(&format!("        {}\n", line));
+571	                                }
+572	                                continue;
+573	                            }
+574	                        }
+575	                    }
+576	                    let name = extra.get("name").and_then(|v| v.as_str()).unwrap_or("");
+577	                    let value = extra.get("value").and_then(|v| v.as_str()).unwrap_or("");
+578	                    if !name.is_empty() {
+579	                        if name == "if" || value.contains('{') {
+580	                            out.push_str(&format!("    if {}\n", value));
+581	                        } else {
+582	                            out.push_str(&format!("        {} {};\n", name, value));
+583	                        }
+584	                    }
+585	                }
+586	            }
+587	        }
+588	    }
+589	
+590	    // Upstream servers
+591	    // Upstream servers - nginxWebUI uses 4-space indent inside upstream
+592	    let servers = crate::db::nginx::get_upstream_servers(conn, &u.id).map_err(|e| e.to_string())?;
+593	    for srv in &servers {
+594	        if !srv.enabled {
+595	            continue;
+596	        }
+597	        out.push_str(&format!("    server {}:{}", srv.address, srv.port));
+598	        if srv.weight > 1 {
+599	            out.push_str(&format!(" weight={}", srv.weight));
+600	        }
+601	        if srv.max_fails != 3 {
+602	            out.push_str(&format!(" max_fails={}", srv.max_fails));
+603	        }
+604	        if !srv.fail_timeout.is_empty() && srv.fail_timeout != "10s" {
+605	            out.push_str(&format!(" fail_timeout={}", srv.fail_timeout));
+606	        }
+607	        if srv.max_conns > 0 {
+608	            out.push_str(&format!(" max_conns={}", srv.max_conns));
+609	        }
+610	        if srv.backup {
+611	            out.push_str(" backup");
+612	        }
+613	        if srv.down {
+614	            out.push_str(" down");
+615	        }
+616	        if !srv.param.is_empty() {
+617	            out.push_str(&format!(" {}", srv.param));
+618	        }
+619	        // nginxWebUI style: space before semicolon
+620	        out.push_str(" ;\n");
+621	    }
+622	
+623	    // Custom params - append mode (position=0 or null, matching nginxWebUI HTTP upstream)
+624	    if !u.param_json.is_empty() {
+625	        if let Ok(extras) = serde_json::from_str::<Vec<serde_json::Value>>(&u.param_json) {
+626	            for extra in &extras {
+627	                let pos = extra.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
+628	                if pos == 0 {
+629	                    let name = extra.get("name").and_then(|v| v.as_str()).unwrap_or("");
+630	                    let value = extra.get("value").and_then(|v| v.as_str()).unwrap_or("");
+631	                    if !name.is_empty() {
+632	                        if name == "if" || value.contains('{') {
+633	                            out.push_str(&format!("    if {}\n", value));
+634	                        } else {
+635	                            out.push_str(&format!("        {} {};\n", name, value));
+636	                        }
+637	                    }
+638	                }
+639	            }
+640	        }
+641	    }
+642	
+643	    out.push_str("  }\n");
+644	    Ok(())
+645	}
+646	
+647	fn append_server_block(conn: &Connection, s: &NginxServer, out: &mut String) -> Result<(), String> {
+=== STREAM ===
+1318	fn append_stream_block(conn: &Connection, preset_id: &str, out: &mut String) -> Result<(), String> {
+1319	    let streams =
+1320	        crate::db::nginx::get_streams_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
+1321	    if streams.is_empty() {
+1322	        return Ok(());
+1323	    }
+1324	
+1325	    out.push_str("stream {\n");
+1326	    // Stream upstreams (proxy_type=1) - output BEFORE stream servers
+1327	    let all_upstreams = get_upstreams_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
+1328	    for u in &all_upstreams {
+1329	        if u.proxy_type == 1 { // Stream upstream
+1330	            append_upstream(conn, u, out)?;
+1331	        }
+1332	    }
+1333	    // Global stream-level IP blacklist/whitelist
+1334	    append_global_deny_allow(conn, preset_id, "stream", out)?;
+1335	    for s in &streams {
+1336	        if !s.enabled {
+1337	            continue;
+1338	        }
+1339	        // Description as comments - BEFORE the server block
+1340	        if !s.descr.is_empty() {
+1341	            for line in s.descr.lines() {
+1342	                if !line.trim().is_empty() {
+1343	                    out.push_str(&format!("    # {}\n", line.trim()));
+1344	                }
+1345	            }
+1346	        }
+1347	        out.push_str(&format!("    server {{\n"));
+1348	        out.push_str(&format!("    listen {};\n", s.listen));
+1349	        if s.ssl {
+1350	            if !s.cert_id.is_empty() {
+1351	                let (pem, key) = get_cert_path(conn, &s.cert_id);
+1352	                if !pem.is_empty() {
+1353	                    out.push_str(&format!("        ssl_certificate {};\n", handle_path(&pem)));
+1354	                }
+1355	                if !key.is_empty() {
+1356	                    out.push_str(&format!(
+1357	                        "        ssl_certificate_key {};\n",
+1358	                        handle_path(&key)
+1359	                    ));
+1360	                }
+1361	            }
+1362	            out.push_str("        ssl_protocols TLSv1.2 TLSv1.3;\n");
+1363	        }
+1364	        if !s.protocol.is_empty() {
+1365	            out.push_str(&format!("        protocol {};\n", s.protocol));
+1366	        }
+1367	        if !s.proxy_upstream_id.is_empty() {
+1368	            let upstream_name = get_upstream_name(conn, &s.proxy_upstream_id);
+1369	            out.push_str(&format!("        proxy_pass {};\n", upstream_name));
+1370	        } else if !s.proxy_pass.is_empty() {
+1371	            out.push_str(&format!("        proxy_pass {};\n", s.proxy_pass));
+1372	        }
+1373	        // Custom params - prepend mode
+1374	        append_stream_param_json_prepend(conn, s, out);
+1375	        out.push_str("  }\n\n");
+1376	    }
+1377	    out.push_str("}\n\n");
+1378	    Ok(())
+1379	}
+1380	
+1381	/// Decomposed version: extract stream upstreams and servers into sub-files
+1382	fn append_stream_block_decomposed(
+1383	    conn: &Connection,
+1384	    preset_id: &str,
+1385	    out: &mut String,
+1386	    sub_files: &mut Vec<NginxSubFile>,
+1387	) -> Result<(), String> {
+1388	    let streams =
+1389	        crate::db::nginx::get_streams_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
+1390	    if streams.is_empty() {
+1391	        return Ok(());
+1392	    }
+1393	
+1394	    // Stream upstreams 分解到子文件，include 放在 stream{} 块内
+1395	    let upstreams = get_upstreams_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
+1396	    let mut stream_upstream_includes: Vec<String> = Vec::new();
+1397	    for u in &upstreams {
+1398	        if u.proxy_type != 1 {
+1399	            continue;
+1400	        }
+1401	        let mut sub = String::new();
+1402	        append_upstream(conn, u, &mut sub)?;
+1403	        let filename = sanitize_filename(&format!("stream-upstream-{}.conf", u.name));
+1404	        add_sub_file(sub_files, &filename, &sub);
+1405	        stream_upstream_includes.push(filename);
+1406	    }
+1407	
+1408	    out.push_str("stream {\n");
+1409	    // Stream upstreams (proxy_type=1) - 通过 include 引用子文件，避免重复输出
+1410	    for filename in &stream_upstream_includes {
+1411	        out.push_str(&format!("    include conf.d/{};\n", filename));
+1412	    }
+1413	    // Global stream-level IP blacklist/whitelist
+1414	    append_global_deny_allow(conn, preset_id, "stream", out)?;
+1415	    for s in &streams {
+1416	        if !s.enabled {
+1417	            continue;
+1418	        }
+1419	
+1420	        // Generate stream server block into sub-file
+1421	        let mut sub = String::new();
+1422	        // Description as comments - BEFORE the server block
+1423	        if !s.descr.is_empty() {
+1424	            for line in s.descr.lines() {
+1425	                if !line.trim().is_empty() {
+1426	                    sub.push_str(&format!("    # {}\n", line.trim()));
+1427	                }
+1428	            }
+1429	        }
+1430	        sub.push_str(&format!("    server {{\n"));
+1431	        sub.push_str(&format!("    listen {};\n", s.listen));
+1432	        if s.ssl {
+1433	            if !s.cert_id.is_empty() {
+1434	                let (pem, key) = get_cert_path(conn, &s.cert_id);
+1435	                if !pem.is_empty() {
+1436	                    sub.push_str(&format!("        ssl_certificate {};\n", handle_path(&pem)));
+1437	                }
+1438	                if !key.is_empty() {
+1439	                    sub.push_str(&format!(
+1440	                        "        ssl_certificate_key {};\n",
+1441	                        handle_path(&key)
+1442	                    ));
+1443	                }
+1444	            }
+1445	            sub.push_str("        ssl_protocols TLSv1.2 TLSv1.3;\n");
+1446	        }
+1447	        if !s.proxy_upstream_id.is_empty() {
+1448	            let upstream_name = get_upstream_name(conn, &s.proxy_upstream_id);
+1449	            sub.push_str(&format!("        proxy_pass {};\n", upstream_name));
+1450	        } else if !s.proxy_pass.is_empty() {
+1451	            sub.push_str(&format!("        proxy_pass {};\n", s.proxy_pass));
+1452	        }
+1453	        // Custom params - prepend mode
+1454	        append_stream_param_json_prepend(conn, s, &mut sub);
+1455	        sub.push_str("    }\n\n");
+1456	
+1457	        let name = format!("stream-{}", s.listen);
+1458	        let filename = sanitize_filename(&format!("{}.conf", name));
+1459	        add_sub_file(sub_files, &filename, &sub);
+1460	        out.push_str(&format!("    include conf.d/{};\n", filename));
+1461	    }
+1462	    out.push_str("}\n\n");
+1463	    Ok(())
+1464	}
+1465	
+1466	// ============ Extra helpers needed for the generator ============
+1467	
+1468	pub fn get_cert_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<NginxCert>> {
+1469	    let mut stmt = conn.prepare("SELECT * FROM nginx_certs WHERE id = ?1")?;
+1470	    match stmt.query_row(rusqlite::params![id], row_to_nginx_cert) {

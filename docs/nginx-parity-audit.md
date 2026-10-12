@@ -296,7 +296,12 @@ Token API（用 CLI/MCP 替代 HTTP）、About/Update（仅检查无自动升级
 - ✅ ACME 自动签发与续签
 - ✅ 节点健康监控 + 告警
 - ✅ nginx 二进制路径/命令/prefix 可配置
-- ⬜ 剩余：www 静态站、SSO、模板结构化子参数、nginx 日志绑定、系统监控、RBAC 细化
+- ✅ www 静态站管理（`nginx_www_dirs` 表 + 本地目录打包上传解压，复用既有
+  `sftp_upload_dir_as_zip`；清空目录内容；前端「静态站点」tab）
+- ⬜ 剩余：SSO、nginx 日志绑定、系统监控、RBAC 细化
+- ❌ 模板结构化子参数：**经复核不是缺口**——参考端 Template = name + def(死字段) +
+  Param 子项；supertool Template = name + content(自由文本) + param_json 存 templateId，
+  且 server/location 已可选用模板（`ServerPage.vue:474`）。功能等价，仅存储形态不同。
 
 **历史优先级判断（已执行完毕）**：P0 四项属「已实现但行为不正确」，
 风险高于任何未实现功能，故最先处理——事后看判断正确：

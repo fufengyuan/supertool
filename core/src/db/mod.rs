@@ -656,7 +656,21 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             FOREIGN KEY (presetId) REFERENCES nginx_presets(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS nginx_www_dirs (
+            id TEXT PRIMARY KEY,
+            presetId TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL DEFAULT '',
+            dir TEXT NOT NULL DEFAULT '',
+            descr TEXT NOT NULL DEFAULT '',
+            serverId TEXT NOT NULL DEFAULT '',
+            lastUploadAt TEXT NOT NULL DEFAULT '',
+            sort INTEGER NOT NULL DEFAULT 0,
+            createdAt TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (presetId) REFERENCES nginx_presets(id) ON DELETE CASCADE
+        );
+
         CREATE INDEX IF NOT EXISTS idx_nginx_params_preset ON nginx_params(presetId);
+        CREATE INDEX IF NOT EXISTS idx_nginx_www_dirs_preset ON nginx_www_dirs(presetId);
         CREATE INDEX IF NOT EXISTS idx_nginx_deny_allows_preset ON nginx_deny_allows(presetId);
         CREATE INDEX IF NOT EXISTS idx_nginx_passwords_preset ON nginx_passwords(presetId);
 
@@ -916,6 +930,11 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     // 对齐 nginxWebUI UpstreamServer.monitorStatus
     let _ = conn.execute(
         "ALTER TABLE nginx_upstream_servers ADD COLUMN monitorStatus INTEGER DEFAULT -1",
+        [],
+    );
+    // Migration: 静态站点目录表补 sort（通用按预设查询助手要求 ORDER BY sort）
+    let _ = conn.execute(
+        "ALTER TABLE nginx_www_dirs ADD COLUMN sort INTEGER NOT NULL DEFAULT 0",
         [],
     );
     let _ = conn.execute(

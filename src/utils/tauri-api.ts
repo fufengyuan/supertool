@@ -1881,6 +1881,13 @@ export function useNginxAPI() {
     detectAcmeSh: async (serverId: string): Promise<any> => tauriCall('detect_acme_sh', { serverId }),
     issueNginxCert: async (certId: string): Promise<any> => tauriCall('issue_nginx_cert', { certId }),
     renewNginxCert: async (certId: string): Promise<any> => tauriCall('renew_nginx_cert', { certId }),
+    // 静态站点目录（www）
+    getWwwDirsByPreset: async (presetId: string): Promise<any> => tauriCall('get_www_dirs_by_preset', { presetId }),
+    addNginxWwwDir: async (item: any): Promise<any> => tauriCall('add_nginx_www_dir', { item }),
+    updateNginxWwwDir: async (item: any): Promise<any> => tauriCall('update_nginx_www_dir', { item }),
+    deleteNginxWwwDir: async (id: string): Promise<any> => tauriCall('delete_nginx_www_dir', { id }),
+    uploadNginxWwwDir: async (id: string, localDir: string): Promise<any> => tauriCall('upload_nginx_www_dir', { id, localDir }),
+    cleanNginxWwwDir: async (id: string): Promise<any> => tauriCall('clean_nginx_www_dir', { id }),
   };
 }
 
@@ -2676,6 +2683,12 @@ export interface TauriAPI {
   detectAcmeSh: (serverId: string) => Promise<any>
   issueNginxCert: (certId: string) => Promise<any>
   renewNginxCert: (certId: string) => Promise<any>
+  getWwwDirsByPreset: (presetId: string) => Promise<any>
+  addNginxWwwDir: (item: any) => Promise<any>
+  updateNginxWwwDir: (item: any) => Promise<any>
+  deleteNginxWwwDir: (id: string) => Promise<any>
+  uploadNginxWwwDir: (id: string, localDir: string) => Promise<any>
+  cleanNginxWwwDir: (id: string) => Promise<any>
   // Alert
   getEmailConfig: () => Promise<any>
   saveEmailConfig: (config: any) => Promise<any>
@@ -3092,6 +3105,12 @@ export function getTauriAPI(): TauriAPI {
     detectAcmeSh: nginx.detectAcmeSh,
     issueNginxCert: nginx.issueNginxCert,
     renewNginxCert: nginx.renewNginxCert,
+    getWwwDirsByPreset: nginx.getWwwDirsByPreset,
+    addNginxWwwDir: nginx.addNginxWwwDir,
+    updateNginxWwwDir: nginx.updateNginxWwwDir,
+    deleteNginxWwwDir: nginx.deleteNginxWwwDir,
+    uploadNginxWwwDir: nginx.uploadNginxWwwDir,
+    cleanNginxWwwDir: nginx.cleanNginxWwwDir,
     // Alert
     getEmailConfig: alert.getEmailConfig,
     saveEmailConfig: alert.saveEmailConfig,

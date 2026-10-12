@@ -1,0 +1,284 @@
+647	fn append_server_block(conn: &Connection, s: &NginxServer, out: &mut String) -> Result<(), String> {
+648	    let locations =
+649	        crate::db::nginx::get_locations_by_server(conn, &s.id).map_err(|e| e.to_string())?;
+650	    append_server_block_inner(conn, s, &locations, out)
+651	}
+652	
+653	/// Shared server block generation logic used by both DB-backed and preview paths
+654	fn append_server_block_inner(
+655	    conn: &Connection,
+656	    s: &NginxServer,
+657	    locations: &[NginxLocation],
+658	    out: &mut String,
+659	) -> Result<(), String> {
+660	    // Description as comments
+661	    if !s.descr.is_empty() {
+662	        for line in s.descr.lines() {
+663	            if !line.trim().is_empty() {
+664	                out.push_str(&format!("    # {}\n", line.trim()));
+665	            }
+666	        }
+667	    }
+668	
+669	    out.push_str("  server {\n");
+670	
+671	    if s.proxy_type == 0 {
+672	        // HTTP proxy
+673	
+674	        // server_name
+675	        if !s.server_name.is_empty() {
+676	            out.push_str(&format!("    server_name {};\n", s.server_name));
+677	        }
+678	
+679	        // listen directive (BEFORE http2/ssl_certs, matching nginxWebUI order)
+680	        // SSL listen (443 ssl) goes first, then http2 on, then ssl_certs
+681	        let ports = parse_ports(&s.listen);
+682	        for port in &ports {
+683	            let mut listen_val = format!("listen {}", port);
+684	            if s.def {
+685	                listen_val += " default_server";
+686	            }
+687	            if s.proxy_protocol {
+688	                listen_val += " proxy_protocol";
+689	            }
+690	            if s.ssl {
+691	                listen_val += " ssl";
+692	                if s.http2 == 1 {
+693	                    listen_val += " http2";
+694	                } // old-style http2
+695	            }
+696	            out.push_str(&format!("    {};\n", listen_val));
+697	        }
+698	        if s.ipv6 {
+699	            for port in &ports {
+700	                let mut listen_ipv6 = format!("listen [::]:{}", port);
+701	                if s.def {
+702	                    listen_ipv6 += " default_server";
+703	                }
+704	                if s.proxy_protocol {
+705	                    listen_ipv6 += " proxy_protocol";
+706	                }
+707	                if s.ssl {
+708	                    listen_ipv6 += " ssl";
+709	                }
+710	                out.push_str(&format!("    {};\n", listen_ipv6));
+711	            }
+712	        }
+713	
+714	        // HTTP2 new-style (http2 on;) - AFTER listen, BEFORE ssl_certs
+715	        if s.ssl && s.http2 == 2 {
+716	            out.push_str("    http2 on;\n");
+717	        }
+718	
+719	        // Password auth (after http2 on, before SSL)
+720	        if !s.password_id.is_empty() {
+721	            // Look up Password by ID
+722	            if let Ok(Some(pw)) = get_password_by_id(conn, &s.password_id) {
+723	                if !pw.descr.is_empty() {
+724	                    out.push_str(&format!("    auth_basic           \"{}\";\n", pw.descr));
+725	                }
+726	                if !pw.path.is_empty() {
+727	                    out.push_str(&format!(
+728	                        "    auth_basic_user_file {};\n",
+729	                        handle_path(&pw.path)
+730	                    ));
+731	                }
+732	            }
+733	        }
+734	
+735	// SSL certs (after http2 on, before listen)
+736	        if s.ssl {
+737	            // Use pem/key directly from server fields (imported configs)
+738	            if !s.pem.is_empty() {
+739	                out.push_str(&format!(
+740	                    "    ssl_certificate {};\n",
+741	                    handle_path(&s.pem)
+742	                ));
+743	            }
+744	            if !s.key.is_empty() {
+745	                out.push_str(&format!(
+746	                    "    ssl_certificate_key {};\n",
+747	                    handle_path(&s.key)
+748	                ));
+749	            }
+750	            // Or lookup cert by ID if pem/key are empty
+751	            if s.pem.is_empty() && s.key.is_empty() && !s.cert_id.is_empty() {
+752	                if let Ok(Some(cert)) = get_cert_by_id(conn, &s.cert_id) {
+753	                    out.push_str(&format!(
+754	                        "    ssl_certificate {};\n",
+755	                        handle_path(&cert.pem)
+756	                    ));
+757	                    out.push_str(&format!(
+758	                        "    ssl_certificate_key {};\n",
+759	                        handle_path(&cert.key)
+760	                    ));
+761	                }
+762	            }
+763	            if !s.protocols.is_empty() {
+764	                out.push_str(&format!(
+765	                    "    ssl_protocols {};\n",
+766	                    s.protocols.replace(",", " ")
+767	                ));
+768	            }
+769	        }
+770	
+771	        // IP blacklist/whitelist (before custom params)
+772	        if s.deny_allow > 0 {
+773	            if !s.deny_id.is_empty() || s.deny_allow == 2 || s.deny_allow == 3 {
+774	                if let Ok(Some(da)) = get_deny_allow_by_id(
+775	                    conn,
+776	                    if s.deny_allow == 2 {
+777	                        &s.allow_id
+778	                    } else {
+779	                        &s.deny_id
+780	                    },
+781	                ) {
+782	                    for ip in da.ip.lines() {
+783	                        let ip = ip.trim();
+784	                        if !ip.is_empty() {
+785	                            if s.deny_allow == 1 || s.deny_allow == 3 {
+786	                                out.push_str(&format!("        deny {};\n", ip));
+787	                            }
+788	                            if s.deny_allow == 2 || s.deny_allow == 3 {
+789	                                out.push_str(&format!("        allow {};\n", ip));
+790	                            }
+791	                        }
+792	                    }
+793	                }
+794	            }
+795	            if s.deny_allow == 1 {
+796	                out.push_str("        allow all;\n");
+797	            }
+798	            if s.deny_allow == 2 {
+799	                out.push_str("        deny all;\n");
+800	            }
+801	        }
+802	
+803	        // Rewrite listen (HTTP→HTTPS redirect second port) - output listen 80 AFTER SSL directives
+804	        if s.rewrite && !s.rewrite_listen.is_empty() && s.rewrite_listen != s.listen {
+805	            out.push_str(&format!("    listen {};\n", s.rewrite_listen));
+806	            // IPv6 for rewrite_listen
+807	            if s.ipv6 {
+808	                let rewrite_port = s
+809	                    .rewrite_listen
+810	                    .rsplit(':')
+811	                    .next()
+812	                    .unwrap_or(&s.rewrite_listen);
+813	                out.push_str(&format!("    listen [::]:{};\n", rewrite_port));
+814	            }
+815	        }
+816	
+817	        // HTTP→HTTPS redirect if block (BEFORE locations, matching nginxWebUI)
+818	        // nginxWebUI outputs if block before locations
+819	        // return 301 should redirect to SSL listen port (443), not rewrite_listen port (80)
+820	// Rewrite HTTP->HTTPS redirect if block
+821	        if s.ssl && s.rewrite {
+822	            let port = s.listen.rsplit(':').next().unwrap_or(&s.listen).to_string();
+823	            out.push_str(&format!(
+824	                "    if ($scheme = http) {{\n      return 301 https://$host:{}$request_uri;\n    }}\n",
+825	                port
+826	            ));
+827	        }
+828	
+829	        // Custom params (param_json) - output AFTER if block, BEFORE locations, matching nginxWebUI
+830	        // nginxWebUI outputs server-level params like client_max_body_size after the if block
+831	        if !s.param_json.is_empty() {
+832	            if let Ok(extras) = serde_json::from_str::<Vec<serde_json::Value>>(&s.param_json) {
+833	                for extra in &extras {
+834	                    // Check if this entry references a template
+835	                    if let Some(tid) = extra.get("templateId").and_then(|v| v.as_str()) {
+836	                        if !tid.is_empty() {
+837	                            if let Ok(Some(tpl)) = get_nginx_template_by_id(conn, tid) {
+838	                                for line in tpl.content.lines() {
+839	                                    out.push_str(&format!("    {}\n", line));
+840	                                }
+841	                                continue;
+842	                            }
+843	                        }
+844	                    }
+845	                    let name = extra.get("name").and_then(|v| v.as_str()).unwrap_or("");
+846	                    let value = extra.get("value").and_then(|v| v.as_str()).unwrap_or("");
+847	                    if !name.is_empty() {
+848	                        // For block directives (like "if"), the value already contains the full block
+849	                        if name == "if" || value.contains('{') {
+850	                            out.push_str(&format!("    if {}\n", value));
+851	                        } else {
+852	                            out.push_str(&format!("    {} {};\n", name, value));
+853	                        }
+854	                    }
+855	                }
+856	            }
+857	        }
+858	
+859	        // Locations (at the end, after all server-level directives)
+860	        for loc in locations {
+861	            if !loc.enabled {
+862	                continue;
+863	            }
+864	            append_location_block(conn, loc, s, out)?;
+865	        }
+866	    } else {
+867	        // TCP/UDP proxy (proxyType 1 or 2)
+868	
+869	        let mut listen_val = format!("listen {}", s.listen);
+870	        if s.proxy_protocol {
+871	            listen_val += " proxy_protocol";
+872	        }
+873	        if s.proxy_type == 2 {
+874	            listen_val += " udp";
+875	        }
+876	        if s.ssl {
+877	            listen_val += " ssl";
+878	        }
+879	        out.push_str(&format!("        {};\n", listen_val));
+880	        if s.ipv6 {
+881	            let mut listen_ipv6 = format!("listen [::]:{}", s.listen);
+882	            if s.proxy_protocol {
+883	                listen_ipv6 += " proxy_protocol";
+884	            }
+885	            if s.ssl {
+886	                listen_ipv6 += " ssl";
+887	            }
+888	            out.push_str(&format!("        {};\n", listen_ipv6));
+889	        }
+890	
+891	        // SSL certs
+892	        if s.ssl && !s.cert_id.is_empty() {
+893	            if let Ok(Some(cert)) = get_cert_by_id(conn, &s.cert_id) {
+894	                out.push_str(&format!(
+895	                    "    ssl_certificate      {};\n",
+896	                    handle_path(&cert.pem)
+897	                ));
+898	                out.push_str(&format!(
+899	                    "    ssl_certificate_key  {};\n",
+900	                    handle_path(&cert.key)
+901	                ));
+902	            }
+903	        }
+904	
+905	        // Proxy pass
+906	        if !s.proxy_upstream_id.is_empty() {
+907	            let upstream_name = get_upstream_name(conn, &s.proxy_upstream_id);
+908	            out.push_str(&format!("        proxy_pass {};\n", upstream_name));
+909	        }
+910	    }
+911	
+912	    out.push_str("  }\n");
+913	    Ok(())
+914	}
+915	
+916	/// Generate a single server block for preview (without saving to DB).
+917	/// All DB lookups for reference data (certs, templates, etc.) still work
+918	/// since those entities are already saved.
+919	pub fn generate_server_block_preview(
+920	    conn: &Connection,
+921	    server: &NginxServer,
+922	    locations: &[NginxLocation],
+923	) -> Result<String, String> {
+924	    let mut out = String::new();
+925	    append_server_block_inner(conn, server, locations, &mut out)?;
+926	    Ok(out)
+927	}
+928	
+929	fn append_location_block(
+930	    conn: &Connection,

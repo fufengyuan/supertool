@@ -714,6 +714,163 @@ impl CoreService {
         )))
     }
 
+    // ============ 静态站点目录（www）============
+
+    pub async fn get_www_dirs_by_preset(
+        &self,
+        preset_id: &str,
+    ) -> Result<ApiResponse<Vec<crate::db::nginx::NginxWwwDir>>, String> {
+        let pid = preset_id.to_string();
+        let result = self.db_read(move |conn| {
+            crate::db::nginx::get_www_dirs_by_preset(conn, &pid).map_err(|e| e.to_string())
+        })??;
+        Ok(ApiResponse::ok(result))
+    }
+
+    pub async fn add_nginx_www_dir(
+        &self,
+        w: &crate::db::nginx::NginxWwwDir,
+    ) -> Result<ApiResponse<()>, String> {
+        let item = w.clone();
+        Ok(self.db_write(move |conn| {
+            crate::db::nginx::add_nginx_www_dir(conn, &item).map_err(|e| e.to_string())
+        })??)
+        .map(|_| ApiResponse::ok(()))
+    }
+
+    pub async fn update_nginx_www_dir(
+        &self,
+        w: &crate::db::nginx::NginxWwwDir,
+    ) -> Result<ApiResponse<()>, String> {
+        let item = w.clone();
+        Ok(self.db_write(move |conn| {
+            crate::db::nginx::update_nginx_www_dir(conn, &item).map_err(|e| e.to_string())
+        })??)
+        .map(|_| ApiResponse::ok(()))
+    }
+
+    pub async fn delete_nginx_www_dir(&self, id: &str) -> Result<ApiResponse<()>, String> {
+        let wid = id.to_string();
+        Ok(self.db_write(move |conn| {
+            crate::db::nginx::delete_nginx_www_dir(conn, &wid).map_err(|e| e.to_string())
+        })??)
+        .map(|_| ApiResponse::ok(()))
+    }
+
+    /// 把本地目录打包上传并解压到该静态站点目录（webroot）。
+    ///
+    /// 复用既有的 `sftp_upload_dir_as_zip`（本地 zip → SFTP → 远程 unzip），
+    /// 与 CICD 部署同一条链路，不做重复实现。
+    /// 服务器解析：条目自身 serverId 优先，空则回落 preset 的 serverId。
+    pub async fn upload_nginx_www_dir(
+        &self,
+        id: &str,
+        local_dir: &str,
+    ) -> Result<ApiResponse<serde_json::Value>, String> {
+        let wid = id.to_string();
+        let item = self
+            .db_read(move |conn| crate::db::nginx::get_www_dir_by_id(conn, &wid))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or_else(|| "静态站点目录不存在".to_string())?;
+
+        if item.dir.trim().is_empty() {
+            return Ok(ApiResponse::err("未设置目标目录".to_string()));
+        }
+        if !std::path::Path::new(local_dir).is_dir() {
+            return Ok(ApiResponse::err(format!("本地路径不是目录: {}", local_dir)));
+        }
+
+        // 解析服务器：自身优先，回落 preset
+        let server_id = if !item.server_id.trim().is_empty() {
+            item.server_id.clone()
+        } else {
+            let pid = item.preset_id.clone();
+            let sid = self.with_db(move |db| {
+                crate::db::nginx::get_all_nginx_presets(db)
+                    .data
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.server_id)
+                    .unwrap_or_default()
+            });
+            if sid.trim().is_empty() {
+                return Ok(ApiResponse::err(
+                    "未指定服务器：请在站点上选择服务器，或为所属预设绑定服务器".to_string(),
+                ));
+            }
+            sid
+        };
+
+        self.ensure_ssh_connected(&server_id).await?;
+        let uploaded = self
+            .sftp_upload_dir_as_zip(&server_id, local_dir, &item.dir)
+            .await?;
+
+        // 记录最近上传时间
+        let mut updated = item.clone();
+        updated.last_upload_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let to_store = updated.clone();
+        let _ = self.db_write(move |conn| {
+            crate::db::nginx::update_nginx_www_dir(conn, &to_store).map_err(|e| e.to_string())
+        });
+
+        Ok(ApiResponse::ok(serde_json::json!({
+            "success": true,
+            "serverId": server_id,
+            "remotePath": item.dir,
+            "detail": uploaded,
+        })))
+    }
+
+    /// 清空静态站点目录内容（保留目录本身）。
+    /// 参考端 `clean` 即删除目录下全部文件。
+    pub async fn clean_nginx_www_dir(&self, id: &str) -> Result<ApiResponse<()>, String> {
+        let wid = id.to_string();
+        let item = self
+            .db_read(move |conn| crate::db::nginx::get_www_dir_by_id(conn, &wid))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or_else(|| "静态站点目录不存在".to_string())?;
+        if item.dir.trim().is_empty() {
+            return Ok(ApiResponse::err("未设置目标目录".to_string()));
+        }
+
+        let server_id = if !item.server_id.trim().is_empty() {
+            item.server_id.clone()
+        } else {
+            let pid = item.preset_id.clone();
+            self.with_db(move |db| {
+                crate::db::nginx::get_all_nginx_presets(db)
+                    .data
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.server_id)
+                    .unwrap_or_default()
+            })
+        };
+        if server_id.trim().is_empty() {
+            return Ok(ApiResponse::err("未指定服务器，无法清理".to_string()));
+        }
+        self.ensure_ssh_connected(&server_id).await?;
+
+        let safe_dir = shell_escape_path(item.dir.trim_end_matches('/'));
+        let cmd = format!("rm -rf '{}'/* '{}'/.[!.]* 2>/dev/null; exit 0", safe_dir, safe_dir);
+        let sid = server_id.clone();
+        let res = self
+            .run_ssh_with_retry(&server_id, move |ssh| ssh.exec_command(&sid, &cmd))
+            .await?;
+        if res.success {
+            Ok(ApiResponse::ok(()))
+        } else {
+            Ok(ApiResponse::err(format!("清理失败: {}", res.output.trim())))
+        }
+    }
+
     // ============ ACME 签发 / 续签 ============
 
     /// 解析 ACME 证书对应的目标服务器 id。

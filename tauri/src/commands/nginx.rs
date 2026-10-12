@@ -871,3 +871,70 @@ pub async fn renew_nginx_cert(
     let result = core.renew_nginx_cert(&cert_id).await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
+
+// ============ 静态站点目录（www）============
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_www_dirs_by_preset(
+    core: State<'_, CoreService>,
+    preset_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] get_www_dirs_by_preset() called");
+    let result = core.get_www_dirs_by_preset(&preset_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn add_nginx_www_dir(
+    core: State<'_, CoreService>,
+    item: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] add_nginx_www_dir() called");
+    let w: supertool_core::db::nginx::NginxWwwDir =
+        serde_json::from_value(item).map_err(|e| e.to_string())?;
+    let result = core.add_nginx_www_dir(&w).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn update_nginx_www_dir(
+    core: State<'_, CoreService>,
+    item: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] update_nginx_www_dir() called");
+    let w: supertool_core::db::nginx::NginxWwwDir =
+        serde_json::from_value(item).map_err(|e| e.to_string())?;
+    let result = core.update_nginx_www_dir(&w).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn delete_nginx_www_dir(
+    core: State<'_, CoreService>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] delete_nginx_www_dir() called");
+    let result = core.delete_nginx_www_dir(&id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn upload_nginx_www_dir(
+    core: State<'_, CoreService>,
+    id: String,
+    local_dir: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] upload_nginx_www_dir() called");
+    let result = core.upload_nginx_www_dir(&id, &local_dir).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn clean_nginx_www_dir(
+    core: State<'_, CoreService>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] clean_nginx_www_dir() called");
+    let result = core.clean_nginx_www_dir(&id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}

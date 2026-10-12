@@ -1,0 +1,262 @@
+135:        <div class="flex gap-0.5 items-stretch bg-base-100 border border-base-content/10 rounded-lg p-0.5 overflow-x-auto nginx-tabs">
+137:            v-for="tab in tabs"
+164:          <template v-for="tab in tabs" :key="tab.key">
+179:              <p class="text-error">子页面 <strong>{{ tabComponentMap[tab.key] }}</strong> 加载失败</p>
+180:              <button @click="loadTabComponent(tab.key as NginxTabKey)" class="btn btn-ghost btn-xs mt-2">重试</button>
+191:              <p>子页面 <strong>{{ tabComponentMap[tab.key] }}</strong> 尚未创建</p>
+521:const tabs = [
+522:  { key: 'server', label: 'Server', icon: 'server' },
+523:  { key: 'upstream', label: 'Upstream', icon: 'layers' },
+524:  { key: 'http', label: 'HTTP', icon: 'globe' },
+525:  { key: 'stream', label: 'Stream', icon: 'zap' },
+526:  { key: 'cert', label: 'Cert', icon: 'shield' },
+527:  { key: 'template', label: '模板', icon: 'file' },
+528:  { key: 'basic', label: '基本设置', icon: 'settings' },
+529:  { key: 'param', label: '额外参数', icon: 'menu' },
+530:  { key: 'deny', label: '黑白名单', icon: 'shield' },
+531:  { key: 'password', label: '密码文件', icon: 'lock' },
+534:type NginxTabKey = (typeof tabs)[number]['key']
+537:const tabComponentMap = {
+570:    loadTabComponent(tabKey as NginxTabKey)
+574:async function loadTabComponent(tabKey: NginxTabKey) {
+575:  const fileName = tabComponentMap[tabKey]
+1017:.nginx-tabs { scrollbar-width: none; }
+1018:.nginx-tabs::-webkit-scrollbar { display: none; }
+=====COMPOSABLE=====
+     1	import { ref } from 'vue'
+     2	import { getTauriAPI } from '../utils/tauri-api'
+     3	import { useErrorHandler } from './useErrorHandler'
+     4	import { useToast } from './useToast'
+     5	
+     6	export function useNginxConfig() {
+     7	  const { handleError } = useErrorHandler()
+     8	  const toast = useToast()
+     9	
+    10	  const loading = ref(false)
+    11	  const presets = ref<any[]>([])
+    12	  const currentPreset = ref<any>(null)
+    13	  const configContent = ref('')
+    14	  const versions = ref<any[]>([])
+    15	  const testResult = ref<any>(null)
+    16	  const servers = ref<any[]>([])
+    17	  const serverGroups = ref<any[]>([])
+    18	
+    19	  // Load all presets
+    20	  const loadPresets = async () => {
+    21	    try {
+    22	      loading.value = true
+    23	      const result = await getTauriAPI().getNginxPresets()
+    24	      presets.value = result?.data || result || []
+    25	    } catch (err) {
+    26	      handleError(err, { context: 'loadNginxPresets' })
+    27	    } finally {
+    28	      loading.value = false
+    29	    }
+    30	  }
+    31	
+    32	  // Load servers for selector
+    33	  const loadServers = async () => {
+    34	    try {
+    35	      servers.value = await getTauriAPI().getAllServers() || []
+    36	      serverGroups.value = await getTauriAPI().getServerGroups() || []
+    37	    } catch (err) {
+    38	      handleError(err, { context: 'loadServers' })
+    39	    }
+    40	  }
+    41	
+    42	  // Save preset (create or update)
+    43	  const savePreset = async (preset: any) => {
+    44	    try {
+    45	      preset.updatedAt = new Date().toISOString()
+    46	      if (preset.id) {
+    47	        await getTauriAPI().updateNginxPreset(preset)
+    48	        toast.success('预设已更新')
+    49	      } else {
+    50	        preset.id = crypto.randomUUID()
+    51	        preset.createdAt = new Date().toISOString()
+    52	        await getTauriAPI().addNginxPreset(preset)
+    53	        toast.success('预设已创建')
+    54	      }
+    55	      await loadPresets()
+    56	      return preset
+    57	    } catch (err) {
+    58	      handleError(err, { context: 'saveNginxPreset' })
+    59	    }
+    60	  }
+    61	
+    62	  // Delete preset
+    63	  const deletePreset = async (id: string) => {
+    64	    try {
+    65	      await getTauriAPI().deleteNginxPreset(id)
+    66	      toast.success('预设已删除')
+    67	      if (currentPreset.value?.id === id) {
+    68	        currentPreset.value = null
+    69	        configContent.value = ''
+    70	      }
+    71	      await loadPresets()
+    72	    } catch (err) {
+    73	      handleError(err, { context: 'deleteNginxPreset' })
+    74	    }
+    75	  }
+    76	
+    77	  // Fetch remote nginx config
+    78	  const fetchConfig = async (preset: any) => {
+    79	    try {
+    80	      loading.value = true
+    81	      currentPreset.value = preset
+    82	      const result = await getTauriAPI().fetchNginxConfig(preset.serverId, preset.configPath)
+    83	      configContent.value = result?.data || result || ''
+    84	      // Load version history
+    85	      const verResult = await getTauriAPI().getNginxConfigVersions(preset.id)
+    86	      versions.value = verResult?.data || verResult || []
+    87	      toast.success('配置已获取')
+    88	    } catch (err) {
+    89	      handleError(err, { context: 'fetchNginxConfig' })
+    90	    } finally {
+    91	      loading.value = false
+    92	    }
+    93	  }
+    94	
+    95	  // Test nginx config
+    96	  const testConfig = async (serverId: string, configPath: string) => {
+    97	    try {
+    98	      loading.value = true
+    99	      const result = await getTauriAPI().testNginxConfig(serverId, configPath)
+   100	      testResult.value = result?.data || result
+   101	      return result?.data || result
+   102	    } catch (err) {
+   103	      handleError(err, { context: 'testNginxConfig' })
+   104	    } finally {
+   105	      loading.value = false
+   106	    }
+   107	  }
+   108	
+   109	  // Test nginx config content (write to temp file and test)
+   110	  const testConfigContent = async (serverId: string, configPath: string, content: string) => {
+   111	    try {
+   112	      loading.value = true
+   113	      const result = await getTauriAPI().testNginxConfigContent(serverId, configPath, content)
+   114	      testResult.value = result?.data || result
+   115	      return result?.data || result
+   116	    } catch (err) {
+   117	      handleError(err, { context: 'testNginxConfigContent' })
+   118	    } finally {
+   119	      loading.value = false
+   120	    }
+   121	  }
+   122	
+   123	  // Deploy config to remote
+   124	  const deployConfig = async (comment: string, confirmed?: boolean) => {
+   125	    if (!currentPreset.value || !configContent.value) {return}
+   126	    try {
+   127	      loading.value = true
+   128	      const p = currentPreset.value
+   129	      const result = await getTauriAPI().deployNginxConfig(p.serverId, p.configPath, configContent.value, comment, confirmed)
+   130	      // tauriCall 已解包 .data，但 deployNginxConfig 可能返回 {success, data} 或直接返回数据
+   131	      const ok = result?.success || result?.data?.success
+   132	      if (ok) {
+   133	        // Save version to local DB
+   134	        await getTauriAPI().saveNginxConfigVersion({
+   135	          id: crypto.randomUUID(),
+   136	          presetId: p.id,
+   137	          content: configContent.value,
+   138	          checksum: await computeChecksum(configContent.value),
+   139	          comment,
+   140	          isCurrent: true,
+   141	          createdAt: new Date().toISOString(),
+   142	        })
+   143	        // Reload versions
+   144	        const verResult = await getTauriAPI().getNginxConfigVersions(p.id)
+   145	        versions.value = verResult?.data || verResult || []
+   146	        toast.success('配置已发布')
+   147	      } else if (result?.requiresApproval) {
+   148	        // 审批未确认：不弹 error，由调用方（onDeploy）提示 warning 并走确认弹窗
+   149	        return result
+   150	      } else {
+   151	        toast.error(result?.error || result?.data?.error || '发布失败')
+   152	      }
+   153	      return result
+   154	    } catch (err) {
+   155	      handleError(err, { context: 'deployNginxConfig' })
+   156	    } finally {
+   157	      loading.value = false
+   158	    }
+   159	  }
+   160	
+   161	  // Rollback to a specific version
+   162	  const rollbackToVersion = async (versionId: string, confirmed?: boolean) => {
+   163	    if (!currentPreset.value) {return}
+   164	    try {
+   165	      loading.value = true
+   166	      const version = versions.value.find(v => v.id === versionId)
+   167	      if (!version) {
+   168	        toast.error('未找到指定版本')
+   169	        return
+   170	      }
+   171	
+   172	      // Deploy the old version's content
+   173	      const p = currentPreset.value
+   174	      const result = await getTauriAPI().deployNginxConfig(p.serverId, p.configPath, version.content, `回滚到版本: ${version.comment || versionId}`, confirmed)
+   175	      const ok = result?.success || result?.data?.success
+   176	      if (ok) {
+   177	        configContent.value = version.content
+   178	        // Save rollback as new version entry
+   179	        await getTauriAPI().saveNginxConfigVersion({
+   180	          id: crypto.randomUUID(),
+   181	          presetId: p.id,
+   182	          content: version.content,
+   183	          checksum: await computeChecksum(version.content),
+   184	          comment: `回滚到: ${version.comment || versionId.substring(0, 8)}`,
+   185	          isCurrent: true,
+   186	          createdAt: new Date().toISOString(),
+   187	        })
+   188	        await getTauriAPI().setActiveNginxVersion(p.id, versionId)
+   189	        const verResult = await getTauriAPI().getNginxConfigVersions(p.id)
+   190	        versions.value = verResult?.data || verResult || []
+   191	        toast.success('已回滚')
+   192	      } else {
+   193	        toast.error(result?.error || result?.data?.error || '回滚失败')
+   194	      }
+   195	    } catch (err) {
+   196	      handleError(err, { context: 'rollbackNginxVersion' })
+   197	    } finally {
+   198	      loading.value = false
+   199	    }
+   200	  }
+   201	
+   202	  // Load cached config from local DB (latest version)
+   203	  const loadCachedConfig = async (presetId: string): Promise<boolean> => {
+   204	    try {
+   205	      const verResult = await getTauriAPI().getNginxConfigVersions(presetId)
+   206	      versions.value = verResult?.data || verResult || []
+   207	      const latest = versions.value[0]
+   208	      if (latest?.content) {
+   209	        configContent.value = latest.content
+   210	        toast.success('已加载缓存配置')
+   211	        return true
+   212	      }
+   213	      return false
+   214	    } catch {
+   215	      versions.value = []
+   216	      configContent.value = ''
+   217	      return false
+   218	    }
+   219	  }
+   220	
+   221	  // Simple checksum
+   222	  const computeChecksum = async (content: string): Promise<string> => {
+   223	    const encoder = new TextEncoder()
+   224	    const data = encoder.encode(content)
+   225	    const hashBuffer = await crypto.subtle.digest('SHA-256', data)
+   226	    const hashArray = Array.from(new Uint8Array(hashBuffer))
+   227	    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('').substring(0, 16)
+   228	  }
+   229	
+   230	  return {
+   231	    loading, presets, currentPreset, configContent, versions, testResult,
+   232	    servers, serverGroups,
+   233	    loadPresets, loadServers, savePreset, deletePreset,
+   234	    fetchConfig, testConfig, testConfigContent, deployConfig, rollbackToVersion,
+   235	    loadCachedConfig,
+   236	  }
+   237	}

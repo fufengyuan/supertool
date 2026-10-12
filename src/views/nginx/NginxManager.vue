@@ -551,6 +551,7 @@ const tabs = [
   { key: 'param', label: '额外参数', icon: 'menu' },
   { key: 'deny', label: '黑白名单', icon: 'shield' },
   { key: 'password', label: '密码文件', icon: 'lock' },
+  { key: 'www', label: '静态站点', icon: 'globe' },
 ] as const
 
 type NginxTabKey = (typeof tabs)[number]['key']
@@ -567,6 +568,7 @@ const tabComponentMap = {
   param: 'ParamPage.vue',
   deny: 'DenyAllowPage.vue',
   password: 'PasswordPage.vue',
+  www: 'WwwPage.vue',
 }
 
 // Dynamically loaded components cache

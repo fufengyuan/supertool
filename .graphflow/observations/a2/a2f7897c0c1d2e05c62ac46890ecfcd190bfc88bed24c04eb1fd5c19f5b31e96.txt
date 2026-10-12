@@ -1,0 +1,332 @@
+     1	<!DOCTYPE HTML>
+     2	<html>
+     3	<head>
+     4	<#include "/adminPage/common.html"/>
+     5	<link rel="stylesheet" type="text/css" href="${ctx}/lib/jsdifflib/diffview.css" />
+     6	<style type="text/css">
+     7	.name {
+     8		padding: 10px;
+     9		padding-left: 0px;
+    10		font-size: 16px;
+    11	}
+    12	
+    13	.title {
+    14		margin-top: 5px;
+    15		margin-bottom: 5px;
+    16		height:30px;
+    17		line-height:30px;
+    18		cursor: pointer;
+    19	}
+    20	
+    21	table.diff {
+    22		width: 100%;
+    23	}
+    24	
+    25	
+    26	.long{
+    27		width: 150px!important;
+    28	}
+    29	
+    30	
+    31	.layui-form-radio{
+    32		width: 700px;
+    33	}
+    34	
+    35	input[type='radio']{
+    36		width: 1000px;
+    37	}
+    38	
+    39	</style>
+    40	</head>
+    41	<body class="layui-layout-body">
+    42		<div class="layui-layout layui-layout-admin">
+    43	
+    44			<#include "/adminPage/header.html"/>
+    45			<#include "/adminPage/menu.html"/>
+    46	
+    47			<div class="layui-body">
+    48				<!-- 内容主体区域 -->
+    49				<div style="padding: 15px">
+    50					<fieldset class="layui-elem-field layui-field-title">
+    51						<legend>${menuStr.conf}</legend>
+    52					</fieldset>
+    53					<form id="addForm">
+    54						<div class="layui-form">
+    55							<div>
+    56								<div class="layui-input-inline">
+    57									<label class="layui-form-label" style="width: 100px;">${confStr.nginxExe}<span class="red">*</span></label>
+    58								</div>
+    59								<div class="layui-input-inline">
+    60									<input type="text" id="nginxExe" name="nginxExe" class="layui-input layui-input-sm" style="width: 210px;" value="${nginxExe}" oninput="saveCmd()">
+    61								</div>
+    62								<div class="layui-input-inline">
+    63									<i class="layui-icon layui-icon-export" onclick="selectRootCustom('nginxExe')"></i>
+    64								</div>
+    65	
+    66								<div class="layui-input-inline">
+    67									<label class="layui-form-label" style="width: 100px;">${confStr.nginxDir}</label>
+    68								</div>
+    69								<div class="layui-input-inline">
+    70									<input type="text" id="nginxDir" name="nginxDir" class="layui-input layui-input-sm" style="width: 210px;" value="${nginxDir}" oninput="saveCmd()">
+    71								</div>
+    72								<div class="layui-input-inline">
+    73									<i class="layui-icon layui-icon-export" onclick="selectRootCustom('nginxDir')"></i>
+    74								</div>
+    75							</div>
+    76	
+    77							<div style="margin-top: 20px;">
+    78								<div class="layui-inline">
+    79									<button type="button" class="layui-btn layui-btn-sm" onclick="diffUsingJS()">${confStr.compare}</button>
+    80								</div>
+    81								
+    82								<div class="layui-inline">
+    83									<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="check()">${confStr.verifyFile}</button>
+    84								</div>
+    85								
+    86								<div class="layui-inline">
+    87									<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="replace()">${confStr.replaceFile}</button>
+    88								</div>
+    89								
+    90								<div class="layui-inline">
+    91									<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="reload()">${confStr.reload}</button>
+    92								</div>
+    93	
+    94								
+    95								<div class="layui-inline">
+    96									<label class="layui-form-label" style="width: 120px;">${confStr.decompose}</label>
+    97								</div>
+    98								<div class="layui-inline">
+    99									<input type="checkbox" name="switch" lay-filter="decompose" lay-text="ON|OFF" lay-skin="switch" ${(decompose=='true')?string('checked','')}>
+   100								</div>
+   101	
+   102								<div class="layui-inline" style="margin-left: 20px;">
+   103									<button type="button" class="layui-btn layui-btn-sm" onclick="runCmd('cmdStart')">${confStr.start}</button>
+   104								</div>
+   105								<div class="layui-inline">
+   106									<button type="button" class="layui-btn layui-btn-sm" onclick="runCmd('cmdStop')">${confStr.stop}</button>
+   107								</div>
+   108								<div class="layui-inline">
+   109									<label class="layui-form-label" style="width: 150px;" id="nginxStatus"></label>
+   110								</div>
+   111								<div class="layui-input-inline" >
+   112									<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="showBak()">${bakStr.bakFile}</button>
+   113								</div>
+   114	
+   115							</div>
+   116						</div>
+   117	
+   118						<div class="layui-form" style="margin-top: 10px; display: flex;">
+   119	
+   120							<div style="width: 47%;">
+   121								<div class="layui-inline" style="padding-bottom: 5px;width: 100%;">
+   122									<label class="layui-form-label ellipsis" style="width: 80%;text-align: left;">${confStr.build}：${tmp}</label>
+   123								</div>
+   124								<textarea class="layui-textarea conf" id="nginxContent" name="nginxContent" style="height: 500px; resize: none;" spellcheck="false"></textarea>
+   125								
+   126								<div id="nginxContentOther"></div>
+   127							</div>
+   128	
+   129	
+   130							<div style="width: 47%;">
+   131								<div class="layui-inline" style="padding-bottom: 5px;">
+   132									<div class="layui-input-inline">
+   133										<label class="layui-form-label" style="width: 110px;text-align: left;"><span class="red">*</span>${confStr.target}：</label>
+   134									</div>
+   135									<div class="layui-input-inline">
+   136										<input type="text" id="nginxPath" class="layui-input layui-input-sm" name="nginxPath" style="width: 250px;" value="${nginxPath}" oninput="saveCmd()">
+   137									</div>
+   138									<div class="layui-input-inline">
+   139										<i class="layui-icon layui-icon-export" onclick="selectRootCustom('nginxPath')"></i>
+   140									</div>
+   141								</div>
+   142								
+   143								<textarea class="layui-textarea org" id="org" name="org" style="height: 500px; margin-left: 10px;resize: none; background-color: #ededed;" readonly="readonly" spellcheck="false"></textarea>
+   144	
+   145								<div id="orgOther"></div>
+   146							</div>
+   147						</div>
+   148					</form>
+   149				</div>
+   150			</div>
+   151		</div>
+   152	
+   153		<div style="height: 0px; width: 0px; overflow: hidden;">
+   154			<div id="diffoutput"></div>
+   155	
+   156			<div id="cmdForm" style="padding: 15px;display: none;">
+   157				<div class="layui-form">
+   158					<div class="layui-form-item" id="nginxStop">
+   159						<div class="layui-input-inline">
+   160							<input type="radio" name="cmd" lang="cmdStop" id="stopNormal"><br>
+   161							<input type="radio" name="cmd" lang="cmdStop" title="pkill nginx"><br>
+   162							<input type="radio" name="cmd" lang="cmdStop" title="taskkill /f /im nginx.exe"><br>
+   163							<input type="radio" name="cmd" lang="cmdStop" title="systemctl stop nginx"><br>
+   164							<input type="radio" name="cmd" lang="cmdStop" title="service nginx stop"><br>
+   165							<input type="radio" name="cmd" lang="cmdStop" title="net stop nginx"><br>
+   166						</div>
+   167					</div>
+   168					
+   169					<div class="layui-form-item" id="nginxStart">
+   170						<div class="layui-input-inline">
+   171							<input type="radio" name="cmd" lang="cmdStart" id="startNormal"><br>
+   172							<input type="radio" name="cmd" lang="cmdStart" title="systemctl start nginx"><br>
+   173							<input type="radio" name="cmd" lang="cmdStart" title="service nginx start"><br>
+   174							<input type="radio" name="cmd" lang="cmdStart" title="net start nginx"><br>
+   175							
+   176						</div>
+   177					</div>
+   178	
+   179					<div class="layui-form-item" style="text-align: center;">
+   180						<button type="button" class="layui-btn layui-btn-normal" onclick="runCmdOver()">${commonStr.submit}</button>
+   181						<button type="button" class="layui-btn" onclick="layer.closeAll()">${commonStr.close}</button>
+   182					</div>
+   183				</div>
+   184			</div>
+   185		</div>
+   186	
+   187	
+   188	
+   189		<#include '/adminPage/script.html'/>
+   190		<#include '/adminPage/select_root.html'/>
+   191		<script src="${ctx}/lib/auto-line-number/auto-line-number.js" type="text/javascript"></script>
+   192		<script src="${ctx}/lib/jsdifflib/difflib.js" type="text/javascript"></script>
+   193		<script src="${ctx}/lib/jsdifflib/diffview.js" type="text/javascript"></script>
+   194		<script src="${ctx}/lib/base64/base64.js" type="text/javascript"></script>
+   195		<script src="${ctx}/js/adminPage/conf/index.js?v=${jsrandom}" type="text/javascript"></script>
+   196	</body>
+   197	
+   198	
+   199	</html>=====TAIL.LOG=====
+     1	<!DOCTYPE HTML>
+     2	<html>
+     3	<head>
+     4	<#include "/adminPage/common.html"/>
+     5	
+     6	</head>
+     7	<body class="layui-layout-body">
+     8		<div class="layui-layout layui-layout-admin">
+     9	
+    10			<#include "/adminPage/header.html"/>
+    11			<#include "/adminPage/menu.html"/>
+    12	
+    13			<div class="layui-body">
+    14				<!-- 内容主体区域 -->
+    15				<div style="padding: 15px">
+    16					<fieldset class="layui-elem-field layui-field-title">
+    17						<legend>${menuStr.log}</legend>
+    18					</fieldset>
+    19	
+    20					<form action="${ctx}/adminPage/log" id="searchForm" method="post">
+    21						<div class="layui-inline">
+    22							<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" onclick="add()">${logStr.add}</button>
+    23						</div>
+    24						
+    25						<div class="layui-inline">
+    26							<button type="button" class="layui-btn layui-btn-danger layui-btn-sm" onclick="delMany()">${commonStr.delAll}</button>
+    27						</div>
+    28	
+    29						<input type="hidden" name="curr" value="${page.curr}">
+    30						<input type="hidden" name="limit" value="${page.limit}">
+    31					</form>
+    32	
+    33					<table class="layui-table layui-form" lay-size="sm">
+    34						<thead>
+    35							<tr>
+    36								<th style="width: 20px;">
+    37									<input type="checkbox" id="checkAll" lay-filter="checkAll" lay-skin="primary">
+    38								</th>
+    39								<th>${logStr.path}</th>
+    40								<th>${commonStr.operation}</th>
+    41							</tr>
+    42						</thead>
+    43						<tbody>
+    44							<#list page.records as log>
+    45							<tr>
+    46								<td>
+    47									<input type="checkbox" name="ids" title="" lay-skin="primary" value="${log.id}">
+    48								</td>
+    49								<td>${log.path}</td>
+    50								<td>
+    51									<div class="layui-inline">
+    52									<button type="button" class="layui-btn layui-btn-sm " onclick="tail('${log.id}','${log.path}')">${logStr.tail}</button>
+    53									</div>
+    54									
+    55									<div class="layui-inline">
+    56									<button type="button" class="layui-btn layui-btn-sm " onclick="down('${log.id}')">${logStr.download}</button>
+    57									</div>
+    58									
+    59									<div class="layui-inline">
+    60									<button type="button" class="layui-btn layui-btn-sm " onclick="edit('${log.id}')">${commonStr.edit}</button>
+    61									</div>
+    62									
+    63									<div class="layui-inline">
+    64									<button type="button" class="layui-btn layui-btn-sm layui-btn-danger " onclick="del('${log.id}')">${commonStr.del}</button>
+    65									</div>
+    66								</td>
+    67							</tr>
+    68							</#list>
+    69						</tbody>
+    70					</table>
+    71					<div id="pageInfo"></div>
+    72				</div>
+    73			</div>
+    74		</div>
+    75	
+    76		<div style="height: 0px; width: 0px; overflow: hidden;">
+    77			<!-- 弹出框 -->
+    78			<div class="layui-form" id="windowDiv" style="padding: 15px; display: none">
+    79				<form id="addForm">
+    80					<input type="hidden" name="id" id="id">
+    81					<div id="nameDiv">
+    82						<div class="layui-form-item">
+    83							<label class="layui-form-label">${logStr.path}</label>
+    84							<div class="layui-input-inline">
+    85								<input type="text" name="path" id="path" class="layui-input">
+    86							</div>
+    87							<div class="layui-input-inline">
+    88								<i class="layui-icon layui-icon-export" onclick="selectRootCustom()"></i>
+    89							</div>
+    90						</div>
+    91					</div>
+    92					
+    93					<div class="layui-form-item center">
+    94						<button type="button" class="layui-btn layui-btn-normal" onclick="addOver()">${commonStr.submit}</button>
+    95						<button type="button" class="layui-btn" onclick="layer.closeAll()">${commonStr.close}</button>
+    96					</div>
+    97					
+    98				</form>
+    99			</div>
+   100	
+   101		</div>
+   102		<#include '/adminPage/script.html'/>
+   103		<#include '/adminPage/select_root.html'/>
+   104		<script src="${ctx}/js/adminPage/log/index.js?v=${jsrandom}" type="text/javascript"></script>
+   105		
+   106		
+   107	</body>
+   108	
+   109	
+   110	</html>=====TAILHTML=====
+     1	<!DOCTYPE html>
+     2	<html>
+     3	<head>
+     4	<#include "/adminPage/common.html"/>
+     5	
+     6	</head>
+     7	<body style="background: #333; color: #aaa;"> 
+     8		<div id="log-container" style=" padding: 10px;">
+     9			
+    10		</div>
+    11	
+    12		<div style="position: fixed; top: 10px; right: 30px;">
+    13			<button type="button" class="layui-btn layui-btn-sm" id="stopOrStart" onclick="stopOrStart()">${loginStr.pause}</button>
+    14		</div>
+    15	
+    16		<input type="hidden" id="id" value="${id}">
+    17		<#include '/adminPage/script.html'/>
+    18		<script src="${ctx}/js/adminPage/log/tail.js?v=${jsrandom}" type="text/javascript"></script>
+    19	</body>
+    20	
+    21	
+    22	</body>
+    23	</html>

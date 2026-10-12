@@ -1,0 +1,256 @@
+545		public NgxBlock bulidBlockServer(Server server, ConfExt confExt) {
+546			NgxParam ngxParam = null;
+547	
+548			NgxBlock ngxBlockServer = new NgxBlock();
+549			if (server.getProxyType() == 0) {
+550				ngxBlockServer.addValue("server");
+551	
+552				if (StrUtil.isNotEmpty(server.getDescr())) {
+553					String[] descrs = server.getDescr().split("\n");
+554					for (String d : descrs) {
+555						ngxParam = new NgxParam();
+556						ngxParam.addValue("# " + d);
+557						ngxBlockServer.addEntry(ngxParam);
+558					}
+559				}
+560	
+561				// 监听域名
+562				if (StrUtil.isNotEmpty(server.getServerName())) {
+563					ngxParam = new NgxParam();
+564					ngxParam.addValue("server_name " + server.getServerName());
+565					ngxBlockServer.addEntry(ngxParam);
+566				}
+567	
+568				// 监听端口
+569				httpListenPort(server, ngxBlockServer, false);
+570				if (server.getIpv6() == 1) {
+571					httpListenPort(server, ngxBlockServer, true);
+572				}
+573	
+574				if (server.getSsl() == 1 && server.getHttp2() == 2) { // http2新版写法
+575					ngxParam = new NgxParam();
+576					ngxParam.addValue("http2 on");
+577					ngxBlockServer.addEntry(ngxParam);
+578				}
+579	
+580				// 密码配置
+581				if (StrUtil.isNotEmpty(server.getPasswordId())) {
+582					Password password = sqlHelper.findById(server.getPasswordId(), Password.class);
+583	
+584					if (password != null) {
+585						ngxParam = new NgxParam();
+586						ngxParam.addValue("auth_basic \"" + password.getDescr() + "\"");
+587						ngxBlockServer.addEntry(ngxParam);
+588	
+589						ngxParam = new NgxParam();
+590						ngxParam.addValue("auth_basic_user_file " + password.getPath());
+591						ngxBlockServer.addEntry(ngxParam);
+592					}
+593				}
+594	
+595				// ssl配置
+596				setServerSsl(server, ngxBlockServer);
+597	
+598				// IP黑白名单
+599				buildDenyAllow(ngxBlockServer, "server", server.getId(), confExt);
+600	
+601				// 自定义参数
+602				String type = "server";
+603				if (server.getProxyType() != 0) {
+604					type += server.getProxyType();
+605				}
+606				List<Param> paramList = paramService.getListByTypeId(server.getId(), type);
+607				for (Param param : paramList) {
+608					setSameParam(param, ngxBlockServer);
+609				}
+610	
+611				// location参数配置
+612				List<Location> locationList = serverService.getLocationByServerId(server.getId());
+613				for (Location location : locationList) {
+614					if (location.getEnable() == 1) {
+615						NgxBlock ngxBlockLocation = new NgxBlock();
+616						ngxBlockLocation.addValue("location");
+617						ngxBlockLocation.addValue(location.getPath());
+618	
+619						if (StrUtil.isNotEmpty(location.getDescr())) {
+620							String[] descrs = location.getDescr().split("\n");
+621							for (String d : descrs) {
+622								ngxParam = new NgxParam();
+623								ngxParam.addValue("# " + d);
+624								ngxBlockLocation.addEntry(ngxParam);
+625							}
+626						}
+627	
+628						// 自定义参数 - 前置模式 (position=1)
+629						paramList = paramService.getListByTypeId(location.getId(), "location");
+630						for (Param param : paramList) {
+631							if (param.getPosition() != null && param.getPosition() == 1) {
+632								setSameParam(param, ngxBlockLocation);
+633							}
+634						}
+635	
+636						if (location.getType() == 0 || location.getType() == 2) { // 动态代理或负载均衡
+637	
+638							if (location.getType() == 0) {
+639								ngxParam = new NgxParam();
+640								ngxParam.addValue("proxy_pass " + location.getValue());
+641								ngxBlockLocation.addEntry(ngxParam);
+642							} else if (location.getType() == 2) {
+643								Upstream upstream = sqlHelper.findById(location.getUpstreamId(), Upstream.class);
+644								if (upstream != null) {
+645									ngxParam = new NgxParam();
+646									ngxParam.addValue("proxy_pass " + location.getUpstreamType() + "://" + upstream.getName() + (location.getUpstreamPath() != null ? location.getUpstreamPath() : ""));
+647									ngxBlockLocation.addEntry(ngxParam);
+648								}
+649							}
+650	
+651							if (location.getHeader() == 1) { // 设置header参数
+652								ngxParam = new NgxParam();
+653								ngxParam.addValue("proxy_set_header Host " + location.getHeaderHost());
+654								ngxBlockLocation.addEntry(ngxParam);
+655	
+656								ngxParam = new NgxParam();
+657								ngxParam.addValue("proxy_set_header X-Real-IP $remote_addr");
+658								ngxBlockLocation.addEntry(ngxParam);
+659	
+660								ngxParam = new NgxParam();
+661								ngxParam.addValue("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for");
+662								ngxBlockLocation.addEntry(ngxParam);
+663	
+664								ngxParam = new NgxParam();
+665								ngxParam.addValue("proxy_set_header X-Forwarded-Host " + location.getHeaderHost());
+666								ngxBlockLocation.addEntry(ngxParam);
+667	
+668								ngxParam = new NgxParam();
+669								ngxParam.addValue("proxy_set_header X-Forwarded-Port $server_port");
+670								ngxBlockLocation.addEntry(ngxParam);
+671	
+672								ngxParam = new NgxParam();
+673								ngxParam.addValue("proxy_set_header X-Forwarded-Proto $scheme");
+674								ngxBlockLocation.addEntry(ngxParam);
+675							}
+676	
+677							if (location.getWebsocket() == 1) { // 设置websocket
+678								ngxParam = new NgxParam();
+679								ngxParam.addValue("proxy_http_version 1.1");
+680								ngxBlockLocation.addEntry(ngxParam);
+681	
+682								ngxParam = new NgxParam();
+683								ngxParam.addValue("proxy_set_header Upgrade $http_upgrade");
+684								ngxBlockLocation.addEntry(ngxParam);
+685	
+686								ngxParam = new NgxParam();
+687								ngxParam.addValue("proxy_set_header Connection \"upgrade\"");
+688								ngxBlockLocation.addEntry(ngxParam);
+689							}
+690	
+691							if (location.getCros() == 1) { // 设置跨域
+692								ngxParam = new NgxParam();
+693								ngxParam.addValue("add_header Access-Control-Allow-Origin *");
+694								ngxBlockLocation.addEntry(ngxParam);
+695	
+696								ngxParam = new NgxParam();
+697								ngxParam.addValue("add_header Access-Control-Allow-Methods *");
+698								ngxBlockLocation.addEntry(ngxParam);
+699	
+700								ngxParam = new NgxParam();
+701								ngxParam.addValue("add_header Access-Control-Allow-Headers *");
+702								ngxBlockLocation.addEntry(ngxParam);
+703	
+704								ngxParam = new NgxParam();
+705								ngxParam.addValue("add_header Access-Control-Allow-Credentials true");
+706								ngxBlockLocation.addEntry(ngxParam);
+707	
+708								NgxBlock ngxBlock = new NgxBlock();
+709								ngxBlock.addValue("if ($request_method = 'OPTIONS')");
+710								ngxParam = new NgxParam();
+711	
+712								ngxParam.addValue("return 204");
+713								ngxBlock.addEntry(ngxParam);
+714	
+715								ngxBlockLocation.addEntry(ngxBlock);
+716	
+717							}
+718	
+719							if (server.getSsl() == 1 && server.getRewrite() == 1) { // redirect http转https
+720								ngxParam = new NgxParam();
+721								ngxParam.addValue("proxy_redirect http:// https://");
+722								ngxBlockLocation.addEntry(ngxParam);
+723							}
+724	
+725						} else if (location.getType() == 1) { // 静态html
+726							if (location.getRootType() != null && location.getRootType().equals("alias")) {
+727								ngxParam = new NgxParam();
+728								ngxParam.addValue("alias " + ToolUtils.handlePath(location.getRootPath()));
+729								ngxBlockLocation.addEntry(ngxParam);
+730							} else {
+731								ngxParam = new NgxParam();
+732								ngxParam.addValue("root " + ToolUtils.handlePath(location.getRootPath()));
+733								ngxBlockLocation.addEntry(ngxParam);
+734							}
+735	
+736							if (StrUtil.isNotEmpty(location.getRootPage())) {
+737								ngxParam = new NgxParam();
+738								ngxParam.addValue("index " + location.getRootPage());
+739								ngxBlockLocation.addEntry(ngxParam);
+740							}
+741	
+742						} else if (location.getType() == 4) { // 重定向
+743							ngxParam = new NgxParam();
+744							ngxParam.addValue("return 301 " + location.getReturnUrl() + (location.getReturnPath() == 1 ? "$request_uri" : ""));
+745							ngxBlockLocation.addEntry(ngxParam);
+746						}
+747	
+748						// 自定义参数 - 追加模式 (position=0 或 null，默认)
+749						for (Param param : paramList) {
+750							if (param.getPosition() == null || param.getPosition() == 0) {
+751								setSameParam(param, ngxBlockLocation);
+752							}
+753						}
+754	
+755						ngxBlockServer.addEntry(ngxBlockLocation);
+756					}
+757				}
+758	
+759			} else {
+760				ngxBlockServer.addValue("server");
+761	
+762				// 监听端口
+763				tcpListenPort(server, ngxBlockServer, false);
+764				if (server.getIpv6() == 1) {
+765					tcpListenPort(server, ngxBlockServer, true);
+766				}
+767	
+768				// 指向负载均衡
+769				Upstream upstream = sqlHelper.findById(server.getProxyUpstreamId(), Upstream.class);
+770				if (upstream != null) {
+771					ngxParam = new NgxParam();
+772					ngxParam.addValue("proxy_pass " + upstream.getName());
+773					ngxBlockServer.addEntry(ngxParam);
+774				}
+775	
+776				// ssl配置
+777				setServerSsl(server, ngxBlockServer);
+778				// IP黑白名单
+779				buildDenyAllow(ngxBlockServer, "server", server.getId(), confExt);
+780	
+781				// 自定义参数
+782				String type = "server";
+783				if (server.getProxyType() != 0) {
+784					type += server.getProxyType();
+785				}
+786				List<Param> paramList = paramService.getListByTypeId(server.getId(), type);
+787				for (Param param : paramList) {
+788					setSameParam(param, ngxBlockServer);
+789				}
+790			}
+791	
+792			return ngxBlockServer;
+793		}
+794	
+795		/**
+796		 * 配置ssl
+797		 *
+798		 * @param server
+799		 * @param ngxBlockServer
+800		 */
