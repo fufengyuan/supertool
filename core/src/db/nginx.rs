@@ -1464,6 +1464,14 @@ pub fn get_certs_by_preset(
     get_all_by_preset(conn, "nginx_certs", preset_id, row_to_nginx_cert)
 }
 
+/// 按 id 取单个证书（ACME 签发/续签需要证书自身的域名与凭据）
+pub fn get_cert_by_id(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<NginxCert>> {
+    get_by_id_internal(conn, "nginx_certs", id, row_to_nginx_cert)
+}
+
 pub fn add_nginx_cert(conn: &rusqlite::Connection, c: &NginxCert) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO nginx_certs (id, presetId, name, pem, key, domain, certType, serverId, dnsType, encryption, autoRenew, makeTime, endTime, aliKey, aliSecret, dpId, dpKey, tencentSecretId, tencentSecretKey, awsAccessKeyId, awsSecretAccessKey, ipv64Token, cfEmail, cfKey, cfToken, cfAccountId, cfZoneId, gdKey, gdSecret, hwUsername, hwPassword, hwDomainName, createdAt)

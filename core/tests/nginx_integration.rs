@@ -2575,3 +2575,56 @@ fn test_cert_new_columns_defaults() {
     assert_eq!(c.make_time, 0);
     assert!(c.dns_type.is_empty());
 }
+
+/// ACME 命令构造用的凭据必须是明文（库中是密文），
+/// 否则 acme.sh 会拿到密文当 API Key，签发必然失败。
+/// 本测试锁定「读回解密」这一层契约。
+#[test]
+fn test_cert_loads_decrypted_for_acme_command() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    supertool_core::db::init_db(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+         VALUES ('p1','t','srv-1','/etc/nginx/nginx.conf','','',1,'t','t')",
+        [],
+    ).unwrap();
+
+    let mut cert = supertool_core::db::nginx::NginxCert::manual(
+        "cert-1".into(), "p1".into(), "acme".into(),
+        String::new(), String::new(), "a.com".into(), "t".into(),
+    );
+    cert.cert_type = 1;
+    cert.dns_type = "ali".into();
+    cert.ali_key = "PLAIN_KEY_123".into();
+    cert.ali_secret = "PLAIN_SECRET_456".into();
+
+    // 直接存密文（等价于 add_nginx_cert 的落库路径）
+    let mut to_store = cert.clone();
+    for f in supertool_core::db::nginx::CERT_SECRET_FIELDS {
+        let cur = to_store.secret_by_name(f).unwrap_or_default().to_string();
+        if cur.is_empty() { continue; }
+        to_store.set_secret_by_name(f, supertool_core::encryption::encrypt_password_sync(&cur).unwrap());
+    }
+    supertool_core::db::nginx::add_nginx_cert(&conn, &to_store).unwrap();
+
+    // 库中确实是密文
+    let raw = supertool_core::db::nginx::get_cert_by_id(&conn, "cert-1").unwrap().unwrap();
+    assert_ne!(raw.ali_secret, "PLAIN_SECRET_456", "落库应为密文");
+
+    // 按 id 读取（ACME 路径用的就是这个）后解密可得明文，可安全用于构造命令
+    let mut for_acme = raw.clone();
+    for f in supertool_core::db::nginx::CERT_SECRET_FIELDS {
+        let cur = for_acme.secret_by_name(f).unwrap_or_default().to_string();
+        if cur.is_empty() { continue; }
+        let plain = supertool_core::encryption::try_decrypt_password(&cur);
+        for_acme.set_secret_by_name(f, plain);
+    }
+    assert_eq!(for_acme.ali_key, "PLAIN_KEY_123", "解密后应还原明文供 acme.sh 使用");
+    assert_eq!(for_acme.ali_secret, "PLAIN_SECRET_456");
+
+    // 用解密后的证书构造命令：凭据值只能出现在 heredoc(stdin)，不能在 argv
+    let cmd = supertool_core::logic::nginx_acme::build_issue_cmd(&for_acme, "acme.sh").unwrap();
+    let argv_part = cmd.rsplit("rm -f /tmp/.st_acme_env.$$; ").next().unwrap_or(&cmd);
+    assert!(!argv_part.contains("PLAIN_SECRET_456"), "凭据泄露进 acme.sh 参数: {}", argv_part);
+    assert!(cmd.contains("Ali_Secret=PLAIN_SECRET_456"), "凭据应以明文进 heredoc");
+}

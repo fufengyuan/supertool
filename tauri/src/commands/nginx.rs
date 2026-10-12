@@ -839,3 +839,35 @@ pub async fn sync_nginx_preset_decomposed(
         .await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
+
+// ============ ACME 证书 ============
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn detect_acme_sh(
+    core: State<'_, CoreService>,
+    server_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] detect_acme_sh() called");
+    let result = core.detect_acme_sh(&server_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn issue_nginx_cert(
+    core: State<'_, CoreService>,
+    cert_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] issue_nginx_cert() called");
+    let result = core.issue_nginx_cert(&cert_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn renew_nginx_cert(
+    core: State<'_, CoreService>,
+    cert_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] renew_nginx_cert() called");
+    let result = core.renew_nginx_cert(&cert_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}

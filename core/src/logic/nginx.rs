@@ -652,6 +652,292 @@ impl CoreService {
         }
     }
 
+    /// 仅执行 nginx 重载（配置未变、但外部文件如证书更新后使用）。
+    ///
+    /// 复用 Nginx 命令配置：可配置 reload 命令 + `-p` 前缀。
+    /// 先 `nginx -t` 校验，通过才 reload，避免把可用服务重载进坏状态。
+    pub async fn reload_nginx_for_server(
+        &self,
+        server_id: &str,
+    ) -> Result<ApiResponse<String>, String> {
+        self.ensure_ssh_connected(server_id).await?;
+
+        // 找该服务器上某个 preset 的配置路径，用于 nginx -t；没有就用裸 reload
+        let cfg_path = {
+            let sid = server_id.to_string();
+            self.with_db(move |db| {
+                crate::db::nginx::get_all_nginx_presets(db)
+                    .data
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.server_id == sid && !p.config_path.is_empty())
+                    .map(|p| p.config_path)
+            })
+        };
+
+        let cmd_cfg = match &cfg_path {
+            Some(path) => self.nginx_cmd_config_for_path(server_id, path),
+            None => self.nginx_cmd_config_for_path(server_id, ""),
+        };
+
+        let output = match &cfg_path {
+            Some(path) => {
+                // 先测试再重载
+                let safe_path = shell_escape_path(path);
+                let test_cmd = cmd_cfg.test_cmd(&safe_path);
+                let sid1 = server_id.to_string();
+                let tc = test_cmd.clone();
+                let test = self
+                    .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid1, &tc))
+                    .await?;
+                if !test.output.contains("syntax is ok") && !test.output.contains("test is successful") {
+                    return Ok(ApiResponse::err(format!(
+                        "nginx -t 校验未通过，已跳过 reload: {}",
+                        test.output.trim()
+                    )));
+                }
+                test.output
+            }
+            None => String::new(),
+        };
+
+        let reload_cmd = cmd_cfg.reload().to_string();
+        let sid2 = server_id.to_string();
+        let reload = self
+            .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid2, &reload_cmd))
+            .await?;
+
+        Ok(ApiResponse::ok(format!(
+            "{}{}",
+            output,
+            reload.output
+        )))
+    }
+
+    // ============ ACME 签发 / 续签 ============
+
+    /// 解析 ACME 证书对应的目标服务器 id。
+    /// 优先用证书自身的 serverId；为空则回落到所属 preset 的 serverId。
+    fn resolve_cert_server_id(&self, cert: &NginxCert) -> Result<String, String> {
+        if !cert.server_id.trim().is_empty() {
+            return Ok(cert.server_id.clone());
+        }
+        let pid = cert.preset_id.clone();
+        let preset = self.with_db(move |db| {
+            crate::db::nginx::get_all_nginx_presets(db)
+                .data
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| p.id == pid)
+        });
+        match preset {
+            Some(p) if !p.server_id.trim().is_empty() => Ok(p.server_id),
+            _ => Err("无法确定证书所在服务器：请在证书上指定服务器，或为所属预设绑定服务器".to_string()),
+        }
+    }
+
+    /// 在目标机上执行一条 acme.sh 命令：流式读取输出，带墙钟超时。
+    ///
+    /// **刻意不使用 `run_ssh_with_retry`**：签发是非幂等操作，网络抖动触发的
+    /// 自动重试会重复提交 ACME 订单，可能撞上 Let's Encrypt 速率限制。
+    /// 这里失败即失败，由用户显式重试。
+    async fn run_acme_command(
+        &self,
+        server_id: &str,
+        cmd: &str,
+    ) -> Result<(bool, String), String> {
+        let server = self.get_server_by_id(server_id).await?;
+        let config = Self::value_to_ssh_config(server_id, &server)?;
+
+        let ssh = self.ssh.clone();
+        let command = cmd.to_string();
+        let start = std::time::Instant::now();
+
+        let output = tokio::task::spawn_blocking(move || {
+            let mut collected = String::new();
+            let mut out_ref = String::new();
+            let res = ssh.stream_command_independent(
+                &config,
+                &command,
+                &mut |line: &str| {
+                    out_ref.push_str(line);
+                    out_ref.push('\n');
+                },
+                &|| start.elapsed().as_secs() > crate::logic::nginx_acme::ACME_TIMEOUT_SECS,
+            );
+            collected.push_str(&out_ref);
+            (res, collected)
+        })
+        .await
+        .map_err(|e| format!("执行失败: {}", e))?;
+
+        match output {
+            (Ok(()), text) => Ok((crate::logic::nginx_acme::output_indicates_success(&text), text)),
+            (Err(e), text) => {
+                // 超时/中断时保留已收集输出，便于用户判断 acme.sh 到底做到了哪一步
+                if start.elapsed().as_secs() > crate::logic::nginx_acme::ACME_TIMEOUT_SECS {
+                    Err(format!(
+                        "acme.sh 执行超过 {}s 已中断。已收集输出:\n{}",
+                        crate::logic::nginx_acme::ACME_TIMEOUT_SECS,
+                        text
+                    ))
+                } else {
+                    Err(format!("{}\n已收集输出:\n{}", e, text))
+                }
+            }
+        }
+    }
+
+    /// 探测目标机上的 acme.sh 可执行文件路径
+    pub async fn detect_acme_sh(&self, server_id: &str) -> Result<ApiResponse<String>, String> {
+        self.ensure_ssh_connected(server_id).await?;
+        let cmd = crate::logic::nginx_acme::detect_acme_sh_cmd();
+        let sid = server_id.to_string();
+        let result = self
+            .run_ssh_with_retry(server_id, move |ssh| ssh.exec_command(&sid, &cmd))
+            .await?;
+        let path = result.output.lines().next().unwrap_or("").trim().to_string();
+        if path.is_empty() {
+            return Ok(ApiResponse::err(
+                "目标机未找到 acme.sh，请先安装：curl https://get.acme.sh | sh -s email=you@example.com"
+                    .to_string(),
+            ));
+        }
+        Ok(ApiResponse::ok(path))
+    }
+
+    /// 申请证书（DNS 验证）：执行 acme.sh 并把产出路径写回证书记录。
+    pub async fn issue_nginx_cert(&self, cert_id: &str) -> Result<ApiResponse<serde_json::Value>, String> {
+        let cid = cert_id.to_string();
+        let cid2 = cid.clone();
+        let cert = self
+            .db_read(move |conn| crate::db::nginx::get_cert_by_id(conn, &cid2))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or_else(|| "证书不存在".to_string())?;
+
+        // 关键：DB 里凭据是密文，构造 acme.sh 命令前必须解密成明文；
+        // 写回时仍用原 cert（密文），避免把明文写回库
+        let mut cert_plain = cert.clone();
+        decrypt_cert_secrets(&mut cert_plain);
+
+        crate::logic::nginx_acme::validate_for_issue(&cert_plain)?;
+        let server_id = self.resolve_cert_server_id(&cert)?;
+        self.ensure_ssh_connected(&server_id).await?;
+
+        // 先探测 acme.sh，给出可操作的错误
+        let acme_sh = match self.detect_acme_sh(&server_id).await? {
+            ApiResponse { success: true, data: Some(p), .. } => p,
+            ApiResponse { error: Some(e), .. } => return Ok(ApiResponse::err(e)),
+            _ => return Ok(ApiResponse::err("未找到 acme.sh".to_string())),
+        };
+
+        let cmd = crate::logic::nginx_acme::build_issue_cmd(&cert_plain, &acme_sh)?;
+        let (ok, output) = match self.run_acme_command(&server_id, &cmd).await {
+            Ok(v) => v,
+            Err(e) => return Ok(ApiResponse::err(e)),
+        };
+        if !ok {
+            return Ok(ApiResponse::err(format!("证书申请失败:\n{}", output)));
+        }
+
+        // 写回确定性路径 + 签发时间
+        let ecc = cert.encryption.eq_ignore_ascii_case("ECC");
+        let (pem, key) = crate::logic::nginx_acme::cert_paths(&cert.domain, ecc);
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut updated = cert.clone();
+        updated.pem = pem.clone();
+        updated.key = key.clone();
+        updated.cert_type = 1;
+        updated.make_time = now_ts;
+
+        let to_store = updated.clone();
+        self.db_write(move |conn| {
+            crate::db::nginx::update_nginx_cert(conn, &to_store).map_err(|e| e.to_string())
+        })??;
+
+        Ok(ApiResponse::ok(serde_json::json!({
+            "success": true,
+            "pem": pem,
+            "key": key,
+            "makeTime": now_ts,
+            "output": output,
+        })))
+    }
+
+    /// 续签证书：执行 `acme.sh --renew --force`，刷新签发时间。
+    pub async fn renew_nginx_cert(&self, cert_id: &str) -> Result<ApiResponse<serde_json::Value>, String> {
+        let cid = cert_id.to_string();
+        let cid2 = cid.clone();
+        let cert = self
+            .db_read(move |conn| crate::db::nginx::get_cert_by_id(conn, &cid2))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or_else(|| "证书不存在".to_string())?;
+
+        if cert.cert_type != 1 {
+            return Ok(ApiResponse::err("该证书不是 ACME 自动签发类型，无法续签".to_string()));
+        }
+        let server_id = self.resolve_cert_server_id(&cert)?;
+        self.ensure_ssh_connected(&server_id).await?;
+
+        let acme_sh = match self.detect_acme_sh(&server_id).await? {
+            ApiResponse { success: true, data: Some(p), .. } => p,
+            ApiResponse { error: Some(e), .. } => return Ok(ApiResponse::err(e)),
+            _ => return Ok(ApiResponse::err("未找到 acme.sh".to_string())),
+        };
+
+        let cmd = crate::logic::nginx_acme::build_renew_cmd(&cert, &acme_sh)?;
+        let (ok, output) = match self.run_acme_command(&server_id, &cmd).await {
+            Ok(v) => v,
+            Err(e) => return Ok(ApiResponse::err(e)),
+        };
+        if !ok {
+            return Ok(ApiResponse::err(format!("证书续签失败:\n{}", output)));
+        }
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut updated = cert.clone();
+        updated.make_time = now_ts;
+
+        let to_store = updated.clone();
+        self.db_write(move |conn| {
+            crate::db::nginx::update_nginx_cert(conn, &to_store).map_err(|e| e.to_string())
+        })??;
+
+        Ok(ApiResponse::ok(serde_json::json!({
+            "success": true,
+            "makeTime": now_ts,
+            "output": output,
+        })))
+    }
+
+    /// 找出所有到期待续签的 ACME 证书（autoRenew 开启且签发超过 60 天）。
+    /// 供定时任务调用。
+    pub async fn find_certs_needing_renewal(&self) -> Vec<(String, String)> {
+        let now = chrono::Utc::now().timestamp();
+        let all: Vec<NginxCert> = self
+            .db_read(|conn| -> Result<Vec<NginxCert>, String> {
+                let mut stmt = conn
+                    .prepare("SELECT * FROM nginx_certs WHERE certType = 1 AND autoRenew = 1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], crate::db::nginx::row_to_nginx_cert)
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+
+        all.into_iter()
+            .filter(|c| crate::logic::nginx_acme::needs_renewal(c.make_time, now))
+            .map(|c| (c.id, format!("{} ({})", c.name, c.domain)))
+            .collect()
+    }
+
     // ============ 多服务器同步（一键同步）============
 
     /// 读取 preset 的额外同步目标

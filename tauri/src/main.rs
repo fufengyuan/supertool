@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assistant;
+mod acme_renew;
 mod auto_backup;
 mod commands;
 mod embedded_web;
@@ -400,6 +401,19 @@ fn main() {
             crate::commands::lan::init_lan_service_with_db(&db_path_str);
             // Auto-start LAN service for team collaboration
             crate::commands::lan::auto_start_lan(app.handle());
+
+            // ACME 证书自动续签调度：每 2 小时检查（对齐 nginxWebUI ScheduleTask）
+            {
+                let core_for_acme = core.clone();
+                app.manage(crate::acme_renew::AcmeRenewState::default());
+                let acme_state = app
+                    .state::<crate::acme_renew::AcmeRenewState>()
+                    .inner()
+                    .clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::acme_renew::acme_renew_loop(core_for_acme, acme_state).await;
+                });
+            }
 
             // 自动备份调度：每 10 分钟检查一次是否到达设定时间（设置项 auto_backup_*）
             {
@@ -1107,6 +1121,10 @@ fn main() {
             commands::nginx::set_nginx_preset_targets,
             commands::nginx::sync_nginx_preset_to_servers,
             commands::nginx::sync_nginx_preset_decomposed,
+            // ACME 证书
+            commands::nginx::detect_acme_sh,
+            commands::nginx::issue_nginx_cert,
+            commands::nginx::renew_nginx_cert,
             // Disk cleaner commands
             commands::disk_cleaner::get_home_dir,
             commands::disk_cleaner::get_disk_info,
