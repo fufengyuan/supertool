@@ -70,7 +70,36 @@ fn test_real_import_funcs_server_with_locations() {
             pem: "/etc/ssl/cert.pem".into(),
             key: "/etc/ssl/key.pem".into(),
             domain: "example.com".into(),
-            created_at: now.into(),
+            // 以下为 ACME 自动签发与各 DNS 凭据字段。本测试只走"手动证书导入"路径，
+            // 故全部留未填写（与结构体 default 一致）。
+            // 凭据字段刻意保持空串：结构体注释写明它们落库前必须加密，
+            // 填样例值会干扰凭据加密白名单的测试。
+            cert_type: 0, // 0 = 手动/上传
+            server_id: String::new(), // 空 = 回落 preset 的 serverId
+            dns_type: String::new(),
+            encryption: String::new(),
+            auto_renew: false,
+            make_time: 0,
+            end_time: String::new(),
+            ali_key: String::new(),
+            ali_secret: String::new(),
+            dp_id: String::new(),
+            dp_key: String::new(),
+            tencent_secret_id: String::new(),
+            tencent_secret_key: String::new(),
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            ipv64_token: String::new(),
+            cf_email: String::new(),
+            cf_key: String::new(),
+            cf_token: String::new(),
+            cf_account_id: String::new(),
+            cf_zone_id: String::new(),
+            gd_key: String::new(),
+            gd_secret: String::new(),
+            hw_username: String::new(),
+            hw_password: String::new(),
+            hw_domain_name: String::new(),            created_at: now.into(),
         },
     )
     .unwrap();
@@ -198,6 +227,9 @@ fn test_real_import_funcs_upstream_with_servers() {
             descr: "".into(),
             param_json: "".into(),
             sort: 0,
+            // 节点监控开关。结构体注释写明「默认关，避免对用户未授权的节点发起探测」，
+            // 测试沿用默认值 —— 这里开着会让探测逻辑介入测试。
+            monitor: false,
             created_at: now.into(),
             updated_at: now.into(),
         },
@@ -221,6 +253,15 @@ fn test_real_import_funcs_upstream_with_servers() {
             sort: 0,
             enabled: true,
             param: "".into(),
+            // 这 4 个 explicit 标志表示「用户显式填了该参数」——见结构体注释：
+            // 仅靠 != 默认值 判断会丢掉显式填写的默认值（max_fails=3 会被静默丢弃）。
+            // 本测试的 weight/max_fails/fail_timeout/max_conns 都是显式设的，故为 true。
+            weight_explicit: true,
+            max_fails_explicit: true,
+            fail_timeout_explicit: true,
+            max_conns_explicit: true,
+            // 节点健康状态：-1=未检测（结构体注释）。测试未做探测，用 -1。
+            monitor_status: -1,
         },
     )
     .unwrap();
@@ -240,6 +281,15 @@ fn test_real_import_funcs_upstream_with_servers() {
             sort: 1,
             enabled: true,
             param: "".into(),
+            // 这 4 个 explicit 标志表示「用户显式填了该参数」——见结构体注释：
+            // 仅靠 != 默认值 判断会丢掉显式填写的默认值（max_fails=3 会被静默丢弃）。
+            // 本测试的 weight/max_fails/fail_timeout/max_conns 都是显式设的，故为 true。
+            weight_explicit: true,
+            max_fails_explicit: true,
+            fail_timeout_explicit: true,
+            max_conns_explicit: true,
+            // 节点健康状态：-1=未检测（结构体注释）。测试未做探测，用 -1。
+            monitor_status: -1,
         },
     )
     .unwrap();
@@ -362,6 +412,8 @@ fn test_real_import_round_trip_production_conf() {
                 descr: up.descr.clone(),
                 param_json: String::new(),
                 sort: ui as i64,
+                // 同上：沿用结构体默认（监控关闭）
+                monitor: false,
                 created_at: now.into(),
                 updated_at: now.into(),
             },
@@ -388,6 +440,12 @@ fn test_real_import_round_trip_production_conf() {
                     sort: si as i64,
                     enabled: true,
                     param: srv.param.clone(),
+                    // 同前：由构造入参显式给出，故为 true
+                    weight_explicit: true,
+                    max_fails_explicit: true,
+                    fail_timeout_explicit: true,
+                    max_conns_explicit: true,
+                    monitor_status: -1, // 未检测（结构体：-1=未检测）
                 },
             )
             .unwrap();
@@ -410,7 +468,36 @@ fn test_real_import_round_trip_production_conf() {
                         pem: srv.pem.clone(),
                         key: srv.key.clone(),
                         domain: "imported".into(),
-                        created_at: now.into(),
+                        // 以下为 ACME 自动签发与各 DNS 凭据字段。本测试只走"手动证书导入"路径，
+                        // 故全部留未填写（与结构体 default 一致）。
+                        // 凭据字段刻意保持空串：结构体注释写明它们落库前必须加密，
+                        // 填样例值会干扰凭据加密白名单的测试。
+                        cert_type: 0, // 0 = 手动/上传
+                        server_id: String::new(), // 空 = 回落 preset 的 serverId
+                        dns_type: String::new(),
+                        encryption: String::new(),
+                        auto_renew: false,
+                        make_time: 0,
+                        end_time: String::new(),
+                        ali_key: String::new(),
+                        ali_secret: String::new(),
+                        dp_id: String::new(),
+                        dp_key: String::new(),
+                        tencent_secret_id: String::new(),
+                        tencent_secret_key: String::new(),
+                        aws_access_key_id: String::new(),
+                        aws_secret_access_key: String::new(),
+                        ipv64_token: String::new(),
+                        cf_email: String::new(),
+                        cf_key: String::new(),
+                        cf_token: String::new(),
+                        cf_account_id: String::new(),
+                        cf_zone_id: String::new(),
+                        gd_key: String::new(),
+                        gd_secret: String::new(),
+                        hw_username: String::new(),
+                        hw_password: String::new(),
+                        hw_domain_name: String::new(),                        created_at: now.into(),
                     },
                 )
                 .unwrap();
