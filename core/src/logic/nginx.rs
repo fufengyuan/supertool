@@ -1008,6 +1008,12 @@ impl CoreService {
         let command = cmd.to_string();
         let start = std::time::Instant::now();
 
+        // 区分「我方主动超时取消」与「命令自身失败」：
+        // 之前用 elapsed > 阈值 反推超时，会把"恰好在超时点之后发生的连接断开"等
+        // 真实错误误报成超时，误导排查方向。
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out_flag = timed_out.clone();
+
         let output = tokio::task::spawn_blocking(move || {
             let mut collected = String::new();
             let mut out_ref = String::new();
@@ -1018,7 +1024,14 @@ impl CoreService {
                     out_ref.push_str(line);
                     out_ref.push('\n');
                 },
-                &|| start.elapsed().as_secs() > crate::logic::nginx_acme::ACME_TIMEOUT_SECS,
+                &|| {
+                    let t = start.elapsed().as_secs()
+                        > crate::logic::nginx_acme::ACME_TIMEOUT_SECS;
+                    if t {
+                        timed_out_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    t
+                },
             );
             collected.push_str(&out_ref);
             (res, collected)
@@ -1029,8 +1042,9 @@ impl CoreService {
         match output {
             (Ok(()), text) => Ok((crate::logic::nginx_acme::output_indicates_success(&text), text)),
             (Err(e), text) => {
-                // 超时/中断时保留已收集输出，便于用户判断 acme.sh 到底做到了哪一步
-                if start.elapsed().as_secs() > crate::logic::nginx_acme::ACME_TIMEOUT_SECS {
+                // 仅当确实由我方超时取消时才报「超时」；其它错误（如连接断开）
+                // 即使发生在超时点附近也如实呈现，保留已收集输出便于排查
+                if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
                     Err(format!(
                         "acme.sh 执行超过 {}s 已中断。已收集输出:\n{}",
                         crate::logic::nginx_acme::ACME_TIMEOUT_SECS,
