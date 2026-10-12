@@ -1097,15 +1097,9 @@ impl CoreService {
             return Ok(ApiResponse::err(format!("证书申请失败:\n{}", output)));
         }
 
-        // 写回确定性路径 + 签发时间
-        let ecc = cert.encryption.eq_ignore_ascii_case("ECC");
-        let (pem, key) = crate::logic::nginx_acme::cert_paths(&cert.domain, ecc);
+        // 写回确定性路径 + 签发时间（逻辑抽为纯函数，便于单测）
         let now_ts = chrono::Utc::now().timestamp();
-        let mut updated = cert.clone();
-        updated.pem = pem.clone();
-        updated.key = key.clone();
-        updated.cert_type = 1;
-        updated.make_time = now_ts;
+        let (updated, pem, key) = crate::logic::nginx_acme::apply_issue_result(&cert, now_ts);
 
         let to_store = updated.clone();
         self.db_write(move |conn| {
@@ -1154,8 +1148,7 @@ impl CoreService {
         }
 
         let now_ts = chrono::Utc::now().timestamp();
-        let mut updated = cert.clone();
-        updated.make_time = now_ts;
+        let updated = crate::logic::nginx_acme::apply_renew_result(&cert, now_ts);
 
         let to_store = updated.clone();
         self.db_write(move |conn| {

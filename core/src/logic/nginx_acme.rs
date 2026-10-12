@@ -291,6 +291,33 @@ pub fn build_renew_cmd(cert: &NginxCert, acme_sh: &str) -> Result<String, String
     ))
 }
 
+/// 签发/续签成功后，计算要回写到证书记录的字段。
+///
+/// 抽成纯函数以便单测——原实现内联在 SSH 执行之后，无法脱离网络测试，
+/// 而"路径与签发时间是否正确回写"恰恰是最容易出错（也最需要锁定）的部分。
+///
+/// 返回 (要写入的证书, pem 路径, key 路径)。
+pub fn apply_issue_result(
+    cert: &NginxCert,
+    now_ts: i64,
+) -> (NginxCert, String, String) {
+    let ecc = cert.encryption.eq_ignore_ascii_case("ECC");
+    let (pem, key) = cert_paths(&cert.domain, ecc);
+    let mut updated = cert.clone();
+    updated.pem = pem.clone();
+    updated.key = key.clone();
+    updated.cert_type = 1;
+    updated.make_time = now_ts;
+    (updated, pem, key)
+}
+
+/// 续签成功后刷新签发时间（其余字段不变）。
+pub fn apply_renew_result(cert: &NginxCert, now_ts: i64) -> NginxCert {
+    let mut updated = cert.clone();
+    updated.make_time = now_ts;
+    updated
+}
+
 /// 判断执行输出是否表示成功
 ///
 /// acme.sh 文案多变，这里同时接受多种已知成功标志。
@@ -520,6 +547,68 @@ mod tests {
         let c = cert_with("ali", "a.com", true);
         let cmd = build_renew_cmd(&c, "acme.sh").unwrap();
         assert!(cmd.contains("--ecc"), "ECC 续签应带 --ecc");
+    }
+
+    /// 签发成功后必须：写回确定性路径、置为 ACME 类型、记录签发时间。
+    /// （该逻辑原先内联在 SSH 执行之后，无法脱离网络测试）
+    #[test]
+    fn test_apply_issue_result_writes_paths_and_time() {
+        let mut c = cert_with("ali", "a.com,b.com", false);
+        c.ali_key = "k".into();
+        c.ali_secret = "s".into();
+
+        let (updated, pem, key) = apply_issue_result(&c, 1_700_000_000);
+
+        assert_eq!(updated.cert_type, 1, "应标记为 ACME 类型");
+        assert_eq!(updated.make_time, 1_700_000_000, "应记录签发时间");
+        assert_eq!(updated.pem, pem);
+        assert_eq!(updated.key, key);
+        // 多域名时路径用首个（主）域名
+        assert!(pem.contains("a.com"), "路径应基于主域名: {}", pem);
+        assert!(!pem.contains("b.com"), "不应使用非主域名: {}", pem);
+        assert!(pem.ends_with("fullchain.cer"));
+    }
+
+    /// ECC 证书的路径必须落在 _ecc 目录（否则会指向 RSA 证书，续签拿到错文件）
+    #[test]
+    fn test_apply_issue_result_ecc_uses_ecc_dir() {
+        let mut c = cert_with("ali", "a.com", true);
+        c.ali_key = "k".into();
+        c.ali_secret = "s".into();
+
+        let (_u, pem, key) = apply_issue_result(&c, 1);
+        assert!(pem.contains("a.com_ecc"), "ECC 应在 _ecc 目录: {}", pem);
+        assert!(key.contains("a.com_ecc"), "ECC 应在 _ecc 目录: {}", key);
+    }
+
+    /// 重新签发不应破坏其它字段（凭据、域名等必须保留）
+    #[test]
+    fn test_apply_issue_result_preserves_other_fields() {
+        let mut c = cert_with("ali", "a.com", false);
+        c.ali_key = "KEY_KEEP".into();
+        c.ali_secret = "SEC_KEEP".into();
+        c.auto_renew = true;
+
+        let (updated, _, _) = apply_issue_result(&c, 42);
+        assert_eq!(updated.ali_key, "KEY_KEEP", "凭据不得丢失");
+        assert_eq!(updated.ali_secret, "SEC_KEEP");
+        assert!(updated.auto_renew, "自动续签开关不得丢失");
+        assert_eq!(updated.domain, "a.com");
+        assert_eq!(updated.id, c.id);
+    }
+
+    /// 续签只更新签发时间，路径等其它字段保持不变
+    #[test]
+    fn test_apply_renew_result_only_updates_time() {
+        let mut c = cert_with("ali", "a.com", false);
+        c.make_time = 100;
+        c.pem = "/old/fullchain.cer".into();
+        c.key = "/old/a.key".into();
+
+        let updated = apply_renew_result(&c, 999);
+        assert_eq!(updated.make_time, 999);
+        assert_eq!(updated.pem, "/old/fullchain.cer", "续签不应改动路径");
+        assert_eq!(updated.key, "/old/a.key");
     }
 
     #[test]

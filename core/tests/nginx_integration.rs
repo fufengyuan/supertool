@@ -2871,3 +2871,56 @@ fn test_generated_env_home_expands_and_payload_inert() {
         stdout
     );
 }
+
+/// 签发/续签的写回必须保持「凭据只加密一层」。
+///
+/// 回写走 db 层 update_nginx_cert（原样写入），因为传入的 cert 来自
+/// get_cert_by_id（库中已是密文）。若将来有人改用逻辑层
+/// CoreService::update_nginx_cert（会再加密一次），凭据会被二次加密，
+/// 解密只得一层 → acme.sh 拿到密文，签发静默失败。本测试锁定该不变量。
+#[test]
+fn test_issue_writeback_keeps_credentials_single_encrypted() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    supertool_core::db::init_db(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+         VALUES ('p1','t','srv-1','/etc/nginx/nginx.conf','','',1,'t','t')",
+        [],
+    ).unwrap();
+
+    // 模拟落库路径：明文 → 加密 → 写入（等价 CoreService::add_nginx_cert）
+    let mut plain = supertool_core::db::nginx::NginxCert::manual(
+        "c1".into(), "p1".into(), "n".into(),
+        String::new(), String::new(), "a.com".into(), "t".into(),
+    );
+    plain.cert_type = 1;
+    plain.dns_type = "ali".into();
+    plain.ali_key = "MY_KEY".into();
+    plain.ali_secret = "MY_SECRET".into();
+
+    let mut to_store = plain.clone();
+    for f in supertool_core::db::nginx::CERT_SECRET_FIELDS {
+        let cur = to_store.secret_by_name(f).unwrap_or_default().to_string();
+        if cur.is_empty() { continue; }
+        to_store.set_secret_by_name(f, supertool_core::encryption::encrypt_password_sync(&cur).unwrap());
+    }
+    supertool_core::db::nginx::add_nginx_cert(&conn, &to_store).unwrap();
+
+    // 读回（密文）→ apply_issue_result → 原样写回（db 层，不再加密）
+    let stored = supertool_core::db::nginx::get_cert_by_id(&conn, "c1").unwrap().unwrap();
+    let enc_before = stored.ali_secret.clone();
+    assert_ne!(enc_before, "MY_SECRET", "库中应为密文");
+
+    let (updated, _pem, _key) =
+        supertool_core::logic::nginx_acme::apply_issue_result(&stored, 123);
+    assert_eq!(updated.ali_secret, enc_before, "回写对象不应改变凭据");
+
+    supertool_core::db::nginx::update_nginx_cert(&conn, &updated).unwrap();
+    let after = supertool_core::db::nginx::get_cert_by_id(&conn, "c1").unwrap().unwrap();
+    assert_eq!(after.ali_secret, enc_before, "写回后密文应完全一致（未被二次加密）");
+
+    // 且仍可正确解密回明文
+    let decrypted = supertool_core::encryption::try_decrypt_password(&after.ali_secret);
+    assert_eq!(decrypted, "MY_SECRET", "解密应还原明文，acme.sh 才能正确使用");
+    assert_eq!(after.make_time, 123, "签发时间应已更新");
+}
