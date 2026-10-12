@@ -7,6 +7,7 @@ pub async fn cmd_audit(runtime: &mut CliRuntime, action: &AuditCommands) -> Resu
     match action {
         AuditCommands::List {
             actor,
+            actor_name,
             result,
             limit,
             json,
@@ -14,7 +15,13 @@ pub async fn cmd_audit(runtime: &mut CliRuntime, action: &AuditCommands) -> Resu
             runtime.set_json(*json);
             let entries = runtime
                 .core
-                .list_audit(actor.as_deref(), result.as_deref(), *limit, 0)
+                .list_audit(
+                    actor.as_deref(),
+                    actor_name.as_deref(),
+                    result.as_deref(),
+                    *limit,
+                    0,
+                )
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             if runtime.json_mode {
                 print_json(&entries);

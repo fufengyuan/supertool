@@ -5,6 +5,7 @@ use tauri::State;
 pub fn audit_list(
     core: State<'_, CoreService>,
     actor: Option<String>,
+    actor_name: Option<String>,
     result: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
@@ -12,6 +13,7 @@ pub fn audit_list(
     log::info!("[Tauri CMD] audit_list() called");
     core.list_audit(
         actor.as_deref(),
+        actor_name.as_deref(),
         result.as_deref(),
         limit.unwrap_or(100),
         offset.unwrap_or(0),

@@ -1362,9 +1362,15 @@ pub struct Todo {
 pub enum AuditCommands {
     /// 列出审计记录（写操作，参数已脱敏）
     List {
-        /// 按发起方过滤：cli / gui / ai / user
+        /// 按发起方**类型**过滤：cli / gui / ai / user
         #[arg(long)]
         actor: Option<String>,
+        /// 按**具体操作者**过滤（如 alice）。
+        ///
+        /// 与 --actor 的区别：--actor 筛的是"谁发起的"（类型），
+        /// 本参数筛的是"哪个人"。写入端是 STOOL_ACTOR 环境变量。
+        #[arg(long = "actor-name")]
+        actor_name: Option<String>,
         /// 按结果过滤：success / failed / blocked
         #[arg(long)]
         result: Option<String>,

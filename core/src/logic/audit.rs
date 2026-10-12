@@ -188,10 +188,15 @@ impl CoreService {
         })
     }
 
-    /// 查询审计记录（按时间倒序），支持按 actor_type / result / 来源过滤
+    /// 查询审计记录（按时间倒序），支持按 actor_type / actor_name / result 过滤
+    ///
+    /// actor_name 是**具体的人**（如 "alice"），actor_type 是**类型**
+    /// （cli / gui / ai / user）。两者刻意分开：混成一个参数会让
+    /// 「筛 cli 的记录」与「筛 alice 的记录」语义纠缠。
     pub fn list_audit(
         &self,
         actor_type: Option<&str>,
+        actor_name: Option<&str>,
         result: Option<&str>,
         limit: usize,
         offset: usize,
@@ -207,6 +212,10 @@ impl CoreService {
             if let Some(a) = actor_type {
                 sql.push_str(" AND actor_type = ?");
                 params_vec.push(Box::new(a.to_string()));
+            }
+            if let Some(n) = actor_name {
+                sql.push_str(" AND actor_name = ?");
+                params_vec.push(Box::new(n.to_string()));
             }
             if let Some(r) = result {
                 sql.push_str(" AND result = ?");

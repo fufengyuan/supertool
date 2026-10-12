@@ -349,6 +349,7 @@ async fn call_tool(rt: &mut CliRuntime, name: &str, args: &Value) -> Value {
             rt.core
                 .list_audit(
                     args.get("actor").and_then(|v| v.as_str()),
+                    args.get("actor_name").and_then(|v| v.as_str()),
                     args.get("result").and_then(|v| v.as_str()),
                     args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize,
                     0,
