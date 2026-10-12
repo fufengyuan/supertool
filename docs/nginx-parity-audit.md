@@ -99,6 +99,52 @@ cp '<backup>' '<config>' ; if [ -d '<conf.d.bak>' ]; then rm -rf '<conf.d>'; cp 
 `test_nginx_config`、`test_nginx_config_content`、`deploy_nginx_config`、
 `deploy_nginx_config_decomposed`、`rollback_nginx_config`。
 
+## B 领域配置保真修复（第二批）
+
+### B-1 IPv6 upstream 节点未加方括号 → 生成非法 nginx 配置 ✅ 已修
+
+**这不是保真问题，是生成非法配置**：`split_addr_port` 会剥掉 `[]`，生成器再拼 `${address}:${port}`，
+产出 `server 2001:db8::1:8080`——在 nginx 中是歧义 IP 字面量，`nginx -t` 必失败，
+**部署链路会因此回滚**。
+
+```
+输入：server [2001:db8::1]:8080 weight=5;
+输出：server 2001:db8::1:8080 weight=5 ;     ← nginx 非法
+```
+
+修复：新增 `format_upstream_node()`，含 ≥2 个冒号即判定为 IPv6 并包裹 `[]`
+（已是 `[..]` 形态则不重复包裹）。参考端同样处理（`ConfService.java:887-889`）。
+
+### B-2 upstream 策略硬编码白名单 → 非白名单策略被丢弃 ✅ 已修
+
+生成器与解析器都只认 5 个硬编码值，其他策略被静默丢弃：
+`least_time header`、`hash $request_uri consistent`、`random two least_conn` 等。
+参考端把 tactics 作为自由字符串原样输出（`ConfService.java:139-143`）。
+
+修复：生成端改为「非空即原样输出（去尾分号）」；解析端完整保留带参数的策略文本，
+并新增 `hash` 指令识别。
+
+### B-3 输出 `include mime.types;` 但不提供该文件 ⬜ 未修
+
+生成器无条件输出 `include mime.types;`（`nginx_generator.rs:239,431`），
+但部署链路从不铺设该文件。参考端会解压 `conf.zip` 把 8 个基础设施文件
+（mime.types / fastcgi_params / scgi_params / uwsgi_params / fastcgi.conf / koi-* / win-utf）
+铺到 nginx 目录（`ConfService.java:1019-1021`）。
+
+**影响取决于环境**：目标机若已有 nginx 标准安装，`mime.types` 通常已存在于 conf 目录，
+无影响；若是全新/精简环境，`nginx -t` 会因找不到文件而失败。
+
+**建议**：优先级低于 B-1/B-2。若要修，需内置这 8 个文件（约 18KB）并在部署时按
+「不存在才写」铺设，避免覆盖用户已有配置。
+
+### 新增回归测试（均已验证有效性）
+
+| 测试 | 覆盖 | 有效性验证 |
+|---|---|---|
+| `test_ipv6_upstream_node_is_bracketed` | IPv6 方括号 + 反向断言不出现未包裹形态 | 还原修复后立即失败 ✓ |
+| `test_upstream_strategy_free_text_is_preserved` | 4 种策略文本原样保留（含带参数形态） | — |
+| `test_p04_*`（3 项） | upstream 显式默认值不被吞 | 还原修复后 2 项失败 ✓ |
+
 ## 字段级缺口（参考端有、supertool 无）
 
 | 实体 | 缺失字段 |

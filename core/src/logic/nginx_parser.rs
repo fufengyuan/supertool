@@ -664,11 +664,28 @@ fn parse_upstream(d: &Directive) -> Option<ParsedUpstream> {
         } else if child.name == "least_conn" {
             strategy = "least_conn".to_string();
         } else if child.name == "random" {
-            strategy = "random".to_string();
+            // `random two least_conn` 等带参数的形态需完整保留
+            strategy = if child.args.is_empty() {
+                "random".to_string()
+            } else {
+                format!("random {}", child.args.join(" "))
+            };
         } else if child.name == "sticky" {
-            strategy = "sticky".to_string();
+            strategy = if child.args.is_empty() {
+                "sticky".to_string()
+            } else {
+                format!("sticky {}", child.args.join(" "))
+            };
         } else if child.name == "least_time" {
-            strategy = "least_time".to_string();
+            // 参考端为自由字符串；`least_time header` 等需完整保留
+            strategy = if child.args.is_empty() {
+                "least_time".to_string()
+            } else {
+                format!("least_time {}", child.args.join(" "))
+            };
+        } else if child.name == "hash" {
+            // `hash $request_uri consistent` 也是 upstream 策略
+            strategy = format!("hash {}", child.args.join(" ")).trim_end().to_string();
         } else if child.name.starts_with('#') {
             // Comment-like directives (not standard, but we can store descr)
         } else if child.name != "ip_hash"
@@ -676,6 +693,7 @@ fn parse_upstream(d: &Directive) -> Option<ParsedUpstream> {
             && child.name != "random"
             && child.name != "sticky"
             && child.name != "least_time"
+            && child.name != "hash"
         {
             // Capture unrecognized upstream directives as extra params
             let value = child.args.join(" ");

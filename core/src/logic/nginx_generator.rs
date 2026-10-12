@@ -73,6 +73,25 @@ fn handle_path(path: &str) -> String {
         .replace('`', "")
 }
 
+/// 格式化 upstream 节点为 nginx 语法 `地址:端口`。
+///
+/// IPv6 字面量必须用方括号包裹（`[2001:db8::1]:8080`）。若不包裹，
+/// `2001:db8::1:8080` 在 nginx 中是有歧义的 IP 字面量，会导致
+/// `nginx -t` 报错、部署失败并触发回滚。参考端同样做此处理
+/// （ConfService.java:887-889 `buildNodeStr`）。
+fn format_upstream_node(address: &str, port: i64) -> String {
+    let addr = address.trim();
+    // 已是 [..] 形式则不再重复包裹
+    if addr.starts_with('[') && addr.ends_with(']') {
+        return format!("{}:{}", addr, port);
+    }
+    // 含多个冒号 → IPv6 字面量（含 :: 缩写形态）
+    if addr.matches(':').count() >= 2 {
+        return format!("[{}]:{}", addr, port);
+    }
+    format!("{}:{}", addr, port)
+}
+
 /// Parse a listen string into a list of port numbers.
 /// Supports: "80", "80,443", "8080-8090", "127.0.0.1:80", "127.0.0.1:8080-8090"
 fn parse_ports(listen: &str) -> Vec<String> {
@@ -544,16 +563,16 @@ fn append_upstream(conn: &Connection, u: &NginxUpstream, out: &mut String) -> Re
     out.push_str(&format!("  upstream {} {{\n", u.name));
 
     // Strategy
-    if u.strategy == "ip_hash" {
-        out.push_str("        ip_hash;\n");
-    } else if u.strategy == "least_conn" {
-        out.push_str("        least_conn;\n");
-    } else if u.strategy == "random" {
-        out.push_str("        random;\n");
-    } else if u.strategy == "sticky" {
-        out.push_str("        sticky;\n");
-    } else if u.strategy == "least_time" {
-        out.push_str("        least_time;\n");
+    //
+    // 参考端把 tactics 作为自由字符串原样输出（ConfService.java:139-143），
+    // 原实现只认 5 个硬编码值，其他策略（如 `least_time header`、`hash $request_uri
+    // consistent`、`random two least_conn`）会被静默丢弃。
+    // 现改为：空则不输出；否则原样输出，已是 `xxx;` 形式的不重复加分号。
+    if !u.strategy.trim().is_empty() {
+        let strategy = u.strategy.trim().trim_end_matches(';').trim();
+        if !strategy.is_empty() {
+            out.push_str(&format!("        {};\n", strategy));
+        }
     }
 
     // Custom params - prepend mode (position=1, matching nginxWebUI HTTP upstream)
@@ -594,7 +613,10 @@ fn append_upstream(conn: &Connection, u: &NginxUpstream, out: &mut String) -> Re
         if !srv.enabled {
             continue;
         }
-        out.push_str(&format!("    server {}:{}", srv.address, srv.port));
+        out.push_str(&format!(
+            "    server {}",
+            format_upstream_node(&srv.address, srv.port)
+        ));
         // P0-4: 输出条件 = 「用户显式填写过」或「值本身非默认」。
         // 旧逻辑只看 `!= 默认值`，会把用户显式写的 max_fails=3（恰等于默认值）
         // 静默丢弃，导致配置无法忠实复现。*_explicit 为 false 时退回旧行为。

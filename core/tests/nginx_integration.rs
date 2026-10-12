@@ -2173,3 +2173,94 @@ http {
         generated
     );
 }
+
+// ============================================================================
+// B 领域回归测试：upstream 节点保真
+// ============================================================================
+
+/// IPv6 upstream 节点必须用方括号包裹，否则生成非法 nginx 语法
+/// （`2001:db8::1:8080` 是歧义字面量，会导致 nginx -t 失败并触发部署回滚）
+#[test]
+fn test_ipv6_upstream_node_is_bracketed() {
+    let src = r#"
+http {
+    upstream backend {
+        server [2001:db8::1]:8080 weight=5;
+        server [::1]:9090;
+    }
+}
+"#;
+    let parsed = supertool_core::logic::nginx_parser::parse_nginx_config(src).unwrap();
+    assert_eq!(parsed.upstreams[0].servers[0].address, "2001:db8::1");
+    assert_eq!(parsed.upstreams[0].servers[0].port, 8080);
+
+    let (conn, preset_id) = setup_full_db();
+    conn.execute("DELETE FROM nginx_upstream_servers", []).unwrap();
+    for (i, s) in parsed.upstreams[0].servers.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO nginx_upstream_servers (id, upstreamId, address, port, weight, maxFails, failTimeout, maxConns, backup, down, sort, enabled, param)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            rusqlite::params![format!("us-v6-{}", i), "up-1", s.address, s.port, 5, 3, "10s", 0, 0, 0, i as i64, 1, ""],
+        ).unwrap();
+    }
+
+    let generated =
+        supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id).unwrap();
+
+    assert!(
+        generated.contains("[2001:db8::1]:8080"),
+        "IPv6 节点必须方括号包裹，实际:\n{}",
+        generated
+    );
+    assert!(
+        generated.contains("[::1]:9090"),
+        "IPv6 缩写形态也必须方括号包裹，实际:\n{}",
+        generated
+    );
+    // 反向：不得出现未包裹的形态
+    assert!(
+        !generated.contains("server 2001:db8::1:8080"),
+        "出现了未包裹的 IPv6 节点（nginx 非法）:\n{}",
+        generated
+    );
+}
+
+/// upstream 策略为自由字符串，非白名单值不得被丢弃
+#[test]
+fn test_upstream_strategy_free_text_is_preserved() {
+    for (src_strategy, expect) in [
+        ("least_time header", "least_time header;"),
+        ("hash $request_uri consistent", "hash $request_uri consistent;"),
+        ("random two least_conn", "random two least_conn;"),
+        ("ip_hash", "ip_hash;"),
+    ] {
+        // 注意：nginx 要求策略指令以分号结尾，否则会吞掉后续指令
+        let src = format!(
+            "http {{\n    upstream backend {{\n        {};\n        server 10.0.0.1:8080;\n    }}\n}}\n",
+            src_strategy
+        );
+        let parsed = supertool_core::logic::nginx_parser::parse_nginx_config(&src).unwrap();
+        assert_eq!(
+            parsed.upstreams[0].strategy, src_strategy,
+            "解析器应完整保留策略文本"
+        );
+
+        let (conn, preset_id) = setup_full_db();
+        conn.execute(
+            "UPDATE nginx_upstreams SET strategy = ?1 WHERE id = 'up-1'",
+            rusqlite::params![parsed.upstreams[0].strategy],
+        )
+        .unwrap();
+
+        let generated =
+            supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id)
+                .unwrap();
+        assert!(
+            generated.contains(expect),
+            "策略 `{}` 应原样输出为 `{}`，实际:\n{}",
+            src_strategy,
+            expect,
+            generated
+        );
+    }
+}
