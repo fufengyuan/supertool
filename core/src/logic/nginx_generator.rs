@@ -501,7 +501,7 @@ fn append_http_block_decomposed(
         // 原版：addConfFile("upstreams." + name + ".conf")
         let filename = sanitize_filename(&format!("upstreams.{}.conf", u.name));
         add_sub_file(sub_files, &filename, &sub);
-        out.push_str(&format!("    include conf.d/{};\n", filename));
+        push_include_once(out, &filename);
     }
 
     // Servers (decomposed into separate files)
@@ -523,7 +523,7 @@ fn append_http_block_decomposed(
         };
         let filename = sanitize_filename(&format!("{}.conf", name));
         add_sub_file(sub_files, &filename, &sub);
-        out.push_str(&format!("    include conf.d/{};\n", filename));
+        push_include_once(out, &filename);
     }
 
     out.push_str("}\n\n");
@@ -559,6 +559,19 @@ fn add_sub_file(sub_files: &mut Vec<NginxSubFile>, filename: &str, content: &str
 ///    nginx 的 `include` 接受 *mask*（glob），未净化的方括号会被当作字符类
 ///    匹配，导致 include 指到错误的文件集合。
 /// 2. **`+` 量词**——连续多个特殊字符合并成**一个**下划线（如 `a::b` → `a_b`）。
+/// 对齐原版 `noContain`（ConfService:875）：加入 include 行前先查重。
+///
+/// 多个 server 落到同一子文件名时（如都无 serverName → 均为 `all.conf`），
+/// 原版只输出一行 include。重复 include 会让 nginx 加载同一文件两次，
+/// 其中的 server 块被重复注册。
+fn push_include_once(out: &mut String, filename: &str) {
+    let line = format!("    include conf.d/{};", filename);
+    if !out.lines().any(|l| l.trim() == line.trim()) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
 fn sanitize_filename(name: &str) -> String {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -1478,7 +1491,7 @@ fn append_stream_block_decomposed(
     out.push_str("stream {\n");
     // Stream upstreams (proxy_type=1) - 通过 include 引用子文件，避免重复输出
     for filename in &stream_upstream_includes {
-        out.push_str(&format!("    include conf.d/{};\n", filename));
+        push_include_once(out, &filename);
     }
     // Global stream-level IP blacklist/whitelist
     append_global_deny_allow(conn, preset_id, "stream", out)?;
@@ -1544,7 +1557,7 @@ fn append_stream_block_decomposed(
         };
         let filename = sanitize_filename(&format!("{}.{}.conf", type_str, s.listen));
         add_sub_file(sub_files, &filename, &sub);
-        out.push_str(&format!("    include conf.d/{};\n", filename));
+        push_include_once(out, &filename);
     }
     out.push_str("}\n\n");
     Ok(())
@@ -2670,6 +2683,58 @@ mod tests {
                 n
             );
         }
+    }
+
+    /// 对照原版 `noContain`（ConfService:875）——include 行必须去重。
+    ///
+    /// 原版在加入 `include conf.d/<file>;` 前用 noContain 检查该行是否已存在
+    /// （按整行字符串比较）。当多个 server 落到**同一个子文件名**时
+    /// （例如都无 serverName → fallback 均为 "all.conf"），
+    /// 原版只输出一行 include；supertool 原先每次都 push，产生重复 include。
+    ///
+    /// nginx 对同一文件重复 include 会**加载两次**，其中的 server 块被重复注册
+    /// （同 name 同 listen 的 server 冲突）。
+    #[test]
+    fn compare_include_dedup_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        let mk = |id: &str, listen: &str, sort: i64| NginxServer {
+            id: id.into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: listen.into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "".into(), // ← 无 serverName
+            ssl: false, cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        };
+        crate::db::nginx::add_nginx_server(&conn, &mk("s1", "80", 0)).unwrap();
+        crate::db::nginx::add_nginx_server(&conn, &mk("s2", "8080", 1)).unwrap();
+
+        let result = generate_nginx_config_decomposed(&conn, &preset_id).unwrap();
+        let include_lines: Vec<&str> = result
+            .main_config
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| l.starts_with("include conf.d/"))
+            .collect();
+
+        // 两个无 serverName 的 server 都落到 all.conf → include 只应出现一次
+        let all_incs = include_lines.iter().filter(|l| l.contains("all.conf")).count();
+        assert_eq!(
+            all_incs, 1,
+            "同一子文件的 include 不应重复（原版用 noContain 去重）:\n{}",
+            result.main_config
+        );
+
+        // 且子文件本身仍是两个 server 块的合并（addConfFile 的合并语义）
+        let all_file = result.sub_files.iter().find(|f| f.filename == "all.conf").unwrap();
+        assert_eq!(
+            all_file.content.matches("server {").count(),
+            2,
+            "同一文件内的多个 server 应被合并到一个子文件"
+        );
     }
 
     #[test]
