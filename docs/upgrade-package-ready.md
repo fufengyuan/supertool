@@ -30,6 +30,17 @@
 原因：`build.sh pkg` 只生成安装包；写入 /usr/local/bin 是包的
 **postinstall 脚本**在做，只有实际安装 .pkg 时才触发。
 
+### 4. 包内 CLI 含本次修复（已实测）✓
+
+直接运行包内的 CLI 二进制验证：
+
+    包内 CLI  audit list --help  →  支持 --actor-name          ✓
+    包内 CLI  mcp cicd_list      →  正常返回 cicdConfigs       ✓
+    系统版    audit list --help  →  不支持 --actor-name        ✗
+
+→ **装上这个包，2026-10-13 的修复才真正生效。**
+（此前所有实测都基于 dev 构建，与日常使用的二进制不是同一个。）
+
 ## 剩下的唯一动作（需你执行或授权）
 
     # 方式一：打开安装包（GUI）
