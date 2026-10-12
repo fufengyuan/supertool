@@ -41,6 +41,26 @@
 → **装上这个包，2026-10-13 的修复才真正生效。**
 （此前所有实测都基于 dev 构建，与日常使用的二进制不是同一个。）
 
+
+### 5. 包完整性验证（已实测）✓
+
+    pkgutil --payload-files  → 结构完整
+    Scripts/postinstall      → 存在，逻辑正确
+    包内 CLI 路径            → ./Applications/SuperTool.app/Contents/
+                                Resources/_up_/target/release/stool
+    与 postinstall 期望路径  → **完全一致**（安装后 CLI 会正确落到
+                                /usr/local/bin/stool）
+
+**⚠️ 包未签名**（`pkgutil --check-signature` → `Status: no signature`）：
+
+    安装时 macOS Gatekeeper 会提示「无法验证开发者」。
+    这是本仓库既有的构建方式（非本次问题），
+    选择「仍要打开」即可继续；CLI 与 app 的功能不受影响。
+
+    构建日志里的 4 次 `write: Permission denied` 是 AppleDouble
+    资源叉（`._*` 文件）的写入失败，不影响包内主体内容 ——
+    已通过 pkgutil 解析确认结构完整。
+
 ## 剩下的唯一动作（需你执行或授权）
 
     # 方式一：打开安装包（GUI）
