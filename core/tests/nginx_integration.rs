@@ -3096,3 +3096,89 @@ fn test_add_functions_generate_id_when_empty() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// 验证 `add_nginx_location` 真的可用——源码注释称其有「列/参数不匹配」
+/// （nginx_generator.rs:2114 因此改用裸 SQL）。若注释已过时，应能正常插入。
+#[test]
+fn test_add_nginx_location_works() {
+    let path = std::env::temp_dir().join(format!("loc_{}.db", uuid::Uuid::new_v4()));
+    let mut db = supertool_core::db::Database::new(&path).unwrap();
+
+    let now = "2025-01-01T00:00:00Z".to_string();
+    db.conn()
+        .execute(
+            "INSERT INTO nginx_presets (id,name,serverId,configPath,description,groupName,isActive,createdAt,updatedAt)
+             VALUES ('p1','t','s1','/etc/nginx/nginx.conf','','',1,'n','n')",
+            [],
+        )
+        .unwrap();
+    let srv = supertool_core::db::nginx::NginxServer {
+        id: "srv1".into(),
+        preset_id: "p1".into(),
+        proxy_type: 0,
+        listen: "80".into(),
+        ip: "".into(),
+        def: false,
+        ipv6: false,
+        proxy_protocol: false,
+        server_name: "a.com".into(),
+        ssl: false,
+        cert_id: "".into(),
+        rewrite: false,
+        rewrite_listen: "".into(),
+        http2: 0,
+        protocols: "".into(),
+        password_id: "".into(),
+        deny_allow: 0,
+        deny_id: "".into(),
+        allow_id: "".into(),
+        proxy_upstream_id: "".into(),
+        descr: "".into(),
+        key: "".into(),
+        pem: "".into(),
+        enabled: true,
+        sort: 0,
+        param_json: "".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    supertool_core::db::nginx::add_nginx_server(db.conn(), &srv).expect("插 server");
+
+    let loc = supertool_core::db::nginx::NginxLocation {
+        id: "loc1".into(),
+        server_id: "srv1".into(),
+        enabled: true,
+        path: "/api".into(),
+        loc_type: 0,
+        value: "http://127.0.0.1:9000".into(),
+        upstream_type: 0,
+        upstream_id: "".into(),
+        upstream_path: "".into(),
+        root_path: "".into(),
+        root_page: "".into(),
+        root_type: "".into(),
+        header: false,
+        websocket: false,
+        cros: false,
+        header_host: "".into(),
+        return_url: "".into(),
+        return_path: false,
+        param_json: "".into(),
+        sort: 0,
+        descr: "".into(),
+        created_at: now,
+    };
+    let r = supertool_core::db::nginx::add_nginx_location(db.conn(), &loc);
+    assert!(
+        r.is_ok(),
+        "add_nginx_location 应能正常插入（若确有不匹配，错误应在此暴露）: {:?}",
+        r.err()
+    );
+    let n: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM nginx_locations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+
+    let _ = std::fs::remove_file(&path);
+}

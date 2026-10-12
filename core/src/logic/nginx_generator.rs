@@ -1031,7 +1031,17 @@ fn append_location_block(
                 out.push_str(
                     "      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n",
                 );
-                out.push_str("      proxy_set_header X-Forwarded-Host $http_host;\n");
+                // 原版此处同样用 headerHost（ConfService.java:665），**不是** $http_host。
+                // 差异有实际影响：headerHost 默认 "$host"，而 "$http_host" 取的是请求头
+                // 原始 Host（含端口），两者在上游判断 Host 时行为不同。
+                out.push_str(&format!(
+                    "      proxy_set_header X-Forwarded-Host {};\n",
+                    if loc.header_host.is_empty() {
+                        "$host"
+                    } else {
+                        &loc.header_host
+                    }
+                ));
                 out.push_str("      proxy_set_header X-Forwarded-Port $server_port;\n");
                 out.push_str("      proxy_set_header X-Forwarded-Proto $scheme;\n");
             }
@@ -1910,6 +1920,88 @@ mod tests {
         }
     }
 
+    /// 与原版 `ConfService.bulidBlockServer` 中 location 段（第 613-700 行）的对照。
+    ///
+    /// 期望值取自原版源码的字面量（原始为 Java 字符串拼接，此处逐字对齐）：
+    /// - header 6 条：`Host` 与 `X-Forwarded-Host` **都用 headerHost**（默认 $host）
+    /// - websocket 3 条、CORS 4 条 + OPTIONS→204
+    /// - 顺序：header → websocket → cors
+    #[test]
+    fn compare_location_sub_blocks_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+
+        crate::db::nginx::add_nginx_server(
+            &conn,
+            &NginxServer {
+                id: "s".into(), preset_id: preset_id.clone(), proxy_type: 0,
+                listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+                proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+                cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+                http2: 0, protocols: "".into(), password_id: "".into(),
+                deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+                proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+                pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+                created_at: now.into(), updated_at: now.into(),
+            },
+        ).unwrap();
+
+        crate::db::nginx::add_nginx_location(
+            &conn,
+            &NginxLocation {
+                id: "loc1".into(), server_id: "s".into(), enabled: true,
+                path: "/api".into(), loc_type: 0,
+                value: "http://127.0.0.1:9000".into(),
+                upstream_type: 0, upstream_id: "".into(), upstream_path: "".into(),
+                root_path: "".into(), root_page: "".into(), root_type: "".into(),
+                header: true, websocket: true, cros: true,
+                header_host: "example.com".into(), // 非默认值，用于捕获是否被使用
+                return_url: "".into(), return_path: false, param_json: "".into(),
+                sort: 0, descr: "".into(), created_at: now.into(),
+            },
+        ).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        let block = conf
+            .split("location /api {")
+            .nth(1)
+            .expect("应生成 location /api 块");
+
+        // 原版期望（逐字）
+        for expected in [
+            "proxy_pass http://127.0.0.1:9000;",
+            "proxy_set_header Host example.com;",
+            "proxy_set_header X-Real-IP $remote_addr;",
+            "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            // 关键：原版此处也用 headerHost，而不是 $http_host
+            "proxy_set_header X-Forwarded-Host example.com;",
+            "proxy_set_header X-Forwarded-Port $server_port;",
+            "proxy_set_header X-Forwarded-Proto $scheme;",
+            "proxy_http_version 1.1;",
+            "proxy_set_header Upgrade $http_upgrade;",
+            "proxy_set_header Connection \"upgrade\";",
+            "add_header Access-Control-Allow-Origin *;",
+            "add_header Access-Control-Allow-Methods *;",
+            "add_header Access-Control-Allow-Headers *;",
+            "add_header Access-Control-Allow-Credentials true;",
+            "if ($request_method = 'OPTIONS') {",
+            "return 204;",
+        ] {
+            assert!(
+                block.contains(expected),
+                "location 块缺少原版期望内容: {}\n--- 实际块 ---\n{}",
+                expected,
+                block
+            );
+        }
+
+        // 反向断言：原实现曾硬编码 $http_host，须确保已不再出现
+        assert!(
+            !block.contains("X-Forwarded-Host $http_host"),
+            "X-Forwarded-Host 不应硬编码 $http_host（原版用 headerHost）"
+        );
+    }
+
     #[test]
     fn test_generate_server_basic() {
         let (conn, preset_id) = setup_test_db();
@@ -2101,7 +2193,10 @@ mod tests {
         .unwrap();
 
         // Location: proxy_pass
-        // Use raw SQL because add_nginx_location has a column/parameter mismatch
+        // 注：此处用裸 SQL 仅为便于一次构造完整字段；`add_nginx_location`
+        // 本身是可用的（其列/参数一致，已有 test_add_nginx_location_works 验证）。
+        // 旧注释称其「column/parameter mismatch」——经核实在引入时（2026-05）
+        // 签名就已正确，该说法不成立，故更正以免误导。
         conn.execute(
             "INSERT INTO nginx_locations (id, serverId, enabled, path, locType, value,
              upstreamType, upstreamId, upstreamPath, rootPath, rootPage, rootType,
