@@ -1927,3 +1927,60 @@ pub fn delete_basic_settings_by_preset(
 ) -> rusqlite::Result<()> {
     delete_by_fk(conn, "nginx_basic_settings", "presetId", preset_id)
 }
+
+#[cfg(test)]
+mod cert_field_tests {
+    use super::*;
+
+    /// 不变量：`CERT_SECRET_FIELDS` 里**每个**字段都必须同时具备 get 与 set 访问器。
+    ///
+    /// 为什么需要这条测试：`encrypt_cert_secrets` 的实现是
+    ///     let cur = cert.secret_by_name(field).unwrap_or_default();
+    ///     if cur.is_empty() { continue; }
+    /// 也就是说——若有人把新凭据字段加进白名单却忘了在 secret_by_name /
+    /// set_secret_by_name 里加分支，`secret_by_name` 返回 None → 取默认空串 →
+    /// **静默跳过加密**，该凭据以明文落库，且不报任何错。
+    /// 这比报错更危险：凭据泄露是无声的。
+    #[test]
+    fn every_secret_field_has_working_accessors() {
+        for field in CERT_SECRET_FIELDS {
+            let mut c = NginxCert::manual(
+                "id".into(), "p".into(), "n".into(),
+                String::new(), String::new(), "d.com".into(), "t".into(),
+            );
+            let probe = format!("PROBE_{}", field);
+            c.set_secret_by_name(field, probe.clone());
+
+            assert_eq!(
+                c.secret_by_name(field).map(|v| v.to_string()),
+                Some(probe.clone()),
+                "字段 {} 在 CERT_SECRET_FIELDS 中，但 set/get 访问器不闭合：\
+                 该字段会被 encrypt_cert_secrets 静默跳过并以明文落库",
+                field
+            );
+        }
+    }
+
+    /// 不变量：DNS 服务商配置里引用的每个 cert 字段都必须可访问。
+    ///
+    /// 否则构造 acme.sh 命令时取到空值，签发会以"凭据缺失"这类误导性的方式失败。
+    #[test]
+    fn every_provider_env_field_is_accessible() {
+        for provider in crate::logic::nginx_acme::DNS_PROVIDERS {
+            for (_env_name, field) in provider.envs {
+                let mut c = NginxCert::manual(
+                    "id".into(), "p".into(), "n".into(),
+                    String::new(), String::new(), "d.com".into(), "t".into(),
+                );
+                c.set_secret_by_name(field, "X".into());
+                assert_eq!(
+                    c.secret_by_name(field),
+                    Some("X"),
+                    "服务商 {} 引用的字段 {} 访问器缺失（acme.sh 会拿到空凭据）",
+                    provider.key,
+                    field
+                );
+            }
+        }
+    }
+}
