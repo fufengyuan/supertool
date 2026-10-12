@@ -1,8 +1,19 @@
 <template>
-  <div :class="['h-full flex flex-col bg-base-200 text-base-content', isFullscreen ? 'fixed inset-0 z-[9999] p-2' : '']">
+  <div :class="['h-full flex flex-col bg-base-200 text-base-content relative', isFullscreen ? 'fixed inset-0 z-[9999] p-2' : '']">
+    <!-- 左边缘热区：侧栏收起时，鼠标贴左悬停即可临时唤出预设栏（移开自动收回） -->
+    <div
+      v-if="!isFullscreen && sidebarCollapsed"
+      class="log-sidebar-hotzone"
+      title="预设列表"
+      @mouseenter="sidebarPeek = true"
+    ></div>
     <div class="flex gap-4 flex-1 min-h-0 max-md:flex-col">
-      <!-- 左侧：预设列表（按分组展示）- 全屏时隐藏 -->
-      <div v-show="!isFullscreen" class="w-[220px] flex flex-col gap-3 overflow-y-auto max-md:w-full max-md:max-h-[34vh] max-md:shrink-0">
+      <!-- 左侧：预设列表（按分组展示）- 选中预设后自动收起；全屏时隐藏 -->
+      <div
+        v-show="sidebarVisible"
+        class="w-[220px] flex flex-col gap-3 overflow-y-auto max-md:w-full max-md:max-h-[34vh] max-md:shrink-0"
+        @mouseleave="sidebarPeek = false"
+      >
         <div class="bg-base-100 rounded-box p-2">
           <h3 class="text-xs text-base-content/70 mb-2 font-medium">查询预设</h3>
 
@@ -72,6 +83,16 @@
       <div class="flex-1 flex flex-col min-h-0 bg-base-100 rounded-box overflow-hidden relative">
         <!-- 查询模式切换栏 -->
         <div class="flex items-center gap-3 px-3 py-2 border-b border-base-content/10 bg-base-100 flex-wrap">
+          <!-- 预设栏开关：收起时点此展开；展开时点此收起（选中预设后会自动收起） -->
+          <button
+            v-if="!isFullscreen"
+            @click="toggleSidebar"
+            :class="['btn btn-sm shrink-0', sidebarVisible ? 'btn-primary' : 'btn-ghost border border-base-content/10']"
+            :title="sidebarVisible ? '收起预设列表 (Ctrl+B)' : '展开预设列表 (Ctrl+B)'"
+          >
+            <SvgIcon :name="sidebarVisible ? 'chevronLeft' : 'chevronRight'" size="14" />
+            <span class="max-w-[120px] truncate">{{ selectedPreset?.name || '预设列表' }}</span>
+          </button>
           <div class="flex gap-0.5 bg-base-200 rounded-lg p-0.5">
             <button
               :class="['btn btn-sm rounded text-xs transition-all', queryMode === 'stream' ? 'btn-primary' : 'btn-ghost text-base-content/60']"
@@ -706,28 +727,59 @@ const selectedServerFilter = ref<string | null>(null)
 // 全屏模式：fixed 覆盖整个窗口，隐藏左侧预设栏
 const isFullscreen = ref(false)
 
+/**
+ * 左侧预设栏折叠状态。
+ * 日志页的核心价值是「一行一屏看更多日志」，预设栏只用于挑选预设，
+ * 选完就该让位 —— 因此选中预设后自动收起，仅靠用户手动（或左边缘悬停）展开。
+ * 与全屏的区别：折叠不改变布局定位，全屏是浮动覆盖整窗。
+ */
+const sidebarCollapsed = ref(true)
+/** 鼠标靠左边缘自动弹出时的临时展开（移开后自动收回） */
+const sidebarPeek = ref(false)
+/** 侧栏实际是否可见：手动展开 或 边缘悬停中 */
+const sidebarVisible = computed(() => !isFullscreen.value && (!sidebarCollapsed.value || sidebarPeek.value))
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  if (!sidebarCollapsed.value) {sidebarPeek.value = false}
+  // 侧栏宽度变化会影响日志容器高度/宽度，需重新测量虚拟滚动
+  nextTick(remeasureLogViewport)
+}
+/** 切换预设后收起侧栏，把空间让给日志正文 */
+function collapseSidebarAfterSelect() {
+  sidebarPeek.value = false
+  if (sidebarCollapsed.value) {return}
+  sidebarCollapsed.value = true
+  nextTick(remeasureLogViewport)
+}
+/** 全屏切换后容器尺寸变化，需等 DOM 更新后重新测量高度并刷新虚拟滚动 */
+function remeasureLogViewport() {
+  if (logContainer.value) {
+    containerHeight.value = logContainer.value.clientHeight
+    // 流式跟随模式自动吸底，否则保持当前位置
+    if (followMode.value) {scrollToBottomSilent()}
+  }
+}
+
 function toggleFullscreen() {
   isFullscreen.value = !isFullscreen.value
-  // 全屏切换后容器尺寸变化，需等 DOM 更新后重新测量高度并刷新虚拟滚动
-  nextTick(() => {
-    if (logContainer.value) {
-      containerHeight.value = logContainer.value.clientHeight
-      // 流式跟随模式自动吸底，否则保持当前位置
-      if (followMode.value) {scrollToBottomSilent()}
-    }
-  })
+  nextTick(remeasureLogViewport)
 }
 
 // Esc 退出全屏
 function onKeydown(e: KeyboardEvent) {
+  // Ctrl/Cmd+B：切换预设栏（编辑器通用习惯，兼顾键盘可达性）
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+    const el = e.target as HTMLElement | null
+    // 输入框内不抢快捷键（浏览器本身的加粗等行为交还）
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) {return}
+    e.preventDefault()
+    toggleSidebar()
+    return
+  }
   if (e.key === 'Escape' && isFullscreen.value) {
     isFullscreen.value = false
-    nextTick(() => {
-      if (logContainer.value) {
-        containerHeight.value = logContainer.value.clientHeight
-        if (followMode.value) {scrollToBottomSilent()}
-      }
-    })
+    nextTick(remeasureLogViewport)
   }
 }
 const streamId = ref('')
@@ -2293,6 +2345,9 @@ function recalculateMatched() {
 
 // 选择预设并查询
 async function selectAndQuery(preset: any) {
+  // 选中即收起预设栏，把屏幕空间让给日志（用户可手动展开再选）
+  collapseSidebarAfterSelect()
+
   // 搜索模式下只选中预设
   if (queryMode.value === 'search') {
     selectedPreset.value = preset
@@ -3165,4 +3220,19 @@ onActivated(async () => {
 .log-empty { animation: logEmptyIn .3s ease both; }
 @keyframes logEmptyIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .log-empty { animation: none; } }
+
+/* 左边缘热区：侧栏收起时贴左悬停即可临时唤出预设栏。
+   宽度给足（14px）容错，但不能太宽以免误触遮挡日志左侧内容。 */
+.log-sidebar-hotzone {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 14px;
+  z-index: 20;
+}
+@media (max-width: 768px) {
+  /* 移动端布局是上下堆叠，没有「左边缘」概念，热区关闭 */
+  .log-sidebar-hotzone { display: none; }
+}
 </style>
