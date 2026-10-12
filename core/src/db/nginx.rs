@@ -254,11 +254,194 @@ pub struct NginxCert {
     #[serde(rename = "presetId")]
     pub preset_id: String,
     pub name: String,
+    /// 证书链路径（ACME 签发后指向 acme.sh 产出的 fullchain）
     pub pem: String,
+    /// 私钥路径
     pub key: String,
     pub domain: String,
     #[serde(rename = "createdAt")]
     pub created_at: String,
+
+    // ============ ACME 自动签发/续签（对齐 nginxWebUI Cert 模型）============
+    /// 获取方式：0=手动/上传（默认） 1=ACME DNS 自动签发
+    #[serde(rename = "certType", default)]
+    pub cert_type: i64,
+    /// 目标服务器 id（ACME 需在目标机上执行 acme.sh）。
+    /// 为空时回落到所属 preset 的 serverId。
+    #[serde(rename = "serverId", default)]
+    pub server_id: String,
+    /// DNS 服务商：ali/dp/tencent/aws/ipv64/cfToken/cf(CF_Email+CF_Key)/gd/hw
+    #[serde(rename = "dnsType", default)]
+    pub dns_type: String,
+    /// 密钥算法：RSA（--keylength 2048）或 ECC（--keylength ec-256 --ecc）
+    #[serde(rename = "encryption", default)]
+    pub encryption: String,
+    /// 自动续签开关
+    #[serde(rename = "autoRenew", default)]
+    pub auto_renew: bool,
+    /// 上次签发时间（Unix 秒）。续签门限以此为基准
+    #[serde(rename = "makeTime", default)]
+    pub make_time: i64,
+    /// 到期时间（RFC3339 或 YYYY-MM-DD），用于展示与到期告警
+    #[serde(rename = "endTime", default)]
+    pub end_time: String,
+
+    // ---- 各 DNS 服务商凭据（**落库前必须加密**）----
+    #[serde(rename = "aliKey", default)]
+    pub ali_key: String,
+    #[serde(rename = "aliSecret", default)]
+    pub ali_secret: String,
+    #[serde(rename = "dpId", default)]
+    pub dp_id: String,
+    #[serde(rename = "dpKey", default)]
+    pub dp_key: String,
+    #[serde(rename = "tencentSecretId", default)]
+    pub tencent_secret_id: String,
+    #[serde(rename = "tencentSecretKey", default)]
+    pub tencent_secret_key: String,
+    #[serde(rename = "awsAccessKeyId", default)]
+    pub aws_access_key_id: String,
+    #[serde(rename = "awsSecretAccessKey", default)]
+    pub aws_secret_access_key: String,
+    #[serde(rename = "ipv64Token", default)]
+    pub ipv64_token: String,
+    #[serde(rename = "cfEmail", default)]
+    pub cf_email: String,
+    #[serde(rename = "cfKey", default)]
+    pub cf_key: String,
+    /// Cloudflare API Token（与 cfEmail/cfKey 二选一）
+    #[serde(rename = "cfToken", default)]
+    pub cf_token: String,
+    /// 可选：仅当非空时传给 acme.sh
+    #[serde(rename = "cfAccountId", default)]
+    pub cf_account_id: String,
+    #[serde(rename = "cfZoneId", default)]
+    pub cf_zone_id: String,
+    #[serde(rename = "gdKey", default)]
+    pub gd_key: String,
+    #[serde(rename = "gdSecret", default)]
+    pub gd_secret: String,
+    #[serde(rename = "hwUsername", default)]
+    pub hw_username: String,
+    #[serde(rename = "hwPassword", default)]
+    pub hw_password: String,
+    #[serde(rename = "hwDomainName", default)]
+    pub hw_domain_name: String,
+}
+
+/// 需要加解密处理的证书凭据字段名（用于批量加解密）
+pub const CERT_SECRET_FIELDS: &[&str] = &[
+    "aliKey",
+    "aliSecret",
+    "dpId",
+    "dpKey",
+    "tencentSecretId",
+    "tencentSecretKey",
+    "awsAccessKeyId",
+    "awsSecretAccessKey",
+    "ipv64Token",
+    "cfEmail",
+    "cfKey",
+    "cfToken",
+    "gdKey",
+    "gdSecret",
+    "hwPassword",
+];
+
+impl NginxCert {
+    /// 构造「手动/上传」类型证书（ACME 相关字段取默认值）。
+    /// 供导入路径与测试复用，避免逐个重复 26 个字段。
+    #[allow(clippy::too_many_arguments)]
+    pub fn manual(
+        id: String,
+        preset_id: String,
+        name: String,
+        pem: String,
+        key: String,
+        domain: String,
+        created_at: String,
+    ) -> Self {
+        Self {
+            id,
+            preset_id,
+            name,
+            pem,
+            key,
+            domain,
+            created_at,
+            cert_type: 0,
+            server_id: String::new(),
+            dns_type: String::new(),
+            encryption: "RSA".to_string(),
+            auto_renew: false,
+            make_time: 0,
+            end_time: String::new(),
+            ali_key: String::new(),
+            ali_secret: String::new(),
+            dp_id: String::new(),
+            dp_key: String::new(),
+            tencent_secret_id: String::new(),
+            tencent_secret_key: String::new(),
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            ipv64_token: String::new(),
+            cf_email: String::new(),
+            cf_key: String::new(),
+            cf_token: String::new(),
+            cf_account_id: String::new(),
+            cf_zone_id: String::new(),
+            gd_key: String::new(),
+            gd_secret: String::new(),
+            hw_username: String::new(),
+            hw_password: String::new(),
+            hw_domain_name: String::new(),
+        }
+    }
+
+    /// 按字段名取凭据值（加解密遍历用）
+    pub fn secret_by_name(&self, name: &str) -> Option<&str> {
+        let v = match name {
+            "aliKey" => &self.ali_key,
+            "aliSecret" => &self.ali_secret,
+            "dpId" => &self.dp_id,
+            "dpKey" => &self.dp_key,
+            "tencentSecretId" => &self.tencent_secret_id,
+            "tencentSecretKey" => &self.tencent_secret_key,
+            "awsAccessKeyId" => &self.aws_access_key_id,
+            "awsSecretAccessKey" => &self.aws_secret_access_key,
+            "ipv64Token" => &self.ipv64_token,
+            "cfEmail" => &self.cf_email,
+            "cfKey" => &self.cf_key,
+            "cfToken" => &self.cf_token,
+            "gdKey" => &self.gd_key,
+            "gdSecret" => &self.gd_secret,
+            "hwPassword" => &self.hw_password,
+            _ => return None,
+        };
+        Some(v.as_str())
+    }
+
+    /// 按字段名写凭据值（加解密遍历用）
+    pub fn set_secret_by_name(&mut self, name: &str, value: String) {
+        match name {
+            "aliKey" => self.ali_key = value,
+            "aliSecret" => self.ali_secret = value,
+            "dpId" => self.dp_id = value,
+            "dpKey" => self.dp_key = value,
+            "tencentSecretId" => self.tencent_secret_id = value,
+            "tencentSecretKey" => self.tencent_secret_key = value,
+            "awsAccessKeyId" => self.aws_access_key_id = value,
+            "awsSecretAccessKey" => self.aws_secret_access_key = value,
+            "ipv64Token" => self.ipv64_token = value,
+            "cfEmail" => self.cf_email = value,
+            "cfKey" => self.cf_key = value,
+            "cfToken" => self.cf_token = value,
+            "gdKey" => self.gd_key = value,
+            "gdSecret" => self.gd_secret = value,
+            "hwPassword" => self.hw_password = value,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -497,6 +680,13 @@ pub fn row_to_nginx_stream(row: &rusqlite::Row<'_>) -> rusqlite::Result<NginxStr
 }
 
 pub fn row_to_nginx_cert(row: &rusqlite::Row<'_>) -> rusqlite::Result<NginxCert> {
+    // 新列统一用 Option + 默认值兜底，保证旧库（NULL）也能正常读取
+    let s = |name: &str| -> rusqlite::Result<String> {
+        Ok(row.get::<_, Option<String>>(name)?.unwrap_or_default())
+    };
+    let i = |name: &str| -> rusqlite::Result<i64> {
+        Ok(row.get::<_, Option<i64>>(name)?.unwrap_or(0))
+    };
     Ok(NginxCert {
         id: row.get("id")?,
         preset_id: row.get("presetId")?,
@@ -505,6 +695,35 @@ pub fn row_to_nginx_cert(row: &rusqlite::Row<'_>) -> rusqlite::Result<NginxCert>
         key: row.get("key")?,
         domain: row.get("domain")?,
         created_at: row.get("createdAt")?,
+        cert_type: i("certType")?,
+        server_id: s("serverId")?,
+        dns_type: s("dnsType")?,
+        encryption: {
+            let v = s("encryption")?;
+            if v.is_empty() { "RSA".to_string() } else { v }
+        },
+        auto_renew: i("autoRenew")? == 1,
+        make_time: i("makeTime")?,
+        end_time: s("endTime")?,
+        ali_key: s("aliKey")?,
+        ali_secret: s("aliSecret")?,
+        dp_id: s("dpId")?,
+        dp_key: s("dpKey")?,
+        tencent_secret_id: s("tencentSecretId")?,
+        tencent_secret_key: s("tencentSecretKey")?,
+        aws_access_key_id: s("awsAccessKeyId")?,
+        aws_secret_access_key: s("awsSecretAccessKey")?,
+        ipv64_token: s("ipv64Token")?,
+        cf_email: s("cfEmail")?,
+        cf_key: s("cfKey")?,
+        cf_token: s("cfToken")?,
+        cf_account_id: s("cfAccountId")?,
+        cf_zone_id: s("cfZoneId")?,
+        gd_key: s("gdKey")?,
+        gd_secret: s("gdSecret")?,
+        hw_username: s("hwUsername")?,
+        hw_password: s("hwPassword")?,
+        hw_domain_name: s("hwDomainName")?,
     })
 }
 
@@ -1239,25 +1458,17 @@ pub fn get_certs_by_preset(
 
 pub fn add_nginx_cert(conn: &rusqlite::Connection, c: &NginxCert) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO nginx_certs (id, presetId, name, pem, key, domain, createdAt)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            c.id,
-            c.preset_id,
-            c.name,
-            c.pem,
-            c.key,
-            c.domain,
-            c.created_at
-        ],
+        "INSERT INTO nginx_certs (id, presetId, name, pem, key, domain, certType, serverId, dnsType, encryption, autoRenew, makeTime, endTime, aliKey, aliSecret, dpId, dpKey, tencentSecretId, tencentSecretKey, awsAccessKeyId, awsSecretAccessKey, ipv64Token, cfEmail, cfKey, cfToken, cfAccountId, cfZoneId, gdKey, gdSecret, hwUsername, hwPassword, hwDomainName, createdAt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+        params![c.id, c.preset_id, c.name, c.pem, c.key, c.domain, c.cert_type, c.server_id, c.dns_type, c.encryption, c.auto_renew, c.make_time, c.end_time, c.ali_key, c.ali_secret, c.dp_id, c.dp_key, c.tencent_secret_id, c.tencent_secret_key, c.aws_access_key_id, c.aws_secret_access_key, c.ipv64_token, c.cf_email, c.cf_key, c.cf_token, c.cf_account_id, c.cf_zone_id, c.gd_key, c.gd_secret, c.hw_username, c.hw_password, c.hw_domain_name, c.created_at],
     )?;
     Ok(())
 }
 
 pub fn update_nginx_cert(conn: &rusqlite::Connection, c: &NginxCert) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE nginx_certs SET name=?2, pem=?3, key=?4, domain=?5 WHERE id=?1",
-        params![c.id, c.name, c.pem, c.key, c.domain],
+        "UPDATE nginx_certs SET name=?2, pem=?3, key=?4, domain=?5, certType=?6, serverId=?7, dnsType=?8, encryption=?9, autoRenew=?10, makeTime=?11, endTime=?12, aliKey=?13, aliSecret=?14, dpId=?15, dpKey=?16, tencentSecretId=?17, tencentSecretKey=?18, awsAccessKeyId=?19, awsSecretAccessKey=?20, ipv64Token=?21, cfEmail=?22, cfKey=?23, cfToken=?24, cfAccountId=?25, cfZoneId=?26, gdKey=?27, gdSecret=?28, hwUsername=?29, hwPassword=?30, hwDomainName=?31 WHERE id=?1",
+        params![c.id, c.name, c.pem, c.key, c.domain, c.cert_type, c.server_id, c.dns_type, c.encryption, c.auto_renew, c.make_time, c.end_time, c.ali_key, c.ali_secret, c.dp_id, c.dp_key, c.tencent_secret_id, c.tencent_secret_key, c.aws_access_key_id, c.aws_secret_access_key, c.ipv64_token, c.cf_email, c.cf_key, c.cf_token, c.cf_account_id, c.cf_zone_id, c.gd_key, c.gd_secret, c.hw_username, c.hw_password, c.hw_domain_name],
     )?;
     Ok(())
 }

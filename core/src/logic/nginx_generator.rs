@@ -1761,15 +1761,15 @@ mod tests {
         let cert_id = "cert-1";
         crate::db::nginx::add_nginx_cert(
             &conn,
-            &NginxCert {
-                id: cert_id.into(),
-                preset_id: preset_id.clone(),
-                name: "test-cert".into(),
-                pem: "/etc/nginx/certs/fullchain.pem".into(),
-                key: "/etc/nginx/certs/privkey.pem".into(),
-                domain: "example.com".into(),
-                created_at: now.into(),
-            },
+            &NginxCert::manual(
+                cert_id.into(),
+                preset_id.clone(),
+                "test-cert".into(),
+                "/etc/nginx/certs/fullchain.pem".into(),
+                "/etc/nginx/certs/privkey.pem".into(),
+                "example.com".into(),
+                now.into(),
+            ),
         )
         .unwrap();
 
@@ -2123,15 +2123,15 @@ mod tests {
         let cert_id = "cert-h2";
         crate::db::nginx::add_nginx_cert(
             &conn,
-            &NginxCert {
-                id: cert_id.into(),
-                preset_id: preset_id.clone(),
-                name: "h2-cert".into(),
-                pem: "/etc/ssl/certs/h2.pem".into(),
-                key: "/etc/ssl/certs/h2.key".into(),
-                domain: "h2.example.com".into(),
-                created_at: now.into(),
-            },
+            &NginxCert::manual(
+                cert_id.into(),
+                preset_id.clone(),
+                "h2-cert".into(),
+                "/etc/ssl/certs/h2.pem".into(),
+                "/etc/ssl/certs/h2.key".into(),
+                "h2.example.com".into(),
+                now.into(),
+            ),
         )
         .unwrap();
 

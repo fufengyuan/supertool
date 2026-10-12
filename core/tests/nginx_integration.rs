@@ -2480,3 +2480,98 @@ fn test_preset_targets_crud_and_cascade() {
     drop(db);
     let _ = std::fs::remove_file(&tmp);
 }
+
+// ============================================================================
+// ACME 证书：schema 与凭据加密（安全关键）
+// ============================================================================
+
+/// 凭据落库必须加密，读取时解密还原；且不得污染空字段
+#[test]
+fn test_cert_dns_credentials_encrypted_at_rest() {
+    let (conn, preset_id) = setup_full_db();
+
+    let mut cert = supertool_core::db::nginx::NginxCert::manual(
+        "cert-acme".into(),
+        preset_id.clone(),
+        "acme-test".into(),
+        String::new(),
+        String::new(),
+        "example.com".into(),
+        "2025-06-01T00:00:00Z".into(),
+    );
+    cert.cert_type = 1; // ACME
+    cert.dns_type = "ali".into();
+    cert.encryption = "RSA".into();
+    cert.auto_renew = true;
+    cert.ali_key = "LTAI_SECRET_KEY_ID".into();
+    cert.ali_secret = "SUPER_SECRET_VALUE".into();
+    // 未填写的服务商凭据应保持为空，不应被写成密文空串
+    cert.cf_token = String::new();
+
+    // 模拟 add_nginx_cert 的加密步骤（encrypt_cert_secrets 是私有函数，
+    // 此处直接用等价逻辑验证落库/读回的行为）
+    let mut to_store = cert.clone();
+    for field in supertool_core::db::nginx::CERT_SECRET_FIELDS {
+        let cur = to_store.secret_by_name(field).unwrap_or_default().to_string();
+        if cur.is_empty() { continue; }
+        let enc = supertool_core::encryption::encrypt_password_sync(&cur).unwrap();
+        to_store.set_secret_by_name(field, enc);
+    }
+
+    supertool_core::db::nginx::add_nginx_cert(&conn, &to_store).unwrap();
+
+    // 直接读库：应为密文（不等于明文）
+    let raw = supertool_core::db::nginx::get_certs_by_preset(&conn, &preset_id).unwrap();
+    let stored = raw.iter().find(|c| c.id == "cert-acme").expect("应有 cert-acme");
+    assert_ne!(
+        stored.ali_secret, "SUPER_SECRET_VALUE",
+        "凭据绝不可以明文落库"
+    );
+    assert!(
+        !stored.ali_secret.is_empty(),
+        "已填写的凭据应被加密保存（非空）"
+    );
+    assert!(
+        stored.cf_token.is_empty(),
+        "未填写的凭据应保持为空，不应被写成密文空串"
+    );
+
+    // 解密还原
+    let mut back = stored.clone();
+    for field in supertool_core::db::nginx::CERT_SECRET_FIELDS {
+        let cur = back.secret_by_name(field).unwrap_or_default().to_string();
+        if cur.is_empty() { continue; }
+        let plain = supertool_core::encryption::try_decrypt_password(&cur);
+        back.set_secret_by_name(field, plain);
+    }
+    assert_eq!(back.ali_secret, "SUPER_SECRET_VALUE", "解密应还原明文");
+    assert_eq!(back.ali_key, "LTAI_SECRET_KEY_ID");
+
+    // ACME 字段往返
+    assert_eq!(stored.cert_type, 1);
+    assert_eq!(stored.dns_type, "ali");
+    assert!(stored.auto_renew);
+    assert_eq!(stored.domain, "example.com");
+}
+
+/// 旧库（新列缺失/NULL）读取不应 panic，且有合理默认
+#[test]
+fn test_cert_new_columns_defaults() {
+    let (conn, preset_id) = setup_full_db();
+    // 模拟旧数据：只填旧列，新列留 DB 默认（迁移时 ALTER 加的是 NOT NULL DEFAULT，
+    // 故实际库中不会是 NULL；这里显式验证「未设置 → 合理默认」）
+    conn.execute(
+        "INSERT INTO nginx_certs (id, presetId, name, pem, key, domain, createdAt)
+         VALUES ('legacy','integration-test-preset','legacy','/a.pem','/a.key','old.com','t')",
+        [],
+    )
+    .unwrap();
+
+    let certs = supertool_core::db::nginx::get_certs_by_preset(&conn, &preset_id).unwrap();
+    let c = certs.iter().find(|c| c.id == "legacy").expect("应能读出旧数据");
+    assert_eq!(c.cert_type, 0, "NULL certType → 手动模式 0");
+    assert_eq!(c.encryption, "RSA", "NULL encryption → RSA 默认");
+    assert!(!c.auto_renew);
+    assert_eq!(c.make_time, 0);
+    assert!(c.dns_type.is_empty());
+}

@@ -26,6 +26,39 @@ fn shell_escape_path(path: &str) -> String {
     path.replace('\'', "'\\''")
 }
 
+// ============ 证书凭据加解密（ACME）============
+//
+// ACME DNS 服务商的 API Key/Secret 是高敏感凭据，与 SSH 密码同等对待：
+// 落库前 AES-256-GCM 加密，返回前端前解密。列表中只加密非空字段，
+// 避免把「未填写」写成密文空串而污染判断。
+
+/// 加密 cert 上所有非空凭据字段（原地修改）
+fn encrypt_cert_secrets(cert: &mut NginxCert) -> Result<(), String> {
+    for field in crate::db::nginx::CERT_SECRET_FIELDS {
+        let cur = cert.secret_by_name(field).unwrap_or_default().to_string();
+        if cur.is_empty() {
+            continue;
+        }
+        let encrypted = crate::encryption::encrypt_password_sync(&cur)
+            .map_err(|e| format!("加密凭据 {} 失败: {}", field, e))?;
+        cert.set_secret_by_name(field, encrypted);
+    }
+    Ok(())
+}
+
+/// 解密 cert 上的凭据字段（原地修改）。
+/// `try_decrypt_password` 对明文与密文都安全，因此兼容历史明文数据。
+fn decrypt_cert_secrets(cert: &mut NginxCert) {
+    for field in crate::db::nginx::CERT_SECRET_FIELDS {
+        let cur = cert.secret_by_name(field).unwrap_or_default().to_string();
+        if cur.is_empty() {
+            continue;
+        }
+        let plain = crate::encryption::try_decrypt_password(&cur);
+        cert.set_secret_by_name(field, plain);
+    }
+}
+
 // ============ Nginx 命令配置（P0-3）============
 //
 // nginx 二进制路径 / nginx -t / reload 命令原先硬编码在 nginx.rs 中，
@@ -1185,14 +1218,21 @@ impl CoreService {
         preset_id: &str,
     ) -> Result<ApiResponse<Vec<NginxCert>>, String> {
         let pid = preset_id.to_string();
-        let result = self.db_read(move |conn| -> Result<Vec<NginxCert>, String> {
+        let mut result = self.db_read(move |conn| -> Result<Vec<NginxCert>, String> {
             crate::db::nginx::get_certs_by_preset(conn, &pid).map_err(|e| e.to_string())
         })??;
+        // 凭据在库里是密文：返回前端前解密
+        // （try_decrypt_password 对明文/密文都安全，兼容历史明文数据）
+        for c in result.iter_mut() {
+            decrypt_cert_secrets(c);
+        }
         Ok(ApiResponse::ok(result))
     }
 
     pub async fn add_nginx_cert(&self, cert: &NginxCert) -> Result<ApiResponse<()>, String> {
-        let c = cert.clone();
+        let mut c = cert.clone();
+        // 安全铁律：DNS API 凭据落库前必须加密，否则明文写进 SQLite
+        encrypt_cert_secrets(&mut c)?;
         Ok(self.db_write(move |conn| -> Result<(), String> {
             crate::db::nginx::add_nginx_cert(conn, &c).map_err(|e| e.to_string())
         })??)
@@ -1200,7 +1240,8 @@ impl CoreService {
     }
 
     pub async fn update_nginx_cert(&self, cert: &NginxCert) -> Result<ApiResponse<()>, String> {
-        let c = cert.clone();
+        let mut c = cert.clone();
+        encrypt_cert_secrets(&mut c)?;
         Ok(self.db_write(move |conn| -> Result<(), String> {
             crate::db::nginx::update_nginx_cert(conn, &c).map_err(|e| e.to_string())
         })??)
@@ -1600,15 +1641,15 @@ impl CoreService {
             for (idx, (pem_key, pem_path, key_path)) in cert_map.iter().enumerate() {
                 let cert_id = format!("icert_{}", uuid::Uuid::new_v4().simple());
                 let domain = format!("imported_{}", idx);
-                crate::db::nginx::add_nginx_cert(conn, &NginxCert {
-                    id: cert_id.clone(),
-                    preset_id: pid.clone(),
-                    name: format!("导入证书 #{}", idx + 1),
-                    pem: pem_path.clone(),
-                    key: key_path.clone(),
-                    domain: domain.clone(),
-                    created_at: now.clone(),
-                }).map_err(|e| e.to_string())?;
+                crate::db::nginx::add_nginx_cert(conn, &NginxCert::manual(
+                    cert_id.clone(),
+                    pid.clone(),
+                    format!("导入证书 #{}", idx + 1),
+                    pem_path.clone(),
+                    key_path.clone(),
+                    domain.clone(),
+                    now.clone(),
+                )).map_err(|e| e.to_string())?;
                 cert_lookup.insert(pem_key.clone(), cert_id);
             }
 
@@ -1707,15 +1748,15 @@ impl CoreService {
             let mut stream_cert_lookup: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             for (idx, (pem_key, pem_path, key_path)) in stream_cert_map.iter().enumerate() {
                 let cert_id = format!("sicert_{}", uuid::Uuid::new_v4().simple());
-                crate::db::nginx::add_nginx_cert(conn, &NginxCert {
-                    id: cert_id.clone(),
-                    preset_id: pid.clone(),
-                    name: format!("导入流证书 #{}", idx + 1),
-                    pem: pem_path.clone(),
-                    key: key_path.clone(),
-                    domain: "stream".to_string(),
-                    created_at: now.clone(),
-                }).map_err(|e| e.to_string())?;
+                crate::db::nginx::add_nginx_cert(conn, &NginxCert::manual(
+                    cert_id.clone(),
+                    pid.clone(),
+                    format!("导入流证书 #{}", idx + 1),
+                    pem_path.clone(),
+                    key_path.clone(),
+                    "stream".to_string(),
+                    now.clone(),
+                )).map_err(|e| e.to_string())?;
                 stream_cert_lookup.insert(pem_key.clone(), cert_id);
             }
 
