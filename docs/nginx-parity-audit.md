@@ -208,42 +208,66 @@ nginx 是按 **prefix** 解析的（编译时 `--prefix`，默认 `/usr/local/ng
 supertool 的 `alert.rs`（628 行）已有同类原语 `check_tcp_port`、`alert_services` 表、
 邮件配置与历史——只需把既有能力接到 nginx upstream 上。
 
-### Cert 24 字段（ACME）——唯一的大块缺口
+### Cert 24 字段（ACME）✅ 已修（2026-10-12 第三批）
 
-原报告仍然成立：`encryption/makeTime/endTime/autoRenew/dnsType` + 6 家 DNS 服务商凭据
-（ali/tencent/cf/gd/hw/aws/dp/ipv64）。supertool 证书仍是惰性 pem/key 文本，
-无 ACME 签发、续签、到期检查 schema。属独立功能新增，未在本轮处理。
+原报告成立：supertool 证书原先只是惰性 pem/key 文本，无 ACME 能力。现已补齐：
 
-| 实体 | 缺失字段 |
-|---|---|
-| **Cert** | **24 个**：`encryption/makeTime/endTime/autoRenew/dnsType/dpId/dpKey/tencentSecretId/tencentSecretKey/aliKey/aliSecret/cfEmail/cfKey/cfToken/cfAccountId/cfZoneId/gdKey/gdSecret/hwUsername/hwPassword/hwDomainName/awsAccessKeyId/awsSecretAccessKey` |
-| UpstreamServer | `status`（3 值 `none/down/backup` 塌缩为 2 布尔，**丢失 none 态**）、`monitorStatus`；`failTimeout` Integer→String |
-| Upstream | `monitor` |
-| Http | `unit` |
-| Template | `def` |
-| Param | `templateId`、`templateName` |
-| Password | `pathStr`（派生字段） |
-| Stream | `name`/`value`（扁平 KV 被替换为完整 proxy 对象，结构不同） |
+| 实体 | 缺失字段 | 处置 |
+|---|---|---|
+| **Cert** | `encryption/makeTime/endTime/autoRenew/dnsType` + 9 家服务商凭据 | ✅ 已补 26 列 + 迁移；凭据 AES-256-GCM 加密落库 |
+| UpstreamServer | `status`（3 值互斥）、`monitorStatus` | ✅ status 改互斥 select；monitorStatus 已加 |
+| Upstream | `monitor` | ✅ 已加（默认关，开启后才探测） |
+| Http | `unit` | ❌ **非缺口**：参考端保存时拼进 value，supertool 直接存完整值，结果等价 |
+| Template | `def` | ❌ **非缺口**：参考端死字段，全项目零引用 |
+| Param | `templateId`、`templateName` | ❌ **非缺口**：存于 param_json，UI 已支持 |
+| Password | `pathStr` | ❌ **非缺口**：参考端死字段 |
+| Stream | `name`/`value` | 结构差异（参考端扁平 KV vs supertool 完整 proxy 对象），非功能缺失 |
 
-无对应实体：`Remote`(15 字段，多节点联邦)、`Www`、`Log`、`Group`、`OperateLog`。
-supertool 反超：`NginxPreset` + `NginxConfigVersion`（预设隔离 + checksum 版本管理）。
+无对应实体：`Remote`(15 字段) → ✅ 以 `nginx_preset_targets` 实现等价的多目标同步；
+`Www`/`Log`/`Group`/`OperateLog` 仍未对齐（见功能面矩阵）。
+supertool 反超：`NginxPreset` + `NginxConfigVersion` + `nginx_preset_targets`。
+
+#### ACME 实现要点（与参考端的关键差异）
+
+参考端 nginxWebUI 是**本机 Web 应用**，证书在本机用 `acme.sh` 签发。
+supertool 是**远程管理工具**，因此：
+
+1. **acme.sh 在目标机上执行**（经 SSH），并显式探测其是否存在
+   （参考端依赖自带安装，supertool 必须给出可操作的安装提示）。
+2. **凭据经 stdin heredoc 注入临时文件**，不进命令行——
+   参考端用进程 env 传参，在远程场景下会暴露于目标机 `ps`/审计日志。
+   初版实现曾用 `printf` 参数传凭据（仍属命令行），由自查测试发现并修正，
+   现有金丝雀测试锁定该不变量。
+3. **不走 `run_ssh_with_retry`**：签发非幂等，自动重试会重复提交 ACME 订单。
+   改用流式执行 + 180s 墙钟超时（参考端 3 分钟）。
+4. **证书路径取确定性位置**（`~/.acme.sh/<domain>[_ecc]`），stdout 文案仅作兜底——
+   参考端纯靠 stdout 解析（`"Your cert is in"`），而该文案已多次变动，会静默失效。
+5. 续签门限 60 天、每 2 小时扫描，与参考端 `ScheduleTask.certTasks` 一致。
+   **边界**：桌面端任务，应用未运行不续签；无人值守需系统级调度。
 
 ## 功能面矩阵（D 领域）
 
 **FULL（4）**：Stream、DenyAllow、Param/BasicApi、Bak 备份+Export
 > 注：备份是对齐的——`core/src/logic/backup.rs:115,310` 覆盖全部 14 张 nginx 表，Tauri 侧有 `auto_backup.rs`。形态不同（整库 JSON vs 单文件 compare/replace），**不是缺失**。
 
-**MISSING（4）**：
-- 多节点/集群管理（`RemoteController` 全域，grep 0 命中）— 最大架构空洞
-- ACME / Let's Encrypt 签发 + 续签（`acme|certbot|autoRenew` grep 0 命中）
-- www 静态站 / webroot 上传解压管理
-- SSO / OAuth 登录
+**MISSING（4）→ 已修 2 项**：
+- 多节点/集群管理（`RemoteController` 全域）— ✅ **已修**：`nginx_preset_targets` 表 +
+  `sync_nginx_preset_to_servers` / `sync_nginx_preset_decomposed`，顺序部署、单台失败不中断、
+  审批门禁已复制（否则会成为绕过 `nginx_requires_approval` 的旁路）。
+  与参考端的差异：参考端用 HTTP + creditKey 的「主从」模型，supertool 用 SSH 直连多目标。
+- ACME / Let's Encrypt 签发 + 续签 — ✅ **已修**：见上「Cert 24 字段」节。
+- www 静态站 / webroot 上传解压管理 — ⬜ 未修（独立功能）
+- SSO / OAuth 登录 — ⬜ 未修（独立功能）
 
-**PARTIAL（11）**：Cert（仅 CRUD）、Template（无结构化子参数）、Upstream（无健康监控）、
-Log（未绑定 nginx 日志）、Monitor（走 SSH shell 拼接，无 sysinfo）、Basic（通用 KV，无二进制路径配置）、
-RBAC（仅扁平 role，无 AdminGroup/Credit 资源级 ACL）、Token API（用 CLI/MCP 替代 HTTP）、
-NginxUtils（有 test/reload，无 start/stop/版本/路径探测）、About/Update（仅检查无自动升级）、
-Stream/DenyAllow/Param 见 FULL。
+**PARTIAL（11）→ 已修 4 项**：
+- Cert（仅 CRUD）→ ✅ 现含 ACME 签发/续签/自动续签
+- Upstream（无健康监控）→ ✅ 现含 `monitor` 开关 + TCP 探测 + 状态变化告警邮件
+- Basic（无二进制路径配置）→ ✅ 现含 `nginx_exe` / `nginx_prefix` / `nginx_reload_cmd` 保留键
+- NginxUtils（无路径探测）→ 部分改善：prefix 可配置（`-p`），仍未做自动探测
+
+**PARTIAL（仍缺）**：Template（无结构化子参数）、Log（未绑定 nginx 日志）、
+Monitor（走 SSH shell 拼接，无 sysinfo）、RBAC（仅扁平 role）、
+Token API（用 CLI/MCP 替代 HTTP）、About/Update（仅检查无自动升级）。
 
 ## 易误判项澄清
 
@@ -263,13 +287,50 @@ Stream/DenyAllow/Param 见 FULL。
 
 ## 建议行动
 
-**目标 = 日常 90% 配置管理** → 当前基本达标，只需修 P0 四项（1/2/3/4）。
+**目标 = 日常 90% 配置管理** → ✅ 已达标（P0 四项 + B 领域全部修完）。
 
-**目标 = 替代 nginxWebUI 的生产运维面板** → 除 P0 外补：
-多节点集群管理 → ACME 自动签发续签（需先补 24 字段 schema）→ 节点健康监控 →
-www 静态站 / SSO / 配置化 nginx 二进制路径。
+**目标 = 替代 nginxWebUI 的生产运维面板** → 本轮已补齐原先三大空洞：
+- ✅ P0 四项（部署链路可靠性）
+- ✅ B 领域配置保真（IPv6 非法语法、策略白名单、显式默认值、辅助文件）
+- ✅ 多节点集群管理（一键同步，含审批门禁）
+- ✅ ACME 自动签发与续签
+- ✅ 节点健康监控 + 告警
+- ✅ nginx 二进制路径/命令/prefix 可配置
+- ⬜ 剩余：www 静态站、SSO、模板结构化子参数、nginx 日志绑定、系统监控、RBAC 细化
 
-**优先级核心判断**：P0 四项属"已实现但行为不正确"，风险高于任何未实现功能，应先行。
+**历史优先级判断（已执行完毕）**：P0 四项属「已实现但行为不正确」，
+风险高于任何未实现功能，故最先处理——事后看判断正确：
+其中「部署前不清空 conf.d」会造成生产环境陈旧配置残留，且完全静默。
+
+## 本轮（2026-10-12）修复清单
+
+| 提交 | 内容 |
+|---|---|
+| `e0fb1c46` | conf.d 残留、子文件不回滚、nginx 命令硬编码 |
+| `f5ff754f` | upstream 显式默认值被吞（max_fails=3 无法复现） |
+| `463d34df` | IPv6 节点生成非法 nginx 语法、策略白名单丢弃 |
+| `e9bee984` | oxlint 配置失效（lint 此前完全未运行） |
+| `45fdbf67` | 测试 helper 丢弃 server paramJson（掩盖生成能力） |
+| `2626b126` | nginx 辅助文件缺失 + include 相对路径 prefix 解析 |
+| `41917eca` | upstream 状态互斥 + monitorStatus；修正字段缺口误报 |
+| `b8015db1` | 节点监控接入告警闭环 |
+| `2e4cf586` | 多服务器一键同步（含审批门禁复制） |
+| `8307f130` | ACME schema + 凭据加密 |
+| `ed19c582` | ACME 命令构造 + 凭据 stdin 注入 |
+| `6fb35ddd` | ACME 签发/续签执行链 + 定时续签 |
+| `2c224ce0` | ACME 证书前端 |
+
+### 本轮由自查测试发现并修正的自身缺陷（值得记录）
+
+1. `format!("{:?}")` 写 cert 字段 → 产出 Rust debug 引号（空串变 ``、
+   所有值被引号包裹），属数据污染。由新增的加密测试暴露。
+2. ACME 凭据初版拼进 `printf` 参数 → 仍属命令行内容，会泄露到目标机
+   `ps`/审计日志，安全意图未达成。改为 stdin heredoc，加金丝雀测试锁定。
+3. ACME 命令用库中**密文**凭据构造 → acme.sh 会把密文当 API Key，签发必然失败。
+   改为构造前解密、写回保持密文，加契约测试。
+4. `cargo check` 不编译 `#[cfg(test)]`，新增结构体字段时内置单测漏改且无人发现
+   （连续三轮触发）。现固定同时跑 `cargo check --workspace` 与
+   `cargo test --lib --no-run`。
 
 ## 核查证据基座（缺失断言对应的实际 grep）
 
