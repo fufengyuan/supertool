@@ -121,8 +121,16 @@ fn parse_ports(listen: &str) -> Vec<String> {
         if let Some(idx) = part.find('-') {
             let start: u16 = part[..idx].parse().unwrap_or(80);
             let end: u16 = part[idx + 1..].parse().unwrap_or(start);
-            for p in start..=end {
-                if p <= end {
+            // 降序范围（如 "82-80"）也须展开：原版 processPort 支持升降序双向。
+            // 原先只写 `start..=end`，start>end 时 Rust 产出**空迭代**，
+            // 结果落到末尾 fallback 原样输出 "listen 82-80;" —— 而 nginx
+            // 没有这种语法（只有升序 80-82），配置会校验失败。
+            if start <= end {
+                for p in start..=end {
+                    result.push(format!("{}{}", host_prefix, p));
+                }
+            } else {
+                for p in (end..=start).rev() {
                     result.push(format!("{}{}", host_prefix, p));
                 }
             }
@@ -1817,6 +1825,88 @@ mod tests {
                 core,
                 exp
             );
+        }
+    }
+
+    /// 与原版 `ConfServiceListenPortTest`（nginxWebUI）**同一组用例**的 listen 对照。
+    ///
+    /// 期望值全部来自原版单元测试的实际输出（地面真值）。覆盖：
+    /// IPv6 分支强制 [::]、端口逗号/范围解析（含**降序**）、
+    /// default_server → proxy_protocol → ssl → http2 的追加顺序。
+    #[test]
+    fn compare_listen_directive_with_reference() {
+        let now = "2025-01-01T00:00:00Z";
+
+        // (用例名, listen, def, proxy_protocol, ssl, http2, ipv6, 原版期望)
+        // 原版期望取自 ConfServiceListenPortTest 的断言（非 ipv6 用例取 httpListenPort 结果）
+        let cases: Vec<(&str, &str, bool, bool, bool, i64, bool, Vec<&str>)> = vec![
+            ("plainPort", "80", false, false, false, 0, false, vec!["listen 80"]),
+            ("hostAndPort", "127.0.0.1:80", false, false, false, 0, false,
+             vec!["listen 127.0.0.1:80"]),
+            ("commaSeparatedPorts", "80,443", false, false, false, 0, false,
+             vec!["listen 80", "listen 443"]),
+            ("portRangeExpands", "80-82", false, false, false, 0, false,
+             vec!["listen 80", "listen 81", "listen 82"]),
+            // 降序范围：原版展开为 82/81/80；supertool 曾输出非法的 "listen 82-80"
+            ("descendingRange", "82-80", false, false, false, 0, false,
+             vec!["listen 82", "listen 81", "listen 80"]),
+            ("flagOrder", "443", true, true, true, 1, false,
+             vec!["listen 443 default_server proxy_protocol ssl http2"]),
+            // http2 仅在 ssl 开启时输出
+            ("http2RequiresSsl", "443", false, false, false, 1, false,
+             vec!["listen 443"]),
+            // IPv6：原版先调 httpListenPort(...,false) 再调 (...,true)，
+            // 因此**两行都输出**（ConfService.java:569-571）。IPv6 行强制 [::]。
+            ("ipv6EmitsBothLines", "80", false, false, false, 0, true,
+             vec!["listen 80", "listen [::]:80"]),
+        ];
+
+        for (name, listen, def, pp, ssl, http2, ipv6, expected) in cases {
+            let (conn, preset_id) = setup_test_db();
+            crate::db::nginx::add_nginx_server(
+                &conn,
+                &NginxServer {
+                    id: "s".into(),
+                    preset_id: preset_id.clone(),
+                    proxy_type: 0,
+                    listen: listen.into(),
+                    ip: "".into(),
+                    def,
+                    ipv6,
+                    proxy_protocol: pp,
+                    server_name: "t.com".into(),
+                    ssl,
+                    cert_id: "".into(),
+                    rewrite: false,
+                    rewrite_listen: "".into(),
+                    http2,
+                    protocols: "".into(),
+                    password_id: "".into(),
+                    deny_allow: 0,
+                    deny_id: "".into(),
+                    allow_id: "".into(),
+                    proxy_upstream_id: "".into(),
+                    descr: "".into(),
+                    key: "".into(),
+                    pem: "".into(),
+                    enabled: true,
+                    sort: 0,
+                    param_json: "".into(),
+                    created_at: now.into(),
+                    updated_at: now.into(),
+                },
+            )
+            .unwrap();
+
+            let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+            let got: Vec<String> = conf
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| l.starts_with("listen "))
+                .map(|l| l.trim_end_matches(';').trim().to_string())
+                .collect();
+            let exp: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            assert_eq!(got, exp, "用例 {} 的 listen 输出与原版不一致", name);
         }
     }
 
