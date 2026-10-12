@@ -246,6 +246,69 @@ fn merge_import_merges_db_connections_in_settings() {
     assert!(ids.contains(&"pg-new"), "备份新增的 PostgreSQL 连接 pg-new 应被合并进来");
 }
 
+/// 不变量：**所有**业务表都必须能被备份覆盖（不只 nginx_*）。
+///
+/// 覆盖由两套机制共同保证：
+///   1. `EXPORT_TABLES`（通用导出清单，走 snake_to_camel key）
+///   2. `GENERIC_TABLES`（导入清单，含专用导出路径的表如 todos/servers/notes）
+/// 判据用「两者并集」，因为只有**能导入回来**才算真正被备份。
+///
+/// 这条测试从「只查 nginx_*」扩展而来——仅查 nginx 时漏掉了另一类更严重的
+/// 问题：`web_users`（登录账号含 admin）、`assistant_skills`（自定义 AI 技能）、
+/// `im_*`（会话/文件/消息）等 8 张表**从未被备份**，恢复后静默消失。
+///
+/// 白名单仅限真正不该备份的表（每项必须写明理由）。
+const INTERNAL_TABLES: &[&str] = &[
+    // 库结构版本号，每次 init_db 自动重建，无需备份
+    "schema_version",
+    // 本机路径/开关等设置，恢复时应按目标机重建而非照搬，走专用逻辑
+    "settings",
+];
+
+#[test]
+fn test_all_business_tables_are_covered_by_backup() {
+    let db_path = std::env::temp_dir().join(format!("bk_all_{}.db", uuid::Uuid::new_v4()));
+    let db = supertool_core::db::Database::new(&db_path).expect("create db");
+
+    let actual: Vec<String> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .expect("prepare");
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).expect("query");
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    assert!(!actual.is_empty(), "应能列出业务表");
+
+    // 两套机制的表名并集
+    let mut covered: std::collections::HashSet<&str> =
+        supertool_core::logic::backup::EXPORT_TABLES.iter().copied().collect();
+    for (_key, table, _pk, _paths) in supertool_core::logic::backup::GENERIC_TABLES {
+        covered.insert(table);
+    }
+
+    let mut missing: Vec<&String> = actual
+        .iter()
+        .filter(|t| !covered.contains(t.as_str()))
+        .filter(|t| !INTERNAL_TABLES.contains(&t.as_str()))
+        .collect();
+    missing.sort();
+
+    assert!(
+        missing.is_empty(),
+        "以下业务表未被备份覆盖，备份→恢复会静默丢数据: {:?}\n\
+         请更新 backup.rs 的 EXPORT_TABLES（通用导出）或 GENERIC_TABLES（导入）；\n\
+         确实不该备份的表请加入 INTERNAL_TABLES 白名单并写明理由。",
+        missing
+    );
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
+}
+
 /// 不变量：**所有** `nginx_*` 表都必须出现在导出清单里。
 ///
 /// 这条测试的存在理由：导出与导入清单是硬编码的，2026-10 新增了

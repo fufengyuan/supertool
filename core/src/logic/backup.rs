@@ -41,6 +41,93 @@ pub const EXPORT_TABLES: &[&str] = &[
     "lan_settings",
     // 审计日志
     "audit_logs",
+    // 2026-10 补齐：下列表此前**完全未被备份**，用户数据在「备份→恢复」后静默丢失
+    // （账户与 AI 技能尤其明显：web_users 有登录账号含 admin、assistant_skills 有自定义技能）
+    "web_users",
+    "web_ownership",
+    "user_totp",
+    "assistant_skills",
+    "assistant_sessions",
+    "im_conversations",
+    "im_files",
+    "im_messages",
+];
+
+/// 通用导入/导出表清单（备份引擎的权威覆盖判据）。
+///
+/// (jsonKey, tableName, pk, pathFields) —— jsonKey 是备份 JSON 顶层驼峰名。
+/// 抽为模块级 `pub const` 以便测试断言「所有业务表都被覆盖」：
+/// 本清单与 `EXPORT_TABLES` 曾各自遗漏表，导致备份→恢复静默丢数据。
+///
+/// 注意：还有若干表走**专用导出路径**（todos/servers/notes/mfa_secrets 等，
+/// 见 export_all_tables 里的独立 getter），它们不出现在本清单但**仍在备份中**；
+/// 因此判断覆盖情况要「本清单 ∪ 专用路径」，不能只看这里。
+pub const GENERIC_TABLES: &[(&str, &str, &str, &[&str])] = &[
+    // (jsonKey, tableName, pk, pathFields)
+    ("projects", "projects", "id", &["repoPath", "repoPath2"]),
+    ("servers", "servers", "id", &["sshKeyPath"]),
+    ("serverGroups", "server_groups", "id", &[]),
+    ("todos", "todos", "id", &[]),
+    ("subtasks", "subtasks", "id", &[]),
+    ("tags", "tags", "id", &[]),
+    ("mfaSecrets", "mfa_secrets", "id", &[]),
+    ("notes", "notes", "id", &[]),
+    ("noteGroups", "note_groups", "id", &[]),
+    ("weeklyReports", "weekly_reports", "id", &[]),
+    ("accountingCategories", "accounting_categories", "id", &[]),
+    ("accountingRecords", "accounting_records", "id", &[]),
+    ("accountingBudgets", "budgets", "id", &[]),
+    ("accountingTemplates", "templates", "id", &[]),
+    ("logPresets", "log_presets", "id", &[]),
+    ("users", "users", "id", &[]),
+    ("messages", "messages", "id", &[]),
+    ("chatMessages", "chat_messages", "id", &[]),
+    ("fileTransfers", "file_transfers", "id", &[]),
+    ("wireguardConfigs", "wireguard_configs", "id", &[]),
+    ("gitRepos", "git_repos", "id", &["path"]),
+    ("calculatorHistory", "calculator_history", "id", &[]),
+    ("apiRequests", "api_requests", "id", &[]),
+    ("nginxPresets", "nginx_presets", "id", &[]),
+    ("nginxConfigVersions", "nginx_config_versions", "id", &[]),
+    ("nginxServers", "nginx_servers", "id", &[]),
+    ("nginxLocations", "nginx_locations", "id", &[]),
+    ("nginxUpstreams", "nginx_upstreams", "id", &[]),
+    ("nginxUpstreamServers", "nginx_upstream_servers", "id", &[]),
+    ("nginxHttpParams", "nginx_http_params", "id", &[]),
+    ("nginxStreams", "nginx_streams", "id", &[]),
+    ("nginxCerts", "nginx_certs", "id", &[]),
+    ("nginxTemplates", "nginx_templates", "id", &[]),
+    ("nginxBasicSettings", "nginx_basic_settings", "id", &[]),
+    ("nginxParams", "nginx_params", "id", &[]),
+    ("nginxDenyAllows", "nginx_deny_allows", "id", &[]),
+    ("nginxPasswords", "nginx_passwords", "id", &[]),
+    // 2026-10 新增表（与导出清单保持一致，漏一处即丢失）
+    ("nginxPresetTargets", "nginx_preset_targets", "id", &[]),
+    ("nginxWwwDirs", "nginx_www_dirs", "id", &[]),
+    ("nginxLogs", "nginx_logs", "id", &[]),
+    ("alertEmailConfig", "alert_email_config", "id", &[]),
+    ("alertServices", "alert_services", "id", &[]),
+    ("alertResources", "alert_resources", "id", &[]),
+    ("alertHistory", "alert_history", "id", &[]),
+    // 2026-10 补齐：与导出清单保持一致
+    ("webUsers", "web_users", "id", &["username"]),
+    ("webOwnership", "web_ownership", "id", &[]),
+    ("userTotp", "user_totp", "id", &[]),
+    ("assistantSkills", "assistant_skills", "id", &[]),
+    ("assistantSessions", "assistant_sessions", "id", &[]),
+    ("imConversations", "im_conversations", "id", &[]),
+    ("imFiles", "im_files", "id", &[]),
+    ("imMessages", "im_messages", "id", &[]),
+    // 与导出端 export_extra_tables 的 db_connections / lan_settings / audit_logs 对应
+    ("dbConnections", "db_connections", "id", &[]),
+    ("lanSettings", "lan_settings", "key", &[]),
+    ("auditLogs", "audit_logs", "id", &[]),
+    // CICD 五表（此前走独立 import_cicd_data，硬编码列清单漏 5 个新列静默丢配置，现统一走通用引擎）
+    ("cicdConfigs", "cicd_configs", "id", &["localPath"]),
+    ("deployModules", "deploy_modules", "id", &[]),
+    ("deployLogs", "deploy_logs", "id", &[]),
+    ("deployHistory", "deploy_history", "id", &[]),
+    ("deployStepLogs", "deploy_step_logs", "id", &[]),
 ];
 
 /// snake_case → camelCase（nginx_servers → nginxServers）
@@ -361,64 +448,6 @@ impl super::CoreService {
         // 导入引擎按目标表 PRAGMA table_info 动态取列：备份列多余则忽略、目标列缺失填默认，
         // 旧/新备份文件与表结构演化彻底解耦（不再硬编码列清单）。
         // mode: replace=备份覆盖本地（同 id INSERT OR REPLACE）；merge=本地优先跳过重复。
-        const GENERIC_TABLES: &[(&str, &str, &str, &[&str])] = &[
-            // (jsonKey, tableName, pk, pathFields)
-            ("projects", "projects", "id", &["repoPath", "repoPath2"]),
-            ("servers", "servers", "id", &["sshKeyPath"]),
-            ("serverGroups", "server_groups", "id", &[]),
-            ("todos", "todos", "id", &[]),
-            ("subtasks", "subtasks", "id", &[]),
-            ("tags", "tags", "id", &[]),
-            ("mfaSecrets", "mfa_secrets", "id", &[]),
-            ("notes", "notes", "id", &[]),
-            ("noteGroups", "note_groups", "id", &[]),
-            ("weeklyReports", "weekly_reports", "id", &[]),
-            ("accountingCategories", "accounting_categories", "id", &[]),
-            ("accountingRecords", "accounting_records", "id", &[]),
-            ("accountingBudgets", "budgets", "id", &[]),
-            ("accountingTemplates", "templates", "id", &[]),
-            ("logPresets", "log_presets", "id", &[]),
-            ("users", "users", "id", &[]),
-            ("messages", "messages", "id", &[]),
-            ("chatMessages", "chat_messages", "id", &[]),
-            ("fileTransfers", "file_transfers", "id", &[]),
-            ("wireguardConfigs", "wireguard_configs", "id", &[]),
-            ("gitRepos", "git_repos", "id", &["path"]),
-            ("calculatorHistory", "calculator_history", "id", &[]),
-            ("apiRequests", "api_requests", "id", &[]),
-            ("nginxPresets", "nginx_presets", "id", &[]),
-            ("nginxConfigVersions", "nginx_config_versions", "id", &[]),
-            ("nginxServers", "nginx_servers", "id", &[]),
-            ("nginxLocations", "nginx_locations", "id", &[]),
-            ("nginxUpstreams", "nginx_upstreams", "id", &[]),
-            ("nginxUpstreamServers", "nginx_upstream_servers", "id", &[]),
-            ("nginxHttpParams", "nginx_http_params", "id", &[]),
-            ("nginxStreams", "nginx_streams", "id", &[]),
-            ("nginxCerts", "nginx_certs", "id", &[]),
-            ("nginxTemplates", "nginx_templates", "id", &[]),
-            ("nginxBasicSettings", "nginx_basic_settings", "id", &[]),
-            ("nginxParams", "nginx_params", "id", &[]),
-            ("nginxDenyAllows", "nginx_deny_allows", "id", &[]),
-            ("nginxPasswords", "nginx_passwords", "id", &[]),
-            // 2026-10 新增表（与导出清单保持一致，漏一处即丢失）
-            ("nginxPresetTargets", "nginx_preset_targets", "id", &[]),
-            ("nginxWwwDirs", "nginx_www_dirs", "id", &[]),
-            ("nginxLogs", "nginx_logs", "id", &[]),
-            ("alertEmailConfig", "alert_email_config", "id", &[]),
-            ("alertServices", "alert_services", "id", &[]),
-            ("alertResources", "alert_resources", "id", &[]),
-            ("alertHistory", "alert_history", "id", &[]),
-            // 与导出端 export_extra_tables 的 db_connections / lan_settings / audit_logs 对应
-            ("dbConnections", "db_connections", "id", &[]),
-            ("lanSettings", "lan_settings", "key", &[]),
-            ("auditLogs", "audit_logs", "id", &[]),
-            // CICD 五表（此前走独立 import_cicd_data，硬编码列清单漏 5 个新列静默丢配置，现统一走通用引擎）
-            ("cicdConfigs", "cicd_configs", "id", &["localPath"]),
-            ("deployModules", "deploy_modules", "id", &[]),
-            ("deployLogs", "deploy_logs", "id", &[]),
-            ("deployHistory", "deploy_history", "id", &[]),
-            ("deployStepLogs", "deploy_step_logs", "id", &[]),
-        ];
 
         let mode_owned = if mode == "replace" { "replace" } else { "merge" };
 
