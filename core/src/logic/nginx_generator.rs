@@ -2063,6 +2063,52 @@ mod tests {
         );
     }
 
+    /// **有意保留的差异**：rewriteListen == listen 时不重复输出 listen。
+    ///
+    /// 原版 setServerSsl 只要 rewriteListen 非空就输出 `listen <rewriteListen>;`，
+    /// 于是当它与主 listen 相同时会产出：
+    ///     listen 443 ssl;
+    ///     listen 443;      ← 同一 address:port 重复且参数集不同
+    /// nginx 官方文档（ngx_http_core_module, listen）明确：
+    ///   "These parameters can be specified in any listen directive,
+    ///    but only once for a given `address:port` pair."
+    /// 故此处**不跟随原版**，仍用 `!= s.listen` 跳过重复项。
+    ///
+    /// 本测试锁定该行为，避免将来「对齐原版」时把它改回去而引入冲突配置。
+    #[test]
+    fn keep_divergence_no_duplicate_listen_on_same_port() {
+        let (conn, pid) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s".into(), preset_id: pid.clone(), proxy_type: 0,
+            listen: "443".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: true,
+            cert_id: "".into(),
+            rewrite: true, rewrite_listen: "443".into(), // ← 与主 listen 相同
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(),
+            key: "/k".into(), pem: "/p".into(),
+            enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        let conf = generate_nginx_config(&conn, &pid).unwrap();
+        let listens: Vec<&str> = conf
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| l.starts_with("listen "))
+            .collect();
+        assert_eq!(
+            listens,
+            vec!["listen 443 ssl;"],
+            "同一端口不得重复 listen（nginx 文档：address:port 参数只能指定一次）:\n{}",
+            conf
+        );
+        // 注释：原版会额外输出一条 "listen 443;"
+        assert!(conf.contains("if ($scheme = http)"));
+    }
+
     #[test]
     fn test_generate_server_basic() {
         let (conn, preset_id) = setup_test_db();
