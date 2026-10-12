@@ -1263,6 +1263,52 @@ pub enum NginxCommands {
         #[arg(short, long)]
         json: bool,
     },
+    /// 一键同步：把配置部署到该预设的所有目标服务器
+    Sync {
+        /// 预设 ID
+        preset_id: String,
+        /// 配置文件内容（省略则用该预设的最新版本内容）
+        #[arg(long)]
+        content: Option<String>,
+        /// 以 JSON 格式输出
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// 查看/设置预设的同步目标服务器
+    Targets {
+        /// 预设 ID
+        preset_id: String,
+        /// 设置目标：逗号分隔的服务器 ID 列表（省略则为查看）
+        #[arg(long)]
+        set: Option<String>,
+        /// 以 JSON 格式输出
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// 申请证书（ACME DNS 验证，在目标服务器执行 acme.sh）
+    Issue {
+        /// 证书 ID
+        cert_id: String,
+        /// 以 JSON 格式输出
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// 续签证书
+    Renew {
+        /// 证书 ID
+        cert_id: String,
+        /// 以 JSON 格式输出
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// 探测目标服务器上的 acme.sh 是否可用
+    AcmeCheck {
+        /// 服务器 ID
+        server_id: String,
+        /// 以 JSON 格式输出
+        #[arg(short, long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
