@@ -1,0 +1,37 @@
+#!/bin/bash
+# Git pre-commit 钩子 —— 开源脱敏检查（AGENTS.md 第 136 行「硬性」条款的执行者）
+#
+# 为什么做成钩子：该条款原本只写了「提交前自查 git grep ...」，
+# 而 2026-10-13 的实际教训是 —— 写文档时**很容易把观测对象的真实身份
+# 一并记下**（服务器名、配置名、用户名），自查完全靠自觉就会漏。
+# 与其依赖记性，不如让不合规的提交根本进不来。
+#
+# 绕过（仅当你确知某处是合规假名）：git commit --no-verify
+
+PATTERN='旅投|积分商城|哆瑞咪|预付卡|shoptnt|duormi|jshop|code\.tencent|tencentcloud'
+IP_PATTERN='\b(203\.56|222\.213|47\.1[0-9][0-9]|1\.1[0-9][0-9])\.[0-9]+\.[0-9]+'
+
+# 只检查本次暂存的改动，避免历史遗留（历史需 filter-repo 处理）影响日常提交
+# 必须排除本脚本自身：它的 PATTERN 定义里当然含有那些词，
+# 否则无法检测 —— 加这条排除前，第一次提交这个钩子就被它自己拦住了。
+SELF='scripts/hooks/pre-commit'
+HITS=$(git diff --cached -U0 -- . ":(exclude)$SELF" \
+        | grep -E '^\+' | grep -vE '^\+\+\+' | grep -nIE "$PATTERN|$IP_PATTERN")
+
+if [[ -n "$HITS" ]]; then
+  echo ""
+  echo "❌ 提交被拒绝：检测到疑似内部真实标识（AGENTS.md 第 136 行「开源脱敏（硬性）」）"
+  echo ""
+  echo "$HITS" | head -10 | sed 's/^/    /'
+  echo ""
+  echo "  要求：代码/注释/测试/docs/testdata/commit message 不得出现"
+  echo "        内部项目名、真实域名、真实公网 IP、真实分支名、真实用户名。"
+  echo "  改用通用假名：mall-server / SRC/mall/seller-api / SRC/front/mall-h5 /"
+  echo "                example.com / 203.0.113.x / otherdev"
+  echo ""
+  echo "  确属误报时：git commit --no-verify"
+  echo ""
+  exit 1
+fi
+
+exit 0
