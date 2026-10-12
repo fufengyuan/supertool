@@ -2924,3 +2924,26 @@ fn test_issue_writeback_keeps_credentials_single_encrypted() {
     assert_eq!(decrypted, "MY_SECRET", "解密应还原明文，acme.sh 才能正确使用");
     assert_eq!(after.make_time, 123, "签发时间应已更新");
 }
+
+/// SFTP 删除路径护栏：根目录/过浅/穿越路径必须被拒。
+/// 这是「服务端不假设调用方正确」的防线——`rm -rf '/'` 一旦发生即删整台服务器。
+#[test]
+fn test_sftp_delete_path_guard_blocks_dangerous_paths() {
+    // 危险路径
+    for bad in ["/", "//", "", "  ", "/tmp", "/etc", "relative/path", "/a/../etc"] {
+        assert!(
+            supertool_core::logic::nginx::validate_delete_path(bad).is_err(),
+            "{:?} 必须被拒（rm -rf 该路径会造成严重后果）",
+            bad
+        );
+    }
+    // 正常 SFTP 路径（前端 currentPath + '/' + name 的产物）
+    assert_eq!(
+        supertool_core::logic::nginx::validate_delete_path("/var/www/site/dist").unwrap(),
+        "/var/www/site/dist"
+    );
+    assert_eq!(
+        supertool_core::logic::nginx::validate_delete_path("/home/user/logs/").unwrap(),
+        "/home/user/logs"
+    );
+}

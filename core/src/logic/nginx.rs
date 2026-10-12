@@ -26,6 +26,41 @@ fn shell_escape_path(path: &str) -> String {
     path.replace('\'', "'\\''")
 }
 
+/// 校验「删除远程路径」是否安全（供 SFTP 删除等破坏性操作复用）。
+///
+/// 与 `validate_clean_dir` 同源风险：`rm -rf '<path>'` 中若 path 为 `/`、空串、
+/// 或仅含 `/`，都会造成灾难性后果。SFTP 删除的路径虽来自文件列表（正常不会是
+/// 这些值），但**服务端不能假设调用方总是正确**——加一道校验成本极低，
+/// 而漏掉的代价是删掉整台服务器。
+///
+/// 规则：非空、绝对路径、非根、层级 ≥ 2、不含 `..`。
+/// 返回归一化后的安全路径（去掉尾部 `/`），或拒绝原因。
+pub fn validate_delete_path(path: &str) -> Result<String, String> {
+    let normalized = path.trim();
+    if normalized.is_empty() {
+        return Err("拒绝删除：路径不能为空".to_string());
+    }
+    if !normalized.starts_with('/') {
+        return Err(format!("拒绝删除：路径必须是绝对路径（收到 '{}'）", normalized));
+    }
+    // 归一化尾部斜杠后再判断根目录（"/"、"//" 都属根）
+    let stripped = normalized.trim_end_matches('/');
+    if stripped.is_empty() {
+        return Err("拒绝删除：不能删除根目录".to_string());
+    }
+    let depth = stripped.split('/').filter(|s| !s.is_empty()).count();
+    if depth < 2 {
+        return Err(format!(
+            "拒绝删除：路径 '{}' 层级过浅（至少需两级，如 /var/www），避免误删系统目录",
+            stripped
+        ));
+    }
+    if stripped.split('/').any(|seg| seg == "..") {
+        return Err("拒绝删除：路径不能包含 '..'".to_string());
+    }
+    Ok(stripped.to_string())
+}
+
 /// 校验「清空 webroot」的目标目录是否安全。
 ///
 /// 存在的意义：`rm -rf '<dir>'/*` 在 dir 归一化后为空串时，shell 会把
@@ -2468,6 +2503,35 @@ mod clean_dir_tests {
                 bad
             );
         }
+    }
+
+    /// 删除路径校验：根目录/空/过浅/穿越都必须被拒
+    #[test]
+    fn test_validate_delete_path_rejects_dangerous() {
+        for bad in ["/", "//", "///", "", "   ", "/tmp", "/var", "var/www", "../etc", "/a/../etc"] {
+            assert!(
+                super::validate_delete_path(bad).is_err(),
+                "{:?} 应被拒绝（rm -rf 该路径会造成严重后果）",
+                bad
+            );
+        }
+    }
+
+    /// 正常路径应通过并返回去掉尾部斜杠的形式
+    #[test]
+    fn test_validate_delete_path_accepts_normal() {
+        assert_eq!(
+            super::validate_delete_path("/var/www/site").unwrap(),
+            "/var/www/site"
+        );
+        assert_eq!(
+            super::validate_delete_path("/var/www/site/").unwrap(),
+            "/var/www/site"
+        );
+        assert_eq!(
+            super::validate_delete_path("  /home/user/data  ").unwrap(),
+            "/home/user/data"
+        );
     }
 
     /// 相对路径与穿越路径必须被拒

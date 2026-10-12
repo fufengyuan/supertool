@@ -322,8 +322,15 @@ pub async fn delete_sftp_file(
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] delete_sftp_file() called");
     if is_dir {
+        // 服务端护栏：拒绝删除根目录/空/过浅/穿越路径。
+        // 路径虽来自文件列表，但服务端不能假设调用方总是正确——
+        // `rm -rf '/'` 之类一旦发生就是删掉整台服务器，校验成本极低。
+        let safe_path = match supertool_core::logic::nginx::validate_delete_path(&file_path) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
         // Fallback to shell rm -rf for reliable directory deletion
-        let escaped = file_path.replace('\'', "'\\''");
+        let escaped = safe_path.replace('\'', "'\\''");
         let result = core
             .exec_ssh_command(&server_id, &format!("rm -rf '{}'", escaped))
             .await?;
