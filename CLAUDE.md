@@ -189,6 +189,8 @@ git commit -m "chore: update dependencies"       # 版本号不变
 - **清理 @ts-nocheck 踩过的坑**（后续改这些模块注意）：① tauri-api 存在同名方法两组实现（如 dbRedisStreams 754 行组与 2609 行组），**后者覆盖前者**，签名不一致导致参数失效（pattern/group 被忽略）——改接口声明时必须对照 `getTauriAPI` 对象里最后出现的实现；② 接口声明返回 `() => void` 但实现 `return listen(...)` 返回 Promise<UnlistenFn>（onTerminalClose/onLogs*），调用方把 Promise 当函数调用会 TypeError——接口声明应与实现一致用 `Promise<UnlistenFn>`；③ 表单对象直接展开传给后端（`{...serverForm.value}`）会带 tagsInput 等多余字段——用白名单重建；④ 日志行/服务器组等类型用本地内联接口时与 types.ts 不同步（缺 html/sortKey/parentId 字段）——优先用 types.ts 类型。
 - **LAN 事件约定**：发送事件用 `tauri-api` 的 `lanBroadcast*` 系列方法（走 `lan_broadcast_*` 后端命令，参数为 JSON 字符串）；`on*` 系列只用于监听（`listen` 事件）。误用 `onXxx(todoId, editor)` 发送会导致运行时 TypeError。
 - **lint 配置**（.oxlintrc.json）：`eqeqeq` 允许 `!= null` 惯用法（`null: ignore`）、`no-unused-vars` 豁免 `_` 前缀与 catch 参数；全项目 lint 当前 0 错误。
+  - **坑（2026-10 已修）**：oxlint 是 ESLint 兼容子集，**不支持 `extends: ["modern"]` 这类 ESLint 共享配置**——写了会导致配置文件解析失败，lint 静默完全不跑（表现为 `pnpm lint` 报 "Unsupported named config"，规则一条都没应用）。正确写法是用 `plugins`（`typescript`/`oxc`/`vue`）+ `rules`。
+  - **另外 `semi`/`quotes`/`curly` 也不是 oxlint 的规则**（属 ESLint 核心 style 规则，oxlint 交由 Prettier 管）；写进 `rules` 会直接报 "Rule not found in plugin 'eslint'"。格式统一靠 `pnpm format`（Prettier，配置见 `.prettierrc`）。
 
 - **Tauri 中原生 `confirm()`/`prompt()` 不弹窗**（静默返回 false/null）：删除/覆盖确认必须用 `@tauri-apps/plugin-dialog` 的 `confirm()` 或组件内自定义弹层（参照 KanbanBoard 的 pendingConfirm/pendingBlock）；项目已有 plugin-dialog ^2.7.0 依赖。
 - **后端 Tauri 命令参数名必须与前端调用一致**（serde 反序列化不映射别名）：周报模块曾因前端传 `params`/`startDate` 而后端要 `limit`/`weekStart` 导致整条链路失效（历史为空/字段空白/详情打不开）。新增命令前核对 `tauri/src/main.rs` 注册签名与 `tauri-api.ts` 调用参数。

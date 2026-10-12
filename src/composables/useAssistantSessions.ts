@@ -106,8 +106,6 @@ function deriveTitle(entries: AssistantEntry[]): string {
   return text.length > 24 ? text.slice(0, 24) + '…' : text || '新会话'
 }
 
-let loadingStarted = false
-
 /** 拉取会话列表（只含元信息）。悬浮窗与主窗口各自首次挂载都调用，幂等。 */
 async function loadSessions(): Promise<AssistantSessionMeta[]> {
   const api = getTauriAPI() as any

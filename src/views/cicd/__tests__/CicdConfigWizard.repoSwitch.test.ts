@@ -120,7 +120,7 @@ describe('CicdConfigWizard 切换 Git 仓库数据刷新', () => {
     const wrapper = createWizard()
     await selectRepo(wrapper, 'repo-a')
     const select = wrapper.findAll('select').find(s => s.html().includes('main'))!
-    let options = select.findAll('option').map(o => o.text())
+    const options = select.findAll('option').map(o => o.text())
     expect(options).toContain('develop')
 
     // 切到仓库 B

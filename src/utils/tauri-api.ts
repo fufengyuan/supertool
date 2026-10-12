@@ -402,7 +402,7 @@ async function authFetch(
  */
 async function readMaybeEncryptedJson(
   res: Response,
-  sentSeq: number | null,
+  _sentSeq: number | null,
 ): Promise<any> {
   const isEncrypted = res.headers.get(ENCRYPTED_HEADER) === '1'
   if (!isEncrypted) {

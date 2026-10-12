@@ -75,8 +75,9 @@ async function decryptRes(s, env) {
   return new TextDecoder().decode(plain)
 }
 
-/** 对公开接口 /api/auth/has-users 发加密请求（无需登录，专注验证加密链路）。 */
-async function encryptedInvokePub(s) {
+/** 对公开接口 /api/auth/has-users 发加密请求（无需登录，专注验证加密链路）。
+ * 保留为手动诊断辅助函数，当前主流程未调用。 */
+async function _encryptedInvokePub(s) {
   const env = await encryptReq(s, JSON.stringify({ probe: true }))
   const res = await fetch(`${BASE}/api/invoke`, {
     method: 'POST',
