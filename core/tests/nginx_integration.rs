@@ -2626,7 +2626,11 @@ fn test_cert_loads_decrypted_for_acme_command() {
     let cmd = supertool_core::logic::nginx_acme::build_issue_cmd(&for_acme, "acme.sh").unwrap();
     let argv_part = cmd.rsplit("rm -f /tmp/.st_acme_env.$$; ").next().unwrap_or(&cmd);
     assert!(!argv_part.contains("PLAIN_SECRET_456"), "凭据泄露进 acme.sh 参数: {}", argv_part);
-    assert!(cmd.contains("Ali_Secret=PLAIN_SECRET_456"), "凭据应以明文进 heredoc");
+    // 凭据以 KEY='VALUE' 形式进 heredoc（单引号包裹防展开执行）
+    assert!(
+        cmd.contains("Ali_Secret='PLAIN_SECRET_456'"),
+        "凭据应以明文、带引号进 heredoc"
+    );
 }
 
 // ============================================================================
@@ -2769,4 +2773,101 @@ fn test_nginx_log_tail_cmd_quoting() {
         "maxLines": 10,
     }));
     assert!(cmd3.contains("'\\''"), "单引号应被转义: {}", cmd3);
+}
+
+/// 端到端注入验证：把 build_issue_cmd 生成的真实命令交给真实 sh 执行，
+/// 断言凭据中的恶意 payload **没有**被执行。
+/// （仅校验 env 注入段：把 acme.sh 换成读取变量并打印，避免真的调网络）
+#[test]
+fn test_generated_env_hydration_is_injection_safe_end_to_end() {
+    let mut cert = supertool_core::db::nginx::NginxCert::manual(
+        "c1".into(), "p1".into(), "t".into(),
+        String::new(), String::new(), "a.com".into(), "t".into(),
+    );
+    cert.cert_type = 1;
+    cert.dns_type = "ali".into();
+    // 恶意 payload：若被 source 执行，会创建该文件
+    let marker = std::env::temp_dir().join(format!("PWNED_{}", uuid::Uuid::new_v4()));
+    let marker_s = marker.to_string_lossy().to_string();
+    cert.ali_key = format!("abc$(touch {})", marker_s);
+    cert.ali_secret = "plain".into();
+
+    let full = supertool_core::logic::nginx_acme::build_issue_cmd(&cert, "ACME_SH_PLACEHOLDER").unwrap();
+
+    // 只取 hydration 段 + 用一个只回显变量的假 acme.sh 替换真实调用
+    let hydration = full.split("ACME_SH_PLACEHOLDER").next().unwrap_or(&full);
+    let script = format!("{} echo \"KEY=$Ali_Key\"", hydration);
+
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .expect("应能执行 sh");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !marker.exists(),
+        "命令替换被实际执行——存在命令注入！stdout={}",
+        stdout
+    );
+    // 变量应被原样赋值（字面量），而不是被求值
+    assert!(
+        stdout.contains("abc$(touch"),
+        "凭据应作为字面量赋值，实际 stdout={}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&marker);
+
+    // 同时锁定 HOME 真实展开（若被引号包住会变成字面量 "$HOME"）
+    let out2 = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(r#"{} echo "RESOLVED=$HOME""#, hydration))
+        .output()
+        .expect("应能执行 sh");
+    let home = String::from_utf8_lossy(&out2.stdout).to_string();
+    assert!(
+        home.contains("RESOLVED=/") && !home.contains("RESOLVED=$HOME"),
+        "HOME 应展开为真实路径，实际: {}",
+        home.trim()
+    );
+}
+
+/// 端到端：生成的命令里恶意凭据不被执行，且 HOME 正常展开。
+/// （回归防护：曾因给所有值统一加引号，把 HOME='$HOME' 变成字面量，
+///  导致 acme.sh 状态目录错位。）
+#[test]
+fn test_generated_env_home_expands_and_payload_inert() {
+    let mut cert = supertool_core::db::nginx::NginxCert::manual(
+        "c1".into(), "p1".into(), "t".into(),
+        String::new(), String::new(), "a.com".into(), "t".into(),
+    );
+    cert.cert_type = 1;
+    cert.dns_type = "ali".into();
+    cert.ali_key = "x$(touch /tmp/PWNED_HOMECASE)".into();
+    cert.ali_secret = "s".into();
+
+    let full = supertool_core::logic::nginx_acme::build_issue_cmd(&cert, "ACME_SH_X").unwrap();
+    let hydration = full.split("ACME_SH_X").next().unwrap_or(&full);
+    let script = format!("{} echo \"HOMEVAL=$HOME KVAL=$Ali_Key\"", hydration);
+
+    let _ = std::fs::remove_file("/tmp/PWNED_HOMECASE");
+    let out = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    assert!(
+        !std::path::Path::new("/tmp/PWNED_HOMECASE").exists(),
+        "payload 被执行了：{}",
+        stdout
+    );
+    // HOME 应展开成真实路径（不含字面量 "$HOME"）
+    assert!(
+        stdout.contains("HOMEVAL=") && !stdout.contains("HOMEVAL=$HOME"),
+        "HOME 未展开（会被 acme.sh 当字面量目录）：{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("KVAL=x$(touch /tmp/PWNED_HOMECASE)"),
+        "凭据应作为字面量保留：{}",
+        stdout
+    );
 }
