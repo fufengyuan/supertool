@@ -110,7 +110,9 @@ pub const GENERIC_TABLES: &[(&str, &str, &str, &[&str])] = &[
     ("alertResources", "alert_resources", "id", &[]),
     ("alertHistory", "alert_history", "id", &[]),
     // 2026-10 补齐：与导出清单保持一致
-    ("webUsers", "web_users", "id", &["username"]),
+    // username 不是路径字段——pathFields 仅用于路径重写（且当前导入循环未消费它），
+    // 填错会让后来者误以为用户名会被改写，故留空
+    ("webUsers", "web_users", "id", &[]),
     ("webOwnership", "web_ownership", "id", &[]),
     ("userTotp", "user_totp", "id", &[]),
     ("assistantSkills", "assistant_skills", "id", &[]),
