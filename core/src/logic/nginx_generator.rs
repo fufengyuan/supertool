@@ -798,7 +798,14 @@ fn append_server_block_inner(
                     ));
                 }
             }
-            if !s.protocols.is_empty() {
+            // ssl_protocols 必须嵌在「确实写出了证书」之内（对齐原版
+            // setServerSsl：protocols 在 pem && key 都非空的分支内）。
+            // 否则会产出「有 ssl_protocols 却无 ssl_certificate」的配置——
+            // nginx 会因缺少证书而报错，且与原版输出不一致。
+            let wrote_cert = !s.pem.is_empty() && !s.key.is_empty()
+                || (!s.cert_id.is_empty()
+                    && matches!(get_cert_by_id(conn, &s.cert_id), Ok(Some(_))));
+            if wrote_cert && !s.protocols.is_empty() {
                 out.push_str(&format!(
                     "    ssl_protocols {};\n",
                     s.protocols.replace(",", " ")
@@ -1999,6 +2006,60 @@ mod tests {
         assert!(
             !block.contains("X-Forwarded-Host $http_host"),
             "X-Forwarded-Host 不应硬编码 $http_host（原版用 headerHost）"
+        );
+    }
+
+    /// 对照原版 `ConfService.setServerSsl`（第 801-846 行）的 ssl 段嵌套结构。
+    ///
+    /// 原版：`ssl_protocols` **嵌在**「pem 与 key 都非空」之内——先写出
+    /// ssl_certificate/ssl_certificate_key，才可能跟 ssl_protocols。
+    /// supertool 原先放在外层 `if s.ssl`，会在**没有写出任何证书**的情况下
+    /// 输出 ssl_protocols（如 pem/key 均空时），与原版不一致。
+    #[test]
+    fn compare_ssl_block_with_reference() {
+        let now = "2025-01-01T00:00:00Z";
+
+        // 用例 A：pem+key 齐备 → 应输出证书 + protocols
+        let (conn, pid) = setup_test_db();
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s".into(), preset_id: pid.clone(), proxy_type: 0,
+            listen: "443".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: true,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "TLSv1.2,TLSv1.3".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(),
+            key: "/etc/nginx/a.key".into(), pem: "/etc/nginx/a.pem".into(),
+            enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+        let conf = generate_nginx_config(&conn, &pid).unwrap();
+        assert!(conf.contains("ssl_certificate /etc/nginx/a.pem;"), "应有证书: {}", conf);
+        assert!(conf.contains("ssl_certificate_key /etc/nginx/a.key;"));
+        assert!(
+            conf.contains("ssl_protocols TLSv1.2 TLSv1.3;"),
+            "protocols 逗号应转为空格: {}", conf
+        );
+
+        // 用例 B：ssl=true 但 pem/key/certId 全空 → **不应**输出 ssl_protocols
+        let (conn2, pid2) = setup_test_db();
+        crate::db::nginx::add_nginx_server(&conn2, &NginxServer {
+            id: "s".into(), preset_id: pid2.clone(), proxy_type: 0,
+            listen: "443".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: true,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "TLSv1.2".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(),
+            key: "".into(), pem: "".into(),
+            enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+        let conf2 = generate_nginx_config(&conn2, &pid2).unwrap();
+        assert!(
+            !conf2.contains("ssl_protocols"),
+            "无证书时不应输出 ssl_protocols（原版嵌套在 pem&&key 之内）:\n{}",
+            conf2
         );
     }
 
