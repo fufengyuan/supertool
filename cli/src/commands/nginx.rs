@@ -166,7 +166,7 @@ pub async fn cmd_nginx(
             crate::commands::server::check_server_approval(runtime, server_id).await?;
             let resp = runtime
                 .core
-                .deploy_nginx_config(server_id, config_path, content)
+                .deploy_nginx_config(server_id, config_path, content, None)
                 .await
                 .map_err(|e| anyhow!(e))?;
             if resp.success {
@@ -253,7 +253,7 @@ pub async fn cmd_nginx(
 
             let resp = runtime
                 .core
-                .sync_nginx_preset_to_servers(preset_id, &body)
+                .sync_nginx_preset_to_servers(preset_id, &body, None)
                 .await
                 .map_err(|e| anyhow!(e))?;
             if !resp.success {

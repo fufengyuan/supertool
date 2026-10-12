@@ -101,7 +101,7 @@ pub async fn deploy_nginx_config(
         }));
     }
     let result = core
-        .deploy_nginx_config(&server_id, &config_path, &content)
+        .deploy_nginx_config(&server_id, &config_path, &content, confirmed)
         .await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
@@ -810,7 +810,7 @@ pub async fn sync_nginx_preset_to_servers(
             "message": "Nginx 已开启部署审批，请确认后再同步"
         }));
     }
-    let result = core.sync_nginx_preset_to_servers(&preset_id, &content).await?;
+    let result = core.sync_nginx_preset_to_servers(&preset_id, &content, confirmed).await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
 

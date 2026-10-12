@@ -2947,3 +2947,77 @@ fn test_sftp_delete_path_guard_blocks_dangerous_paths() {
         "/home/user/logs"
     );
 }
+
+/// 审批门禁必须在 **core 层**强制——这是「不可绕过」的保证。
+///
+/// 背景：生产环境护栏原先分散在 CLI / Tauri 命令 / webserver 三个调用方各自实现，
+/// 结果**每个都只查了模块级 `nginx_requires_approval`、漏了服务器级
+/// `servers.requiresApproval`**——对已标记生产的机器仍能写入（2026-10 实际发生）。
+/// 本测试直调 core（不经过任何调用方），确保门禁不可能被绕过。
+#[tokio::test]
+async fn test_nginx_deploy_gate_enforced_in_core() {
+    use supertool_core::logic::CoreService;
+
+    let db_path = std::env::temp_dir().join(format!("ng_gate_{}.db", uuid::Uuid::new_v4()));
+    let db = supertool_core::db::Database::new(&db_path).expect("create db");
+    let dir = std::env::temp_dir().join(format!("ng_gate_dir_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = CoreService::new(db, dir.clone());
+
+    svc.db_write(|conn| -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO servers (id,name,host,port,username,requiresApproval,createdAt,updatedAt)
+             VALUES ('srv-prod','生产机','127.0.0.1',22,'root',1,'n','n')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO servers (id,name,host,port,username,requiresApproval,createdAt,updatedAt)
+             VALUES ('srv-dev','测试机','127.0.0.1',22,'root',0,'n','n')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .expect("db_write")
+    .expect("insert");
+
+    // 1) 服务器级标记：生产机必须被拒，且错误信息要指明是哪台
+    let err = svc
+        .deploy_nginx_config("srv-prod", "/etc/nginx/nginx.conf", "x", None)
+        .await
+        .expect_err("生产机应被 core 门禁拒绝");
+    assert!(
+        err.contains("生产机") && err.contains("服务器"),
+        "错误应指明服务器级审批命中，实际: {}",
+        err
+    );
+
+    // 2) confirmed=true（GUI 二次确认）应放行——放行后会因 SSH 连不上而失败，
+    //    但错误不应再是审批相关（证明门禁已通过）
+    let later = svc
+        .deploy_nginx_config("srv-prod", "/etc/nginx/nginx.conf", "x", Some(true))
+        .await;
+    if let Err(e) = later {
+        assert!(
+            !e.contains("审批"),
+            "confirmed=true 时不应再被审批拦截，实际: {}",
+            e
+        );
+    }
+
+    // 3) 未标记审批的服务器不应被门禁拦（错误来自后续 SSH 阶段）
+    let dev = svc
+        .deploy_nginx_config("srv-dev", "/etc/nginx/nginx.conf", "x", None)
+        .await;
+    if let Err(e) = dev {
+        assert!(
+            !e.contains("审批"),
+            "未标记审批的服务器不应被审批拦，实际: {}",
+            e
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db_path);
+}

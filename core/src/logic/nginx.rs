@@ -92,6 +92,7 @@ pub fn validate_clean_dir(dir: &str) -> Result<String, String> {
     Ok(normalized.to_string())
 }
 
+
 // ============ 证书凭据加解密（ACME）============
 //
 // ACME DNS 服务商的 API Key/Secret 是高敏感凭据，与 SSH 密码同等对待：
@@ -196,6 +197,57 @@ impl NginxCmdConfig {
 }
 
 impl CoreService {
+    /// Nginx 写入类操作的统一审批门禁（**执行前**强制，无法被调用方绕过）。
+    ///
+    /// 两个独立维度，任一命中且未显式确认即拒绝：
+    ///   1. 模块级 `nginx_requires_approval`——Nginx 页面「部署需审批」总开关；
+    ///   2. 服务器级 `servers.requiresApproval`——用户按服务器标记「这是生产」。
+    ///
+    /// 为什么放在 core 而不是各调用方（CLI / GUI / MCP）：
+    /// 这两层检查原先分散在 CLI 与 Tauri 命令里各自实现，结果 CLI 只查了第 1 层、
+    /// 漏了第 2 层，对已标记生产的机器仍能写入（2026-10 实际发生）。
+    /// 「每个调用方各自记得检查」是不可靠的——放这里，新增调用方自动被覆盖。
+    ///
+    /// `confirmed = Some(true)` 表示调用方已获用户明确确认（GUI 的二次确认弹窗），
+    /// 此时放行；CLI 无交互入口，恒传 None。
+    async fn ensure_nginx_write_allowed(
+        &self,
+        server_ids: &[String],
+        confirmed: Option<bool>,
+    ) -> Result<(), String> {
+        if confirmed == Some(true) {
+            return Ok(());
+        }
+        // 第 1 层：模块级总开关
+        let module_on = self
+            .get_setting("nginx_requires_approval")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s == "true"))
+            .unwrap_or(false);
+        if module_on {
+            return Err("Nginx 已开启部署审批（生产环境），请确认后重试。".to_string());
+        }
+        // 第 2 层：服务器级标记
+        for id in server_ids {
+            let found: Option<(String, bool)> = self.db_read(|conn| {
+                conn.query_row(
+                    "SELECT name, requiresApproval FROM servers WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+                )
+                .ok()
+            })?;
+            if let Some((name, true)) = found {
+                return Err(format!(
+                    "服务器「{}」已标记为生产环境需审批，CLI/自动写入禁止操作。请在 GUI 中确认后重试。",
+                    name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// 读取指定 preset 的 nginx 命令配置（未配置则回退默认值）
     fn nginx_cmd_config(&self, preset_id: &str) -> NginxCmdConfig {
         let pid = preset_id.to_string();
@@ -352,7 +404,11 @@ impl CoreService {
         server_id: &str,
         config_path: &str,
         content: &str,
+        confirmed: Option<bool>,
     ) -> Result<ApiResponse<NginxDeployResult>, String> {
+        // 审批门禁必须在任何写入之前（校验不过不产生任何副作用）
+        self.ensure_nginx_write_allowed(&[server_id.to_string()], confirmed)
+            .await?;
         // Ensure SSH connection before operation
         self.ensure_ssh_connected(server_id).await?;
 
@@ -1393,8 +1449,12 @@ impl CoreService {
         &self,
         preset_id: &str,
         content: &str,
+        confirmed: Option<bool>,
     ) -> Result<ApiResponse<serde_json::Value>, String> {
         let targets = self.resolve_sync_targets(preset_id)?;
+        // 全部目标逐个过门禁：任一需审批即整体拒绝，避免「部署了一半」
+        let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+        self.ensure_nginx_write_allowed(&ids, confirmed).await?;
         if targets.is_empty() {
             return Ok(ApiResponse::err(
                 "没有可同步的目标服务器（请先绑定服务器或添加同步目标）".to_string(),
@@ -1405,7 +1465,7 @@ impl CoreService {
         let mut ok_count = 0usize;
         for (server_id, config_path) in &targets {
             let outcome = self
-                .deploy_nginx_config(server_id, config_path, content)
+                .deploy_nginx_config(server_id, config_path, content, None)
                 .await;
             let entry = match outcome {
                 Ok(resp) if resp.success => {

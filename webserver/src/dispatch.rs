@@ -842,7 +842,7 @@ async fn dispatch_command(
                     "message": "Nginx 已开启部署审批，请确认后再次部署"
                 }));
             }
-            let result = state.core.deploy_nginx_config(&server_id, &config_path, &content).await?;
+            let result = state.core.deploy_nginx_config(&server_id, &config_path, &content, confirmed).await?;
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
         "deploy_nginx_config_decomposed" => {

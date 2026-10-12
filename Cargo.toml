@@ -6,7 +6,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "7.58.12"
+version = "7.58.13"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/fufengyuan/supertool"
