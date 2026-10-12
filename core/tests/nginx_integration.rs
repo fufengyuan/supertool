@@ -1243,6 +1243,14 @@ fn insert_parsed_to_db(
         } else {
             String::new()
         };
+        // 与生产 import 路径一致（core/src/logic/nginx.rs:1381）：
+        // server 级未识别指令（ssl_ciphers / client_max_body_size / if 块等）存入 paramJson。
+        // 此前这里硬编码为 ""，导致测试无法发现这类指令丢失。
+        let srv_param_json = if srv.extra_params.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&srv.extra_params).unwrap_or_default()
+        };
         conn.execute(
             "INSERT OR IGNORE INTO nginx_servers \
              (id, presetId, proxyType, listen, ip, def, ipv6, proxyProtocol, serverName, ssl, \
@@ -1261,7 +1269,7 @@ fn insert_parsed_to_db(
                 srv.rewrite_listen.clone(),
                 srv.http2, srv.protocols,
                 "", srv.deny_allow, "", "",
-                "", "", 1, si as i64, "", now, now,
+                "", "", 1, si as i64, srv_param_json, now, now,
             ],
         ).unwrap();
 
@@ -2259,6 +2267,62 @@ fn test_upstream_strategy_free_text_is_preserved() {
             generated.contains(expect),
             "策略 `{}` 应原样输出为 `{}`，实际:\n{}",
             src_strategy,
+            expect,
+            generated
+        );
+    }
+}
+
+// ============================================================================
+// B 领域调查：server 级未识别指令（如 ssl_ciphers）是否丢失
+// ============================================================================
+
+// ============================================================================
+// 测试基建回归：server 级未识别指令必须能落到 paramJson 并原样生成
+// ============================================================================
+//
+// 背景：insert_parsed_to_db 曾把 server 的 paramJson 硬编码为 ""，
+// 导致 ssl_ciphers / client_max_body_size / if 块这类"未识别指令"
+// 在往返测试中被静默丢弃，测试却全绿——掩盖了真实生成能力。
+// 本测试锁定该路径：解析出的 extra_params 必须能落库并生成回来。
+
+#[test]
+fn test_server_extra_params_survive_round_trip() {
+    let src = r#"
+http {
+    server {
+        listen 443 ssl;
+        server_name example.com;
+        ssl_certificate /etc/nginx/ssl/fullchain.pem;
+        ssl_certificate_key /etc/nginx/ssl/privkey.pem;
+        ssl_ciphers HIGH:!aNULL:!MD5;
+        client_max_body_size 20M;
+        location / { root /var/www/html; }
+    }
+}
+"#;
+    let parsed = supertool_core::logic::nginx_parser::parse_nginx_config(src).unwrap();
+    let srv = &parsed.servers[0];
+
+    // 解析阶段必须捕获为 extra_params
+    for expect in ["ssl_ciphers", "client_max_body_size"] {
+        assert!(
+            srv.extra_params.iter().any(|e| e.name == expect),
+            "解析器应把 {} 捕获为 extra_params",
+            expect
+        );
+    }
+
+    // 走完整往返：解析 → 落库 → 生成
+    let (conn, preset_id) = setup_empty_db_for_import();
+    insert_parsed_to_db(&conn, &preset_id, &parsed);
+    let generated =
+        supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id).unwrap();
+
+    for expect in ["ssl_ciphers", "client_max_body_size"] {
+        assert!(
+            generated.contains(expect),
+            "server 级指令 {} 应在生成结果中保留，实际:\n{}",
             expect,
             generated
         );

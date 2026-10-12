@@ -125,7 +125,6 @@ cp '<backup>' '<config>' ; if [ -d '<conf.d.bak>' ]; then rm -rf '<conf.d>'; cp 
 并新增 `hash` 指令识别。
 
 ### B-3 输出 `include mime.types;` 但不提供该文件 ⬜ 未修
-
 生成器无条件输出 `include mime.types;`（`nginx_generator.rs:239,431`），
 但部署链路从不铺设该文件。参考端会解压 `conf.zip` 把 8 个基础设施文件
 （mime.types / fastcgi_params / scgi_params / uwsgi_params / fastcgi.conf / koi-* / win-utf）
@@ -137,12 +136,35 @@ cp '<backup>' '<config>' ; if [ -d '<conf.d.bak>' ]; then rm -rf '<conf.d>'; cp 
 **建议**：优先级低于 B-1/B-2。若要修，需内置这 8 个文件（约 18KB）并在部署时按
 「不存在才写」铺设，避免覆盖用户已有配置。
 
+### B-4 测试基建掩盖真实能力：`insert_parsed_to_db` 丢弃 server 的 paramJson ✅ 已修
+
+**这是测试盲区，不是生产缺陷**——但它曾让我误判生成器丢指令，值得单独记录。
+
+`core/tests/nginx_integration.rs` 的 `insert_parsed_to_db` 把 server 的 `paramJson`
+**硬编码为 `""`**，而生产 import 路径（`core/src/logic/nginx.rs:1381`）会存入 `extra_params`。
+后果：`ssl_ciphers`、`client_max_body_size`、`if` 块等「server 级未识别指令」
+在往返测试中被静默丢弃，测试却全绿——**掩盖了生成器其实完全支持这类指令的事实**。
+
+排查过程（避免误判为代码 bug）：
+1. 先做 10 组 testdata 指令级 diff 扫描 → 报告大量"丢失"，但噪声极大
+   （`proxy_set_header` 重排、`root`→`alias` 归一化都是合法重写），**不足以作为证据**
+2. 缩小到确定性线索：`ssl_ciphers` 在输入有、生成无
+3. 隔离验证：单独跑「解析 → 落库 → 生成」，`ssl_ciphers` **完整保留** → 排除代码 bug
+4. 对比测试 helper 与生产 import 路径 → 定位到硬编码 `""`
+
+修复后，8 个 `_generated.conf` 共找回 21 行此前不可见的指令
+（`ssl_ciphers`、`return 301` 等）。
+
+**教训**：批量文本 diff 只能用来**生成假设**，不能当作结论；
+每条差异都必须走隔离验证，否则会把合法重写误报为丢失，也会漏掉真正的缺陷。
+
 ### 新增回归测试（均已验证有效性）
 
 | 测试 | 覆盖 | 有效性验证 |
 |---|---|---|
 | `test_ipv6_upstream_node_is_bracketed` | IPv6 方括号 + 反向断言不出现未包裹形态 | 还原修复后立即失败 ✓ |
 | `test_upstream_strategy_free_text_is_preserved` | 4 种策略文本原样保留（含带参数形态） | — |
+| `test_server_extra_params_survive_round_trip` | server 级指令经 paramJson 往返不丢 | 还原 harness 缺陷后立即失败 ✓ |
 | `test_p04_*`（3 项） | upstream 显式默认值不被吞 | 还原修复后 2 项失败 ✓ |
 
 ## 字段级缺口（参考端有、supertool 无）
