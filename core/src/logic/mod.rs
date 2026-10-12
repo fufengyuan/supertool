@@ -9,6 +9,7 @@ pub mod data_dir;
 pub mod git;
 pub mod log_sanitizer;
 pub mod nginx;
+pub mod nginx_acme;
 pub mod nginx_aux;
 pub mod nginx_generator;
 pub mod nginx_parser;

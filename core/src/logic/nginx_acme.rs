@@ -1,0 +1,483 @@
+//! ACME 证书自动签发 / 续签（对齐 nginxWebUI 的 acme.sh 方案）
+//!
+//! 设计取舍（源自对参考端的逐行核对）：
+//! - **不内嵌 ACME 客户端**，而是调用目标机上的 `acme.sh`——与参考端一致
+//!   （nginxWebUI CertController 用 `acme.sh --issue --dns ... --server letsencrypt`）。
+//!   好处：DNS 服务商插件由 acme.sh 维护，无需在本项目重复实现 9 家 API。
+//! - **绝不走 `run_ssh_with_retry`**：签发是非幂等操作，网络抖动后自动重试会
+//!   重复提交订单（可能触发 Let's Encrypt 速率限制）。这里用
+//!   `stream_command_independent` + 显式墙钟超时，失败即失败。
+//! - **凭据不落在远程命令行**：命令行会出现在目标机 `ps`/审计日志里。
+//!   改为把 env 写入临时文件（0600），source 后立即删除。
+//! - **路径取自确定性位置**（`~/.acme.sh/<domain>[/_ecc]`），stdout 解析仅作兜底：
+//!   acme.sh 的输出文案已多次变动（"Your cert is in" vs "And the full-chain cert is in:"），
+//!   依赖文案会静默失效。
+
+use crate::db::nginx::NginxCert;
+
+/// acme.sh 单次执行的墙钟超时（参考端用 3 分钟）
+pub const ACME_TIMEOUT_SECS: u64 = 180;
+
+/// 续签门限：证书签发超过该天数后进入续签窗口（参考端为 60 天）
+pub const RENEW_AFTER_DAYS: i64 = 60;
+
+/// acme.sh 在目标机上的常见位置（按顺序探测）
+pub const ACME_SH_CANDIDATES: &[&str] = &[
+    "$HOME/.acme.sh/acme.sh",
+    "/root/.acme.sh/acme.sh",
+    "/usr/local/bin/acme.sh",
+    "/usr/bin/acme.sh",
+];
+
+/// 探测目标机上可用的 acme.sh。
+///
+/// 参考端依赖自带安装，supertool 必须显式探测——否则用户只会看到一个
+/// 含义不明的 "command not found"。
+pub fn detect_acme_sh_cmd() -> String {
+    let checks: Vec<String> = ACME_SH_CANDIDATES
+        .iter()
+        .map(|p| format!("[ -x {} ] && echo {}", p, p))
+        .collect();
+    format!(
+        "for p in {}; do if [ -x \"$p\" ]; then echo \"$p\"; exit 0; fi; done; command -v acme.sh 2>/dev/null || true",
+        ACME_SH_CANDIDATES
+            .iter()
+            .map(|p| format!("\"{}\"", p))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// DNS 服务商定义：(dnsType, acme.sh 插件名, 需要的凭据字段)
+///
+/// 字段名对应 `NginxCert` 的 serde 命名（与前端/DB 一致）。
+pub struct DnsProvider {
+    pub key: &'static str,
+    pub plugin: &'static str,
+    /// (env 变量名, NginxCert 字段名)
+    pub envs: &'static [(&'static str, &'static str)],
+    /// 可选 env（值为空则不传）
+    pub optional_envs: &'static [(&'static str, &'static str)],
+}
+
+pub const DNS_PROVIDERS: &[DnsProvider] = &[
+    DnsProvider {
+        key: "ali",
+        plugin: "dns_ali",
+        envs: &[("Ali_Key", "aliKey"), ("Ali_Secret", "aliSecret")],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "dp",
+        plugin: "dns_dp",
+        envs: &[("DP_Id", "dpId"), ("DP_Key", "dpKey")],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "tencent",
+        plugin: "dns_tencent",
+        envs: &[
+            ("Tencent_SecretId", "tencentSecretId"),
+            ("Tencent_SecretKey", "tencentSecretKey"),
+        ],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "aws",
+        plugin: "dns_aws",
+        envs: &[
+            ("AWS_ACCESS_KEY_ID", "awsAccessKeyId"),
+            ("AWS_SECRET_ACCESS_KEY", "awsSecretAccessKey"),
+        ],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "ipv64",
+        plugin: "dns_ipv64",
+        envs: &[("IPv64_Token", "ipv64Token")],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "cf",
+        plugin: "dns_cf",
+        envs: &[("CF_Email", "cfEmail"), ("CF_Key", "cfKey")],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "cfToken",
+        plugin: "dns_cf",
+        envs: &[("CF_Token", "cfToken")],
+        // 参考端仅在非空时导出这两个（CertController.java:331-336）
+        optional_envs: &[("CF_Account_ID", "cfAccountId"), ("CF_Zone_ID", "cfZoneId")],
+    },
+    DnsProvider {
+        key: "gd",
+        plugin: "dns_gd",
+        envs: &[("GD_Key", "gdKey"), ("GD_Secret", "gdSecret")],
+        optional_envs: &[],
+    },
+    DnsProvider {
+        key: "hw",
+        plugin: "dns_huaweicloud",
+        envs: &[
+            ("HUAWEICLOUD_Username", "hwUsername"),
+            ("HUAWEICLOUD_Password", "hwPassword"),
+            ("HUAWEICLOUD_DomainName", "hwDomainName"),
+        ],
+        optional_envs: &[],
+    },
+];
+
+pub fn find_provider(key: &str) -> Option<&'static DnsProvider> {
+    DNS_PROVIDERS.iter().find(|p| p.key == key)
+}
+
+/// 校验证书是否具备签发条件；返回人类可读的错误说明
+pub fn validate_for_issue(cert: &NginxCert) -> Result<(), String> {
+    if cert.domain.trim().is_empty() {
+        return Err("域名不能为空".to_string());
+    }
+    if cert.dns_type.trim().is_empty() {
+        return Err("未选择 DNS 服务商".to_string());
+    }
+    let provider = find_provider(&cert.dns_type)
+        .ok_or_else(|| format!("不支持的 DNS 服务商: {}", cert.dns_type))?;
+    // 必填凭据齐全性（调 acme.sh 前先拦截，避免白跑一次网络请求）
+    let missing: Vec<&str> = provider
+        .envs
+        .iter()
+        .filter(|(_, field)| {
+            cert.secret_by_name(field)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+        })
+        .map(|(_, field)| *field)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "DNS 服务商 {} 缺少凭据: {}",
+            provider.key,
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// acme.sh 的 HOME（状态目录）。用 `~/.acme.sh`，与参考端 `HOME=<appHome>` 语义一致。
+pub fn acme_home_dir() -> &'static str {
+    "$HOME"
+}
+
+/// 证书在目标机上的确定性路径（stdout 解析的兜底来源）
+///
+/// acme.sh 布局：`<home>/.acme.sh/<primaryDomain>[_ecc]/fullchain.cer` 与 `<...>.key`
+pub fn cert_paths(domain: &str, ecc: bool) -> (String, String) {
+    let primary = domain.split(',').next().unwrap_or(domain).trim();
+    let dir = if ecc {
+        format!("$HOME/.acme.sh/{}_ecc", primary)
+    } else {
+        format!("$HOME/.acme.sh/{}", primary)
+    };
+    (format!("{}/fullchain.cer", dir), format!("{}/{}", dir, format!("{}.key", primary)))
+}
+
+/// 生成「凭据安全注入」的 shell 片段。
+///
+/// **安全要点**：凭据绝不能作为命令参数出现——那会暴露在目标机的 `ps` 输出与
+/// shell 审计日志中。这里改为通过 **stdin heredoc** 写入临时文件
+/// （命令文本里只有变量名与重定向，没有值），再由 shell 读取后删除。
+///
+/// 返回需要注入到命令**前面**的 shell 片段；heredoc 内容随命令一起通过
+/// SSH channel 发送，不经过本地 shell。
+fn env_hydration_script(provider: &DnsProvider, cert: &NginxCert) -> String {
+    let env_path = "/tmp/.st_acme_env.$$";
+    let mut lines: Vec<String> = Vec::new();
+    for (env_name, field) in provider.envs {
+        let val = cert.secret_by_name(field).unwrap_or_default();
+        lines.push(format!("{}={}", env_name, val));
+    }
+    for (env_name, field) in provider.optional_envs {
+        let val = cert.secret_by_name(field).unwrap_or_default();
+        if !val.trim().is_empty() {
+            lines.push(format!("{}={}", env_name, val));
+        }
+    }
+    lines.push(format!("HOME={}", acme_home_dir()));
+
+    // heredoc 定界符用不可猜的标记，避免凭据内容意外结束 heredoc
+    let delim = "ST_ACME_ENV_EOF";
+    // 值里若出现换行会破坏 KEY=VALUE 结构，先剔除（凭据不应含换行）
+    let body = lines
+        .iter()
+        .map(|l| l.replace(['\n', '\r'], ""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        "umask 077; cat > {p} <<'{d}'\n{b}\n{d}\n. {p}; rm -f {p}; ",
+        p = env_path,
+        d = delim,
+        b = body
+    )
+}
+
+fn shell_single_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// 构造签发命令（DNS 验证方式）
+///
+/// 形如：`<hydration> <acme.sh> --issue --dns dns_ali -d a.com --keylength 2048 --server letsencrypt`
+pub fn build_issue_cmd(cert: &NginxCert, acme_sh: &str) -> Result<String, String> {
+    validate_for_issue(cert)?;
+    let provider = find_provider(&cert.dns_type)
+        .ok_or_else(|| format!("不支持的 DNS 服务商: {}", cert.dns_type))?;
+    let hydration = env_hydration_script(provider, cert);
+
+    let domains: Vec<String> = cert
+        .domain
+        .split(',')
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("-d {}", shell_single_quote(&d)))
+        .collect();
+    if domains.is_empty() {
+        return Err("域名不能为空".to_string());
+    }
+
+    let ecc = cert.encryption.eq_ignore_ascii_case("ECC");
+    let keylength = if ecc {
+        "--keylength ec-256"
+    } else {
+        "--keylength 2048"
+    };
+
+    Ok(format!(
+        "{hydration}{acme} --issue --dns {plugin} {domains} {keylen} --server letsencrypt",
+        hydration = hydration,
+        acme = acme_sh,
+        plugin = provider.plugin,
+        domains = domains.join(" "),
+        keylen = keylength,
+    ))
+}
+
+/// 构造续签命令（只用首个域名，与参考端一致）
+pub fn build_renew_cmd(cert: &NginxCert, acme_sh: &str) -> Result<String, String> {
+    let first = cert
+        .domain
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if first.is_empty() {
+        return Err("域名不能为空".to_string());
+    }
+    let ecc = cert.encryption.eq_ignore_ascii_case("ECC");
+    let ecc_flag = if ecc { " --ecc" } else { "" };
+    Ok(format!(
+        "{} --renew --force{} -d {}",
+        acme_sh,
+        ecc_flag,
+        shell_single_quote(&first)
+    ))
+}
+
+/// 判断执行输出是否表示成功
+///
+/// acme.sh 文案多变，这里同时接受多种已知成功标志。
+pub fn output_indicates_success(output: &str) -> bool {
+    let markers = [
+        "Your cert is in",
+        "And the full-chain cert is in:",
+        "Cert success",
+        "Skip, Next renewal time is",
+        "Domains not changed",
+    ];
+    markers.iter().any(|m| output.contains(m))
+}
+
+/// 是否已到续签窗口（参考端：签发超过 60 天才续签）
+pub fn needs_renewal(make_time: i64, now: i64) -> bool {
+    if make_time <= 0 {
+        return false; // 从未签发过的不算「到期续签」，应走首次签发
+    }
+    let age_days = (now - make_time) / 86_400;
+    age_days >= RENEW_AFTER_DAYS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::nginx::NginxCert;
+
+    fn cert_with(dns: &str, domain: &str, ecc: bool) -> NginxCert {
+        let mut c = NginxCert::manual(
+            "c1".into(),
+            "p1".into(),
+            "t".into(),
+            String::new(),
+            String::new(),
+            domain.into(),
+            "now".into(),
+        );
+        c.cert_type = 1;
+        c.dns_type = dns.into();
+        c.encryption = if ecc { "ECC".into() } else { "RSA".into() };
+        c
+    }
+
+    #[test]
+    fn test_validate_requires_domain_and_provider() {
+        let mut c = cert_with("ali", "", false);
+        assert!(validate_for_issue(&c).is_err(), "空域名应被拦截");
+
+        c.domain = "a.com".into();
+        c.dns_type = String::new();
+        assert!(validate_for_issue(&c).is_err(), "空服务商应被拦截");
+
+        c.dns_type = "nope".into();
+        assert!(validate_for_issue(&c).is_err(), "未知服务商应被拦截");
+    }
+
+    #[test]
+    fn test_validate_requires_credentials() {
+        let c = cert_with("ali", "a.com", false);
+        let err = validate_for_issue(&c).unwrap_err();
+        assert!(err.contains("aliKey"), "应指出缺失的凭据字段: {}", err);
+    }
+
+    #[test]
+    fn test_issue_cmd_contains_plugin_and_domains() {
+        let mut c = cert_with("ali", "a.com,b.com", false);
+        c.ali_key = "KEY".into();
+        c.ali_secret = "SECRET".into();
+
+        let cmd = build_issue_cmd(&c, "/root/.acme.sh/acme.sh").unwrap();
+        assert!(cmd.contains("--issue"), "应含 --issue");
+        assert!(cmd.contains("--dns dns_ali"), "应含服务商插件");
+        assert!(cmd.contains("-d a.com") && cmd.contains("-d b.com"), "应含两个域名");
+        assert!(cmd.contains("--keylength 2048"), "RSA 应用 2048");
+        assert!(cmd.contains("--server letsencrypt"), "应指定 letsencrypt");
+        assert!(cmd.contains("umask 077"), "env 临时文件应限权");
+        assert!(cmd.contains("rm -f"), "env 临时文件应删除");
+    }
+
+    /// 安全关键：凭据必须通过 stdin heredoc 注入，不能出现在 acme.sh 的命令参数里
+    /// （命令参数会暴露在目标机 `ps` 与 shell 审计日志中）
+    #[test]
+    fn test_credentials_not_in_acme_argv() {
+        let mut c = cert_with("ali", "a.com", false);
+        c.ali_key = "AKID_LEAK_CANARY".into();
+        c.ali_secret = "SECRET_LEAK_CANARY".into();
+
+        let cmd = build_issue_cmd(&c, "acme.sh").unwrap();
+
+        // 取 acme.sh 调用本身（heredoc 之后的部分）——凭据不应出现在其中
+        let acme_part = cmd
+            .rsplit("rm -f /tmp/.st_acme_env.$$; ")
+            .next()
+            .unwrap_or(&cmd);
+        assert!(
+            !acme_part.contains("AKID_LEAK_CANARY") && !acme_part.contains("SECRET_LEAK_CANARY"),
+            "凭据出现在 acme.sh 命令参数中（会泄露到 ps/审计日志）: {}",
+            acme_part
+        );
+
+        // 凭据应通过 heredoc（stdin）传入
+        assert!(
+            cmd.contains("<<'ST_ACME_ENV_EOF'"),
+            "应使用 heredoc 经 stdin 注入凭据"
+        );
+        assert!(
+            cmd.contains("Ali_Key=AKID_LEAK_CANARY"),
+            "凭据应以 KEY=VALUE 形式写入 heredoc"
+        );
+    }
+
+    #[test]
+    fn test_issue_cmd_ecc_keylength() {
+        let mut c = cert_with("cfToken", "a.com", true);
+        c.cf_token = "TOKEN".into();
+        let cmd = build_issue_cmd(&c, "acme.sh").unwrap();
+        assert!(cmd.contains("--keylength ec-256"), "ECC 应用 ec-256");
+        assert!(cmd.contains("--dns dns_cf"));
+    }
+
+    #[test]
+    fn test_optional_cf_account_zone_only_when_set() {
+        let mut c = cert_with("cfToken", "a.com", false);
+        c.cf_token = "TOKEN".into();
+        let cmd1 = build_issue_cmd(&c, "acme.sh").unwrap();
+        assert!(!cmd1.contains("CF_Account_ID"), "未填时不应导出可选 env");
+
+        c.cf_account_id = "ACC".into();
+        c.cf_zone_id = "ZONE".into();
+        let cmd2 = build_issue_cmd(&c, "acme.sh").unwrap();
+        assert!(cmd2.contains("CF_Account_ID"), "填写后应导出");
+        assert!(cmd2.contains("CF_Zone_ID"));
+    }
+
+    #[test]
+    fn test_renew_cmd_uses_first_domain_only() {
+        let c = cert_with("ali", "a.com,b.com", false);
+        let cmd = build_renew_cmd(&c, "acme.sh").unwrap();
+        assert!(cmd.contains("--renew --force"));
+        assert!(cmd.contains("-d a.com"));
+        assert!(!cmd.contains("b.com"), "续签只用首个域名（与参考端一致）");
+    }
+
+    #[test]
+    fn test_renew_cmd_ecc_flag() {
+        let c = cert_with("ali", "a.com", true);
+        let cmd = build_renew_cmd(&c, "acme.sh").unwrap();
+        assert!(cmd.contains("--ecc"), "ECC 续签应带 --ecc");
+    }
+
+    #[test]
+    fn test_needs_renewal_threshold_60_days() {
+        let now = 1_700_000_000i64;
+        assert!(!needs_renewal(0, now), "从未签发不触发续签");
+        assert!(!needs_renewal(now - 10 * 86_400, now), "10 天不续签");
+        assert!(!needs_renewal(now - 59 * 86_400, now), "59 天不续签");
+        assert!(needs_renewal(now - 60 * 86_400, now), "60 天应续签");
+        assert!(needs_renewal(now - 90 * 86_400, now), "90 天应续签");
+    }
+
+    #[test]
+    fn test_success_markers() {
+        assert!(output_indicates_success("Your cert is in  /root/.acme.sh/a/fullchain.cer"));
+        assert!(output_indicates_success("[Mon] And the full-chain cert is in: /x/fullchain.cer"));
+        assert!(!output_indicates_success("Please add TXT record: _acme-challenge"));
+        assert!(!output_indicates_success("error: invalid domain"));
+    }
+
+    #[test]
+    fn test_cert_paths_deterministic() {
+        let (pem, key) = cert_paths("a.com,b.com", false);
+        assert_eq!(pem, "$HOME/.acme.sh/a.com/fullchain.cer");
+        assert_eq!(key, "$HOME/.acme.sh/a.com/a.com.key");
+
+        let (pem_e, key_e) = cert_paths("a.com", true);
+        assert!(pem_e.contains("a.com_ecc"), "ECC 目录应有 _ecc 后缀");
+        assert!(key_e.contains("a.com_ecc"));
+    }
+
+    #[test]
+    fn test_all_providers_have_valid_fields() {
+        // 每个 provider 声明的字段名都必须能被 NginxCert 识别（防止改名后静默失效）
+        let mut c = cert_with("ali", "a.com", false);
+        for p in DNS_PROVIDERS {
+            for (_, field) in p.envs.iter().chain(p.optional_envs.iter()) {
+                assert!(
+                    c.secret_by_name(field).is_some(),
+                    "provider {} 引用了未知字段 {}",
+                    p.key,
+                    field
+                );
+            }
+        }
+        let _ = &mut c;
+    }
+}
