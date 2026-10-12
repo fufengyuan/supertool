@@ -544,17 +544,29 @@ fn add_sub_file(sub_files: &mut Vec<NginxSubFile>, filename: &str, content: &str
 }
 
 /// Sanitize a string for use as a filename: replace invalid chars with _
+/// 生成 conf.d 子文件名时净化 server_name，规则**逐字对齐原版**
+/// `ConfService.addConfFile` 的第一行：
+///
+/// ```java
+/// name.replace(" ", "_")
+///     .replaceAll("[!@#$%^&*()_+=\\{\\}\\[\\]\"<>,/;':\\\\|`~]+", "_");
+/// ```
+///
+/// 两个要点（都曾与原版不一致）：
+/// 1. **字符集更宽**——含 `[` `]` `;` `'` 等。其中 `[`/`]` 尤其重要：
+///    nginx 的 `include` 接受 *mask*（glob），未净化的方括号会被当作字符类
+///    匹配，导致 include 指到错误的文件集合。
+/// 2. **`+` 量词**——连续多个特殊字符合并成**一个**下划线（如 `a::b` → `a_b`）。
 fn sanitize_filename(name: &str) -> String {
-    name.replace(' ', "_")
-        .replace('/', "_")
-        .replace('\\', "_")
-        .replace(':', "_")
-        .replace('*', "_")
-        .replace('?', "_")
-        .replace('"', "_")
-        .replace('<', "_")
-        .replace('>', "_")
-        .replace('|', "_")
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r#"[!@#$%^&*()_+={}\[\]"<>,/;:'\\|`~]+"#)
+            .expect("净化文件名的正则应为合法字面量")
+    });
+    // 先把空格换成下划线（下划线本身在字符类内，故连续下划线也会被折叠）
+    let spaced = name.replace(' ', "_");
+    re.replace_all(&spaced, "_").into_owned()
 }
 
 fn append_upstream(conn: &Connection, u: &NginxUpstream, out: &mut String) -> Result<(), String> {
@@ -2107,6 +2119,44 @@ mod tests {
         );
         // 注释：原版会额外输出一条 "listen 443;"
         assert!(conf.contains("if ($scheme = http)"));
+    }
+
+    /// 与原版 `ConfFileNamingTest`（nginxWebUI）同一组用例的**文件名净化**对照。
+    ///
+    /// 期望值取自原版 `ConfService.addConfFile` 净化规则的实际输出（地面真值）。
+    /// 覆盖两处曾不一致的要点：更宽的字符集（含 `[` `]` `;` `'`）与 `+` 折叠语义。
+    #[test]
+    fn compare_filename_sanitization_with_reference() {
+        // (输入, 原版地面真值)
+        let cases = [
+            ("example.com.conf", "example.com.conf"),
+            ("a.com b.com.conf", "a.com_b.com.conf"),
+            // ~ ^ \ + $ 被替换；`.` 不在字符集内故保留
+            (r"~^www\d+\.example\.com$.conf", "_www_d_.example_.com_.conf"),
+            // 连续特殊字符折叠为一个下划线（+ 量词）
+            ("a::b.conf", "a_b.conf"),
+            // 下划线本身在字符集内，连续下划线同样折叠
+            ("a__b.conf", "a_b.conf"),
+            // 真实库中存在的正则 server_name
+            (r"~^prepay-.*\.zytfyou\.com$.conf", "_prepay-._.zytfyou_.com_.conf"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                sanitize_filename(input),
+                expected,
+                "文件名净化与原版不一致: 输入 {:?}",
+                input
+            );
+        }
+
+        // 重点：glob 元字符 `[` `]` 必须被净化——nginx 的 include 接受 mask，
+        // 未净化会让 include 按字符类匹配到错误的文件集合。
+        let got = sanitize_filename("a[b]c.conf");
+        assert!(
+            !got.contains('[') && !got.contains(']'),
+            "方括号是 nginx include 的 glob 元字符，必须净化，实际: {}",
+            got
+        );
     }
 
     #[test]
