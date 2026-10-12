@@ -26,6 +26,37 @@ fn shell_escape_path(path: &str) -> String {
     path.replace('\'', "'\\''")
 }
 
+/// 校验「清空 webroot」的目标目录是否安全。
+///
+/// 存在的意义：`rm -rf '<dir>'/*` 在 dir 归一化后为空串时，shell 会把
+/// `''/*` 展开成 `/*`（绝对路径），等于清空整台服务器。而 `"/"`、`"//"`、`""`
+/// 归一化后都是空串——必须在**归一化之后**校验，只查原始值是否为空是不够的
+/// （`"/"` 不是空串，却同样危险）。
+///
+/// 规则：必须是非空绝对路径，且层级 ≥ 2（拒绝 `/`、`/tmp` 这类过浅路径）。
+/// 返回归一化后的安全路径，或说明拒绝原因。
+pub fn validate_clean_dir(dir: &str) -> Result<String, String> {
+    let normalized = dir.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err("拒绝清空：目标目录不能是根目录或空".to_string());
+    }
+    if !normalized.starts_with('/') {
+        return Err("拒绝清空：目标目录必须是绝对路径".to_string());
+    }
+    let depth = normalized.split('/').filter(|s| !s.is_empty()).count();
+    if depth < 2 {
+        return Err(format!(
+            "拒绝清空：目标目录 '{}' 层级过浅（至少需两级，如 /var/www/site），避免误删系统目录",
+            normalized
+        ));
+    }
+    // 拒绝含 ".." 的路径（避免 /var/www/../../etc 这类穿越）
+    if normalized.split('/').any(|seg| seg == "..") {
+        return Err("拒绝清空：目标目录不能包含 '..'".to_string());
+    }
+    Ok(normalized.to_string())
+}
+
 // ============ 证书凭据加解密（ACME）============
 //
 // ACME DNS 服务商的 API Key/Secret 是高敏感凭据，与 SSH 密码同等对待：
@@ -956,8 +987,20 @@ impl CoreService {
         }
         self.ensure_ssh_connected(&server_id).await?;
 
-        let safe_dir = shell_escape_path(item.dir.trim_end_matches('/'));
-        let cmd = format!("rm -rf '{}'/* '{}'/.[!.]* 2>/dev/null; exit 0", safe_dir, safe_dir);
+        // 安全铁律：必须对**归一化后**的路径校验（见 validate_clean_dir 注释：
+        // "/" 与 "" 归一化后都为空，而空串会让 `''/*` 展开成 `/*`）
+        let normalized = match validate_clean_dir(&item.dir) {
+            Ok(d) => d,
+            Err(e) => return Ok(ApiResponse::err(e)),
+        };
+        let safe_dir = shell_escape_path(&normalized);
+        // 用 `set -- ...` + `rm -rf --` 显式终止选项解析；配合上面的白名单校验，
+        // 避免通配符被展开到目录之外
+        let cmd = format!(
+            "if [ ! -d '{d}' ]; then echo '目录不存在: {d}'; exit 1; fi; \
+             find '{d}' -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} + 2>/dev/null; exit 0",
+            d = safe_dir
+        );
         let sid = server_id.clone();
         let res = self
             .run_ssh_with_retry(&server_id, move |ssh| ssh.exec_command(&sid, &cmd))
@@ -2384,5 +2427,63 @@ impl CoreService {
             }))
         })??;
         Ok(ApiResponse::ok(stats))
+    }
+}
+
+#[cfg(test)]
+mod clean_dir_tests {
+    use super::validate_clean_dir;
+
+    /// 危险路径必须全部被拒——这些归一化后会让 `''/*` 展开成 `/*`
+    #[test]
+    fn test_rejects_dangerous_dirs() {
+        for bad in ["/", "//", "///", "", "   ", "/tmp", "/var"] {
+            assert!(
+                validate_clean_dir(bad).is_err(),
+                "{:?} 应被拒绝（会导致 rm -rf /* 或误删系统目录）",
+                bad
+            );
+        }
+    }
+
+    /// 核心不变量：**归一化后为空**的路径必须被拒。
+    ///
+    /// 这是本漏洞的根因——原实现只查「原始值是否为空」，而 `"/"` 不是空串，
+    /// 却在 `trim_end_matches('/')` 之后变成空串，拼进 `rm -rf ''/*` 时
+    /// shell 会把 `''/*` 展开为 `/*`（绝对路径），等于清空根目录。
+    /// 本测试直接锁定「归一化后为空 → 必拒」，与其它防护层无关。
+    #[test]
+    fn test_rejects_paths_that_normalize_to_empty() {
+        for bad in ["/", "//", "///", "////", "", "   ", " / ", " / "] {
+            let normalized = bad.trim().trim_end_matches('/');
+            assert!(
+                normalized.is_empty(),
+                "前提：{:?} 归一化后应为空（实际 {:?}）",
+                bad,
+                normalized
+            );
+            assert!(
+                validate_clean_dir(bad).is_err(),
+                "{:?} 归一化后为空，必须拒绝（否则 rm -rf ''/* 会展开成 /*）",
+                bad
+            );
+        }
+    }
+
+    /// 相对路径与穿越路径必须被拒
+    #[test]
+    fn test_rejects_relative_and_traversal() {
+        for bad in ["var/www", "./site", "../etc/passwd", "/var/www/../../etc"] {
+            assert!(validate_clean_dir(bad).is_err(), "{:?} 应被拒绝", bad);
+        }
+    }
+
+    /// 正常 webroot 应通过，且返回归一化结果
+    #[test]
+    fn test_accepts_normal_webroot() {
+        assert_eq!(validate_clean_dir("/var/www/site").unwrap(), "/var/www/site");
+        assert_eq!(validate_clean_dir("/var/www/site/").unwrap(), "/var/www/site");
+        assert_eq!(validate_clean_dir("  /var/www/site//  ").unwrap(), "/var/www/site");
+        assert_eq!(validate_clean_dir("/home/user/public_html").unwrap(), "/home/user/public_html");
     }
 }
