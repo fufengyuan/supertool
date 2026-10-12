@@ -27,3 +27,7 @@ test_tokenizer
 # Python
 __pycache__/
 *.pyc
+
+# graphflow 工具产物
+.graphflow/
+graphflow-out/
