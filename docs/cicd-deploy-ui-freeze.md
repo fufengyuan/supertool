@@ -13,9 +13,9 @@
 
    | 部署 | 总行数 | 峰值事件/秒 |
    |---|---|---|
-   | 旅投前端（uni-app） | 22506 | **10102** |
-   | mall 聚合根 maven | 3985 | 694 |
-   | 商城后端 maven | 1145 | 633 |
+   | mall-h5 前端（uni-app） | 22506 | **10102** |
+   | mall-server 聚合根 maven | 3985 | 694 |
+   | mall-server 后端 maven | 1145 | 633 |
    | 小改动（跳过构建） | 31 | 6 |
 
    峰值全部来自 `run_maven_build` / `run_npm_build` / `install_dependencies` 的

@@ -853,7 +853,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_home_path_cross_machine() {
-        let rewritten = rewrite_home_path_with("/Users/duormi/workspace/ehuipay", "/Users/fufengyuan");
+        let rewritten = rewrite_home_path_with("/Users/otherdev/workspace/ehuipay", "/Users/fufengyuan");
         assert_eq!(rewritten.as_deref(), Some("/Users/fufengyuan/workspace/ehuipay"));
     }
 
@@ -865,7 +865,7 @@ mod tests {
         assert_eq!(rewrite_home_path_with("/opt/apphome", "/Users/fufengyuan"), None);
         assert_eq!(rewrite_home_path_with("/Users/", "/Users/fufengyuan"), None);
         // 无后续段不改写
-        assert_eq!(rewrite_home_path_with("/Users/duormi", "/Users/fufengyuan"), Some("/Users/fufengyuan".to_string()));
+        assert_eq!(rewrite_home_path_with("/Users/otherdev", "/Users/fufengyuan"), Some("/Users/fufengyuan".to_string()));
     }
 
     #[test]

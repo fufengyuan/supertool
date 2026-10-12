@@ -615,7 +615,7 @@ impl SseAccumulator {
             }
         }
         // 结束判定：只有当 finish_reason **非空**时才算真正结束。
-        // 部分网关（如 duormi）在每个 chunk 都带 `"finish_reason":""`（空字符串而非 null），
+        // 部分网关（如某些自建 OpenAI 兼容网关）在每个 chunk 都带 `"finish_reason":""`（空字符串而非 null），
         // 若按 `is_some()` 判定会把首个 chunk 误当结束标记 → 流在第一个事件后就被 break，
         // 表现为 chunks=1 / finish=None / text_len=0 的"空回复"。
         let finish_reason = choice["finish_reason"].as_str().filter(|f| !f.is_empty());
@@ -1227,12 +1227,12 @@ mod tests {
         assert_eq!(sse_data_payload("event: foo"), None);
     }
 
-    /// 回归：部分网关（如 duormi）在每个 chunk 都带 `"finish_reason":""`（空字符串而非 null）。
+    /// 回归：部分网关（如某些自建 OpenAI 兼容网关）在每个 chunk 都带 `"finish_reason":""`（空字符串而非 null）。
     /// 若按 `is_some()` 判定会把首个 chunk 误当结束 → 流被 break → 空回复。空 finish_reason 不应结束。
     #[test]
     fn empty_finish_reason_does_not_finish_stream() {
         let mut acc = SseAccumulator::new(AiProtocol::OpenAi);
-        // 首个 chunk：finish_reason 为空字符串 ""（duormi 风格），带正文内容
+        // 首个 chunk：finish_reason 为空字符串 ""（该类网关的风格），带正文内容
         let first = json!({
             "choices": [{
                 "delta": { "content": "你好" },
