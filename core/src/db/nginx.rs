@@ -177,6 +177,14 @@ pub struct NginxUpstreamServer {
     pub fail_timeout_explicit: bool,
     #[serde(rename = "maxConnsExplicit", default)]
     pub max_conns_explicit: bool,
+    /// 节点健康状态：-1=未检测 0=不可达 1=可达（对齐参考端 monitorStatus）
+    #[serde(rename = "monitorStatus", default = "default_monitor_status")]
+    pub monitor_status: i64,
+}
+
+/// monitorStatus 默认值（未检测）
+fn default_monitor_status() -> i64 {
+    -1
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -429,6 +437,7 @@ pub fn row_to_nginx_upstream_server(
         max_fails_explicit: row.get::<_, Option<i64>>("maxFailsExplicit")?.unwrap_or(0) == 1,
         fail_timeout_explicit: row.get::<_, Option<i64>>("failTimeoutExplicit")?.unwrap_or(0) == 1,
         max_conns_explicit: row.get::<_, Option<i64>>("maxConnsExplicit")?.unwrap_or(0) == 1,
+        monitor_status: row.get::<_, Option<i64>>("monitorStatus")?.unwrap_or(-1),
     })
 }
 

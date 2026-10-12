@@ -507,6 +507,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             maxFailsExplicit INTEGER DEFAULT 0,
             failTimeoutExplicit INTEGER DEFAULT 0,
             maxConnsExplicit INTEGER DEFAULT 0,
+            monitorStatus INTEGER DEFAULT -1,
             FOREIGN KEY (upstreamId) REFERENCES nginx_upstreams(id) ON DELETE CASCADE
         );
 
@@ -830,6 +831,12 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     );
     let _ = conn.execute(
         "ALTER TABLE nginx_upstream_servers ADD COLUMN maxConnsExplicit INTEGER DEFAULT 0",
+        [],
+    );
+    // Migration: nginx upstream 节点健康状态（-1=未检测 0=不可达 1=可达），
+    // 对齐 nginxWebUI UpstreamServer.monitorStatus
+    let _ = conn.execute(
+        "ALTER TABLE nginx_upstream_servers ADD COLUMN monitorStatus INTEGER DEFAULT -1",
         [],
     );
     let _ = conn.execute(

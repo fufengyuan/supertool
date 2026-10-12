@@ -2328,3 +2328,44 @@ http {
         );
     }
 }
+
+// ============================================================================
+// upstream 节点健康监控（对齐 nginxWebUI Upstream.monitor / monitorStatus）
+// ============================================================================
+
+/// monitorStatus 列存在且默认 -1（未检测），可回写 0/1
+#[test]
+fn test_upstream_monitor_status_round_trip() {
+    let (conn, _preset_id) = setup_full_db();
+
+    // 初始默认 -1
+    let v: i64 = conn
+        .query_row(
+            "SELECT monitorStatus FROM nginx_upstream_servers WHERE id='us-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v, -1, "新节点 monitorStatus 应为 -1（未检测）");
+
+    // 模拟探测回写
+    conn.execute(
+        "UPDATE nginx_upstream_servers SET monitorStatus=1 WHERE id='us-1'",
+        [],
+    )
+    .unwrap();
+    let v: i64 = conn
+        .query_row(
+            "SELECT monitorStatus FROM nginx_upstream_servers WHERE id='us-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v, 1, "探测可达应回写 1");
+
+    // 旧库 NULL 兼容：row mapper 应给 -1 而非 panic
+    conn.execute("UPDATE nginx_upstream_servers SET monitorStatus=NULL WHERE id='us-1'", [])
+        .unwrap();
+    let servers = supertool_core::db::nginx::get_upstream_servers(&conn, "up-1").unwrap();
+    assert_eq!(servers[0].monitor_status, -1, "NULL 应映射为 -1");
+}

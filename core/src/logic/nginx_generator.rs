@@ -1653,6 +1653,7 @@ mod tests {
                 max_fails_explicit: false,
                 fail_timeout_explicit: false,
                 max_conns_explicit: false,
+                monitor_status: -1,
             },
         )
         .unwrap();
@@ -1676,6 +1677,7 @@ mod tests {
                 max_fails_explicit: false,
                 fail_timeout_explicit: false,
                 max_conns_explicit: false,
+                monitor_status: -1,
             },
         )
         .unwrap();

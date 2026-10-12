@@ -141,8 +141,7 @@
                     <th>最大失败</th>
                     <th>超时</th>
                     <th>最大连接</th>
-                    <th class="text-center">备用</th>
-                    <th class="text-center">下线</th>
+                    <th class="text-center">状态</th>
                     <th class="w-16 text-center">操作</th>
                   </tr>
                 </thead>
@@ -154,8 +153,19 @@
                     <td><input v-model.number="svr.maxFails" type="number" placeholder="3" class="input input-bordered input-xs w-14" @input="markExplicit(svr, 'maxFailsExplicit')" /></td>
                     <td><input v-model="svr.failTimeout" placeholder="10s" class="input input-bordered input-xs w-16" @input="markExplicit(svr, 'failTimeoutExplicit')" /></td>
                     <td><input v-model.number="svr.maxConns" type="number" placeholder="0" class="input input-bordered input-xs w-14" @input="markExplicit(svr, 'maxConnsExplicit')" /></td>
-                    <td class="text-center"><input type="checkbox" v-model="svr.backup" class="checkbox checkbox-xs" /></td>
-                    <td class="text-center"><input type="checkbox" v-model="svr.down" class="checkbox checkbox-xs" /></td>
+                    <td class="text-center">
+                      <!-- 与参考端一致：状态为 3 值互斥（无/备用/下线）。
+                           原用两个独立 checkbox，可勾出语义矛盾的 backup+down。 -->
+                      <select
+                        :value="serverStatus(svr)"
+                        @change="setServerStatus(svr, ($event.target as HTMLSelectElement).value)"
+                        class="select select-bordered select-xs w-20"
+                      >
+                        <option value="none">无</option>
+                        <option value="backup">备用</option>
+                        <option value="down">下线</option>
+                      </select>
+                    </td>
                     <td class="text-center">
                       <button @click="removeUpstreamServer(idx)" class="btn btn-ghost btn-xs btn-square text-error" title="删除">
                         <SvgIcon name="x" size="12" />
@@ -316,6 +326,19 @@ function markExplicit(svr: any, flag: string) {
   svr[flag] = true
 }
 
+/// 由两个布尔派生 3 值状态（与参考端 'none'/'backup'/'down' 对齐）
+function serverStatus(svr: any): string {
+  if (svr.backup) return 'backup'
+  if (svr.down) return 'down'
+  return 'none'
+}
+
+/// 设置状态：3 值互斥，避免出现语义矛盾的 backup+down
+function setServerStatus(svr: any, status: string) {
+  svr.backup = status === 'backup'
+  svr.down = status === 'down'
+}
+
 function onBatchAddServers() {
   const lines = batchAddText.value.trim().split('\n').filter(l => l.trim())
   let added = 0
@@ -330,8 +353,10 @@ function onBatchAddServers() {
         maxFails: parsed.maxFails ?? 3,
         failTimeout: parsed.failTimeout ?? '10s',
         maxConns: parsed.maxConns ?? 0,
+        // 状态互斥：backup 优先（与参考端 3 值 select 语义一致，
+        // 源文本同时出现 backup/down 时不会产生矛盾组合）
         backup: parsed.backup ?? false,
-        down: parsed.down ?? false,
+        down: !parsed.backup && (parsed.down ?? false),
         // 批量粘贴时，源文本里出现过的参数即为显式填写
         weightExplicit: parsed.weight !== undefined,
         maxFailsExplicit: parsed.maxFails !== undefined,

@@ -256,6 +256,88 @@ impl super::CoreService {
         results
     }
 
+    /// 检查 nginx upstream 节点健康（对齐 nginxWebUI 的节点监控）。
+    ///
+    /// 参考端每 30s 用 TelnetUtils.isRunning 探测 upstream 节点，把结果写入
+    /// UpstreamServer.monitorStatus（0/1），并按 Upstream.monitor 开关发邮件
+    /// （ScheduleTree.java:152-175）。本实现复用既有的 check_tcp_port 原语，
+    /// 结果写入 nginx_upstream_servers.monitorStatus，由调用方决定是否告警。
+    ///
+    /// 返回 (upstream_server_id, 是否可达) 列表。
+    pub async fn check_nginx_upstream_health(
+        &self,
+        timeout_secs: u64,
+    ) -> Vec<(String, bool, String)> {
+        // 1. 取出所有启用的 upstream 节点（含所属 upstream 名称，便于告警描述）
+        let targets: Vec<(String, String, i64, bool)> = self
+            .db_read(|conn| {
+                let mut stmt = match conn.prepare(
+                    "SELECT us.id, us.address, us.port, us.enabled
+                     FROM nginx_upstream_servers us
+                     JOIN nginx_upstreams u ON u.id = us.upstreamId
+                     WHERE us.enabled = 1",
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!("[Alert] 查询 nginx upstream 节点失败: {}", e);
+                        return Vec::new();
+                    }
+                };
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)? == 1,
+                    ))
+                });
+                match rows {
+                    Ok(r) => r.filter_map(|x| x.ok()).collect(),
+                    Err(e) => {
+                        log::error!("[Alert] 解析 nginx upstream 节点失败: {}", e);
+                        Vec::new()
+                    }
+                }
+            })
+            .unwrap_or_default();
+
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        // 2. 逐个 TCP 探测（阻塞 IO 放 spawn_blocking，避免卡住运行时）
+        let mut results = Vec::with_capacity(targets.len());
+        for (id, host, port, enabled) in targets {
+            if !enabled || port <= 0 || port > 65535 {
+                continue;
+            }
+            let h = host.clone();
+            let reachable = tokio::task::spawn_blocking(move || {
+                check_tcp_port(&h, port as u16, timeout_secs)
+            })
+            .await
+            .unwrap_or(false);
+            results.push((id, reachable, format!("{}:{}", host, port)));
+        }
+
+        // 3. 回写 monitorStatus（1=可达，0=不可达）
+        let statuses: Vec<(String, bool)> =
+            results.iter().map(|(id, ok, _)| (id.clone(), *ok)).collect();
+        let _ = self.db_write(move |conn| -> Result<(), String> {
+            for (id, ok) in &statuses {
+                if let Err(e) = conn.execute(
+                    "UPDATE nginx_upstream_servers SET monitorStatus=?1 WHERE id=?2",
+                    rusqlite::params![if *ok { 1 } else { 0 }, id],
+                ) {
+                    log::warn!("[Alert] 回写 monitorStatus 失败 {}: {}", id, e);
+                }
+            }
+            Ok(())
+        });
+
+        results
+    }
+
     /// Check all enabled resources for upcoming expiry dates.
     pub async fn check_expiring_resources(&self) -> Vec<AlertResult> {
         let mut results = Vec::new();

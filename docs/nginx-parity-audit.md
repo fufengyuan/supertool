@@ -181,6 +181,39 @@ nginx 是按 **prefix** 解析的（编译时 `--prefix`，默认 `/usr/local/ng
 
 ## 字段级缺口（参考端有、supertool 无）
 
+### ⚠️ 2026-10-12 复核：原报告 7 项中，5 项不是真实缺口
+
+原数据模型报告按「字段是否存在」机械比对，未评估字段是否真的做事。逐项实证后：
+
+| 原报告项 | 复核结论 | 证据 |
+|---|---|---|
+| Param.templateId | **非缺口** | 能力已具备：存于 param_json（`nginx_generator.rs:585,861,1175` 解析），UI 在 `ServerPage.vue:474,512` |
+| Param.templateName | **非缺口** | 前端 `getTemplateName(templateId)` 派生 |
+| Http.unit | **非缺口** | 参考端 `HttpService.java:53` 在保存时把 unit 拼到 value 尾部；supertool 直接存完整值（`65s`/`100m`），结果等价 |
+| Template.def | **非缺口（参考端死字段）** | 全项目除自身 getter/setter 外零引用 |
+| Password.pathStr | **非缺口（参考端死字段）** | 全项目除自身 getter/setter 外零引用 |
+
+**教训**：字段级比对只能找「结构差异」，不能判断「功能差异」；
+死字段 / 派生字段 / 存储形态差异都会被误报为缺口。
+
+### 真实缺口及处置
+
+| 项 | 结论 | 处置 |
+|---|---|---|
+| UpstreamServer.status（3 值互斥） | supertool 用 2 个独立布尔，UI 可勾出语义矛盾的 `backup+down`；参考端是 none/backup/down 互斥 select | ✅ 已修：前端改为互斥 select，批量粘贴时 backup 优先（`UpstreamPage.vue` + 4 项单测） |
+| UpstreamServer.monitorStatus | 运行时健康状态，参考端每 30s telnet 探测回写 | ✅ 已修：新增列 + `check_nginx_upstream_health()`（复用既有 `check_tcp_port`，回写 -1/0/1） |
+| Upstream.monitor（告警开关） | 参考端探测失败后按此开关发邮件 | ⬜ 探测能力已就绪，邮件告警待接（supertool 已有 alert 邮件基建，`get/save_email_config`） |
+
+**重要修正**：`monitor` 不是「从零实现」。参考端实质是 `TelnetUtils.isRunning` 探测 + 邮件，
+supertool 的 `alert.rs`（628 行）已有同类原语 `check_tcp_port`、`alert_services` 表、
+邮件配置与历史——只需把既有能力接到 nginx upstream 上。
+
+### Cert 24 字段（ACME）——唯一的大块缺口
+
+原报告仍然成立：`encryption/makeTime/endTime/autoRenew/dnsType` + 6 家 DNS 服务商凭据
+（ali/tencent/cf/gd/hw/aws/dp/ipv64）。supertool 证书仍是惰性 pem/key 文本，
+无 ACME 签发、续签、到期检查 schema。属独立功能新增，未在本轮处理。
+
 | 实体 | 缺失字段 |
 |---|---|
 | **Cert** | **24 个**：`encryption/makeTime/endTime/autoRenew/dnsType/dpId/dpKey/tencentSecretId/tencentSecretKey/aliKey/aliSecret/cfEmail/cfKey/cfToken/cfAccountId/cfZoneId/gdKey/gdSecret/hwUsername/hwPassword/hwDomainName/awsAccessKeyId/awsSecretAccessKey` |
