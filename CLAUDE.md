@@ -226,4 +226,5 @@ git commit -m "chore: update dependencies"       # 版本号不变
   7. **nginx 命令（二进制路径 / prefix / reload）不要硬编码**，走 `nginx_basic_settings` 保留键：`nginx_exe`、`nginx_prefix`、`nginx_reload_cmd`（未配置时回退默认值）。`include mime.types` 这类相对路径是按 nginx **prefix**（编译时 `--prefix`）解析的，不是按 `-c` 所在目录——自编译/Docker 场景必须配 `nginx_prefix`，否则 `nginx -t` 失败。
   8. **nginx 辅助文件随二进制内嵌**（`core/src/logic/nginx_aux.rs` + `core/assets/nginx/`），部署时按「不存在才写」铺设，避免覆盖发行版自定义内容。资源文件行尾统一 LF 以保证 `include_str!` 构建可复现。
   9. **ACME 走目标机上的 `acme.sh`**（不内嵌 ACME 客户端）。**签发是幂等性无关操作，绝不走 `run_ssh_with_retry`**——网络抖动触发的自动重试会重复提交订单（可能撞 Let's Encrypt 速率限制）。用 `stream_command_independent` + 显式墙钟超时（180s）。证书路径取确定性位置（`~/.acme.sh/<domain>[_ecc]`），stdout 文案仅作兜底（acme.sh 输出文案已多次变动，依赖它会静默失效）。
-  10. **一键同步（`sync_nginx_preset_*`）必须复制部署审批门禁**（`nginx_requires_approval`）。同步会写入多台服务器，漏掉门禁即成为绕过通道。CLI 侧 `deploy` 与 `sync` 均返回 `EXIT_UNAUTHORIZED(3)`。
+  10. **ACME 签发/续签必须按证书串行**。同一张证书有两条并发路径：定时 `acme_renew_loop`（每 2h）与用户手动 `issue/renew_nginx_cert`。并发会重复提交 ACME 订单（可能撞速率限制）并损坏 `~/.acme.sh/<domain>` 状态目录。用 `nginx_acme::try_begin_issuance` 的 RAII 守卫（按证书 id 串行、跨证书可并行；参考端的全局 `isInApply` 粒度过粗）。**注意失效模式**：漏释放守卫会让该证书永久无法再签发，比并发本身更糟，因此必须保证 `?` 提前返回与 panic 路径都释放（有专门测试锁定）。
+  11. **一键同步（`sync_nginx_preset_*`）必须复制部署审批门禁**（`nginx_requires_approval`）。同步会写入多台服务器，漏掉门禁即成为绕过通道。CLI 侧 `deploy` 与 `sync` 均返回 `EXIT_UNAUTHORIZED(3)`。
