@@ -425,6 +425,38 @@ fn is_write_operation(cmd: &types::Commands) -> bool {
     }
 }
 
+/// 解析本次 CLI 调用的操作者标识。
+///
+/// 为什么要这个：审计表有 `actor_name` 字段，但 CLI 路径一直硬编码空串。
+/// 结果是平台虽然有多员工账号体系（web_users 表、Web 端登录），
+/// **CLI 侧却完全匿名** —— 6 个账号共用一台机器时，
+/// 审计只能回答"做过什么"，答不出"谁做的"。
+///
+/// 取值顺序（都不设则返回空串，与旧行为一致）：
+///   1. 环境变量 STOOL_ACTOR  —— CI 或多人共用机器时显式指定
+///   2. 环境变量 USER / USERNAME —— 退化为系统用户名（至少比空串有信息）
+///
+/// 这是**可选增强**：不设置任何变量时行为与之前完全相同，
+/// 不会让既有脚本或 CI 失败。
+fn resolve_actor_name() -> String {
+    if let Ok(v) = std::env::var("STOOL_ACTOR") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            // 与 Web 端用户名保持同样的长度上限，避免审计表被塞长文本
+            return v.chars().take(64).collect();
+        }
+    }
+    for key in ["USER", "USERNAME", "LOGNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return v.chars().take(64).collect();
+            }
+        }
+    }
+    String::new()
+}
+
 /// 审计记录（仅写操作）：命令描述（含参数）经 log_sanitizer 脱敏后入库，
 /// 审计失败静默忽略，不阻塞主流程
 fn audit_record(
@@ -440,13 +472,85 @@ fn audit_record(
         supertool_core::logic::log_sanitizer::sanitize_string(&format!("{:?}", cmd));
     let desc: String = desc.chars().take(500).collect();
     let status = if result.is_ok() { "success" } else { "failed" };
+    let actor = resolve_actor_name();
     let _ = rt.core.record_audit(
         "cli",
-        "",
+        &actor,
         &desc,
         "",
         "",
         status,
         elapsed.as_millis() as i64,
     );
+}
+
+#[cfg(test)]
+mod actor_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // Rust 环境变量是进程级全局，测试默认并行会互相污染。
+    // 本会话已吃过一次「全局状态导致测试假通过」的亏，这里用锁串起来。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_env(vars: &[(&str, &str)], f: impl FnOnce() -> String) -> String {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = ["STOOL_ACTOR", "USER", "USERNAME", "LOGNAME"];
+        let saved: Vec<(&str, Option<String>)> = keys
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        // SAFETY: 本模块的测试用 ENV_LOCK 串行，且此处只操作上述四个
+        // 与身份解析相关的变量；没有其他线程在并发读它们。
+        // （Rust 2024 起 set_var/remove_var 为 unsafe —— 正是因为它不安全。）
+        unsafe {
+            for k in keys {
+                std::env::remove_var(k);
+            }
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+        }
+        let out = f();
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn stool_actor_wins() {
+        let got = with_env(&[("STOOL_ACTOR", "alice"), ("USER", "bob")], resolve_actor_name);
+        assert_eq!(got, "alice", "STOOL_ACTOR 应优先于系统用户名");
+    }
+
+    #[test]
+    fn falls_back_to_system_user() {
+        let got = with_env(&[("USER", "carol")], resolve_actor_name);
+        assert_eq!(got, "carol", "未设 STOOL_ACTOR 时应退化为系统用户名");
+    }
+
+    #[test]
+    fn empty_when_nothing_set() {
+        let got = with_env(&[], resolve_actor_name);
+        assert_eq!(got, "", "都不设时应为空串（与旧行为一致）");
+    }
+
+    #[test]
+    fn blank_stool_actor_is_ignored() {
+        let got = with_env(&[("STOOL_ACTOR", "   "), ("USER", "dave")], resolve_actor_name);
+        assert_eq!(got, "dave", "空白的 STOOL_ACTOR 不应被当成有效标识");
+    }
+
+    #[test]
+    fn long_actor_is_truncated() {
+        let long = "x".repeat(200);
+        let got = with_env(&[("STOOL_ACTOR", long.as_str())], resolve_actor_name);
+        assert_eq!(got.chars().count(), 64, "应截断到 64 字符");
+    }
 }
