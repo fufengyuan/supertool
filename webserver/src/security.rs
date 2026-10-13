@@ -130,6 +130,17 @@ pub fn requires_admin(cmd: &str) -> bool {
             | "git_sync_init"
             | "git_sync_pull"
             | "git_sync_push"
+            // git_* 命令（dispatch_verbatim.rs）原先整块漏掉，只有 git_sync_* 被覆盖。
+            // 归类注释写明「Git 写远程（改远程仓库）」，故此表只列**真正会改远程**的：
+            //   git_push / git_force_push / git_push_tags  推送（force 可摧毁远程历史）
+            //   git_delete_remote_branch                   删远程分支
+            // **刻意不列**（否则属过度拦截，违反「普通用户日常功能保持可用」）：
+            //   git_pull / git_fetch —— 只读取远程，不改远程状态
+            //   git_merge / git_rebase / git_create_tag / git_delete_tag —— 仅本地仓库操作
+            | "git_push"
+            | "git_force_push"
+            | "git_push_tags"
+            | "git_delete_remote_branch"
             // —— CLI 安装（写宿主）——
             | "install_cli"
             // —— WireGuard（改配置/删配置；连接开关是本机行为，单用户自用为主，不加 admin 门）——
@@ -755,5 +766,55 @@ mod tests {
         assert!(MAX_REQUEST_BODY_BYTES >= 1024 * 1024, "过小会误伤正常业务");
         assert!(MAX_REQUEST_BODY_BYTES <= 64 * 1024 * 1024, "过大失去防 OOM 意义");
         assert_eq!(MAX_REQUEST_BODY_BYTES, 8 * 1024 * 1024);
+    }
+
+    /// Git 命令的 admin 门禁必须**只覆盖写远程的那些**。
+    ///
+    /// 回归背景（2026-10-14）：`git_push` / `git_force_push` /
+    /// `git_push_tags` / `git_delete_remote_branch` 在 `dispatch_verbatim.rs`
+    /// 里注册，**整块未被门禁覆盖** —— 而同类的 `git_sync_push` 早在表里。
+    /// 实测（非管理员会话）：三个命令都一路走到 git 执行层，
+    /// 即**非管理员可对远程仓库强制推送、摧毁远程历史**。
+    ///
+    /// 两面都锁：写远程的必须有门禁；只读/仅本地的**必须没有**
+    /// （fixture 防止有人图省事把整个 git_* 前缀一刀切拦掉，
+    ///  那会违反「普通用户日常功能保持可用」的保守原则）。
+    #[test]
+    fn git_admin_gate_covers_remote_writes_only() {
+        // 写远程 —— 必须门禁
+        for cmd in [
+            "git_push",
+            "git_force_push",
+            "git_push_tags",
+            "git_delete_remote_branch",
+            "git_sync_push",
+            "git_sync_pull",
+        ] {
+            assert!(
+                requires_admin(cmd),
+                "{} 会修改远程仓库，必须仅管理员可调用",
+                cmd
+            );
+        }
+
+        // 只读远程 / 仅本地 —— 不得门禁（否则过度拦截）
+        for cmd in [
+            "git_pull",
+            "git_fetch",
+            "git_status",
+            "git_log",
+            "git_diff",
+            "git_branches",
+            "git_merge",
+            "git_rebase",
+            "git_create_tag",
+            "git_delete_tag",
+        ] {
+            assert!(
+                !requires_admin(cmd),
+                "{} 不修改远程仓库，不应加 admin 门禁（会误伤日常使用）",
+                cmd
+            );
+        }
     }
 }
