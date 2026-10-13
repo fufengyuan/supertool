@@ -1012,7 +1012,8 @@ pub async fn dispatch_verbatim(
             let id = arg_str(&args, "id")?;
             let db_name = arg_str_opt(&args, "dbName");
             let table = arg_str(&args, "table")?;
-            supertool_core::commands_database::db_get_table_structure(id, db_name, table).await
+            let schema = arg_str_opt(&args, "schema");
+            supertool_core::commands_database::db_get_table_structure(id, db_name, table, schema).await
         },
         // ===== core::database :: db_get_table_data =====
         "db_get_table_data" => {
@@ -1030,7 +1031,8 @@ pub async fn dispatch_verbatim(
             let id = arg_str(&args, "id")?;
             let table = arg_str(&args, "table")?;
             let db_name = arg_str(&args, "dbName")?;
-            supertool_core::commands_database::db_get_table_primary_keys(id, table, db_name).await
+            let schema = arg_str_opt(&args, "schema");
+            supertool_core::commands_database::db_get_table_primary_keys(id, table, db_name, schema).await
         },
         // ===== core::database :: db_get_views =====
         "db_get_views" => {

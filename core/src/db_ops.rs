@@ -240,7 +240,7 @@ pub async fn get_table_primary_keys(conn: &DbConnection, table: &str) -> Result<
 pub async fn get_views(conn: &DbConnection, db_name: &str) -> Result<serde_json::Value, String> {
     match conn {
         DbConnection::MySql(p) => execute_mysql_query(p, &format!("SHOW FULL TABLES FROM `{}` WHERE TABLE_TYPE LIKE 'VIEW'", db_name)).await,
-        DbConnection::Postgres(c) => execute_postgres_query(c, "SELECT viewname FROM pg_views WHERE schemaname='public' ORDER BY viewname").await,
+        DbConnection::Postgres(c) => execute_postgres_query(c, &format!("SELECT viewname FROM pg_views WHERE schemaname='{}' ORDER BY viewname", crate::db_pool::pg_escape_literal(db_name))).await,
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, "SELECT name FROM sqlite_master WHERE type='view' AND name NOT LIKE 'sqlite_%' ORDER BY name").await,
         _ => Err("Not supported".to_string()),
     }
@@ -262,6 +262,10 @@ pub async fn get_table_structure(conn: &DbConnection, db_name: Option<&str>, tab
             }))
         }
         DbConnection::Postgres(c) => {
+            // schema 优先取「schema.table」限定名的前缀，否则回退 public
+            //（db_ops 的 db_name 是库名语义，不能当 schema 用）。
+            let (schema, table) = crate::db_pool::pg_split_schema_table(table, None);
+            let schema = crate::db_pool::pg_escape_literal(&schema);
             let col_sql = format!(
                 "SELECT c.column_name AS \"COLUMN_NAME\", \
                  CASE WHEN c.data_type = 'character varying' THEN 'varchar('||COALESCE(c.character_maximum_length::text,'255')||')' \
@@ -279,7 +283,7 @@ pub async fn get_table_structure(conn: &DbConnection, db_name: Option<&str>, tab
                      AND tc.constraint_schema=ku.constraint_schema AND tc.table_schema=ku.table_schema \
                    WHERE tc.constraint_type='PRIMARY KEY') pk \
                  ON pk.column_name=c.column_name AND pk.table_schema=c.table_schema AND pk.table_name=c.table_name \
-                 WHERE c.table_schema='public' AND c.table_name='{}' ORDER BY c.ordinal_position", table);
+                 WHERE c.table_schema='{}' AND c.table_name='{}' ORDER BY c.ordinal_position", schema, table);
             execute_postgres_query(c, &col_sql).await
         }
         DbConnection::Sqlite(cfg) => {
@@ -382,7 +386,11 @@ pub async fn get_databases(conn: &DbConnection) -> Result<serde_json::Value, Str
 pub async fn get_tables(conn: &DbConnection, db_name: &str) -> Result<serde_json::Value, String> {
     match conn {
         DbConnection::MySql(p) => execute_mysql_query(p, &format!("SHOW TABLES FROM `{}`", db_name)).await,
-        DbConnection::Postgres(c) => execute_postgres_query(c, "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").await,
+        DbConnection::Postgres(c) => {
+            // PG 下 db_name 语义为 schema（CLI --db 与 GUI 均如此），空则回退 public。
+            let schema = crate::db_pool::pg_escape_literal(if db_name.is_empty() { "public" } else { db_name });
+            execute_postgres_query(c, &format!("SELECT tablename FROM pg_tables WHERE schemaname='{}' ORDER BY tablename", schema)).await
+        }
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").await,
         // ES 的「表」即索引，返回统一 rows 结构供 CLI/GUI 直接渲染
         DbConnection::Elasticsearch(es) => {

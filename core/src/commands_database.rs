@@ -17,9 +17,9 @@ use redis::aio::MultiplexedConnection as RedisConn;
 // 连接类型/连接池/建连/查询/行转 JSON 统一来自 core::db_pool
 use crate::db_pool::{
     connect_mysql, connect_postgres, connect_redis, execute_mysql_query, execute_postgres_query,
-    execute_redis_command, execute_sqlite_query, pg_qualify_table, redis_value_to_json,
-    DbConnection, DbConnectionConfig, CONNECTION_POOL, REDIS_CONFIGS, REDIS_DB_CONNS,
-    redis_conn_for,
+    execute_redis_command, execute_sqlite_query, pg_escape_literal, pg_qualify_table, pg_split_schema_table,
+    redis_value_to_json, DbConnection, DbConnectionConfig, CONNECTION_POOL, REDIS_CONFIGS,
+    REDIS_DB_CONNS, redis_conn_for,
 };
 use crate::es::{EsClient, ES_POOL};
 
@@ -962,11 +962,6 @@ pub async fn db_execute_write(id: String, sql: String) -> Result<serde_json::Val
     }
 }
 
-/// 转义 PostgreSQL 标识符/字符串字面量（只用于 schema 名这类短标识）。
-fn pg_escape_literal(v: &str) -> String {
-    v.replace('\'', "''")
-}
-
 /// PostgreSQL 系统 schema：这些不出现在用户可见的 schema 树里。
 fn is_pg_system_schema(name: &str) -> bool {
     name == "information_schema" || name == "pg_catalog" || name == "pg_toast" || name.starts_with("pg_temp_") || name.starts_with("pg_toast_temp_")
@@ -1089,6 +1084,7 @@ pub async fn db_get_table_structure(
     id: String,
     db_name: Option<String>,
     table: String,
+    schema: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] db_get_table_structure() called");
     let conn = {
@@ -1119,6 +1115,9 @@ pub async fn db_get_table_structure(
             Ok(serde_json::json!({ "success": true, "rows": cols, "indexes": idxs }))
         }
         DbConnection::Postgres(c) => {
+            let (pg_schema, bare_table) = pg_split_schema_table(&table, schema.as_deref());
+            let schema_esc = pg_escape_literal(&pg_schema);
+            let table_esc = bare_table.replace('\'', "''");
             // Query columns with length/precision/comment
             let col_sql = format!(
                 "SELECT c.column_name AS \"COLUMN_NAME\", \
@@ -1144,9 +1143,9 @@ pub async fn db_get_table_structure(
                    JOIN information_schema.key_column_usage ku ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema \
                    WHERE tc.constraint_type = 'PRIMARY KEY' \
                  ) pk ON pk.column_name = c.column_name AND pk.table_schema = c.table_schema AND pk.table_name = c.table_name \
-                 WHERE c.table_schema='public' AND c.table_name='{}' \
+                 WHERE c.table_schema='{}' AND c.table_name='{}' \
                  ORDER BY c.ordinal_position",
-                table.replace('\'', "''")
+                schema_esc, table_esc
             );
             let col_result = execute_postgres_query(c, &col_sql).await?;
             // Query indexes
@@ -1157,9 +1156,9 @@ pub async fn db_get_table_structure(
                 JOIN pg_class i ON i.oid = ix.indexrelid \
                 JOIN pg_namespace n ON n.oid = t.relnamespace \
                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
-                WHERE n.nspname = 'public' AND t.relname = '{}' \
+                WHERE n.nspname = '{}' AND t.relname = '{}' \
                 GROUP BY i.relname, ix.indisunique, ix.indisprimary ORDER BY i.relname",
-                table.replace('\'', "''")
+                schema_esc, table_esc
             );
             let idx_result = execute_postgres_query(c, &idx_sql).await?;
             let cols = col_result
@@ -1341,6 +1340,7 @@ pub async fn db_get_table_primary_keys(
     id: String,
     table: String,
     db_name: String,
+    schema: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let conn = {
         let pool = CONNECTION_POOL.lock().await;
@@ -1355,9 +1355,10 @@ pub async fn db_get_table_primary_keys(
             execute_mysql_query(p, &sql).await
         }
         DbConnection::Postgres(c) => {
+            let (pg_schema, bare_table) = pg_split_schema_table(&table, schema.as_deref());
             let sql = format!(
-                "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name WHERE tc.table_schema='public' AND tc.table_name='{}' AND tc.constraint_type='PRIMARY KEY'",
-                table.replace('\'', "''")
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name WHERE tc.table_schema='{}' AND tc.table_name='{}' AND tc.constraint_type='PRIMARY KEY'",
+                pg_escape_literal(&pg_schema), bare_table.replace('\'', "''")
             );
             execute_postgres_query(c, &sql).await
         }
@@ -1521,7 +1522,7 @@ pub async fn db_compare_structures(
     // Tables only in source — generate CREATE TABLE SQL
     for t in &only_source {
         let create_sql =
-            match db_get_table_structure(source_id.clone(), Some(source_db.clone()), t.to_string())
+            match db_get_table_structure(source_id.clone(), Some(source_db.clone()), t.to_string(), None)
                 .await
             {
                 Ok(v) => {
@@ -1566,12 +1567,14 @@ pub async fn db_compare_structures(
             source_id.clone(),
             Some(source_db.clone()),
             src_table.to_string(),
+            None,
         )
         .await;
         let tgt_struct = db_get_table_structure(
             target_id.clone(),
             Some(target_db.clone()),
             tgt_table.to_string(),
+            None,
         )
         .await;
 
@@ -3400,12 +3403,17 @@ pub async fn db_get_table_data_filtered(
             }
             sql.push_str(&format!(" LIMIT {} OFFSET {}", limit, offset));
             let resp = execute_mysql_query(p, &sql).await?;
+            // 计数必须无条件执行：只在有过滤时计数会让「无过滤」的总数恒为 0，
+            // 分页器显示「共 0 条 · 显示 1-0」而表格里明明有数据。
+            let count_sql = if where_sql.is_empty() {
+                format!("SELECT COUNT(*) AS c FROM `{}`.`{}`", db_name, table_name)
+            } else {
+                format!("SELECT COUNT(*) AS c FROM `{}`.`{}` WHERE {}", db_name, table_name, where_sql)
+            };
             let mut total = 0u64;
-            if !where_sql.is_empty() {
-                if let Ok(cv) = execute_mysql_query(p, &format!("SELECT COUNT(*) AS c FROM `{}`.`{}` WHERE {}", db_name, table_name, where_sql)).await {
-                    if let Some(rows) = cv.get("rows").and_then(|v| v.as_array()) {
-                        total = rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0);
-                    }
+            if let Ok(cv) = execute_mysql_query(p, &count_sql).await {
+                if let Some(rows) = cv.get("rows").and_then(|v| v.as_array()) {
+                    total = rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0);
                 }
             }
             let mut obj = match resp { serde_json::Value::Object(o) => o, other => { let mut m = serde_json::Map::new(); m.insert("rows".into(), other); m } };
@@ -3429,12 +3437,16 @@ pub async fn db_get_table_data_filtered(
             }
             sql.push_str(&format!(" LIMIT {} OFFSET {}", limit, offset));
             let resp = execute_sqlite_query(cfg, &sql).await?;
+            // 同上：计数必须无条件执行
+            let count_sql = if where_sql.is_empty() {
+                format!("SELECT COUNT(*) AS c FROM \"{}\"", table_name)
+            } else {
+                format!("SELECT COUNT(*) AS c FROM \"{}\" WHERE {}", table_name, where_sql)
+            };
             let mut total = 0u64;
-            if !where_sql.is_empty() {
-                if let Ok(cv) = execute_sqlite_query(cfg, &format!("SELECT COUNT(*) AS c FROM \"{}\" WHERE {}", table_name, where_sql)).await {
-                    if let Some(rows) = cv.get("rows").and_then(|v| v.as_array()) {
-                        total = rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0);
-                    }
+            if let Ok(cv) = execute_sqlite_query(cfg, &count_sql).await {
+                if let Some(rows) = cv.get("rows").and_then(|v| v.as_array()) {
+                    total = rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0);
                 }
             }
             let mut obj = match resp { serde_json::Value::Object(o) => o, other => { let mut m = serde_json::Map::new(); m.insert("rows".into(), other); m } };
@@ -3460,12 +3472,16 @@ pub async fn db_get_table_data_filtered(
             }
             sql.push_str(&format!(" LIMIT {} OFFSET {}", limit, offset));
             let resp = execute_postgres_query(c, &sql).await?;
+            // 同上：计数必须无条件执行
+            let count_sql = if where_sql.is_empty() {
+                format!("SELECT COUNT(*) AS c FROM {}", qualified)
+            } else {
+                format!("SELECT COUNT(*) AS c FROM {} WHERE {}", qualified, where_sql)
+            };
             let mut total = 0u64;
-            if !where_sql.is_empty() {
-                if let Ok(cv) = execute_postgres_query(c, &format!("SELECT COUNT(*) AS c FROM {} WHERE {}", qualified, where_sql)).await {
-                    if let Some(rows) = cv.get("rows").and_then(|v| v.as_array()) {
-                        total = rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0);
-                    }
+            if let Ok(cv) = execute_postgres_query(c, &count_sql).await {
+                if let Some(rows) = cv.get("rows").and_then(|v| v.as_array()) {
+                    total = rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0);
                 }
             }
             let mut obj = match resp { serde_json::Value::Object(o) => o, other => { let mut m = serde_json::Map::new(); m.insert("rows".into(), other); m } };

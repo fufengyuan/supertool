@@ -47,8 +47,9 @@ pub async fn db_get_table_structure(
     id: String,
     db_name: Option<String>,
     table: String,
+    schema: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    supertool_core::commands_database::db_get_table_structure(id, db_name, table).await
+    supertool_core::commands_database::db_get_table_structure(id, db_name, table, schema).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -69,8 +70,9 @@ pub async fn db_get_table_primary_keys(
     id: String,
     table: String,
     db_name: String,
+    schema: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    supertool_core::commands_database::db_get_table_primary_keys(id, table, db_name).await
+    supertool_core::commands_database::db_get_table_primary_keys(id, table, db_name, schema).await
 }
 
 #[tauri::command(rename_all = "camelCase")]

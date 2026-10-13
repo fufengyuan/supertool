@@ -288,9 +288,30 @@ fn pg_quote_inner(ident: &str) -> String {
     s.replace('"', "\"\"")
 }
 
-/// SQL 字符串字面量转义（单引号加倍）
-fn pg_escape_literal(s: &str) -> String {
+/// SQL 字符串字面量转义（单引号加倍）。
+///
+/// pub 供 `db_ops`（CLI/CoreService 路径）与 `commands_database`（GUI 路径）
+/// 拼 schema 名时复用，避免各写一份转义实现。
+pub fn pg_escape_literal(s: &str) -> String {
     s.replace('\'', "''")
+}
+
+/// 解析 PostgreSQL 表引用：返回 (schema, 裸表名)。
+///
+/// 调用方可能传限定名 `schema.table`（前端在非 public schema 下这样传），
+/// 也可能只传裸表名并另带 schema 参数。显式 schema 参数优先，其次解析前缀，
+/// 最后回退 `public`（保持修复前的行为）。
+pub fn pg_split_schema_table(table: &str, schema: Option<&str>) -> (String, String) {
+    let t = table.trim();
+    if let Some((prefix, name)) = t.split_once('.') {
+        // 只有形如 `schema.table` 才当限定名；`a.b.c` 之类保留原样避免误拆
+        if !prefix.is_empty() && !name.is_empty() && !name.contains('.') {
+            let s = schema.filter(|s| !s.is_empty()).unwrap_or(prefix);
+            return (s.to_string(), name.to_string());
+        }
+    }
+    let s = schema.filter(|s| !s.is_empty()).unwrap_or("public");
+    (s.to_string(), t.to_string())
 }
 
 pub async fn execute_postgres_query(client: &PgClient, sql: &str) -> Result<serde_json::Value, String> {

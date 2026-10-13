@@ -211,3 +211,155 @@ async fn pg_schema_name_is_escaped_and_cannot_inject() {
     );
     let _ = db_disconnect(TEST_ID.to_string()).await;
 }
+
+/// 回归：无过滤条件时总数必须非 0。
+///
+/// 修复前 `db_get_table_data_filtered` 只在 `!where_sql.is_empty()` 时才查
+/// COUNT，导致「无过滤」场景 total 恒为 0 —— 界面显示「共 0 条 · 显示 1-0」，
+/// 但表格里明明有数据，分页器也随之失效。
+#[tokio::test]
+async fn pg_table_data_total_is_nonzero_without_filters() {
+    if connect_or_skip().await.is_none() {
+        return;
+    }
+    let res = supertool_core::commands_database::db_get_table_data_filtered(
+        TEST_ID.to_string(),
+        "testdb".to_string(),
+        "app.users".to_string(),
+        serde_json::json!({}),
+        100,
+        0,
+        None,
+        None,
+    )
+    .await
+    .expect("表数据查询应成功");
+
+    let rows = res.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 1, "app.users 应有 1 行，实际: {rows:?}");
+
+    let total = res.get("total").and_then(|t| t.as_u64()).unwrap_or(0);
+    assert_eq!(
+        total, 1,
+        "无过滤时 total 应为 1（修复前恒为 0，表现为分页器显示「共 0 条」）。实际: {total}"
+    );
+    let _ = db_disconnect(TEST_ID.to_string()).await;
+}
+
+/// 回归：非 public schema 的表结构必须能查到列与索引。
+#[tokio::test]
+async fn pg_table_structure_works_for_non_public_schema() {
+    if connect_or_skip().await.is_none() {
+        return;
+    }
+    let res = supertool_core::commands_database::db_get_table_structure(
+        TEST_ID.to_string(),
+        Some("testdb".to_string()),
+        "app.sessions".to_string(),
+        Some("app".to_string()),
+    )
+    .await
+    .expect("非 public schema 表结构查询应成功");
+
+    let rows = res.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    assert!(
+        !rows.is_empty(),
+        "app.sessions 应返回列信息（修复前硬编码 public，此处为空）。实际: {res}"
+    );
+    let names: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.get("COLUMN_NAME").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    assert!(names.contains(&"id".to_string()), "应有 id 列，实际: {names:?}");
+    assert!(names.contains(&"token".to_string()), "应有 token 列，实际: {names:?}");
+
+    // 索引也应查到（索引查询同样曾硬编码 public）
+    let idxs = res.get("indexes").and_then(|i| i.as_array()).cloned().unwrap_or_default();
+    assert!(!idxs.is_empty(), "app.sessions 应有主键索引，实际: {idxs:?}");
+    let _ = db_disconnect(TEST_ID.to_string()).await;
+}
+
+/// 回归：非 public schema 的主键必须能识别。
+#[tokio::test]
+async fn pg_primary_keys_work_for_non_public_schema() {
+    if connect_or_skip().await.is_none() {
+        return;
+    }
+    let res = supertool_core::commands_database::db_get_table_primary_keys(
+        TEST_ID.to_string(),
+        "app.sessions".to_string(),
+        "testdb".to_string(),
+        Some("app".to_string()),
+    )
+    .await
+    .expect("非 public schema 主键查询应成功");
+
+    let rows = res.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    assert!(
+        !rows.is_empty(),
+        "app.sessions 应有主键（修复前硬编码 public，此处为空）。实际: {res}"
+    );
+    let _ = db_disconnect(TEST_ID.to_string()).await;
+}
+
+/// 前端实际调用形态：只传限定表名 `schema.table`，schema 参数留空。
+///
+/// 树里非 public schema 的表名已带前缀，前端 useTableStructure 只传 tableName，
+/// 因此后端必须能从限定名里自行解析出 schema。
+#[tokio::test]
+async fn pg_structure_resolves_schema_from_qualified_table_name() {
+    if connect_or_skip().await.is_none() {
+        return;
+    }
+    // 不传 schema，仅靠 "app.sessions" 前缀
+    let res = supertool_core::commands_database::db_get_table_structure(
+        TEST_ID.to_string(),
+        Some("testdb".to_string()),
+        "app.sessions".to_string(),
+        None,
+    )
+    .await
+    .expect("限定表名应能解析 schema");
+
+    let rows = res.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    assert!(
+        !rows.is_empty(),
+        "仅凭 'app.sessions' 前缀也应查到列信息，实际: {res}"
+    );
+
+    // 主键同理
+    let pk = supertool_core::commands_database::db_get_table_primary_keys(
+        TEST_ID.to_string(),
+        "app.sessions".to_string(),
+        "testdb".to_string(),
+        None,
+    )
+    .await
+    .expect("限定表名主键查询应成功");
+    let pk_rows = pk.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    assert!(!pk_rows.is_empty(), "仅凭前缀应能查到主键，实际: {pk}");
+    let _ = db_disconnect(TEST_ID.to_string()).await;
+}
+
+/// 裸表名 + 无 schema 参数：必须回退 public（保持修复前行为，不能查不到）。
+#[tokio::test]
+async fn pg_structure_falls_back_to_public_for_bare_table() {
+    if connect_or_skip().await.is_none() {
+        return;
+    }
+    let res = supertool_core::commands_database::db_get_table_structure(
+        TEST_ID.to_string(),
+        Some("testdb".to_string()),
+        "users".to_string(),
+        None,
+    )
+    .await
+    .expect("裸表名应回退 public");
+
+    let rows = res.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    assert!(
+        !rows.is_empty(),
+        "裸表名 users 应回退 public 并查到列（public.users 存在），实际: {res}"
+    );
+    let _ = db_disconnect(TEST_ID.to_string()).await;
+}

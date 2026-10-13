@@ -749,16 +749,16 @@ export function useDatabaseAPI() {
       return { success: !!res.success, error: res.error }
     },
     // 表结构 & 视图
-    dbGetTableStructure: async (id: string, table: string, dbName?: string): Promise<any> => {
-      const res = await tauriInvoke<any>('db_get_table_structure', { id, table, dbName })
+    dbGetTableStructure: async (id: string, table: string, dbName?: string, schema?: string): Promise<any> => {
+      const res = await tauriInvoke<any>('db_get_table_structure', { id, table, dbName, schema })
       if (res.success) {
         // Return full object with rows + indexes so composable can access both
         return { rows: res.rows ?? res.data?.rows ?? [], indexes: res.indexes ?? res.data?.indexes ?? [] }
       }
       return { rows: [], indexes: [] }
     },
-    dbGetTablePrimaryKeys: async (id: string, table: string, dbName: string): Promise<any> => {
-      const res = await tauriInvoke<any>('db_get_table_primary_keys', { id, table, dbName })
+    dbGetTablePrimaryKeys: async (id: string, table: string, dbName: string, schema?: string): Promise<any> => {
+      const res = await tauriInvoke<any>('db_get_table_primary_keys', { id, table, dbName, schema })
       if (res.success && res.data?.rows) {
         const pks = res.data.rows.map((r: any) => r.COLUMN_NAME || r.column_name).filter(Boolean)
         return { success: true, primaryKeys: pks }
@@ -2132,8 +2132,8 @@ export interface TauriAPI {
   dbGetTables: (id: string, dbName: string, schema?: string) => Promise<{ success: boolean; tables?: any; error?: string }>
   dbGetSchemas: (id: string) => Promise<{ success: boolean; schemas?: string[]; error?: string }>
   dbGetDatabases: (id: string) => Promise<{ success: boolean; databases?: any; error?: string }>
-  dbGetTableStructure: (id: string, table: string, dbName?: string) => Promise<any>
-  dbGetTablePrimaryKeys: (id: string, table: string, dbName: string) => Promise<any>
+  dbGetTableStructure: (id: string, table: string, dbName?: string, schema?: string) => Promise<any>
+  dbGetTablePrimaryKeys: (id: string, table: string, dbName: string, schema?: string) => Promise<any>
   dbGetViews: (id: string, dbName: string, schema?: string) => Promise<any>
   dbGetCreateSql: (id: string, table: string, dbName?: string) => Promise<string>
   dbCompareStructures: (sourceId: string, sourceDb: string, targetId: string, targetDb: string) => Promise<any>
