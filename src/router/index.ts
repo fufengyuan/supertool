@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import MainLayout from '../layouts/MainLayout.vue';
 import { isTauri, getToken } from '../utils/tauri-api';
+import { setCurrentRole } from '../utils/userRole';
 
 const routes = [
   {
@@ -228,7 +229,19 @@ let sessionProbe: Promise<boolean> | null = null
 function hasSessionCookie(): Promise<boolean> {
   if (!sessionProbe) {
     sessionProbe = fetch('/api/auth/me', { credentials: 'same-origin' })
-      .then((r) => r.ok)
+      .then(async (r) => {
+        if (!r.ok) return false
+        // 顺带取回角色：该请求本来就要发，不增加网络开销。
+        // 解析失败不影响登录判定（仍返回 true），只是入口弱化会退化成
+        // 「不禁用」——真正的拦截始终由后端 requires_admin 负责。
+        try {
+          const body = await r.json()
+          setCurrentRole(body?.data?.role)
+        } catch {
+          /* 忽略：角色仅用于弱化入口 */
+        }
+        return true
+      })
       .catch(() => false)
   }
   return sessionProbe

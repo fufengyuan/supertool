@@ -515,6 +515,7 @@ import DBBackup from './DBBackup.vue'
 import type { FilterCondition } from './FilterBar.vue'
 import { useToast } from '../../composables/useToast'
 import { getTauriAPI } from '../../utils/tauri-api'
+import { isAdminUser, ADMIN_ONLY_HINT } from '../../utils/userRole'
 
 const db = useDBManager()
 const toast = useToast()
@@ -847,6 +848,14 @@ async function doExecute(sqlText: string) {
     const isReadOnly = ['SELECT', 'SHOW', 'EXPLAIN', 'DESC', 'DESCRIBE', 'PRAGMA'].some(p => {
       return upper === p || (upper.startsWith(p) && (upper.length === p.length || /\s/.test(upper.slice(p.length, p.length + 1))))
     })
+    // 非管理员执行写语句会被后端 requires_admin 拦下。这里提前给出**明确原因**，
+    // 避免用户看到一条像是 bug 的报错（后端错误信息仍会原样透传，安全判定不依赖此处）。
+    if (!isReadOnly && !isAdminUser()) {
+      error.value = `当前账号不是管理员，无法执行写语句（${ADMIN_ONLY_HINT}）。只读语句（SELECT/SHOW/EXPLAIN 等）不受影响。`
+      resultRows.value = []
+      resultTotal.value = 0
+      return
+    }
     const queryResult = isReadOnly
       ? await getTauriAPI().dbQuery(db.activeConnection.value.id, plainSql)
       : await getTauriAPI().dbExecuteWrite(db.activeConnection.value.id, plainSql)
