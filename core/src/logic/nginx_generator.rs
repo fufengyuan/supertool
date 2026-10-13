@@ -3139,6 +3139,135 @@ mod tests {
         );
     }
 
+    /// 用**真实 nginx 二进制**校验生成结果（若本机无 nginx 则跳过）。
+    ///
+    /// 这是比逐块字符串对比更强的验证：语法错误、非法指令组合、路径问题
+    /// 都会在此暴露。环境变量 `NGINX_BIN` 指向 nginx 可执行文件；
+    /// 未设置或不可执行时直接返回（不 fail），保证 CI 无需 nginx。
+    #[test]
+    fn generated_config_passes_real_nginx_syntax_check() {
+        let Ok(nginx_bin) = std::env::var("NGINX_BIN") else {
+            eprintln!("跳过：未设置 NGINX_BIN");
+            return;
+        };
+        if !std::path::Path::new(&nginx_bin).exists() {
+            eprintln!("跳过：NGINX_BIN 不存在");
+            return;
+        }
+
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+
+        // 最小自包含 basic settings：显式给出所有会走默认路径的项，
+        // 避免 nginx 去访问编译期 prefix（/opt/homebrew/...）。
+        for (i, (name, value)) in [
+            ("worker_processes", "1"),
+            ("error_log", "logs/error.log"),
+            ("pid", "logs/nginx.pid"),
+            ("events", "{\n    worker_connections 64;\n}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            crate::db::nginx::add_nginx_basic_setting(&conn, &NginxBasicSetting {
+                id: format!("b{}", i), preset_id: preset_id.clone(),
+                name: (*name).into(), value: (*value).into(),
+                sort: i as i64, created_at: now.into(),
+            }).unwrap();
+        }
+        // http 级参数：显式 temp 路径与 access_log（否则 nginx 用编译期默认）
+        for (i, (name, value)) in [
+            ("access_log", " logs/access.log"),
+            ("client_body_temp_path", " temp"),
+            ("proxy_temp_path", " temp"),
+            ("fastcgi_temp_path", " temp"),
+            ("uwsgi_temp_path", " temp"),
+            ("scgi_temp_path", " temp"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            crate::db::nginx::add_nginx_http_param(&conn, &NginxHttpParam {
+                id: format!("h{}", i), preset_id: preset_id.clone(),
+                name: (*name).into(), value: (*value).into(),
+                sort: i as i64, enabled: true, created_at: now.into(),
+            }).unwrap();
+        }
+
+        // 一个真实的 server：含 location、proxy_pass、upstream
+        crate::db::nginx::add_nginx_upstream(&conn, &NginxUpstream {
+            id: "u1".into(), preset_id: preset_id.clone(), name: "backend".into(),
+            proxy_type: 0, strategy: "least_conn".into(), descr: "".into(),
+            param_json: "".into(), sort: 0, monitor: false,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+        crate::db::nginx::add_nginx_upstream_server(&conn, &NginxUpstreamServer {
+            id: "us1".into(), upstream_id: "u1".into(), address: "127.0.0.1".into(),
+            port: 9000, weight: 3, max_fails: 2, fail_timeout: "30s".into(),
+            max_conns: 100, backup: false, down: false, sort: 0, enabled: true,
+            param: "".into(), weight_explicit: true, max_fails_explicit: true,
+            fail_timeout_explicit: true, max_conns_explicit: true,
+            monitor_status: -1,
+        }).unwrap();
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "8080".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "verify.example.com".into(),
+            ssl: false, cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+        crate::db::nginx::add_nginx_location(&conn, &NginxLocation {
+            id: "l1".into(), server_id: "s1".into(), enabled: true,
+            path: "/api".into(), loc_type: 0,
+            value: "http://backend".into(), upstream_type: 0,
+            upstream_id: "".into(), upstream_path: "".into(),
+            root_path: "".into(), root_page: "".into(), root_type: "".into(),
+            header: true, websocket: true, cros: false, header_host: "".into(),
+            return_url: "".into(), return_path: false, param_json: "".into(),
+            sort: 0, descr: "".into(), created_at: now.into(),
+        }).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+
+        // 准备沙箱：conf + mime.types + logs/ + temp/
+        let dir = std::env::temp_dir().join(format!("ngxsyn_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::create_dir_all(dir.join("temp")).unwrap();
+        // mime.types：优先从 nginx 安装目录取，取不到则写一个最小版
+        let mime_src = std::path::Path::new(&nginx_bin)
+            .parent().and_then(|p| p.parent())
+            .map(|p| p.join("conf/mime.types"));
+        let mime_ok = mime_src
+            .as_ref()
+            .filter(|p| p.exists())
+            .map(|p| std::fs::copy(p, dir.join("mime.types")).is_ok())
+            .unwrap_or(false);
+        if !mime_ok {
+            std::fs::write(dir.join("mime.types"), "types { text/html html; }\n").unwrap();
+        }
+        let conf_path = dir.join("nginx.conf");
+        std::fs::write(&conf_path, &conf).unwrap();
+
+        let out = std::process::Command::new(&nginx_bin)
+            .arg("-t")
+            .arg("-p").arg(&dir)
+            .arg("-c").arg(&conf_path)
+            .output()
+            .expect("应能执行 nginx");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success() || stderr.contains("test is successful"),
+            "生成的配置未通过真实 nginx 语法校验:\n{}\n--- 配置 ---\n{}",
+            stderr, conf
+        );
+    }
+
     #[test]
     fn test_generate_server_with_ipv6() {
         let (conn, preset_id) = setup_test_db();
