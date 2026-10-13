@@ -155,7 +155,10 @@ import { ref, onUnmounted, watch, nextTick } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { confirm, save as saveDialog } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
 
@@ -300,7 +303,7 @@ async function onSave() {
 }
 
 async function onDelete(id: string) {
-  const proceed = await confirm('确定删除该日志登记？\n（仅删除登记，不会删除服务器上的日志文件）', {
+  const proceed = await confirmDialog('确定删除该日志登记？\n（仅删除登记，不会删除服务器上的日志文件）', {
     title: '删除确认',
     kind: 'warning',
   })

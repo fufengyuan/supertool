@@ -202,7 +202,9 @@ import { ref, computed, watch } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { confirm } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
 
@@ -401,7 +403,7 @@ async function onSave() {
 
 async function onDeleteCert(id: string) {
   // Tauri 下原生 confirm 不弹窗，必须用 plugin-dialog 且 await
-  const proceed = await confirm('确定删除该证书？', { title: '删除确认', kind: 'warning' })
+  const proceed = await confirmDialog('确定删除该证书？', { title: '删除确认', kind: 'warning' })
   if (!proceed) {return}
   try {
     await api.deleteNginxCert(id)
@@ -421,7 +423,7 @@ function formatTs(ts: number) {
 }
 
 async function onIssue(cert: any) {
-  const proceed = await confirm(
+  const proceed = await confirmDialog(
     `将向 Let's Encrypt 为「${cert.domain}」发起证书申请，会在目标服务器执行 acme.sh（需数秒至数分钟）。继续？`,
     { title: '申请证书', kind: 'warning' },
   )

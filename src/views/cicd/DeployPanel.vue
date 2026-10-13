@@ -393,7 +393,9 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue';
-import { confirm } from '@tauri-apps/plugin-dialog';
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { confirmDialog } from '@/utils/confirmDialog';
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast';
 import { useErrorHandler } from '../../composables/useErrorHandler';
@@ -1010,7 +1012,7 @@ async function startDeploy() {
 
   const preflightOk = await runPreflight();
   if (!preflightOk) {
-    const proceed = await confirm('预检未通过，是否继续部署？');
+    const proceed = await confirmDialog('预检未通过，是否继续部署？');
     if (!proceed) {return;}
   }
 
@@ -1070,7 +1072,7 @@ async function cancelDeploy() {
   const state = deployStates.value.get(selectedConfigId.value);
   if (!state?.deploying || !state.deployLogId) {return;}
 
-  const confirmed = await confirm('确定要取消当前部署吗？');
+  const confirmed = await confirmDialog('确定要取消当前部署吗？');
   if (!confirmed) {return;}
 
   try {
@@ -1095,7 +1097,7 @@ async function cancelRunningDeploy(log: DeployLog) {
   const deployLogId = state?.deployLogId || log.id;
   if (!deployLogId) {return;}
 
-  const confirmed = await confirm('确定要取消此部署吗？');
+  const confirmed = await confirmDialog('确定要取消此部署吗？');
   if (!confirmed) {return;}
 
   try {
@@ -1120,7 +1122,7 @@ async function cancelRunningDeploy(log: DeployLog) {
 async function rollbackDeploy(log: DeployLog) {
   // Check if config requires approval
   if (config.value?.requiresApproval) {
-    const proceed = await confirm(
+    const proceed = await confirmDialog(
       `⚠️ 审核确认
 
 配置「${config.value.name || getGitRepoName(config.value.gitRepoId)}」已开启部署审核。
@@ -1129,7 +1131,7 @@ async function rollbackDeploy(log: DeployLog) {
     );
     if (!proceed) {return;}
   } else {
-    const confirmed = await confirm(
+    const confirmed = await confirmDialog(
       `确定要回滚到 ${formatDate(log.createdAt)} 的部署版本吗？
 
 此操作将把服务器恢复到该版本。`

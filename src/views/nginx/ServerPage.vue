@@ -592,7 +592,9 @@
 import { ref, computed, watch } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
-import { confirm } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { confirmDialog } from '@/utils/confirmDialog'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import hljs from 'highlight.js/lib/core'
 import nginxLang from 'highlight.js/lib/languages/nginx'
@@ -972,7 +974,7 @@ async function onCloneServer(svr: any) {
 }
 
 async function onDeleteServer(id: string) {
-  if (!await confirm('确定删除此 Server？其下所有 Location 也会被删除。', { title: '确认删除', kind: 'warning' })) {return}
+  if (!await confirmDialog('确定删除此 Server？其下所有 Location 也会被删除。', { title: '确认删除', kind: 'warning' })) {return}
   try {
     await api.deleteNginxServer(id)
     servers.value = servers.value.filter((s) => s.id !== id)

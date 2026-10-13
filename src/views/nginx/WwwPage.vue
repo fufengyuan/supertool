@@ -116,7 +116,10 @@ import { ref, watch } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { confirm, open } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { open } from '@tauri-apps/plugin-dialog'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
 
@@ -231,7 +234,7 @@ async function onSave() {
 }
 
 async function onDelete(id: string) {
-  const proceed = await confirm(
+  const proceed = await confirmDialog(
     '确定删除该站点目录记录？\n（仅删除记录，不会删除服务器上的文件）',
     { title: '删除确认', kind: 'warning' },
   )
@@ -250,7 +253,7 @@ async function onUpload(d: any) {
   const picked = await open({ directory: true, multiple: false, title: '选择要上传的本地目录' })
   if (!picked || typeof picked !== 'string') { return }
 
-  const proceed = await confirm(
+  const proceed = await confirmDialog(
     `将把本地目录：\n${picked}\n\n打包上传并解压到服务器：\n${d.dir}\n\n同名文件会被覆盖，继续？`,
     { title: '上传确认', kind: 'warning' },
   )
@@ -273,7 +276,7 @@ async function onUpload(d: any) {
 }
 
 async function onClean(d: any) {
-  const proceed = await confirm(
+  const proceed = await confirmDialog(
     `将清空服务器目录 ${d.dir} 下的全部内容（保留目录本身）。\n此操作不可撤销，继续？`,
     { title: '清空确认', kind: 'warning' },
   )

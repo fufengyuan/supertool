@@ -450,7 +450,9 @@ import { ref, computed, reactive, onMounted, markRaw } from 'vue'
 import { useNginxConfig } from '../../composables/useNginxConfig'
 import { useToast } from '../../composables/useToast'
 import { getTauriAPI } from '../../utils/tauri-api'
-import { confirm } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { confirmDialog } from '@/utils/confirmDialog'
 import GroupedServerSelector from '@/views/server/GroupedServerSelector.vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import SplitDiffViewer from '@/components/ui/SplitDiffViewer.vue'
@@ -816,7 +818,7 @@ async function onImportConfig() {
       if (data.servers > 0) {parts.push(`Server ${data.servers} 个`)}
       if (data.upstreams > 0) {parts.push(`Upstream ${data.upstreams} 个`)}
       if (data.streams > 0) {parts.push(`Stream ${data.streams} 个`)}
-      if (!await confirm(`该预设已有 ${parts.join('、')}，导入将覆盖现有数据。确定继续？`, { title: '确认导入', kind: 'warning' })) {return}
+      if (!await confirmDialog(`该预设已有 ${parts.join('、')}，导入将覆盖现有数据。确定继续？`, { title: '确认导入', kind: 'warning' })) {return}
     }
   } catch { /* if stats fails, proceed anyway */ }
 

@@ -309,7 +309,9 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, watch, h } from 'vue'
-import { confirm } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { confirmDialog } from '@/utils/confirmDialog'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import Modal from '@/components/ui/Modal.vue'
 import { getTauriAPI } from '../../utils/tauri-api'
@@ -847,7 +849,7 @@ async function saveDoc() {
 async function deleteEditingDoc() {
   if (!selectedIndexName.value || !editingDocId.value) {return}
   // 项目约定：原生 confirm 在 Tauri 下不弹窗，用 plugin-dialog confirm
-  const ok = await confirm(`确定删除文档 _id: ${editingDocId.value} 吗？该操作不可恢复。`, { title: '删除文档', kind: 'warning' })
+  const ok = await confirmDialog(`确定删除文档 _id: ${editingDocId.value} 吗？该操作不可恢复。`, { title: '删除文档', kind: 'warning' })
   if (!ok) {return}
   docError.value = ''
   docSuccess.value = ''

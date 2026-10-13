@@ -296,7 +296,9 @@ import { useTodoCollaboration } from '../../composables/useTodoCollaboration'
 import { useTodoBatch } from '../../composables/useTodoBatch'
 import { usePerformance } from '../../composables/usePerformance'
 import { useToast } from '../../composables/useToast'
-import { confirm } from '@tauri-apps/plugin-dialog'
+// confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
+// 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
+import { confirmDialog } from '@/utils/confirmDialog'
 import { useErrorHandler } from '../../composables/useErrorHandler'
 
 const todoStore = useTodoStore()
@@ -488,14 +490,14 @@ const batch = useTodoBatch(todoStore as any, todosApi)
 async function confirmBatchDelete() {
   const n = selectedTodoIds.value.length
   if (n === 0) {return}
-  const ok = await confirm(`确定删除选中的 ${n} 条任务吗？此操作不可撤销。`, { title: '确认删除', kind: 'warning' })
+  const ok = await confirmDialog(`确定删除选中的 ${n} 条任务吗？此操作不可撤销。`, { title: '确认删除', kind: 'warning' })
   if (ok) {batch.batchDelete()}
 }
 
 async function confirmClearCompleted() {
   const n = todoStore.completedCount
   if (n === 0) {return}
-  const ok = await confirm(`确定清空 ${n} 条已完成任务吗？此操作不可撤销。`, { title: '确认清空', kind: 'warning' })
+  const ok = await confirmDialog(`确定清空 ${n} 条已完成任务吗？此操作不可撤销。`, { title: '确认清空', kind: 'warning' })
   if (ok) {todoStore.clearCompleted()}
 }
 
