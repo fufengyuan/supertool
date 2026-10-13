@@ -125,6 +125,21 @@ pub fn requires_admin(cmd: &str) -> bool {
             | "db_execute_write"
             | "db_delete_table_row"
             | "db_disconnect"
+            // —— 外部数据库的**破坏性**写操作（与上面 db_execute_write 同类）——
+            // 登录用户即可调用这些（`db_execute_write` 已门禁，但同类的漏了）：
+            //   db_execute_structure_sync  把 DDL 同步到**目标库**（DROP/ALTER 表）
+            //   db_execute_data_sync       批量改写**目标库**数据（可 TRUNCATE）
+            //   db_redis_exec              执行**任意** Redis 命令（FLUSHALL/KEYS 即可清库）
+            //   es_delete_index            删除整个 ES 索引（文档 + 映射一并消失）
+            //
+            // **刻意不列**（属普通 CRUD，依本表「保守原则」保持可用）：
+            //   db_redis_delete_key / db_redis_zset_remove / db_redis_stream_delete
+            //   es_delete_document          单条键/文档删除，与「删笔记」同级
+            //   db_redis_stream_group_create 创建消费者组，非破坏性
+            | "db_execute_structure_sync"
+            | "db_execute_data_sync"
+            | "db_redis_exec"
+            | "es_delete_index"
             // —— Git 写远程 ——
             | "git_sync_configure"
             | "git_sync_init"
@@ -813,6 +828,75 @@ mod tests {
             assert!(
                 !requires_admin(cmd),
                 "{} 不修改远程仓库，不应加 admin 门禁（会误伤日常使用）",
+                cmd
+            );
+        }
+    }
+
+    /// `dispatch_verbatim.rs` 中的**破坏性**命令必须有门禁。
+    ///
+    /// 回归背景（2026-10-14）：`requires_admin` 按命令名硬编码，而 verbatim 层
+    /// 有 192 个命令注册在**另一个文件**里 —— 新增命令时没有任何机制提醒去登记。
+    /// 本会话由此漏掉两批：
+    ///   ① git_push / git_force_push / git_push_tags / git_delete_remote_branch
+    ///      （归类注释已写明「Git 写远程」，`git_sync_push` 也在表里，却漏了它们）
+    ///   ② db_execute_structure_sync / db_execute_data_sync / db_redis_exec /
+    ///      es_delete_index（与已门禁的 `db_execute_write` 完全同类）
+    ///
+    /// 这条测试遍历 `security.rs` 里维护的**破坏性命令清单**，逐个确认
+    /// 它们确实被门禁覆盖；并对普通 CRUD 做反向断言，防止将来一刀切扩大化。
+    #[test]
+    fn destructive_commands_are_gated_and_crud_is_not() {
+        // 破坏性：作用于外部系统的结构/数据，或可执行任意命令
+        let must_gate = [
+            // 外部数据库
+            "db_execute_write",
+            "db_delete_table_row",
+            "db_execute_structure_sync",
+            "db_execute_data_sync",
+            "db_redis_exec",
+            "es_delete_index",
+            // Git 写远程
+            "git_push",
+            "git_force_push",
+            "git_push_tags",
+            "git_delete_remote_branch",
+            "git_sync_push",
+            "git_sync_pull",
+            // 写宿主 / 网络
+            "install_cli",
+            "wireguard_delete",
+            // 本地文件/日志读取（越权读宿主）
+            "db_backup_create",
+        ];
+        for cmd in must_gate {
+            assert!(
+                requires_admin(cmd),
+                "{} 属破坏性/敏感操作，必须仅管理员可调用（若确实是日常功能，\
+                 请连同本测试一起调整并说明理由）",
+                cmd
+            );
+        }
+
+        // 普通 CRUD / 只读：必须保持可用（保守原则，防过度拦截）
+        let must_not_gate = [
+            "get_all_todos",
+            "add_todo",
+            "get_all_servers",
+            "git_status",
+            "git_log",
+            "git_pull",
+            "git_fetch",
+            "db_redis_delete_key",
+            "db_redis_zset_remove",
+            "db_redis_stream_delete",
+            "db_redis_stream_group_create",
+            "es_delete_document",
+        ];
+        for cmd in must_not_gate {
+            assert!(
+                !requires_admin(cmd),
+                "{} 属普通日常功能，不应加 admin 门禁（会造成过度拦截）",
                 cmd
             );
         }
