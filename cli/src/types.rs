@@ -1337,24 +1337,37 @@ pub enum BackupCommands {
     ExportCsv,
 }
 
-/// Claw Agent 对话子命令
+/// CLI 侧的 todo 视图（用于列表过滤与展示）。
+///
+/// ⚠️ 字段名必须与 **core 返回的 JSON key** 对齐 ——
+/// core（core/src/logic/todo.rs::get_all_todos）返回 camelCase
+/// （dueDate / createdAt / updatedAt / projectId …）。
+///
+/// 这里曾用 snake_case（due_date / created_at …）且带 #[serde(default)]，
+/// 于是 serde 匹配不上就**静默填默认值**：CLI 输出的 created_at 全是空串、
+/// due_date 全是 null，而库里一直有值（2026-10-13 实测：50/50 条为空）。
+///
+/// 同一次请求经 MCP 却正常 —— MCP 直接用 core 的 JSON，不过这个结构体。
+/// 排查时注意「同一数据两条路径表现不同」。
+///
+/// 加字段时对照 core 的 json! 清单；改字段名务必保留 rename。
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Todo {
     pub id: String,
     pub text: String,
     pub completed: bool,
     pub priority: String,
-    #[serde(default)]
+    #[serde(rename = "dueDate", default)]
     pub due_date: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub tag: String,
-    #[serde(default)]
+    #[serde(rename = "createdAt", default)]
     pub created_at: String,
-    #[serde(default)]
+    #[serde(rename = "updatedAt", default)]
     pub updated_at: String,
-    #[serde(default)]
+    #[serde(rename = "projectId", default)]
     pub project_id: Option<String>,
 }
 
