@@ -626,12 +626,25 @@ pub fn get_deploy_log_by_id(
 // Deploy step logs
 #[allow(dead_code)]
 pub fn add_deploy_step_log(conn: &Connection, step: &DeployStepLog) -> Result<(), rusqlite::Error> {
-    // 不写 id：该列是 TEXT 主键，写入整数会被列亲和性变成文本，读取侧再按 i64 取值又会失败；
-    // 保持 NULL（与几十万存量行一致），身份标识由 deployLogId + rowid 承担
+    // **必须写 id**（2026-10-13 修正）。
+    //
+    // 原注释说「不写 id，保持 NULL，身份由 deployLogId + rowid 承担」——
+    // 这个理由只对「写**整数**」成立（整数会被 TEXT 列亲和性转成文本）。
+    // 但保持 NULL 的代价是两个防护同时失效：
+    //   · SQLite 的 TEXT 主键不隐含 NOT NULL，NULL 之间**不冲突**
+    //   · 备份 merge 按 id 判重 → `NULL = 'null'` 恒假 → 每次整表重复插入
+    //   · `INSERT OR IGNORE` 也拦不住
+    //   （merge 是 `backup import` 的默认模式）
+    //
+    // 改用**十六进制文本** id：对 TEXT 列无亲和性问题，读取侧也不需要 i64。
+    // 与 `core/src/db/mod.rs` 的回填迁移用同一形态（lower(hex(randomblob(16)))）。
+    // 与迁移回填保持同形态：32 位十六进制文本（uuid 去连字符）
+    let id = uuid::Uuid::new_v4().simple().to_string();
     conn.execute(
-        "INSERT INTO deploy_step_logs (deployLogId, stage, status, message, timestamp) \
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO deploy_step_logs (id, deployLogId, stage, status, message, timestamp) \
+         VALUES (?, ?, ?, ?, ?, ?)",
         params![
+            id,
             step.deploy_log_id,
             step.stage,
             step.status,
@@ -646,7 +659,8 @@ pub fn get_deploy_step_logs(
     conn: &Connection,
     deploy_log_id: &str,
 ) -> Result<Vec<DeployStepLog>, rusqlite::Error> {
-    // 排序用 rowid：id 全为 NULL 时按 id 排序等于没排序，rowid 才等于写入（即部署阶段）顺序
+    // 排序用 rowid：新行已有 id，但**存量行**（迁移前的历史数据）可能仍未回填到，
+    // 且 rowid 本来就更贴合「写入即部署阶段顺序」的语义，故保持不变。
     let mut stmt =
         conn.prepare("SELECT * FROM deploy_step_logs WHERE deployLogId = ? ORDER BY rowid ASC")?;
     stmt.query_map([deploy_log_id], row_to_deploy_step_log)
@@ -744,5 +758,86 @@ mod step_log_tests {
         )
         .unwrap();
         assert_eq!(get_deploy_step_logs(db.conn(), "d1").unwrap().len(), 3);
+    }
+
+    /// 回归：写入必须生成非空 id，且该 id 可用于备份 merge 的判重。
+    ///
+    /// 背景：该表原先**从不写 id**（全 NULL）。SQLite 的 TEXT 主键不隐含
+    /// NOT NULL，NULL 之间也不冲突，于是两个防护同时失效：
+    ///   · 备份 `merge` 按 id 判重 → `NULL = 'null'` 恒假 → 每次整表重复插入
+    ///   · `INSERT OR IGNORE` 同样拦不住
+    /// 而 merge 是 `backup import` 的默认模式。
+    #[test]
+    fn inserts_generate_non_null_unique_id() {
+        let mut db = temp_db("gen_id");
+        for stage in ["git", "build", "ssh"] {
+            add_deploy_step_log(
+                db.conn(),
+                &DeployStepLog {
+                    id: 0,
+                    deploy_log_id: "d1".to_string(),
+                    stage: stage.to_string(),
+                    status: "success".to_string(),
+                    message: None,
+                    timestamp: "2026-01-01T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+        }
+
+        // ① 不再有 NULL
+        let nulls: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM deploy_step_logs WHERE id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nulls, 0, "新写入的行不应再有 NULL 主键");
+
+        // ② 三条 id 互不相同（用作判重键必须唯一）
+        let distinct: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(DISTINCT id) FROM deploy_step_logs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(distinct, 3, "每条步骤日志的 id 应唯一");
+
+        // ③ 判重可命中：按 id 查得到（这是备份 merge 的判重语义）
+        let some_id: String = db
+            .conn()
+            .query_row("SELECT id FROM deploy_step_logs LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let hit: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM deploy_step_logs WHERE \"id\" = ?1",
+                [&some_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit, 1, "按 id 判重应能命中（原先 NULL 时恒不命中）");
+
+        // ④ INSERT OR IGNORE 能挡住重复 id
+        let before: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM deploy_step_logs", [], |r| r.get(0))
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT OR IGNORE INTO deploy_step_logs (id, deployLogId, stage, status, message, timestamp)
+                 VALUES (?1, 'd1', 'dup', 'success', '', '2026-01-01T00:00:00Z')",
+                [&some_id],
+            )
+            .unwrap();
+        let after: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM deploy_step_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after, "重复 id 应被 INSERT OR IGNORE 拦下");
     }
 }

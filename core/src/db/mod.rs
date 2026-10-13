@@ -797,6 +797,23 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         "ALTER TABLE mfa_secrets ADD COLUMN updatedAt TEXT DEFAULT (datetime('now'))",
         [],
     );
+    // Migration: 回填 `deploy_step_logs.id` 的历史 NULL（2026-10-13）。
+    //
+    // 该表建的是 `id TEXT PRIMARY KEY`，但写入语句一直省略 id（见 db/cicd.rs 的
+    // 说明：担心写整数被列亲和性转成文本）。SQLite 的 TEXT 主键**不隐含 NOT NULL**，
+    // 于是 288 万行 id 全为 NULL。
+    //
+    // 后果不只是「排序失效」：
+    //   · 备份 `merge` 模式按 id 判重 → `NULL = 'null'` 恒为假 → **每次都整表重复插入**
+    //   · `INSERT OR IGNORE` 同样拦不住（SQLite 中 NULL 之间不冲突）
+    // 两个防护同时失效，而 merge 是 `backup import` 的默认模式。
+    //
+    // 回填用 hex(randomblob(16))（32 位十六进制），文本形态对 TEXT 列无亲和性问题。
+    // 单条 UPDATE，实测 288 万行约 20 秒。幂等：仅处理 NULL 行。
+    let _ = conn.execute(
+        "UPDATE deploy_step_logs SET id = lower(hex(randomblob(16))) WHERE id IS NULL",
+        [],
+    );
     // Migration: 审计来源信息（登录审计要记来源 IP 与是否公网）。
     // 幂等：列已存在时 execute 报错被忽略。
     let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN source_ip TEXT DEFAULT ''", []);
