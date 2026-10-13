@@ -2470,7 +2470,10 @@ impl CoreService {
                         path: loc.path.clone(),
                         loc_type: loc_type_val,
                         value: loc.value.clone(),
-                        upstream_type: 0,
+                        // 沿用解析结果（0=http / 1=https）。原先硬编码 0，
+                        // 会把导入配置里的 `proxy_pass https://…` 静默写成
+                        // http://（协议丢失），与上游同类的「导入口丢字段」缺陷。
+                        upstream_type: loc.upstream_type,
                         upstream_id: loc.upstream_id.clone(),
                         upstream_path: loc.upstream_path.clone(),
                         root_path: loc.root_path.clone(),

@@ -1332,12 +1332,14 @@ fn insert_parsed_to_db(
                 _ => 0,
             };
 
-            // Determine upstreamType from loc_type (instruction type): 0=proxy, 1=root/static, 4=return/redirect
-            let upstream_type = match loc.loc_type.as_str() {
-                "root" => 1,
-                "return" => 4,
-                _ => 0, // proxy_pass or default
-            };
+            // upstreamType 是 **proxy_pass 的协议**（0=http / 1=https），
+            // 与 locType（指令类型）是**两个不同字段**。
+            //
+            // 此处原先用 loc_type 反推（"root"→1、"return"→4），值域与生产
+            // 语义完全冲突：真实库里该列恒为 0，而 1 表示 https、2 表示
+            // upstream 引用。这会让测试数据带上生产不可能出现的值，
+            // 也可能掩盖真实缺陷。改为沿用解析结果。
+            let upstream_type = loc.upstream_type;
 
             // Convert extra_params to paramJson
             let param_json = if loc.extra_params.is_empty() {
@@ -2088,6 +2090,124 @@ fn round_trip_test_config(filename: &str) {
     assert!(loc_match, "{}: location count mismatch", filename);
 }
 
+
+
+/// `proxy_pass https://…` 的协议信息在「解析 → 入库」后仍要保留。
+///
+/// 澄清（避免夸大）：**生成结果本身不会因此丢协议**——解析器把完整 URL
+/// （含 `https://`）存进了 `location.value`，生成端首分支 `upstream_type == 0
+/// && !value.is_empty()` 会原样输出 value，协议由 value 兜住。
+///
+/// 真实缺口在**编辑路径**：UI 的负载均衡分支（locType=2）只填
+/// `upstreamId`/`upstreamPath`，**没有 value 输入**，故 value 为空、走第二分支，
+/// 此时协议完全由 `upstream_type` 决定。而 `ParsedLocation` 原先无该字段、
+/// 导入路径又硬编码 0，于是「导入 → 在 UI 里改选 upstream → 保存」会变成 http。
+#[test]
+fn test_proxy_pass_protocol_round_trip() {
+    let text = r#"
+http {
+  upstream backend { server 127.0.0.1:8000; }
+  server {
+    listen 80;
+    server_name t.com;
+    location / {
+        proxy_pass https://backend/api;
+    }
+    location /plain {
+        proxy_pass http://backend/plain;
+    }
+  }
+}
+"#;
+    // ① 解析：协议要落到 upstream_type
+    let parsed = supertool_core::logic::nginx_parser::parse_nginx_config(text).unwrap();
+    let https_loc = parsed.servers[0]
+        .locations
+        .iter()
+        .find(|l| l.path == "/")
+        .expect("应有 location /");
+    assert_eq!(
+        https_loc.upstream_type, 1,
+        "proxy_pass https://… 解析后 upstream_type 应为 1（原先是缺字段/恒 0）"
+    );
+    let http_loc = parsed.servers[0]
+        .locations
+        .iter()
+        .find(|l| l.path == "/plain")
+        .expect("应有 location /plain");
+    assert_eq!(http_loc.upstream_type, 0, "http:// 应为 0");
+
+    // ② 生成：协议不能丢
+    let (conn, preset_id) = setup_empty_db_for_import();
+    insert_parsed_to_db(&conn, &preset_id, &parsed);
+    let generated =
+        supertool_core::logic::nginx_generator::generate_nginx_config(&conn, &preset_id).unwrap();
+    assert!(
+        generated.contains("proxy_pass https://backend/api;"),
+        "https 协议在往返后不得丢失:\n{}", generated
+    );
+    assert!(
+        generated.contains("proxy_pass http://backend/plain;"),
+        "http 协议应保持:\n{}", generated
+    );
+}
+
+
+/// **生产导入路径**的协议保真（与上一条互补：上一条经测试 helper，
+/// 本条的 import_nginx_config 是 GUI/CLI/MCP 实际调用的入口）。
+///
+/// 这条测试是有必要的：测试 helper 与生产路径是**两套实现**，
+/// 曾经 helper 正确而生产路径硬编码 upstream_type=0（反之亦有先例）。
+#[test]
+fn test_production_import_preserves_proxy_pass_protocol() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!("nx_imp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let _ = std::fs::remove_file(&db_path);
+        let db = supertool_core::db::Database::new(&db_path).unwrap();
+        let core = supertool_core::CoreService::new(db, dir.clone());
+
+        let preset_id = core
+            .add_nginx_preset(supertool_core::db::nginx::NginxPreset {
+                id: String::new(),
+                name: "imp".into(),
+                server_id: String::new(),
+                config_path: "/etc/nginx/nginx.conf".into(),
+                description: String::new(),
+                group_name: String::new(),
+                is_active: true,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .id;
+
+        let text = r#"
+http {
+  upstream backend { server 127.0.0.1:8000; }
+  server {
+    listen 80;
+    server_name t.com;
+    location /s {
+        proxy_pass https://backend/api;
+    }
+  }
+}
+"#;
+        core.import_nginx_config(&preset_id, text).await.unwrap();
+
+        let generated = core.generate_nginx_config(&preset_id).await.unwrap().data.unwrap();
+        assert!(
+            generated.contains("proxy_pass https://backend/api;"),
+            "生产导入路径同样不得丢失 https 协议:\n{}", generated
+        );
+    });
+}
 
 #[test]
 fn test_all_nginx_configs() {

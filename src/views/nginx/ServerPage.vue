@@ -382,6 +382,13 @@
                       <!-- upstream type -->
                       <template v-else-if="loc.locType === 2">
                         <div class="flex items-center gap-1">
+                          <!-- http/https：对齐参考端（nginxWebUI server/index.html:503-506 的 upstreamType 下拉）。
+                               生成端据此输出 proxy_pass http://… / https://…（nginx_generator.rs:1033）。
+                               1=https、0/2=http；默认 0，故老数据无需迁移。 -->
+                          <select v-model="loc.upstreamType" class="select select-xs select-bordered w-16 font-mono">
+                            <option :value="0">http</option>
+                            <option :value="1">https</option>
+                          </select>
                           <select v-model="loc.upstreamId" class="select select-xs select-bordered w-36">
                             <option value="">选择上游集群</option>
                             <option v-for="up in upstreams" :key="up.id" :value="up.id">{{ up.name }}</option>
@@ -814,6 +821,9 @@ async function openEditDialog(svr: any) {
       ...l,
       _key: crypto.randomUUID(),
       rootType: l.rootType || 'root',
+      // 老记录可能没有 upstreamType（后端 serde default → 0），显式兜底
+      // 以免下拉出现空选（0 是合法值，不能用 || 判）
+      upstreamType: l.upstreamType ?? 0,
     }))
   } catch (err: any) {
     toast.error('加载 Location 失败: ' + (err?.message || err))
@@ -900,6 +910,9 @@ async function onSave() {
           rootPath: loc.rootPath || '',
           rootPage: loc.rootPage || '',
           rootType: loc.rootType || 'root',
+          // upstreamType 的有效值含 0（http），必须用 ?? 而非 ||，
+          // 否则 undefined 会被写成 0 之外的意外值（且 0 本身是合法默认）
+          upstreamType: loc.upstreamType ?? 0,
           upstreamId: loc.upstreamId || '',
           upstreamPath: loc.upstreamPath || '',
           header: loc.header || false,
@@ -1029,6 +1042,7 @@ function onAddLocation() {
     rootPath: '',
     rootPage: '',
     rootType: 'root',
+    upstreamType: 0,
     upstreamId: '',
     upstreamPath: '',
     header: false,
@@ -1149,6 +1163,7 @@ async function onPreview() {
     rootPath: loc.rootPath || '',
     rootPage: loc.rootPage || '',
     rootType: loc.rootType || 'root',
+    upstreamType: loc.upstreamType ?? 0,
     upstreamId: loc.upstreamId || '',
     upstreamPath: loc.upstreamPath || '',
     header: loc.header || false,

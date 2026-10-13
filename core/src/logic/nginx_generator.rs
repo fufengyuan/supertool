@@ -3270,6 +3270,67 @@ mod tests {
         );
     }
 
+    /// `upstreamType` 的 http/https 必须贯通到 `proxy_pass`（对齐原版
+    /// ConfService.java:646：`proxy_pass {upstreamType}://{name}{path}`）。
+    ///
+    /// 原版该字段是 String（UI 下拉 http/https）；supertool 存 INTEGER
+    /// （1=https，其余=http），故需确认整数映射与生成结果正确。
+    /// 此前 supertool 的**前端没有该字段的入口**，生成端虽已支持 https
+    /// 但用户无法设置（真实库 365 条 location 全为 0）。本次补齐 UI 后
+    /// 用本测试锁定生成端行为。
+    #[test]
+    fn compare_upstream_type_http_https_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_upstream(&conn, &NginxUpstream {
+            id: "u1".into(), preset_id: preset_id.clone(), name: "backend".into(),
+            proxy_type: 0, strategy: "".into(), descr: "".into(),
+            param_json: "".into(), sort: 0, monitor: false,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        let mk = |id: &str, path: &str, ut: i64, up_path: &str, sort: i64| NginxLocation {
+            id: id.into(), server_id: "s1".into(), enabled: true,
+            path: path.into(), loc_type: 2, value: "".into(),
+            upstream_type: ut, upstream_id: "u1".into(), upstream_path: up_path.into(),
+            root_path: "".into(), root_page: "".into(), root_type: "".into(),
+            header: false, websocket: false, cros: false, header_host: "".into(),
+            return_url: "".into(), return_path: false, param_json: "".into(),
+            sort, descr: "".into(), created_at: now.into(),
+        };
+        // 0 → http（默认，老数据）
+        crate::db::nginx::add_nginx_location(&conn, &mk("l1", "/a/", 0, "", 0)).unwrap();
+        // 1 → https
+        crate::db::nginx::add_nginx_location(&conn, &mk("l2", "/b/", 1, "", 1)).unwrap();
+        // 带 path
+        crate::db::nginx::add_nginx_location(&conn, &mk("l3", "/c/", 1, "/api", 2)).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        assert!(
+            conf.contains("proxy_pass http://backend;"),
+            "upstreamType=0 应输出 http://（原版默认）:\n{}", conf
+        );
+        assert!(
+            conf.contains("proxy_pass https://backend;"),
+            "upstreamType=1 应输出 https://（原版 UI 的 https 选项）:\n{}", conf
+        );
+        assert!(
+            conf.contains("proxy_pass https://backend/api;"),
+            "upstreamPath 应拼在协议与名字之后（原版同序）:\n{}", conf
+        );
+    }
+
     #[test]
     fn test_generate_server_with_ipv6() {
         let (conn, preset_id) = setup_test_db();

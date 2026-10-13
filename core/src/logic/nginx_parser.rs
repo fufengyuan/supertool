@@ -102,6 +102,11 @@ pub struct ParsedLocation {
     pub loc_type: String,
     pub value: String,
     pub root_path: String,
+    /// `proxy_pass` 的协议：**0=http、1=https**（与 DB 的 upstreamType 同义）。
+    /// 原先没有该字段，解析 `proxy_pass https://backend` 时协议被
+    /// `trim_start_matches` 剥掉后**无处存放** → 导入再生成会静默降级成
+    /// `http://`（往返丢失协议）。
+    pub upstream_type: i64,
     pub upstream_id: String,
     pub upstream_path: String,
     pub header: bool,
@@ -951,6 +956,7 @@ fn parse_location(d: &Directive) -> Option<ParsedLocation> {
         loc_type: String::new(),
         value: String::new(),
         root_path: String::new(),
+        upstream_type: 0,
         upstream_id: String::new(),
         upstream_path: String::new(),
         header: false,
@@ -972,6 +978,16 @@ fn parse_location(d: &Directive) -> Option<ParsedLocation> {
                     || proxy.starts_with("fastcgi://")
                 {
                     // Extract upstream name from URL
+                    //
+                    // 记录协议类型到 `upstream_type`（0=http、1=https），
+                    // 与 DB 的 upstreamType 同义。原先只剥离前缀、不留存，
+                    // 导致 `proxy_pass https://backend` 导入后再生成会变成
+                    // `http://backend`（往返丢失协议）。
+                    // 注：uwsgi/fastcgi 不映射到该字段（DB 只表达 http/https），
+                    // 保持 0，与生成端的取值域一致。
+                    if proxy.starts_with("https://") {
+                        loc.upstream_type = 1;
+                    }
                     let rest = proxy
                         .trim_start_matches("http://")
                         .trim_start_matches("https://")
