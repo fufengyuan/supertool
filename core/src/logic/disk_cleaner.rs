@@ -314,7 +314,30 @@ fn delete_items_impl(paths: &[String]) -> DeleteResult {
     let mut total_freed = 0u64;
 
     for p in paths {
-        let path = Path::new(p);
+        // ── 服务端路径护栏（破坏性操作，不假设调用方正确）──
+        //
+        // 为什么必须有：本函数对传入路径直接执行 `remove_dir_all` / `remove_file`，
+        // 而唯一的原有检查是 `path.exists()`。调用方（前端）把
+        // `currentPath` 初始化为 `/` 且允许在根目录浏览与删除
+        // （DiskCleaner.vue 的 `goUp` 只在 `/` 时禁用，删除按钮无层级判断），
+        // 因此「点掉 /etc、/usr、/Users」在 UI 上是可达的操作。
+        //
+        // 与 nginx 侧同一约定（CLAUDE.md 第 14/15 条）：
+        // `validate_delete_path` 已实现完整规则（非空 / 绝对路径 / 非根 /
+        // 层级 ≥2 / 无 `..`），此处复用它而不是另写一套 —— 避免
+        // 「同一事实两处定义」而漂移。
+        //
+        // 注意这是**本机**删除：不像 SFTP 那样删错了还能从快照恢复，
+        // 一旦执行即不可逆，故护栏必须在执行前。
+        let validated = match crate::logic::nginx::validate_delete_path(p) {
+            Ok(v) => v,
+            Err(e) => {
+                // 归一化后的路径（无尾斜杠）才是真实删除目标
+                failed.push((p.clone(), e));
+                continue;
+            }
+        };
+        let path = Path::new(&validated);
         if !path.exists() {
             failed.push((p.clone(), "路径不存在".to_string()));
             continue;
@@ -381,4 +404,124 @@ fn find_duplicates_impl(path: &str, min_size: u64) -> Result<Vec<DuplicateGroup>
         .collect();
     groups.sort_by(|a, b| b.wasted_space.cmp(&a.wasted_space));
     Ok(groups)
+}
+
+#[cfg(test)]
+mod delete_guard_tests {
+    use super::*;
+
+    /// 危险路径必须被拒，且**不产生任何删除动作**。
+    ///
+    /// 回归背景（2026-10-14）：`delete_items_impl` 原先只检查 `path.exists()`
+    /// 就 `remove_dir_all`。前端把 `currentPath` 初始化为 `/` 且允许在根目录
+    /// 浏览删除（`goUp` 仅在 `/` 时禁用，删除按钮无层级判断），
+    /// 因此「删掉 /etc、/usr」在 UI 上可达。本机删除不可逆，故必须服务端拦截。
+    /// 危险路径必须被**护栏**拒绝 —— 且拒绝理由来自护栏，不是系统权限。
+    ///
+    /// ⚠️ 这里有一个必须避开的陷阱（我第一版就踩了）：
+    /// 只断言「success 为空」是**假通过**——在 macOS 上 `/etc` 属于只读根卷，
+    /// 即使没有护栏，`remove_dir_all` 也会失败并同样进入 `failed`。
+    /// 于是测试通过，但通过的原因是**系统权限**而非护栏生效；
+    /// 换到 Linux 以 root 运行，同一份代码会真的删掉 `/etc`。
+    ///
+    /// 因此改为断言**失败原因文本来自护栏**（含「拒绝删除」），
+    /// 这样无论宿主权限如何，只有护栏真正生效时测试才通过。
+    #[test]
+    fn dangerous_paths_are_rejected_by_the_guard_not_by_os_permissions() {
+        let dangerous = vec![
+            "/".to_string(),
+            "//".to_string(),
+            "/etc".to_string(),         // 层级 1
+            "/usr".to_string(),         // 层级 1
+            "/etc/../etc".to_string(),  // 含 ..
+            "relative/path".to_string(), // 非绝对
+            "".to_string(),
+            "   ".to_string(),
+        ];
+        let res = delete_items(dangerous.clone());
+
+        assert!(
+            res.success.is_empty(),
+            "危险路径不得有任何一条被删除，实际成功: {:?}",
+            res.success
+        );
+        assert_eq!(res.failed.len(), dangerous.len(), "每条都应记入 failed");
+        assert_eq!(res.total_freed, 0, "被拒的路径不应计入释放空间");
+
+        // ★ 关键断言：理由必须出自护栏（「拒绝删除：…」），
+        //   而不是 OS 报的 "Read-only file system"/"Permission denied"。
+        for (path, reason) in &res.failed {
+            assert!(
+                reason.contains("拒绝"),
+                "路径 {:?} 的拒绝理由应来自护栏（含「拒绝」），实际为 {:?}。\
+                 若这里是系统权限错误，说明护栏没生效——测试会假通过。",
+                path,
+                reason
+            );
+        }
+
+        // 双保险：危险目标仍然存在
+        for p in ["/etc", "/usr"] {
+            assert!(std::path::Path::new(p).exists(), "{} 不应被删除", p);
+        }
+    }
+
+    /// 正常路径仍应可删除（避免「一刀切拦死」把功能废掉）。
+    #[test]
+    fn still_deletes_legitimate_paths() {
+        let base = std::env::temp_dir().join(format!("dc_ok_{}", std::process::id()));
+        let target = base.join("cache_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("f.txt"), b"hello").unwrap();
+        assert!(target.exists());
+
+        let res = delete_items(vec![target.to_string_lossy().to_string()]);
+        assert_eq!(res.success.len(), 1, "合法路径应删除成功: {:?}", res);
+        assert!(!target.exists(), "目标目录应已被删除");
+        assert!(res.total_freed > 0, "应统计释放空间");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 单文件也应可删（走 remove_file 分支），且同样受护栏约束。
+    #[test]
+    fn deletes_single_file_and_still_guards_root() {
+        let base = std::env::temp_dir().join(format!("dc_file_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let f = base.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+
+        let res = delete_items(vec![f.to_string_lossy().to_string()]);
+        assert_eq!(res.success.len(), 1, "文件应删除成功: {:?}", res);
+        assert!(!f.exists());
+
+        // 同批次里的危险路径仍应被拒。
+        // 注意：上面已删掉 f，故这里换一个**新建**的文件，避免把
+        // 「路径不存在」也算进 failed 导致计数歧义。
+        let f2 = base.join("b.txt");
+        std::fs::write(&f2, b"y").unwrap();
+        let res2 = delete_items(vec!["/".to_string(), f2.to_string_lossy().to_string()]);
+        assert_eq!(res2.failed.len(), 1, "只有 / 应被拒，实际: {:?}", res2);
+        assert_eq!(res2.success.len(), 1, "合法文件应照常删除: {:?}", res2);
+        assert!(
+            res2.failed[0].1.contains("根目录") || res2.failed[0].1.contains("拒绝"),
+            "拒绝原因应可读，实际: {:?}",
+            res2.failed
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 不存在的路径报「路径不存在」，而不是被护栏误判为危险路径
+    /// （两者错误信息不同，调用方需要区分）。
+    #[test]
+    fn nonexistent_path_reports_missing_not_dangerous() {
+        let res = delete_items(vec!["/tmp/definitely_not_here_9f8a7b6c".to_string()]);
+        assert_eq!(res.failed.len(), 1);
+        assert!(
+            res.failed[0].1.contains("不存在"),
+            "应报路径不存在，实际: {:?}",
+            res.failed
+        );
+    }
 }
