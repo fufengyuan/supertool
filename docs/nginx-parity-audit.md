@@ -250,13 +250,16 @@ supertool 是**远程管理工具**，因此：
 **FULL（4）**：Stream、DenyAllow、Param/BasicApi、Bak 备份+Export
 > 注：备份是对齐的——`core/src/logic/backup.rs:115,310` 覆盖全部 14 张 nginx 表，Tauri 侧有 `auto_backup.rs`。形态不同（整库 JSON vs 单文件 compare/replace），**不是缺失**。
 
-**MISSING（4）→ 已修 2 项**：
+**MISSING（4）→ 已修 3 项**：
 - 多节点/集群管理（`RemoteController` 全域）— ✅ **已修**：`nginx_preset_targets` 表 +
   `sync_nginx_preset_to_servers` / `sync_nginx_preset_decomposed`，顺序部署、单台失败不中断、
   审批门禁已复制（否则会成为绕过 `nginx_requires_approval` 的旁路）。
   与参考端的差异：参考端用 HTTP + creditKey 的「主从」模型，supertool 用 SSH 直连多目标。
 - ACME / Let's Encrypt 签发 + 续签 — ✅ **已修**：见上「Cert 24 字段」节。
-- www 静态站 / webroot 上传解压管理 — ⬜ 未修（独立功能）
+- www 静态站 / webroot 上传解压管理 — ✅ **已修**：`nginx_www_dirs` 表 +
+  `upload_nginx_www_dir`（复用 `sftp_upload_dir_as_zip` 打包上传解压）+ 前端「静态站点」tab。
+  > 更正：本节原写「⬜ 未修」，与下方「净增/已补齐」小节（P0 之后那份清单）自相矛盾——
+  > 该功能早已实现，只是此处漏改。2026-10-14 核实并更正。
 - SSO / OAuth 登录 — ⬜ 未修（独立功能）
 
 **PARTIAL（11）→ 已修 4 项**：
@@ -355,3 +358,50 @@ grep -rlin "sso\|ldap" --include=*.rs --include=*.vue --include=*.ts . | grep -v
 # 参考端：端口复用不存在
 grep -rn "端口复用\|reusePort\|reuseport" /Users/fufengyuan/WebstormProjects/nginxWebUI                                              # → 无输出
 ```
+
+## 增补：2026-10-13/14 的逐块对照（生成器层）
+
+在「P0 + B 领域」之后，对生成器做了一次**逐配置块对照**（每块先写参考端
+JUnit 取地面真值 → 在 supertool 写等价 Rust 测试 → 逐字符比对）。共 12 轮，
+**11 处修了真实缺陷**（其中 5 处会产出非法/异常配置），另有 3 处确认
+supertool 行为**更正确**并加测试锁定（防止后人「顺手对齐」回去）。
+
+### 已修缺陷
+
+| 缺陷 | 后果 |
+|---|---|
+| 参数顺序与参考端不一致 | 可比性 |
+| listen 降序端口范围（`8080-1234`） | **生成非法语法** |
+| 文件名净化的 glob 元字符（`[` `]`） | `include` 通配符误匹配 |
+| `ssl_protocols` 在无证书时输出 | 嵌套位置错误 |
+| location 的 `X-Forwarded-Host` 用 `$http_host` | 上游收到含端口的 Host |
+| conf.d 子文件命名四处不一致（http/stream × server/upstream） | 迁移可比性 |
+| `include` 行未去重 | **nginx 重复加载同一文件** |
+| Basic 设置 `name`/`value` 未 trim | 分号可能独占一行 |
+| stream `listen` 缺 `ssl` 标志 | **TLS 不生效** |
+| 输出非法的 `protocol` 指令 | **nginx 不认识的指令** |
+| 导入时丢弃 upstream 的 stream/http 类型 | **stream upstream 落进 http 块** |
+
+### 确认「supertool 更正确」并锁定（不跟随参考端）
+
+1. **同一端口不重复输出 `listen`** —— 参考端输出两行；nginx 文档明确
+   「同一 address:port 只能出现一次」（`4c52115a`）。
+2. **alias 自动补尾斜杠** —— 参考端不补；nginx 文档指出尾斜杠参与 URI→路径
+   拼接，缺失会拼出 `/var/www/bx`（`87088455`）。
+3. **重定向尊重用户设置的状态码** —— 参考端硬编码 `301`，**完全忽略**
+   `location.value`；真实库 6 条记录里 4 条填的是 302，跟随参考端会把它们
+   静默改成永久重定向（`87088455`）。
+
+### 同轮补齐的 UI 缺口
+
+- **`upstreamType`（http/https 负载均衡）** —— 生成端本就支持
+  （`nginx_generator.rs` 的 `upstream_type == 1 → "https"`），但前端**零入口**，
+  用户无法设置（真实库 365 条 location 全为 0）。已补下拉并贯通保存/加载；
+  同时修正解析器缺失该字段、导入路径硬编码 0 的问题（`529c38d2`，后经
+  `dc33292a` 修正一处误判）。
+
+### 仍未对齐项（评估后未做）
+
+- `nginx_streams` 表缺 `udp` / `proxyProtocol` / `ipv6` 列 —— 真实数据 8 条
+  记录**均无**此需求（ssl 亦全为 0），属能力缺失而非行为错误。
+- SSO / Monitor（oshi 式采集）/ Token API —— 前面章节已述，属跨界功能。
