@@ -170,7 +170,7 @@ import { Readability } from '@mozilla/readability'
 import { renderMarkdown, setupCopyCode } from '../../../composables/useMarkdownRenderer'
 import { copyText } from '../toolUtils'
 import { getTauriAPI } from '../../../utils/tauri-api'
-import { openUrl } from '@tauri-apps/plugin-opener'
+import { openExternal } from '@/utils/confirmDialog'
 import { useToast } from '@/composables/useToast'
 
 defineEmits<{ back: [] }>()
@@ -606,10 +606,11 @@ async function openInBrowser() {
   if (!/^https?:\/\/.+/.test(url)) {
     return
   }
-  try {
-    await openUrl(url)
-  } catch (e: any) {
-    toast.error(`打开浏览器失败: ${e?.message || String(e)}`)
+  // 走跨端封装：Web 端 plugin-opener 未实现，直接用会误报「打开浏览器失败」，
+  // 而在浏览器里这件事本该由 window.open 完成。
+  const ok = await openExternal(url)
+  if (!ok) {
+    toast.error('打开浏览器失败（可能被弹窗拦截）')
   }
 }
 

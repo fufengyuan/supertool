@@ -118,7 +118,7 @@ import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 // confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
 // 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
-import { open } from '@tauri-apps/plugin-dialog'
+import { openDialog } from '@/utils/confirmDialog'
 import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
@@ -250,7 +250,7 @@ async function onDelete(id: string) {
 
 async function onUpload(d: any) {
   // 选择本地目录（Tauri 下必须用 plugin-dialog，原生 input 不可用）
-  const picked = await open({ directory: true, multiple: false, title: '选择要上传的本地目录' })
+  const picked = await openDialog({ directory: true, multiple: false, title: '选择要上传的本地目录' })
   if (!picked || typeof picked !== 'string') { return }
 
   const proceed = await confirmDialog(

@@ -116,7 +116,7 @@
 <script setup lang="ts">
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { ref, computed, watch, onUnmounted, nextTick, onMounted } from 'vue'
-import { open } from '@tauri-apps/plugin-dialog'
+import { openDialog } from '@/utils/confirmDialog'
 
 interface TestResult {
   success: boolean
@@ -163,7 +163,7 @@ onUnmounted(() => {
 
 async function pickSqliteFile() {
   try {
-    const selected = await open({
+    const selected = await openDialog({
       multiple: false,
       title: '选择 SQLite 数据库文件',
       filters: [{

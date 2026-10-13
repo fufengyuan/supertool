@@ -152,13 +152,12 @@
 
 <script setup lang="ts">
 import { ref, onUnmounted, watch, nextTick } from 'vue'
-import { getTauriAPI } from '../../utils/tauri-api'
+import { getTauriAPI, isTauri } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 // confirm 走跨端封装：Web 端没有 Tauri 运行时，直接用 plugin-dialog
 // 会静默失败（点了没反应）—— 详见 src/utils/confirmDialog.ts 的注释。
-import { save as saveDialog } from '@tauri-apps/plugin-dialog'
-import { confirmDialog } from '@/utils/confirmDialog'
+import { confirmDialog, saveDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
 
@@ -334,6 +333,12 @@ async function onDownload(l: any) {
     }
 
     const fileName = remotePath.split('/').pop() || 'nginx.log'
+    // Web 端拿不到本地绝对路径（下载链路是「服务器直接写到该路径」），
+    // 必须明确告知，否则表现为「点了没反应」。
+    if (!isTauri()) {
+      toast.warning('浏览器模式不支持按本地路径下载远端日志，请在桌面端使用，或直接在页面查看日志')
+      return
+    }
     const target = await saveDialog({ defaultPath: fileName, title: '保存日志文件' })
     if (!target) { return }
 

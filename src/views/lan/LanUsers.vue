@@ -241,7 +241,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue';
 import { storeToRefs } from 'pinia'
 import { getTauriAPI } from '@/utils/tauri-api'
-import { open } from '@tauri-apps/plugin-dialog'
+import { openDialog } from '@/utils/confirmDialog'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { useToast } from '@/composables/useToast'
@@ -656,7 +656,7 @@ async function loadMyProfile() {
 // 上传头像图片
 async function uploadAvatar() {
   try {
-    const selected = await open({
+    const selected = await openDialog({
       multiple: false,
       filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
       title: '选择头像图片',

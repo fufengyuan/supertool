@@ -322,6 +322,13 @@ function decodeQrPayload(payload: string): string {
 // 导入 .conf 配置文件
 async function importWgConf() {
   if (importingWg.value) {return}
+  // Web 端拿不到本地绝对路径（plugin-dialog 未实现，浏览器沙箱本身也不给路径），
+  // 而下面整条链路是按路径 readTextFile —— 故必须**明确告知**。
+  // 修复前这里直接 await open() 且无 catch：Web 端表现为「点了没反应」。
+  if (!isTauri()) {
+    toast.warning('浏览器模式不支持按路径导入配置文件，请在桌面端使用，或手动粘贴配置内容')
+    return
+  }
   const file = await open({
     title: '选择 WireGuard 配置文件',
     multiple: false,
@@ -344,6 +351,11 @@ async function importWgConf() {
 // 从二维码图片导入（官方 app 分享的二维码：内容为配置文件文本或 wgquick:// URI）
 async function importWgQr() {
   if (importingWg.value) {return}
+  // 同 importWgConf：Web 端无本地路径，明确告知而非静默无反应
+  if (!isTauri()) {
+    toast.warning('浏览器模式不支持按路径导入二维码图片，请在桌面端使用')
+    return
+  }
   const file = await open({
     title: '选择二维码图片',
     multiple: false,
