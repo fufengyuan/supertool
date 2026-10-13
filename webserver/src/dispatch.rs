@@ -1389,3 +1389,59 @@ mod account_isolation_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod destructive_path_guard_tests {
+    //! 不变量：**Web dispatch 里任何把调用方路径拼进删除命令的地方，都必须先过路径校验**。
+    //!
+    //! 回归背景（2026-10-14）：`delete_sftp_file` 的 `isDir=true` 分支直接
+    //! `rm -rf '<filePath>'`，`filePath` 来自远程请求 —— 传 `/` 即可在目标
+    //! 服务器上执行 `rm -rf '/'`。同名的 tauri 命令版本**有**该校验，
+    //! 属本仓库反复出现的「同一事实两处定义、一处漏了」。
+    //!
+    //! 这条测试用**源码断言**锁住该类：只要 dispatch 里出现 `rm -rf` 的拼接，
+    //! 其上方若干行内必须出现 `validate_delete_path`。新增同类命令若忘记校验即失败。
+
+    #[test]
+    fn rm_rf_in_web_dispatch_must_be_guarded() {
+        let src = include_str!("dispatch.rs");
+
+        // 找出每一处 `rm -rf` 拼接
+        let mut checked = 0usize;
+        for (idx, _) in src.match_indices("rm -rf") {
+            // 只看真正的命令构造（排除注释与测试自身）
+            let line_start = src[..idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line = &src[line_start..src[idx..].find('\n').map(|i| idx + i).unwrap_or(src.len())];
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            checked += 1;
+
+            // 往前约 40 行内必须出现护栏调用。
+            // ⚠️ 必须按**字符**回溯再映射回字节偏移：源码含中文，
+            // `idx.saturating_sub(N)` 会落在多字节字符中间导致 slice panic
+            // （我第一版就这么写，测试"失败"其实是因为崩溃而非断言）。
+            let window: String = src[..idx]
+                .chars()
+                .rev()
+                .take(40 * 100)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            assert!(
+                window.contains("validate_delete_path"),
+                "dispatch.rs 中出现未加护栏的 `rm -rf` 拼接（位置 {}）：\
+                 必须先用 validate_delete_path 校验调用方传入的路径，\
+                 否则远程请求可用 filePath=\"/\" 在目标服务器执行 rm -rf '/'。\n违例行: {}",
+                idx,
+                line
+            );
+        }
+
+        assert!(
+            checked >= 1,
+            "应至少检查到一处 rm -rf（若实现改为不再拼接 shell 命令，请更新本测试）"
+        );
+    }
+}
