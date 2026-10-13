@@ -2,26 +2,28 @@
   <div class="h-full flex flex-col bg-base-200 text-base-content">
     <div class="flex-1 min-h-0 bg-base-100 rounded-box overflow-hidden flex flex-col">
       <!-- 头部：标题 + 筛选 -->
-      <div class="flex items-center gap-3 px-4 py-3 border-b border-base-content/10">
-        <h3 class="text-sm font-semibold flex items-center gap-2">
+      <!-- flex-wrap：窄屏（移动端）下标题与三个筛选器挤一行会把标题压成竖排、
+           筛选器被 flex 压缩到裁字，故允许换行 -->
+      <div class="flex flex-wrap items-center gap-3 px-4 py-3 border-b border-base-content/10">
+        <h3 class="text-sm font-semibold flex items-center gap-2 shrink-0">
           <SvgIcon name="fileText" size="16" class="text-primary" /> 操作审计
         </h3>
-        <div class="flex items-center gap-2 ml-4">
-          <select v-model="actorFilter" class="select select-sm select-bordered h-8 min-h-0 text-xs" @change="load">
+        <div class="flex flex-wrap items-center gap-2 ml-4 min-w-0">
+          <select v-model="actorFilter" class="select select-sm select-bordered h-8 min-h-0 w-auto shrink-0 text-xs" @change="load">
             <option value="">全部发起方</option>
             <option value="cli">CLI</option>
             <option value="gui">GUI</option>
             <option value="ai">AI</option>
             <option value="user">用户</option>
           </select>
-          <select v-model="resultFilter" class="select select-sm select-bordered h-8 min-h-0 text-xs" @change="load">
+          <select v-model="resultFilter" class="select select-sm select-bordered h-8 min-h-0 w-auto shrink-0 text-xs" @change="load">
             <option value="">全部结果</option>
             <option value="success">成功</option>
             <option value="failed">失败</option>
             <option value="blocked">被拦截</option>
           </select>
           <!-- 来源筛选：运维最关心「有没有人从公网操作」 -->
-          <select v-model="sourceFilter" class="select select-sm select-bordered h-8 min-h-0 text-xs" @change="load">
+          <select v-model="sourceFilter" class="select select-sm select-bordered h-8 min-h-0 w-auto shrink-0 text-xs" @change="load">
             <option value="">全部来源</option>
             <option value="local">本机</option>
             <option value="lan">局域网</option>
