@@ -2170,8 +2170,8 @@ mod tests {
             ("a::b.conf", "a_b.conf"),
             // 下划线本身在字符集内，连续下划线同样折叠
             ("a__b.conf", "a_b.conf"),
-            // 真实库中存在的正则 server_name
-            (r"~^prepay-.*\.zytfyou\.com$.conf", "_prepay-._.zytfyou_.com_.conf"),
+            // 正则形式的 server_name（运维常见用法）——含 ~ ^ \ + $ 等特殊字符
+            (r"~^api-.*\.example\.com$.conf", "_api-._.example_.com_.conf"),
         ];
         for (input, expected) in cases {
             assert_eq!(
