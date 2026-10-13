@@ -901,4 +901,61 @@ mod tests {
             );
         }
     }
+
+    /// 审计结论快照（2026-10-14）：Web 层各类命令的门禁归属。
+    ///
+    /// 本会话连续在两处发现漏网（git 写远程、破坏性外部库写），
+    /// 根因都是「清单硬编码命令名 + verbatim 层注册在另一个文件」。
+    /// 这条测试把**已审计过的边界**固定下来，防止将来来回摇摆。
+    ///
+    /// ⚠️ 它不替代人工判断：新增命令仍可能落进「都不属于」的缝隙。
+    /// 但至少让已知的边界有据可依，且改动会显式失败。
+    #[test]
+    fn audited_boundaries_are_stable() {
+        // ① 服务器操作类**刻意不门禁**：归类注释里没有这一类。
+        //    这类能力由「该服务器是否已配置凭据」约束（非 admin 角色），
+        //    与 nginx 配置类不同 —— 后者走模块级/服务器级审批。
+        for cmd in [
+            "server_exec",
+            "exec_ssh_command",
+            "write_to_terminal",
+            "open_terminal",
+            "sftp_upload_file",
+            "sftp_create_dir",
+            "list_sftp_dir",
+        ] {
+            assert!(
+                !requires_admin(cmd),
+                "{} 属服务器凭据约束的日常运维能力，不应加 admin 门禁；\
+                 若产品决定改为仅管理员，请连同本测试与归类注释一起更新",
+                cmd
+            );
+        }
+
+        // ② 数据库的**连接**早已门禁（先于本会话），但**查询不门禁**。
+        //    这个不对称是刻意的：`db_connect` 仅管理员（连任意库本身即敏感），
+        //    而 `db_query` 走只读白名单（logic/sql_safety.rs::is_read_only_sql，
+        //    含分号多语句防护），是只读用户的日常功能。
+        //
+        //    ⚠️ 我第一版这里错写成「db_query 也门禁」，被既有的
+        //    `normal_commands_do_not_require_admin` 当场拦下 —— 保留此注释
+        //    以免后人再凭印象写反（本会话已多次因「凭印象」出错）。
+        assert!(requires_admin("db_connect"), "db_connect 仅管理员（连任意库即敏感）");
+        for cmd in ["db_query", "db_get_tables", "db_get_schemas", "db_get_table_data"] {
+            assert!(
+                !requires_admin(cmd),
+                "{} 是只读查询（经 is_read_only_sql 白名单），属日常功能，不应门禁",
+                cmd
+            );
+        }
+
+        // ③ nginx 部署走**审批机制**而非 admin 门禁（两类护栏正交）。
+        //    `deploy_nginx_config` 在 dispatch.rs 里查 nginx_requires_approval，
+        //    故不应出现在 requires_admin 中。
+        assert!(
+            !requires_admin("deploy_nginx_config"),
+            "deploy_nginx_config 走审批门禁（nginx_requires_approval），\
+             不属 requires_admin；两者是不同层级的护栏，勿混用"
+        );
+    }
 }
