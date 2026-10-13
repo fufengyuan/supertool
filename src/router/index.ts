@@ -160,6 +160,19 @@ const routes = [
         name: 'Settings',
         component: () => import('../views/settings/SettingsView.vue'),
       },
+      {
+        // 兜底：未匹配的路径渲染 404 页。
+        //
+        // 为什么必须挂在 MainLayout 的 children 里而非顶层：
+        // 顶层 catch-all 会脱离布局，用户看到的是**没有导航的全屏空白**，
+        // 等于把「打错链接」变成「无路可走」。挂布局内可保证侧栏/底栏仍在。
+        //
+        // 修复前实测（web 版）：访问任一未知路径（/server、/this-does-not-exist）
+        // 渲染为纯黑空白页，无提示、无返回入口。
+        path: ':pathMatch(.*)*',
+        name: 'NotFound',
+        component: () => import('../views/misc/NotFound.vue'),
+      },
     ],
   },
 ];
