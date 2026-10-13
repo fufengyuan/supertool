@@ -1156,6 +1156,26 @@ impl CoreService {
         }
     }
 
+    /// 对外暴露「证书 → 目标服务器 id」的解析，供调用方做**前置门禁**。
+    ///
+    /// 为什么需要公开版本：CLI 的 `nginx issue/renew` 必须在真正执行前知道
+    /// 「这次会写到哪台机器」，才能判断该机器是否已标记为生产（需审批）。
+    /// 若只在 `issue_nginx_cert` 内部解析，门禁就没有插入点——要么重复实现
+    /// 解析逻辑（两份定义易失同步），要么放到 core 里（但审批是 CLI 层策略，
+    /// GUI/定时任务不应被同一规则拦）。
+    ///
+    /// 复用私有解析器，**不另写一份规则**。
+    pub async fn cert_target_server_id(&self, cert_id: &str) -> Result<String, String> {
+        let cid = cert_id.to_string();
+        let cert = self
+            .db_read(move |conn| crate::db::nginx::get_cert_by_id(conn, &cid))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or_else(|| "证书不存在".to_string())?;
+        self.resolve_cert_server_id(&cert)
+    }
+
     /// 在目标机上执行一条 acme.sh 命令：流式读取输出，带墙钟超时。
     ///
     /// **刻意不使用 `run_ssh_with_retry`**：签发是非幂等操作，网络抖动触发的

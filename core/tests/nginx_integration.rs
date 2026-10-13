@@ -2221,6 +2221,101 @@ http {
     });
 }
 
+
+/// `cert_target_server_id` 必须解析出**签发/续签实际会操作的那台服务器**。
+///
+/// 这是 Issue/Renew 审批门禁的基础：门禁查的是「这台机器是否标记为生产」，
+/// 若解析结果与实际执行目标不一致，门禁就会**放行错误的机器**（或误拦）。
+/// 解析规则（与 `resolve_cert_server_id` 同源，不能各写一份）：
+///   证书自带 serverId 优先；为空则回落到所属 preset 的 serverId。
+#[tokio::test]
+async fn test_cert_target_server_id_matches_operation_target() {
+    use supertool_core::db::nginx::*;
+    use supertool_core::logic::CoreService;
+
+    let db_path = std::env::temp_dir().join(format!("ng_cert_srv_{}.db", uuid::Uuid::new_v4()));
+    let db = supertool_core::db::Database::new(&db_path).expect("create db");
+    let dir = std::env::temp_dir().join(format!("ng_cert_srv_dir_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = CoreService::new(db, dir.clone());
+
+    let now = "2026-01-01T00:00:00Z".to_string();
+    svc.db_write(|conn| -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO servers (id,name,host,port,username,requiresApproval,createdAt,updatedAt)
+             VALUES ('srv-prod','生产机','127.0.0.1',22,'root',1,'n','n')",
+            [],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO servers (id,name,host,port,username,requiresApproval,createdAt,updatedAt)
+             VALUES ('srv-dev','测试机','127.0.0.1',22,'root',0,'n','n')",
+            [],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }).expect("db_write").expect("insert servers");
+
+    // 预设绑定到「生产机」
+    let preset = svc
+        .add_nginx_preset(NginxPreset {
+            id: String::new(),
+            name: "p1".into(),
+            server_id: "srv-prod".into(),
+            config_path: "/etc/nginx/nginx.conf".into(),
+            description: String::new(),
+            group_name: String::new(),
+            is_active: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+
+    // 情况 A：证书**未填** serverId（真实库里该列全为空）→ 应回落到 preset 的服务器
+    let c1 = NginxCert::manual(
+        "cert-fallback".into(),
+        preset.id.clone(),
+        "a.example.com".into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        now.clone(),
+    );
+    svc.add_nginx_cert(&c1).await.ok();
+    let got = svc.cert_target_server_id("cert-fallback").await;
+    assert_eq!(
+        got.as_deref(),
+        Ok("srv-prod"),
+        "serverId 为空时应回落到 preset 的服务器（否则门禁会漏拦生产机），实际: {:?}",
+        got
+    );
+
+    // 情况 B：证书自带 serverId → 以证书为准
+    let mut c2 = NginxCert::manual(
+        "cert-own".into(),
+        preset.id.clone(),
+        "b.example.com".into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        now.clone(),
+    );
+    c2.server_id = "srv-dev".into();
+    svc.add_nginx_cert(&c2).await.ok();
+    assert_eq!(
+        svc.cert_target_server_id("cert-own").await.as_deref(),
+        Ok("srv-dev"),
+        "证书自带 serverId 时应以证书为准"
+    );
+
+    // 情况 C：不存在的证书 → 报错（不能静默返回空串，否则门禁形同虚设）
+    assert!(
+        svc.cert_target_server_id("nope").await.is_err(),
+        "证书不存在时必须报错，不能放行"
+    );
+}
+
 #[test]
 fn test_all_nginx_configs() {
     let configs = [
