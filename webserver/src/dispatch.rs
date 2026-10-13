@@ -812,6 +812,22 @@ async fn dispatch_command(
             let server_id = arg_str(&args, "serverId")?;
             let file_path = arg_str(&args, "filePath")?;
             let is_dir = arg_bool(&args, "isDir");
+            // 服务端路径护栏（CLAUDE.md 第 15 条）。
+            //
+            // ⚠️ 修复前这里**完全没有校验**，而同名的 tauri 命令版本有
+            // （其注释还写明「`rm -rf /` 一旦发生就是删掉整台服务器，
+            //  校验成本极低」）—— 属本仓库反复出现的「同一事实两处定义、
+            //  一处漏了」。而 web 层是**面向远程请求**的入口：
+            // 传 filePath="/" + isDir=true 即可拼出 rm -rf '/' 在目标机执行，
+            // 且该命令不在 requires_admin、也不查服务器级审批。
+            //
+            // 对文件与目录**统一校验**：删文件同样可能是灾难性的
+            // （如把 path 传成系统关键文件），且校验规则一致、成本极低。
+            let file_path =
+                match supertool_core::logic::nginx::validate_delete_path(&file_path) {
+                    Ok(p) => p,
+                    Err(e) => return Err(e),
+                };
             if is_dir {
                 let escaped = file_path.replace('\'', "'\\''");
                 let result = state.core.exec_ssh_command(&server_id, &format!("rm -rf '{}'", escaped)).await?;

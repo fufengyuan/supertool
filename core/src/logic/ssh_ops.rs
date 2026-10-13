@@ -235,8 +235,18 @@ impl super::CoreService {
         server_id: &str,
         remote_path: &str,
     ) -> Result<Value, String> {
+        // 服务端路径护栏（CLAUDE.md 第 15 条）。
+        //
+        // 放在 core 这个**汇聚点**而非各调用方：本函数有 3 个调用方
+        // （tauri 的 is_dir=false 分支、web dispatch、CLI），原先只有
+        // tauri 的 is_dir=true 分支做了校验 —— 正是本仓库反复出现的
+        // 「同一事实两处定义、一处漏了」。在这里校验一次，三条路径同时受益，
+        // 也防止将来新增调用方再次漏掉。
+        //
+        // 复用 nginx::validate_delete_path（非空/绝对路径/非根/层级≥2/无 `..`），
+        // 不另写一套规则。
+        let rp = crate::logic::nginx::validate_delete_path(remote_path)?;
         let sid = server_id.to_string();
-        let rp = remote_path.to_string();
         self.run_ssh_with_retry(server_id, move |ssh| ssh.delete_remote_file(&sid, &rp))
             .await?;
         Ok(json!({"success": true}))
@@ -464,4 +474,63 @@ impl super::CoreService {
         self.ssh.is_terminal_active(terminal_id)
     }
     // ============ Git 操作包装方法 ============
+}
+
+#[cfg(test)]
+mod sftp_delete_guard_tests {
+    use super::*;
+
+    /// `sftp_delete_file` 必须在**建立 SSH 连接之前**就拒绝危险路径。
+    ///
+    /// 回归背景（2026-10-14）：同名的 tauri 命令有 `validate_delete_path`，
+    /// 而 core 的 `sftp_delete_file` **没有** —— 它的三个调用方
+    /// （tauri 的 is_dir=false 分支、web dispatch、CLI）因此都绕过了护栏。
+    /// web 层是面向远程请求的入口：传 `filePath="/"` + `isDir=true`
+    /// 即可拼出 `rm -rf '/'` 在目标服务器执行。
+    ///
+    /// 遵循 CLAUDE.md 第 18 条：断言**拒绝理由出自护栏**（含「拒绝」），
+    /// 而非仅断言"失败"——否则可能因环境/网络碰巧失败而假通过。
+    #[tokio::test]
+    async fn dangerous_paths_rejected_before_any_ssh_connection() {
+        let dir = std::env::temp_dir().join(format!("sftp_guard_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        let svc = crate::logic::CoreService::new(db, dir.clone());
+
+        // 用**不存在的 server_id**：若护栏未生效，错误会是「服务器不存在/SSH 失败」；
+        // 护栏生效则错误必然来自路径校验（含「拒绝」）。
+        for path in ["/", "//", "/etc", "/usr", "/etc/../etc", "relative", "", "   "] {
+            let err = svc
+                .sftp_delete_file("no-such-server", path)
+                .await
+                .expect_err(&format!("{:?} 应被拒绝", path)[..]);
+            assert!(
+                err.contains("拒绝"),
+                "路径 {:?} 的拒绝理由应出自护栏，实际为 {:?}。\
+                 若这里是 SSH/服务器相关错误，说明护栏没生效（测试会假通过）。",
+                path,
+                err
+            );
+        }
+    }
+
+    /// 合法路径不得被护栏拒绝（避免一刀切把功能废掉）。
+    /// 这里预期它会因「服务器不存在」而失败 —— 关键是不能是「拒绝删除」。
+    #[tokio::test]
+    async fn legitimate_paths_pass_the_guard() {
+        let dir = std::env::temp_dir().join(format!("sftp_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        let svc = crate::logic::CoreService::new(db, dir.clone());
+
+        let err = svc
+            .sftp_delete_file("no-such-server", "/tmp/some/file.log")
+            .await
+            .expect_err("无此服务器，应失败");
+        assert!(
+            !err.contains("拒绝"),
+            "合法路径不应被护栏拦下，实际: {:?}",
+            err
+        );
+    }
 }
