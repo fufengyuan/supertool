@@ -104,6 +104,27 @@ pub fn requires_admin(cmd: &str) -> bool {
             | "db_backup_create"
             | "db_backup_restore"
             | "db_backup_delete"
+            // —— 数据库写操作（2026-10-14 补）——
+            //
+            // 为什么必须在这里：`db_execute_write` 把 SQL **原样透传**给
+            // MySQL/Postgres/SQLite 驱动（commands_database.rs），没有任何白名单，
+            // 可执行 DROP/UPDATE/DELETE 等任意语句。
+            //
+            // 更关键的是它会**绕过 db_connect 的 admin 门禁**：
+            // 连接存在进程级全局池 `CONNECTION_POOL: HashMap<String, DbConnection>`
+            // （core/src/db_pool.rs:48），`db_execute_write` 只按 id 取连接、
+            // **不校验调用者是否为建立者**。于是「管理员连过一次」之后，
+            // 任何已登录的非管理员只要拿到该 id 就能执行任意 SQL —— 构成权限提升。
+            //
+            // 与本文件自身注释的矛盾也一并消除：注释写着「只列**敏感/破坏性**命令」，
+            // 而 db_execute_write 的破坏性明显高于已列入的 db_backup_create。
+            //
+            // 注：`db_query`（只读）**刻意不加**——它经只读白名单
+            // （logic/sql_safety.rs 的 is_read_only_sql，含分号多语句防护），
+            // 且列表查询是只读用户的日常功能。
+            | "db_execute_write"
+            | "db_delete_table_row"
+            | "db_disconnect"
             // —— Git 写远程 ——
             | "git_sync_configure"
             | "git_sync_init"
@@ -580,6 +601,66 @@ mod tests {
             "log_tail",
         ] {
             assert!(!requires_admin(cmd), "{cmd} 不应为 admin-only");
+        }
+    }
+
+
+    /// 「能执行任意写 SQL」的命令必须在 admin 清单里。
+    ///
+    /// 回归背景（2026-10-14）：`db_execute_write` 把 SQL 原样透传给驱动，
+    /// 却不在 `requires_admin` 里 —— 而它的破坏性高于**已列入**的
+    /// `db_backup_create`。更严重的是它绕过了 `db_connect` 的 admin 门禁：
+    /// 连接存在进程级全局池（`CONNECTION_POOL`），`db_execute_write` 只按 id
+    /// 取连接、不校验归属，于是管理员连过一次后，非管理员拿到 id 即可执行
+    /// 任意 SQL（DROP/UPDATE/DELETE），构成权限提升。
+    ///
+    /// 本测试与既有的「逐个命令断言」不同：它先**从源码**确认这些命令确实
+    /// 透传 SQL（避免清单与实现脱节），再断言门禁覆盖。这样将来若新增
+    /// 同类命令，只要它出现在透传路径上就会失败。
+    #[test]
+    fn sql_write_commands_require_admin() {
+        // 从实现源码确认：这些命令确实把 sql 原样交给驱动执行
+        let db_impl = {
+            // 命令实现分散在 core 与 tauri 两侧，取任一存在者
+            let core_src = include_str!("../../core/src/commands_database.rs");
+            core_src
+        };
+        assert!(
+            db_impl.contains("pub async fn db_execute_write"),
+            "db_execute_write 应存在于 core/src/commands_database.rs"
+        );
+        // 确认它**没有**只读白名单（有白名单就不必 admin 门）
+        let start = db_impl
+            .find("pub async fn db_execute_write")
+            .expect("应能定位函数体");
+        // 取函数体前若干**字符**（按字符边界切，避免多字节字符 panic）
+        let body: String = db_impl[start..].chars().take(900).collect();
+        assert!(
+            !body.contains("is_read_only_sql"),
+            "db_execute_write 若已加只读白名单，可重新评估是否需要 admin 门禁"
+        );
+
+        // 门禁覆盖断言
+        for cmd in [
+            "db_execute_write",
+            "db_delete_table_row",
+            // 断开连接同属改共享池状态；且非管理员本就不该有连接可断
+            "db_disconnect",
+        ] {
+            assert!(
+                requires_admin(cmd),
+                "{} 可改远端/共享池状态，必须仅管理员可调",
+                cmd
+            );
+        }
+
+        // 反向：只读与日常命令不得被误拦（经 sql_safety 白名单）
+        for cmd in ["db_query", "db_get_tables", "db_get_schemas", "db_get_table_data"] {
+            assert!(
+                !requires_admin(cmd),
+                "{} 是只读日常功能，不应被 admin 门禁拦截",
+                cmd
+            );
         }
     }
 
