@@ -3044,6 +3044,54 @@ mod tests {
         );
     }
 
+    /// `param_json` **append 模式**（position=0/2）的输出，覆盖真实库中
+    /// type=3（SPA rewrite）的用法。
+    ///
+    /// 真实数据形如：
+    ///   [{"name":"rewrite","value":" ^.*$ /index.html last","position":0}]
+    /// 注意 value **以空格开头**（parser 的 args_spacing 产物），
+    /// 单行分支须 `trim_start()` 才能得到 `rewrite ^.*$ /index.html last;`。
+    #[test]
+    fn compare_param_json_append_mode_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // 真实库中的 SPA rewrite 用法（value 带前导空格）
+        let pj = r#"[{"name":"rewrite","value":" ^.*$ /index.html last","position":0}]"#;
+        crate::db::nginx::add_nginx_location(&conn, &NginxLocation {
+            id: "l1".into(), server_id: "s1".into(), enabled: true,
+            path: "@router".into(), loc_type: 3, value: "".into(),
+            upstream_type: 0, upstream_id: "".into(), upstream_path: "".into(),
+            root_path: "".into(), root_page: "".into(), root_type: "".into(),
+            header: false, websocket: false, cros: false, header_host: "".into(),
+            return_url: "".into(), return_path: false, param_json: pj.into(),
+            sort: 0, descr: "".into(), created_at: now.into(),
+        }).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        assert!(conf.contains("location @router {"), "命名 location 应输出:\n{}", conf);
+        assert!(
+            conf.contains("rewrite ^.*$ /index.html last;"),
+            "前导空格应被 trim，且带分号（原版 setSameParam 的 name+value 语义）:\n{}",
+            conf
+        );
+        assert!(
+            !conf.contains("rewrite  ^"),
+            "不应出现双空格:\n{}", conf
+        );
+    }
+
     #[test]
     fn test_generate_server_with_ipv6() {
         let (conn, preset_id) = setup_test_db();
