@@ -3092,6 +3092,53 @@ mod tests {
         );
     }
 
+    /// 用**真实库中的 stream 数据形态**验证生成（8 条，含裸端口与 `0.0.0.0:port`）。
+    ///
+    /// 真实记录形如：
+    ///   listen = "6580"          （裸端口）
+    ///   listen = "0.0.0.0:6379"  （地址:端口）
+    /// 两者都应原样出现在 `listen` 行；且 ssl=0 时不带标志。
+    #[test]
+    fn stream_listen_matches_real_data_shapes() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        for (i, listen) in ["6580", "0.0.0.0:6379", "0.0.0.0:3306"].iter().enumerate() {
+            crate::db::nginx::add_nginx_stream(&conn, &NginxStream {
+                id: format!("st{}", i), preset_id: preset_id.clone(),
+                listen: (*listen).into(), proxy_upstream_id: "".into(),
+                proxy_pass: "127.0.0.1:5000".into(), ssl: false,
+                cert_id: "".into(), protocol: "".into(), descr: "".into(),
+                enabled: true, param_json: "".into(), sort: i as i64,
+                created_at: now.into(), updated_at: now.into(),
+            }).unwrap();
+        }
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        for listen in ["listen 6580;", "listen 0.0.0.0:6379;", "listen 0.0.0.0:3306;"] {
+            assert!(
+                conf.contains(listen),
+                "真实数据形态 {:?} 应原样输出:\n{}", listen, conf
+            );
+        }
+        // ssl=0 → 不得带 ssl 标志
+        assert!(
+            !conf.contains("listen 6580 ssl;"),
+            "ssl=0 不应带标志:\n{}", conf
+        );
+    }
+
     #[test]
     fn test_generate_server_with_ipv6() {
         let (conn, preset_id) = setup_test_db();
