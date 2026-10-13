@@ -19,6 +19,57 @@
 ///
 /// 尾部分号（`SELECT 1;`）放行 —— 单语句的合法写法。
 /// 字符串/标识符/注释内的分号不算分隔（见实现）。
+/// `;` 之后的内容是否为「空白 + 可到结尾的注释」。
+///
+/// 允许真正的尾注释（`SELECT 1; -- 说明`），但**注释之后不得再有语句**。
+/// 关键区别：行注释在**换行处结束**，所以
+/// `SELECT 1; -- c\nDROP TABLE x` 里的 `DROP` 仍会执行，不能视为尾注释。
+///
+/// 与 `has_multiple_statements` 共用同一套词法规则；独立成函数便于单测。
+fn is_blank_or_comment_tail(rest: &str) -> bool {
+    let chars: Vec<char> = rest.chars().collect();
+    let mut i = 0usize;
+    loop {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return true; // 只剩空白 → 合法尾部
+        }
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '-' && next == Some('-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue; // 跳到行尾后回到顶部：换行后若还有内容会继续校验
+        }
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            i += 2;
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return false; // 未闭合的块注释 → 保守判为非法
+            }
+            continue;
+        }
+        return false; // 出现非注释、非空白内容 → 分号后仍有语句
+    }
+}
+
 pub fn has_multiple_statements(sql: &str) -> bool {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0usize;
@@ -74,12 +125,22 @@ pub fn has_multiple_statements(sql: &str) -> bool {
             '#' => in_line_comment = true,
             '/' if next == Some('*') => { in_block_comment = true; i += 2; continue; }
             ';' => {
+                // 尾分号放行（单语句的合法写法），但必须是**真正的尾部**：
+                // 分号之后只能出现空白与注释，且注释要一直延伸到字符串结束。
+                //
+                // 原先的写法是「rest 以 `--` 或 `#` 开头即视为尾注释」，这可被
+                // 绕过：**行注释在换行处结束**，其后的语句仍会执行。
+                //
+                //   实测（SQLite，2026-10-13）：
+                //     "SELECT 1; -- c\nDROP TABLE zz_sec;"
+                //     → is_read_only_sql 判为只读（放行）
+                //     → 驱动执行整串 → 表**真的被删**
+                //
+                // 改为「剥离尾部注释后必须为空」。
                 let rest: String = chars[i + 1..].iter().collect();
-                let rest_trimmed = rest.trim();
-                let tail_only = rest_trimmed.is_empty()
-                    || rest_trimmed.starts_with("--")
-                    || rest_trimmed.starts_with('#');
-                if !tail_only { return true; }
+                if !is_blank_or_comment_tail(&rest) {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -147,6 +208,55 @@ pub fn is_read_only_sql(sql: &str) -> bool {
 mod tests {
     use super::*;
 
+
+    /// 分号多语句：各类绕过形态必须被拦，合法尾注释必须放行。
+    ///
+    /// 这是安全回归防线。其中 `-- 注释\nDROP` 一例是**真实绕过**：
+    /// 初版实现把「以 `--` 开头」当作尾注释，但行注释在换行处结束，
+    /// 其后的语句仍会执行（SQLite 实测确实删表成功）。
+    #[test]
+    fn blocks_multi_statement_bypasses() {
+        // 必须拦下
+        for sql in [
+            "SELECT 1; DROP TABLE x",
+            "SELECT 1;DROP TABLE x",
+            "SELECT 1 ; DROP TABLE x",
+            "SELECT 1;\nDROP TABLE x",
+            "SELECT 1; -- c\nDROP TABLE x",       // ★ 行注释后仍接语句
+            "SELECT 1; -- c\nDROP TABLE x;",
+            "SELECT 1; /* c */ DROP TABLE x",
+            "SELECT 1; /* c */\nDROP TABLE x",
+            "SELECT 1; # c\nDROP TABLE x",        // ★ `#` 注释同理
+            "SELECT 1; /* 未闭合 DROP TABLE x",    // 未闭合块注释 → 保守拦下
+        ] {
+            assert!(
+                !is_read_only_sql(sql),
+                "应拦截（分号后仍有语句）: {:?}", sql
+            );
+        }
+
+        // 字符串/标识符内的分号不应误判为多语句
+        for sql in ["SELECT ';'", "SELECT \"a;b\"", "SELECT `a;b`"] {
+            assert!(
+                !has_multiple_statements(sql),
+                "字符串内的分号不算多语句: {:?}", sql
+            );
+        }
+
+        // 合法尾分号 / 尾注释必须放行
+        for sql in [
+            "SELECT 1;",
+            "SELECT 1 ;  ",
+            "SELECT 1; -- trailing comment",
+            "SELECT 1; /* block */",
+            "SELECT 1;\n",
+        ] {
+            assert!(
+                is_read_only_sql(sql),
+                "应放行（单语句）: {:?}", sql
+            );
+        }
+    }
     #[test]
     fn allows_read_only() {
         assert!(is_read_only_sql("SELECT * FROM t"));
