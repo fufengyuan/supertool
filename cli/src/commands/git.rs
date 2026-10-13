@@ -9,6 +9,11 @@ pub async fn cmd_git(runtime: &mut CliRuntime, action: &GitCommands) -> Result<(
             let repos: Vec<serde_json::Value> = runtime
                 .core
                 .db_read(|conn| {
+                    // 注意：这里是「手写列清单」，不是 SELECT * 的直通。
+                    // 因此每加一列都要在此同步 —— 曾经漏掉 name，
+                    // 导致 CLI 输出的仓库列表里没有仓库名（只有 path），
+                    // 而库里 name 一直有值（2026-10-13 实测发现）。
+                    // 加列时对照 core/src/db/git_repo.rs 的 GitRepo 结构体。
                     let mut stmt = conn
                         .prepare("SELECT * FROM git_repos ORDER BY createdAt DESC")
                         .expect("prepare git_repos");
@@ -16,6 +21,7 @@ pub async fn cmd_git(runtime: &mut CliRuntime, action: &GitCommands) -> Result<(
                         .query_map([], |row| {
                             Ok(serde_json::json!({
                                 "id": row.get::<_, String>("id")?,
+                                "name": row.get::<_, String>("name")?,
                                 "path": row.get::<_, String>("path")?,
                                 "remote": row.get::<_, Option<String>>("remote")?,
                                 "branch": row.get::<_, Option<String>>("branch")?,
