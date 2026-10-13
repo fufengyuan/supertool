@@ -232,7 +232,7 @@
               <label class="label py-1">
                 <span class="label-text text-xs">密码</span>
               </label>
-              <input v-model="emailConfig.password" type="password" class="input input-bordered input-sm" />
+              <input v-model="emailConfig.password" type="password" name="smtp-password" autocomplete="off" class="input input-bordered input-sm" />
             </div>
 
             <div class="form-control">

@@ -87,14 +87,22 @@
           <p class="text-xs text-base-content/60">
             关闭会降低账号安全性。需验证身份：
           </p>
+          <!-- 用户**自己**的账号密码：给 current-password，密码管理器可正常填充 -->
           <input
             v-model="disablePassword"
             type="password"
+            name="current-password"
+            autocomplete="current-password"
             class="input input-bordered input-sm w-full max-w-[240px]"
             placeholder="当前密码"
           />
+          <!-- 一次性验证码：one-time-code 让系统自动读取短信/验证器；
+               inputmode=numeric 在移动端弹数字键盘 -->
           <input
             v-model="disableCode"
+            name="totp-code"
+            autocomplete="one-time-code"
+            inputmode="numeric"
             class="input input-bordered input-sm w-full max-w-[240px] font-mono"
             placeholder="动态码或恢复码"
           />

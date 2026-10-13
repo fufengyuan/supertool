@@ -121,6 +121,8 @@
               <input
                 v-model="namedToken"
                 type="password"
+                name="cf-tunnel-token"
+                autocomplete="off"
                 class="input input-bordered input-xs w-full text-[11px] font-mono"
                 :placeholder="namedTokenConfigured ? '已配置（留空不修改）' : '粘贴 Cloudflare 隧道 Token'"
               />
