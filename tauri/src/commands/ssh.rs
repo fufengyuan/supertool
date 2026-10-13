@@ -13,7 +13,7 @@ pub async fn connect_server(
 
     // 从 DB 查找服务器配置
     let server = core.get_server_by_id(&server_id).await?;
-    let data = server.as_object().ok_or("服务器数据格式错误")?;
+    let data = server.as_object().ok_or_else(|| format!("未找到服务器: {}（可用 stool server list 核对 id）", server_id))?;
 
     // 构建 SSH 配置
     let config = json!({
@@ -67,7 +67,7 @@ pub async fn get_server_monitor(
 
     // 从 DB 获取服务器配置（不共享连接池中的 session，避免影响终端 shell）
     let server = core.get_server_by_id(&server_id).await?;
-    let data = server.as_object().ok_or("服务器数据格式错误")?;
+    let data = server.as_object().ok_or_else(|| format!("未找到服务器: {}（可用 stool server list 核对 id）", server_id))?;
     let config = json!({
         "id": data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
         "name": data.get("name").and_then(|v| v.as_str()).unwrap_or(""),

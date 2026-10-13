@@ -403,7 +403,7 @@ impl CoreService {
 
     /// Convert a serde_json::Value (from get_server_by_id) to SshServerConfig
     fn value_to_ssh_config(server_id: &str, server: &serde_json::Value) -> Result<SshServerConfig, String> {
-        let obj = server.as_object().ok_or("服务器数据格式错误")?;
+        let obj = server.as_object().ok_or_else(|| format!("未找到服务器: {}（可用 stool server list 核对 id）", server_id))?;
         Ok(SshServerConfig {
             id: server_id.to_string(),
             name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),

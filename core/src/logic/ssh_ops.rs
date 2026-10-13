@@ -68,7 +68,7 @@ impl super::CoreService {
         }
         // 从 DB 获取服务器信息并重连
         let server = self.get_server_by_id(server_id).await?;
-        let data = server.as_object().ok_or("服务器数据格式错误")?;
+        let data = server.as_object().ok_or_else(|| format!("未找到服务器: {}（可用 stool server list 核对 id）", server_id))?;
         let config = json!({
             "id": data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
             "name": data.get("name").and_then(|v| v.as_str()).unwrap_or(""),
