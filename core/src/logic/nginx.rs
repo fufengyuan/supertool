@@ -2338,7 +2338,12 @@ impl CoreService {
                     id: up_id.clone(),
                     preset_id: pid.clone(),
                     name: up.name.clone(),
-                    proxy_type: 0,
+                    // 必须沿用 parser 判定的类型：0=HTTP、1=Stream。
+                    // 原先硬编码 0，导致 `stream {}` 内的 upstream 被当作 HTTP
+                    // upstream → 生成时被写进 `http {}`，而 `stream` 内的
+                    // proxy_pass 仍引用它 → nginx 报
+                    //   no port in upstream "xxx"
+                    proxy_type: up.proxy_type,
                     strategy: up.strategy.clone(),
                     descr: up.descr.clone(),
                     param_json: if up.extra_params.is_empty() { String::new() } else { serde_json::to_string(&up.extra_params).unwrap_or_default() },

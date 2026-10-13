@@ -1218,7 +1218,9 @@ fn insert_parsed_to_db(
         let up_id = format!("up-{}", ui);
         conn.execute(
             "INSERT OR IGNORE INTO nginx_upstreams (id, presetId, name, strategy, proxyType, descr, paramJson, sort, createdAt, updatedAt) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            rusqlite::params![up_id, preset_id, up.name, up.strategy, 0, "", "", ui as i64, now, now],
+            // 必须沿用 parser 判定的类型（0=HTTP / 1=Stream）——硬编码 0 会让
+            // stream upstream 被写进 http 块，掩盖真实导入路径的同类缺陷。
+            rusqlite::params![up_id, preset_id, up.name, up.strategy, up.proxy_type, "", "", ui as i64, now, now],
         ).unwrap();
         for (si, srv) in up.servers.iter().enumerate() {
             let srv_id = format!("up-{}-srv-{}", ui, si);
@@ -1235,13 +1237,24 @@ fn insert_parsed_to_db(
     }
 
     // Servers with locations
-    // First collect unique certs from SSL servers
+    // First collect unique certs from SSL servers **and SSL streams**
+    // （生产导入路径同样两类都收：stream 走独立的 stream_cert_map。
+    //   原先只收 servers，导致 stream 的证书未注册、生成时解析不到，
+    //   产出 `listen X ssl;` 而无 ssl_certificate —— 与生产行为不一致。）
     let mut cert_map: Vec<(String, String, String)> = Vec::new();
     for srv in &config.servers {
         if srv.ssl != 0 && !srv.pem.is_empty() && !srv.key.is_empty() {
             let key = format!("{}|{}", srv.pem, srv.key);
             if !cert_map.iter().any(|(k, _, _)| k == &key) {
                 cert_map.push((key, srv.pem.clone(), srv.key.clone()));
+            }
+        }
+    }
+    for st in &config.streams {
+        if st.ssl != 0 && !st.pem.is_empty() && !st.key.is_empty() {
+            let key = format!("{}|{}", st.pem, st.key);
+            if !cert_map.iter().any(|(k, _, _)| k == &key) {
+                cert_map.push((key, st.pem.clone(), st.key.clone()));
             }
         }
     }
@@ -1358,9 +1371,20 @@ fn insert_parsed_to_db(
     // Streams
     for (sti, st) in config.streams.iter().enumerate() {
         let st_id = format!("stream-{}", sti);
+        // 与生产导入路径一致：按 pem|key 查已注册的证书 id。
+        // 原先硬编码 ""，导致 SSL stream 生成时无 ssl_certificate，
+        // 产出 `listen X ssl;` 的非法配置（nginx -t 报错）。
+        let resolved_cert_id = if st.ssl != 0 && !st.pem.is_empty() {
+            cert_lookup
+                .get(&format!("{}|{}", st.pem, st.key))
+                .cloned()
+                .unwrap_or_else(|| st.cert_id.clone())
+        } else {
+            st.cert_id.clone()
+        };
         conn.execute(
             "INSERT OR IGNORE INTO nginx_streams (id, presetId, listen, proxyUpstreamId, proxyPass, ssl, certId, protocol, descr, enabled, sort, paramJson, createdAt, updatedAt) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            rusqlite::params![st_id, preset_id, st.listen, st.proxy_upstream_id, st.proxy_pass, if st.ssl != 0 { 1 } else { 0 }, "", st.protocol, "", 1, sti as i64, "", now, now],
+            rusqlite::params![st_id, preset_id, st.listen, st.proxy_upstream_id, st.proxy_pass, if st.ssl != 0 { 1 } else { 0 }, resolved_cert_id, st.protocol, "", 1, sti as i64, "", now, now],
         ).unwrap();
     }
 }
@@ -2063,6 +2087,7 @@ fn round_trip_test_config(filename: &str) {
     assert!(stream_match, "{}: stream count mismatch", filename);
     assert!(loc_match, "{}: location count mismatch", filename);
 }
+
 
 #[test]
 fn test_all_nginx_configs() {
