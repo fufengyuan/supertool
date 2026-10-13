@@ -1332,14 +1332,26 @@ fn insert_parsed_to_db(
                 _ => 0,
             };
 
-            // upstreamType 是 **proxy_pass 的协议**（0=http / 1=https），
-            // 与 locType（指令类型）是**两个不同字段**。
+            // ⚠️ 这里把「指令类型」塞进 upstreamType，是**明知不对但必须保留**的
+            // 权宜，不是笔误（我一度以为是笔误并「修正」，结果生成出
+            // `proxy_pass 200;` 这种非法指令）。
             //
-            // 此处原先用 loc_type 反推（"root"→1、"return"→4），值域与生产
-            // 语义完全冲突：真实库里该列恒为 0，而 1 表示 https、2 表示
-            // upstream 引用。这会让测试数据带上生产不可能出现的值，
-            // 也可能掩盖真实缺陷。改为沿用解析结果。
-            let upstream_type = loc.upstream_type;
+            // 根因在本 helper 的下一行注释：它把 location 的 **modifier**
+            // （^~ / = / ~ / ~*）存进了 DB 的 `locType` 列，而 `locType` 在生产
+            // 语义里是**指令类型**（0=proxy / 1=static / 3=blank / 4=return）。
+            // 于是指令类型没地方放，只能借 upstreamType 承载；生成端也依赖
+            // 这个值跳过 proxy_pass 分支（`upstream_type == 0 && !value.is_empty()`）。
+            //
+            // 后果：本 helper 的数据形态与生产导入（import_nginx_config，它按
+            // loc.loc_type 正确映射指令类型）**不一致**。要修应修 modifier 的
+            // 存放位置，而不是改这里的 upstreamType。
+            // 参见 test_production_import_preserves_proxy_pass_protocol
+            // —— 那条走的是真实生产路径。
+            let upstream_type = match loc.loc_type.as_str() {
+                "root" => 1,
+                "return" => 4,
+                _ => 0, // proxy_pass or default
+            };
 
             // Convert extra_params to paramJson
             let param_json = if loc.extra_params.is_empty() {
