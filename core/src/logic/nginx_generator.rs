@@ -2854,6 +2854,115 @@ mod tests {
         );
     }
 
+    /// 对照原版 location type=1（静态 html）分支（ConfService:725-740）。
+    ///
+    /// 原版逻辑很简单，且**无附加条件**：
+    ///   alias/root + handlePath(rootPath)，随后 rootPage 非空则输出 index。
+    ///
+    /// supertool 额外做了三件事，其中「alias 自动补尾斜杠」与原版不一致；
+    /// 另两件（rootPath 为空时改写 return、含 $ 时跳过 handlePath）是扩展分支。
+    #[test]
+    fn compare_static_location_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        let mk = |id: &str, path: &str, root_type: &str, root_path: &str,
+                  root_page: &str, sort: i64| NginxLocation {
+            id: id.into(), server_id: "s1".into(), enabled: true,
+            path: path.into(), loc_type: 1, value: "".into(),
+            upstream_type: 0, upstream_id: "".into(), upstream_path: "".into(),
+            root_path: root_path.into(), root_page: root_page.into(),
+            root_type: root_type.into(), header: false, websocket: false,
+            cros: false, header_host: "".into(), return_url: "".into(),
+            return_path: false, param_json: "".into(), sort,
+            descr: "".into(), created_at: now.into(),
+        };
+        // root 形式（尾斜杠原样保留）
+        crate::db::nginx::add_nginx_location(&conn, &mk("l1", "/a/", "", "/var/www/a/", "", 0)).unwrap();
+        // alias 形式（**原版不补尾斜杠**）
+        crate::db::nginx::add_nginx_location(&conn, &mk("l2", "/b/", "alias", "/var/www/b", "", 1)).unwrap();
+        // root + index
+        crate::db::nginx::add_nginx_location(&conn, &mk("l3", "/c/", "", "/var/www/c", "index.html", 2)).unwrap();
+        // 变量路径（含 $，原版 handlePath 本就不动 $）
+        crate::db::nginx::add_nginx_location(&conn, &mk("l4", "/d/", "", "$document_root/sub", "", 3)).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+
+        assert!(conf.contains("root /var/www/a/;"), "root 应保留尾斜杠:\n{}", conf);
+        // **有意保留的差异**：原版对 alias 直接输出 handlePath(rootPath)，
+        // supertool 会补尾斜杠。nginx 官方文档（ngx_http_core_module, alias）：
+        //   location /i/ { alias /data/w3/images/; }
+        //   → 请求 /i/top.gif 取 /data/w3/images/top.gif
+        // 即尾斜杠参与 URI→路径的拼接；若用户填 `alias /var/www/b`（无斜杠）
+        // 且 location 为 `/b/`，nginx 会拼成 `/var/www/bx`（几乎必然是误配）。
+        // 故 supertool 的补斜杠是**更安全**的行为，此处不跟随原版。
+        assert!(
+            conf.contains("alias /var/www/b/;"),
+            "alias 应补尾斜杠（比原版更安全，防 URI 拼接误配）:\n{}", conf
+        );
+        assert!(conf.contains("index index.html;"), "index 应输出:\n{}", conf);
+        assert!(
+            conf.contains("root $document_root/sub;"),
+            "变量路径应保留 $:\n{}", conf
+        );
+    }
+
+    /// **有意保留的差异**：重定向（type=4）尊重用户设置的状态码。
+    ///
+    /// 原版硬编码 `return 301 <url>`（ConfService:745），**完全忽略**
+    /// `location.value`。而该字段在 UI 中是可选的（301/302），真实库中
+    /// 6 条 type=4 记录里 2 条填 301、**4 条填 302**。
+    ///
+    /// 若跟随原版，那 4 条会被静默写成 301（永久重定向）——浏览器与 CDN 会
+    /// 长期缓存 301，事后很难纠正。supertool 尊重 value（默认 302），
+    /// 与用户意图一致，故此处**不跟随原版**。
+    #[test]
+    fn keep_divergence_redirect_respects_status_code() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 0,
+            listen: "80".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "t.com".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        let mk = |id: &str, path: &str, value: &str, url: &str, sort: i64| NginxLocation {
+            id: id.into(), server_id: "s1".into(), enabled: true,
+            path: path.into(), loc_type: 4, value: value.into(),
+            upstream_type: 0, upstream_id: "".into(), upstream_path: "".into(),
+            root_path: "".into(), root_page: "".into(), root_type: "".into(),
+            header: false, websocket: false, cros: false, header_host: "".into(),
+            return_url: url.into(), return_path: false, param_json: "".into(),
+            sort, descr: "".into(), created_at: now.into(),
+        };
+        crate::db::nginx::add_nginx_location(&conn, &mk("l1", "/a/", "302", "/h5/index", 0)).unwrap();
+        crate::db::nginx::add_nginx_location(&conn, &mk("l2", "/b/", "301", "https://example.com/x", 1)).unwrap();
+        // value 为空 → 默认 302
+        crate::db::nginx::add_nginx_location(&conn, &mk("l3", "/c/", "", "/fallback", 2)).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        assert!(conf.contains("return 302 /h5/index;"), "应尊重用户设的 302:\n{}", conf);
+        assert!(conf.contains("return 301 https://example.com/x;"), "应尊重用户设的 301:\n{}", conf);
+        assert!(conf.contains("return 302 /fallback;"), "空值应默认 302:\n{}", conf);
+    }
+
     #[test]
     fn test_generate_server_with_ipv6() {
         let (conn, preset_id) = setup_test_db();
