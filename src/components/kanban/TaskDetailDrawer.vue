@@ -231,7 +231,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
+import { tauriCall } from '@/utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import LogContent from './LogContent.vue'
 
@@ -374,7 +374,7 @@ function handleAddComment() {
 async function loadTaskLog() {
   loadingLog.value = true
   try {
-    taskLog.value = await invoke<string>('kanban_get_task_log', { taskId: taskInfo.value.id })
+    taskLog.value = await tauriCall<string>('kanban_get_task_log', { taskId: taskInfo.value.id })
   } catch (e) {
     taskLog.value = `Failed to load log: ${e}`
   } finally {

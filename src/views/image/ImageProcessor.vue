@@ -620,7 +620,7 @@ import SamOverlay, { type SamPoint } from '@/components/image/SamOverlay.vue'
 import ImageEditorCanvas from '@/components/image/ImageEditorCanvas.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { parseDownloadPercent } from '@/utils/downloadProgress'
-import { invoke } from '@tauri-apps/api/core'
+import { tauriCall } from '@/utils/tauri-api'
 import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useImageEditor } from '@/composables/useImageEditor'
 import { useCollage } from '@/composables/useCollage'
@@ -771,7 +771,7 @@ onUnmounted(() => {
   unlistenRemoveBgProgress?.()
   unlistenAiProgress?.()
   window.removeEventListener('keydown', onKeydown)
-  invoke('clean_temp_dir', { maxAgeHours: 24 }).catch(() => {})
+  tauriCall('clean_temp_dir', { maxAgeHours: 24 }).catch(() => {})
 })
 
 /** AI 阶段 → 界面文案（未识别的阶段不编造，回退到"处理中"）。 */

@@ -4,12 +4,24 @@ import { defineComponent, nextTick } from 'vue'
 
 // ── Mocks ─────────────────────────────────────────────────────────────────
 
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(),
-}))
+// 组件已改为走项目统一的 `tauriCall`（`@/utils/tauri-api`），
+// 它内部按 isTauri() 分流到 Tauri IPC 或 Web `/api/invoke` —— 故测试在**这一层**打桩，
+// 而不是像以前那样 mock `@tauri-apps/api/core` 的裸 invoke
+// （那种打桩方式会让「组件绕过统一通道直接调 Tauri」的回归无法被发现）。
+//
+// `tauriCall` 的语义是「成功返回 data、失败抛错」，故这里把各用例原本的
+// mock 返回值统一包成 `{ success: true, data }`，保持断言不变。
+// 组件已改为走项目统一的 `tauriCall`（`@/utils/tauri-api`）：
+// 它内部按 isTauri() 分流到 Tauri IPC 或 Web `/api/invoke`，
+// 且**契约是「返回已解包的 data、失败抛错」**。
+// 因此 mock 必须直接返回解包后的值 —— 若在这里再包一层
+// `{ success, data }`，组件拿到的就是信封对象而非数组（我第一版犯过这个错：
+// 表现为 `tasks.value is not iterable`，因为 tauriCall 本身就是 mock，
+// 真正的解包逻辑不会执行）。
+vi.mock('@/utils/tauri-api', () => ({ tauriCall: vi.fn() }))
 
-import { invoke } from '@tauri-apps/api/core'
-const mockedInvoke = vi.mocked(invoke)
+import { tauriCall } from '@/utils/tauri-api'
+const mockedInvoke = vi.mocked(tauriCall)
 
 vi.mock('@/components/ui/SvgIcon.vue', () => ({
   default: defineComponent({

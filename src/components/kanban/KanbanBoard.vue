@@ -199,7 +199,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'KanbanBoard' })
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
+import { tauriCall } from '@/utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { useToast } from '@/composables/useToast'
 import KanbanColumn from './KanbanColumn.vue'
@@ -336,7 +336,7 @@ function canDropOnCol(colKey: string): boolean {
 
 // ── Data loading ─────────────────────────────────────────
 async function loadBoards() {
-  try { boards.value = await invoke<KanbanBoard[]>('kanban_list_boards') } catch (e) { console.error(e) }
+  try { boards.value = await tauriCall<KanbanBoard[]>('kanban_list_boards') } catch (e) { console.error(e) }
 }
 
 let tasksLoading = false
@@ -344,11 +344,11 @@ async function loadTasks() {
   // 防重入：6 秒轮询 + 操作后手动刷新可能重叠，慢响应时跳过本次
   if (tasksLoading) {return}
   tasksLoading = true
-  try { tasks.value = await invoke<KanbanTask[]>('kanban_list_tasks', { board: null, status: null, assignee: null }) } catch (e) { console.error(e) } finally { tasksLoading = false }
+  try { tasks.value = await tauriCall<KanbanTask[]>('kanban_list_tasks', { board: null, status: null, assignee: null }) } catch (e) { console.error(e) } finally { tasksLoading = false }
 }
 
 async function loadAssignees() {
-  try { assignees.value = await invoke('kanban_list_assignees') } catch (e) { console.error(e) }
+  try { assignees.value = await tauriCall('kanban_list_assignees') } catch (e) { console.error(e) }
 }
 
 async function refreshTasks() {
@@ -361,7 +361,7 @@ async function switchBoard(slug: string) {
   if (currentBoard.value?.slug === slug) {return}
   actionBusy.value = 'board-switch'
   try {
-    await invoke('kanban_switch_board', { slug })
+    await tauriCall('kanban_switch_board', { slug })
     await loadBoards()
     await loadTasks()
     selectedTask.value = null
@@ -376,7 +376,7 @@ async function handleCreateBoard() {
   if (!newBoardSlug.value.trim()) {return}
   actionBusy.value = 'board-create'
   try {
-    await invoke('kanban_create_board', {
+    await tauriCall('kanban_create_board', {
       slug: newBoardSlug.value.trim(),
       name: newBoardName.value.trim() || undefined,
       description: null, icon: null, color: null,
@@ -396,7 +396,7 @@ async function handleCreateBoard() {
 async function handleDispatch() {
   actionBusy.value = 'dispatch'
   try {
-    await invoke('kanban_dispatch', { dryRun: false, maxSpawns: null })
+    await tauriCall('kanban_dispatch', { dryRun: false, maxSpawns: null })
     await refreshTasks()
   } catch (e) {
     error.value = `Dispatch failed: ${e}`
@@ -408,7 +408,7 @@ async function handleDispatch() {
 // ── Task operations ──────────────────────────────────────
 async function showTaskDetail(task: KanbanTask) {
   try {
-    selectedTask.value = await invoke<KanbanTaskDetail>('kanban_show_task', { taskId: task.id })
+    selectedTask.value = await tauriCall<KanbanTaskDetail>('kanban_show_task', { taskId: task.id })
   } catch (e) {
     console.error(e)
     // 点击卡片无反应会让人困惑，至少给出可见提示
@@ -421,26 +421,26 @@ async function handleTaskAction(action: string, taskId: string, ...args: unknown
   try {
     switch (action) {
       case 'assign':
-        await invoke('kanban_assign_task', { taskId, assignee: args[0] }); break
+        await tauriCall('kanban_assign_task', { taskId, assignee: args[0] }); break
       case 'reclaim':
-        await invoke('kanban_reclaim_task', { taskId }); break
+        await tauriCall('kanban_reclaim_task', { taskId }); break
       case 'complete':
-        await invoke('kanban_complete_task', { taskId, summary: args[0] || null }); break
+        await tauriCall('kanban_complete_task', { taskId, summary: args[0] || null }); break
       case 'block': {
         // Tauri 中 window.prompt 不弹窗，改用组件内输入弹层
         pendingBlock.value = { taskId, reason: String(args[0] || 'Needs attention') }
         return
       }
       case 'unblock':
-        await invoke('kanban_unblock_task', { taskId }); break
+        await tauriCall('kanban_unblock_task', { taskId }); break
       case 'archive':
-        await invoke('kanban_archive_task', { taskId }); break
+        await tauriCall('kanban_archive_task', { taskId }); break
       case 'comment':
-        await invoke('kanban_add_comment', { taskId, body: args[0] }); break
+        await tauriCall('kanban_add_comment', { taskId, body: args[0] }); break
     }
     await loadTasks()
     if (selectedTask.value?.task.id === taskId) {
-      selectedTask.value = await invoke<KanbanTaskDetail>('kanban_show_task', { taskId })
+      selectedTask.value = await tauriCall<KanbanTaskDetail>('kanban_show_task', { taskId })
     }
   } catch (e) { console.error(e) }
 }
@@ -474,10 +474,10 @@ async function confirmBlock() {
   const { taskId, reason } = pendingBlock.value
   pendingBlock.value = null
   try {
-    await invoke('kanban_block_task', { taskId, reason })
+    await tauriCall('kanban_block_task', { taskId, reason })
     await loadTasks()
     if (selectedTask.value?.task.id === taskId) {
-      selectedTask.value = await invoke<KanbanTaskDetail>('kanban_show_task', { taskId })
+      selectedTask.value = await tauriCall<KanbanTaskDetail>('kanban_show_task', { taskId })
     }
   } catch (e) { console.error(e) }
 }
@@ -487,7 +487,7 @@ async function createTask(data: {
   title: string; body?: string; assignee?: string; parents?: string[]; priority?: number
 }) {
   try {
-    await invoke('kanban_create_task', {
+    await tauriCall('kanban_create_task', {
       title: data.title,
       body: data.body || null,
       assignee: data.assignee || null,

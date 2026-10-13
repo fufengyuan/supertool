@@ -264,7 +264,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'DiskCleaner' })
 import { ref, computed, onMounted } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
+import { tauriCall } from '@/utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { useToast } from '../composables/useToast'
 
@@ -419,7 +419,7 @@ async function scanCurrentDir() {
   dirScanning.value = true
   errorMessage.value = ''
   try {
-    dirEntries.value = await invoke('scan_directory', { path: currentPath.value })
+    dirEntries.value = await tauriCall('scan_directory', { path: currentPath.value })
   } catch (e: any) {
     errorMessage.value = e.message || '扫描失败'
   } finally {
@@ -455,7 +455,7 @@ async function scanCategories() {
   catScanning.value = true
   errorMessage.value = ''
   try {
-    categories.value = await invoke('scan_by_category', { path: categoryScanPath.value, limit: 50 })
+    categories.value = await tauriCall('scan_by_category', { path: categoryScanPath.value, limit: 50 })
   } catch (e: any) {
     errorMessage.value = e.message || '分类扫描失败'
   } finally {
@@ -466,7 +466,7 @@ async function scanCategories() {
 async function loadCachePaths() {
   cacheScanning.value = true
   try {
-    cachePaths.value = await invoke('get_cache_paths')
+    cachePaths.value = await tauriCall('get_cache_paths')
   } catch (e: any) {
     errorMessage.value = '缓存路径加载失败: ' + (e.message || '')
   } finally {
@@ -479,7 +479,7 @@ async function scanDuplicates() {
   errorMessage.value = ''
   try {
     const minSizeBytes = (dupMinSize.value || 100) * 1024
-    duplicateGroups.value = await invoke('find_duplicates', { path: dupScanPath.value, minSize: minSizeBytes })
+    duplicateGroups.value = await tauriCall('find_duplicates', { path: dupScanPath.value, minSize: minSizeBytes })
   } catch (e: any) {
     errorMessage.value = e.message || '重复文件扫描失败'
   } finally {
@@ -489,7 +489,7 @@ async function scanDuplicates() {
 
 async function loadDiskInfo() {
   try {
-    diskInfo.value = await invoke('get_disk_info')
+    diskInfo.value = await tauriCall('get_disk_info')
   } catch {}
 }
 
@@ -503,7 +503,7 @@ async function confirmDelete() {
   const { paths } = pendingDelete.value
   deleting.value = true
   try {
-    const result: any = await invoke('delete_items', { paths })
+    const result: any = await tauriCall('delete_items', { paths })
     const successCount = result.success?.length || 0
     const failedCount = result.failed?.length || 0
     const freedSize = formatSize(result.totalFreed || 0)
@@ -560,7 +560,7 @@ onMounted(async () => {
   loadCachePaths()
   // Detect home directory for default scan paths
   try {
-    const home = await invoke<string>('get_home_dir')
+    const home = await tauriCall<string>('get_home_dir')
     if (home) {
       defaultScanPath.value = home
       categoryScanPath.value = home

@@ -4,7 +4,7 @@ import { ref } from 'vue';
 import { useErrorHandler } from '../composables/useErrorHandler';
 import type { ViewMode } from '../types';
 import { getSetting, setSetting } from '../services/database';
-import { invoke } from '@tauri-apps/api/core';
+import { tauriCall } from '@/utils/tauri-api';
 
 // 需要持久化的状态键
 const STATE_KEYS = {
@@ -73,7 +73,7 @@ export const useAppStore = defineStore('app', () => {
           })
           .filter(Boolean)
         if (items.length > 0) {
-          await invoke('update_frequent_menu', { items })
+          await tauriCall('update_frequent_menu', { items })
         }
       } catch {}
     }, 500) // throttle: 500ms debounce
