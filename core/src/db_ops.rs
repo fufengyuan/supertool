@@ -61,12 +61,23 @@ pub async fn redis_keys_by_type(conn: &DbConnection, db_index: i64, type_filter:
     match conn {
         DbConnection::Redis(c) => {
             redis::cmd("SELECT").arg(db_index).query_async::<()>(&mut c.clone()).await.map_err(|e| format!("Redis SELECT failed: {}", e))?;
+            // 键按**字节**取回后再 lossy 解码。
+            //
+            // 原来这里直接反序列化成 (String, Vec<String>)，只要库里存在
+            // 一个非 UTF-8 键（序列化 blob、二进制键名等），整次 SCAN 就会报
+            // 「Cannot convert from UTF-8」，表现为**整个键列表展不开**。
+            //
+            // 同一问题在本仓库已修过两处：
+            //   commands_database.rs::redis_scan_all_keys   —— 注释写明了原因
+            //   db_ops.rs::redis_scan_keys（本文件内）       —— 用了 raw + lossy
+            // 唯独本函数漏了。此处对齐它们的做法。
             let mut all_keys: Vec<String> = Vec::new();
-            let mut cursor: String = "0".to_string();
+            let mut cursor: u64 = 0;
             loop {
-                let (new_cursor, batch): (String, Vec<String>) = redis::cmd("SCAN").arg(&cursor).arg("COUNT").arg(1000).query_async(&mut c.clone()).await.map_err(|e| format!("Redis SCAN failed: {}", e))?;
-                all_keys.extend(batch); cursor = new_cursor;
-                if cursor == "0" { break; }
+                let (new_cursor, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN").arg(cursor).arg("COUNT").arg(1000).query_async(&mut c.clone()).await.map_err(|e| format!("Redis SCAN failed: {}", e))?;
+                all_keys.extend(batch.iter().map(|k| String::from_utf8_lossy(k).into_owned()));
+                cursor = new_cursor;
+                if cursor == 0 { break; }
             }
             let mut keys_by_type: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
             for key in all_keys {
@@ -494,18 +505,28 @@ pub async fn redis_key_info(conn: &DbConnection, db_index: i64, key: &str) -> Re
 }
 
 /// Redis: scan keys with cursor-based iteration
+///
+/// 键按**字节**取回后再 lossy 解码（与 commands_database.rs 的同名修复一致）。
+///
+/// 原来直接反序列化成 (String, Vec<String>)：Redis 键是二进制安全的，
+/// 只要库里存在一个非 UTF-8 键（序列化 blob、二进制键名），整次 SCAN 就报
+/// 「Cannot convert from UTF-8」，表现为**键列表完全展不开**。
+/// 本函数是 MCP redis_keys 与 GUI 键列表的实际路径（经 redis_keys 进入）。
+///
+/// 同一问题本仓库已修过两处（commands_database.rs::redis_scan_all_keys、
+/// redis_scan_all_keys_raw），这里是第三处、也是 MCP 实际命中的那处。
 pub async fn redis_scan_keys(conn: &DbConnection, db_index: i64, pattern: &str, count: i64) -> Result<serde_json::Value, String> {
     match conn {
         DbConnection::Redis(c) => {
             redis::cmd("SELECT").arg(db_index).query_async::<()>(&mut c.clone()).await.map_err(|e| format!("Redis SELECT failed: {}", e))?;
             let mut keys = Vec::new();
-            let mut cursor: String = "0".to_string();
+            let mut cursor: u64 = 0;
             loop {
-                let (new_cursor, batch): (String, Vec<String>) = redis::cmd("SCAN").arg(&cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(count)
+                let (new_cursor, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN").arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(count)
                     .query_async(&mut c.clone()).await.map_err(|e| format!("Redis SCAN failed: {}", e))?;
-                keys.extend(batch);
+                keys.extend(batch.iter().map(|k| String::from_utf8_lossy(k).into_owned()));
                 cursor = new_cursor;
-                if cursor == "0" { break; }
+                if cursor == 0 { break; }
             }
             Ok(serde_json::json!({"success": true, "keys": keys}))
         }
