@@ -217,13 +217,17 @@ fn append_basic_settings(
 ) -> Result<(), String> {
     let settings = get_basic_settings_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
     for s in &settings {
-        if !s.name.is_empty() {
+        // 对齐原版：`name.trim() + " " + value.trim()` —— **两端都要 trim**。
+        // 原先非 block 分支直接用 s.name / s.value：值含尾部空白或换行时
+        // 会产出多余空格，甚至让分号独占一行（生成异常格式）。
+        let name = s.name.trim();
+        if !name.is_empty() {
             let trimmed = s.value.trim();
             if trimmed.starts_with('{') {
                 // Block-style basic setting (e.g. events { ... })
-                out.push_str(&format!("{} {}\n", s.name, trimmed));
+                out.push_str(&format!("{} {}\n", name, trimmed));
             } else {
-                out.push_str(&format!("{} {};\n", s.name, s.value));
+                out.push_str(&format!("{} {};\n", name, trimmed));
             }
         }
     }
@@ -2789,6 +2793,64 @@ mod tests {
         assert!(
             conf.contains("client_max_body_size 50m;"),
             "普通 param 应带分号输出:\n{}", conf
+        );
+    }
+
+    /// 对照原版 Basic 设置输出：**name 与 value 两端都要 trim**。
+    ///
+    /// 原版：`addValue(basic.getName().trim() + " " + basic.getValue().trim())`
+    /// supertool 原先非 block 分支直接用 `s.name` 与 `s.value`（均未 trim），
+    /// 值含尾部空白/换行时会产出多余空格，甚至让分号独占一行。
+    #[test]
+    fn compare_basic_settings_trim_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+
+        // 普通设置：name/value 两端含空白
+        crate::db::nginx::add_nginx_basic_setting(&conn, &NginxBasicSetting {
+            id: "b1".into(), preset_id: preset_id.clone(),
+            name: "  worker_processes  ".into(),
+            value: "  auto  ".into(),
+            sort: 0, created_at: "t".into(),
+        }).unwrap();
+
+        // 值以换行结尾（导入配置时常见）
+        crate::db::nginx::add_nginx_basic_setting(&conn, &NginxBasicSetting {
+            id: "b2".into(), preset_id: preset_id.clone(),
+            name: "pid".into(),
+            value: "/run/nginx.pid\n".into(),
+            sort: 1, created_at: "t".into(),
+        }).unwrap();
+
+        // block 形式（events { ... }）应保持原样的多行结构
+        crate::db::nginx::add_nginx_basic_setting(&conn, &NginxBasicSetting {
+            id: "b3".into(), preset_id: preset_id.clone(),
+            name: "events".into(),
+            value: "{\n  worker_connections 1024;\n}".into(),
+            sort: 2, created_at: "t".into(),
+        }).unwrap();
+
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+
+        assert!(
+            conf.contains("worker_processes auto;"),
+            "name/value 两端应被 trim（原版行为）:\n{}", conf
+        );
+        assert!(
+            !conf.contains("worker_processes  auto"),
+            "不应出现双空格:\n{}", conf
+        );
+        assert!(
+            conf.contains("pid /run/nginx.pid;"),
+            "尾部换行应被 trim，分号不得独占一行:\n{}", conf
+        );
+        assert!(
+            !conf.contains("\n;"),
+            "分号不应出现在行首:\n{}", conf
+        );
+        // block 形式仍保留多行
+        assert!(
+            conf.contains("events {"),
+            "block 形式的 basic setting 应保留:\n{}", conf
         );
     }
 
