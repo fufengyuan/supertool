@@ -34,7 +34,12 @@
         <SvgIcon name="sparkles" size="16" />
         <span>AI 模型</span>
       </button>
-      <button class="tab tab-bordered tab-sm flex items-center gap-1"
+      <!-- 数据与维护：【桌面端独占】。其面板依赖的命令在 web dispatch 里都没有
+           （备份 export_data / import_json / set_auto_backup、密钥 get_encryption_key /
+           rotate_encryption_key、审计 audit_list、数据目录 get/set_data_dir）。
+           Web 端渲染出来会挂满内部错误（如「读取密钥失败: Web 端暂未实现命令:
+           get_encryption_key」），故整块不渲染。 -->
+      <button v-if="isDesktop" class="tab tab-bordered tab-sm flex items-center gap-1"
         :class="tab === 'data' ? 'tab-active' : ''"
         @click="tab = 'data'">
         <SvgIcon name="download" size="16" />
@@ -131,12 +136,21 @@
     </div>
 
     <!-- ==================== 数据与维护 Tab（原独立菜单页合并：备份/磁盘清理/审计） ==================== -->
-    <div v-if="tab === 'data'" class="space-y-4">
+    <div v-if="tab === 'data' && isDesktop" class="space-y-4">
       <div class="bg-base-100 border border-base-content/10 rounded-xl p-5">
         <DataBackup />
       </div>
       <EncryptionKeyCard />
-      <div class="bg-base-100 border border-base-content/10 rounded-xl p-5">
+      <!-- 磁盘清理是**桌面端独占**能力：它扫描/删除的是「运行它的那台机器」的磁盘
+           （get_disk_info / scan_directory / scan_by_category / get_cache_paths /
+            find_duplicates / delete_items / get_home_dir / clean_temp_dir ——
+            这 8 个命令在 web dispatch 里**一个都没有**）。
+           Web 端不隐藏的话，面板会渲染出来但顶部挂一条红色内部错误：
+           「缓存路径加载失败: Web 端暂未实现命令: get_cache_paths」——
+           既把内部命令名泄露给用户，又让人以为功能坏了。
+           与 `canManageAccounts` 同一范式：前端隐藏只是体验优化，
+           真正的边界仍在后端（未实现的命令不会被执行）。 -->
+      <div v-if="isDesktop" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
         <DiskCleaner />
       </div>
       <div class="bg-base-100 border border-base-content/10 rounded-xl p-0 overflow-hidden">
@@ -223,7 +237,11 @@ const { toggleTheme } = useTheme()
 const { switchLanguage } = useLanguage()
 
 type SettingsTab = 'general' | 'notifications' | 'shortcuts' | 'about' | 'ai' | 'data' | 'remote' | 'accounts'
-const ALL_TABS: SettingsTab[] = ['general', 'notifications', 'shortcuts', 'about', 'ai', 'data', 'remote', 'accounts']
+/**
+ * 可切换的 Tab 全集。**桌面端独占**的 Tab 不列入（当前 `data` / `accounts`），
+ * 否则 Web 端可用 `?tab=data` 直接进入，看到满屏「暂未实现命令」的内部错误。
+ */
+const ALL_TABS: SettingsTab[] = ['general', 'notifications', 'shortcuts', 'about', 'ai', 'remote']
 // 支持 /settings?tab=ai 直达（AI 助手的「去配置模型」按钮会带这个参数过来）
 const initialTab = (route.query?.tab as SettingsTab) || 'general'
 const tab = ref<SettingsTab>(ALL_TABS.includes(initialTab) ? initialTab : 'general')
@@ -236,6 +254,14 @@ const dataDir = ref('')
 // 不再有 `isAdmin` 这个维度（历史实现曾让 Web 端管理员看到该 Tab，那不是产品形态）。
 // 前端隐藏只是体验优化，真正的边界在后端：非回环来源一律 403（webserver/src/admin.rs）。
 const canManageAccounts = computed(() => isTauri())
+
+/**
+ * 是否运行在桌面端（Tauri）。
+ *
+ * 用于隐藏**桌面端独占**的功能块（当前：磁盘清理 —— 它依赖的 8 个命令
+ * 在 Web 端一个都没实现，见模板处注释）。与 `canManageAccounts` 同源。
+ */
+const isDesktop = computed(() => isTauri())
 
 // ===== Web 模式账户（登录用户信息 + 退出登录；桌面端无登录概念，不渲染）=====
 const router = useRouter()
@@ -282,7 +308,7 @@ watch(
 onMounted(async () => {
   // Web 端停留 / 手动切到 ?tab=accounts 也不渲染（该 Tab 是桌面端独占）。
   // 桌面端无此限制，故只在 Web 端回落。
-  if (tab.value === 'accounts' && !canManageAccounts.value && !isTauri()) tab.value = 'general'
+  if (!isTauri() && (tab.value === 'accounts' || tab.value === 'data')) tab.value = 'general'
   await loadAppInfo()
 })
 </script>
