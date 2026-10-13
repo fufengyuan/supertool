@@ -625,6 +625,10 @@ async function downloadFile(file: any) {
 
 async function uploadFolder() {
   const result = await getTauriAPI().showOpenDialogForDirs()
+  if (result?.unsupported) {
+    toast.warning('浏览器模式不支持按本地路径上传目录，请在桌面端使用')
+    return
+  }
   if (result.canceled || !result.filePaths?.length) {return}
 
   const localDirPath = result.filePaths[0]
@@ -655,6 +659,11 @@ async function uploadFolder() {
 
 async function uploadFile() {
   const result = await getTauriAPI().showOpenDialog()
+  // Web 端拿不到本地绝对路径（上传链路要按路径读文件），明确告知而非静默无反应
+  if (result?.unsupported) {
+    toast.warning('浏览器模式不支持按本地路径上传文件，请在桌面端使用')
+    return
+  }
   if (result.canceled || !result.filePaths?.length) {return}
   await doUpload(result.filePaths)
 }

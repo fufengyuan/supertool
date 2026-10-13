@@ -3208,11 +3208,17 @@ export function getTauriAPI(): TauriAPI {
     updateGitRepo: async (id: number | string, repo: Record<string, unknown>): Promise<any> => { return tauriInvoke('update_git_repo', { id, data: repo }); },
     deleteGitRepo: async (id: number | string): Promise<any> => { return tauriInvoke('delete_git_repo', { id }); },
     validateGitRepoPath: async (path: string): Promise<any> => { return tauriCall('validate_repo_path', { path }); },
-    showOpenDialogForDirs: async (options?: { defaultPath?: string }): Promise<{ filePaths?: string[] }> => { 
+    showOpenDialogForDirs: async (options?: { defaultPath?: string }): Promise<{ filePaths?: string[]; canceled?: boolean; unsupported?: boolean }> => {
+      // Web 端无法取得**本地绝对路径**：plugin-dialog 未实现，浏览器沙箱也不给路径。
+      // 原先这里直接 await open() → 抛错 → 调用方普遍无 catch → 表现为「点了没反应」。
+      // 现在如实返回 canceled + unsupported，调用方可据此给出明确提示。
+      if (!isTauri()) {return { filePaths: [], canceled: true, unsupported: true }}
       const selected = await open({ directory: true, multiple: false, defaultPath: options?.defaultPath })
       return { filePaths: selected ? [selected] : [] }
     },
     showOpenDialog: async (options?: Record<string, unknown>): Promise<any> => {
+      // 同 showOpenDialogForDirs：Web 端取不到本地路径，如实返回而非抛错。
+      if (!isTauri()) {return { success: true, canceled: true, filePaths: [], unsupported: true }}
       const filters = (options?.filters as any[])?.map((f: any) => ({
         name: f.name || 'Files',
         extensions: f.extensions || ['*']
