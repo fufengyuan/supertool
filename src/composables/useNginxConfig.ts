@@ -31,11 +31,24 @@ export function useNginxConfig() {
 
   // Load servers for selector
   const loadServers = async () => {
+    // ⚠️ 两个请求必须**各自独立 try/catch**。
+    // 原先写在一个 try 里：`getServerGroups()` 抛错（Web 端未实现该命令，
+    // 实测 "Web 端暂未实现命令: get_server_groups"）会中断整个函数 ——
+    // 即使 `getAllServers()` 已成功赋值，错误仍把调用方拖进 catch，
+    // 表现为「新增预设」弹窗显示「去添加服务器」，
+    // 而库里明明有服务器（浏览器实测：库中 1 台 / UI 显示 0 台）。
+    //
+    // 分组属**可选**的辅助展示：拿不到就退化成平铺列表，不该让核心数据一起失效。
     try {
       servers.value = await getTauriAPI().getAllServers() || []
-      serverGroups.value = await getTauriAPI().getServerGroups() || []
     } catch (err) {
       handleError(err, { context: 'loadServers' })
+    }
+    try {
+      serverGroups.value = await getTauriAPI().getServerGroups() || []
+    } catch {
+      // 分组不可用（如 Web 端未实现）：静默降级为「无分组」，不打断服务器列表
+      serverGroups.value = []
     }
   }
 
