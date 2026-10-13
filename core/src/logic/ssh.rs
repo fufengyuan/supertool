@@ -35,6 +35,30 @@ pub struct ExecResult {
 /// 表现为「带了时间参数反而只搜到 1 条」。提到 16MB 并配合 `truncated` 标记回传。
 pub const MAX_COMMAND_OUTPUT: usize = 16 * 1024 * 1024;
 
+/// 远程命令的**有效时间上限**（秒）—— 由建连时设置的 TCP `read_timeout` 决定。
+///
+/// ## 为什么必须导出这个常量（而不是各处写死 30）
+///
+/// 本项目的 `cli/src/commands/server.rs` 与 MCP schema 都对外**声明**了
+/// `timeout` 参数（默认 60），但实现里从未读取它（`let _ = timeout;`），
+/// 真正生效的是下面建连时设的 socket 超时。调用方（尤其是 AI agent）
+/// 会以为 `timeout=600` 已生效 —— 这是**契约与实现脱节**。
+///
+/// 导出常量后，CLI/MCP 可以据此**如实告知**上限，而不用再抄一个字面量
+/// （同一事实两处定义正是本仓库反复踩到的缺陷模式）。
+///
+/// ## 为什么是 30 秒、为什么不能随便调大
+///
+/// 该值来自提交 d7946172（2026-05-09）修复「日志搜索卡死」——SSH 连接无超时
+/// 会导致调用方永久阻塞。副作用是它成了所有远程命令的硬上限。
+///
+/// 注意生效点在 **socket 层**（`tcp.set_read_timeout`），不在 ssh2 的
+/// `session.set_timeout`：后者管 SSH 协议层操作，管不到 channel 的 socket 读。
+/// 因此「在 CoreService 层包一个 tokio 超时」**只能缩短、不能延长**这个上限。
+/// 若要真正支持更长的命令超时，需把超时并入连接配置并在建连时设置
+/// （且要处理连接复用：`connect` 对已存在的 id 直接返回，改配置需重连才生效）。
+pub const SSH_COMMAND_READ_TIMEOUT_SECS: u64 = 30;
+
 /// SFTP 文件信息
 #[derive(Debug, Serialize)]
 pub struct SftpFile {
@@ -354,7 +378,9 @@ impl SshService {
             .map_err(|e| format!("TCP 连接失败: {}", e))?;
 
         // 设置 TCP 读写超时，防止阻塞读卡死
-        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(
+            SSH_COMMAND_READ_TIMEOUT_SECS,
+        )));
         let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(15)));
 
         let mut session = Session::new().map_err(|e| format!("创建 SSH 会话失败: {}", e))?;

@@ -345,7 +345,14 @@ pub enum ServerCommands {
         /// 要执行的命令
         command: String,
         /// 超时时间（秒）
-        #[arg(long, default_value = "60")]
+        ///
+        /// ⚠️ **当前不生效**：远程命令的有效上限由 SSH 建连时的 socket
+        /// read_timeout 固定为 30 秒，CLI 无法覆盖（超过该值的命令会失败并返回
+        /// 「Timed out waiting on socket」）。
+        ///
+        /// 默认值设为 30 而非原先的 60/120 —— 原先的默认值**本身就超过实际上限**，
+        /// 等于默认配置下长命令必然失败。待 SSH 层支持可配置超时后再放开。
+        #[arg(long, default_value = "30")]
         timeout: u64,
         /// 以 JSON 格式输出
         #[arg(short, long)]
@@ -444,7 +451,14 @@ pub enum ServerCommands {
         #[arg(long)]
         script: String,
         /// 超时时间（秒）
-        #[arg(long, default_value = "120")]
+        ///
+        /// ⚠️ **当前不生效**：远程命令的有效上限由 SSH 建连时的 socket
+        /// read_timeout 固定为 30 秒，CLI 无法覆盖（超过该值的命令会失败并返回
+        /// 「Timed out waiting on socket」）。
+        ///
+        /// 默认值设为 30 而非原先的 60/120 —— 原先的默认值**本身就超过实际上限**，
+        /// 等于默认配置下长命令必然失败。待 SSH 层支持可配置超时后再放开。
+        #[arg(long, default_value = "30")]
         timeout: u64,
         /// 以 JSON 格式输出
         #[arg(short, long)]
@@ -467,7 +481,14 @@ pub enum ServerCommands {
         /// 名称
         name: String,
         /// 超时时间（秒）
-        #[arg(long, default_value = "60")]
+        ///
+        /// ⚠️ **当前不生效**：远程命令的有效上限由 SSH 建连时的 socket
+        /// read_timeout 固定为 30 秒，CLI 无法覆盖（超过该值的命令会失败并返回
+        /// 「Timed out waiting on socket」）。
+        ///
+        /// 默认值设为 30 而非原先的 60/120 —— 原先的默认值**本身就超过实际上限**，
+        /// 等于默认配置下长命令必然失败。待 SSH 层支持可配置超时后再放开。
+        #[arg(long, default_value = "30")]
         timeout: u64,
         /// 以 JSON 格式输出
         #[arg(short, long)]

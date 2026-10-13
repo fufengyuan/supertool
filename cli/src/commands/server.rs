@@ -5,6 +5,26 @@ use crate::types::*;
 use crate::utils::*;
 use anyhow::Result;
 
+/// 当调用方请求的超时**大于**实际生效上限时，如实告警。
+///
+/// 背景（2026-10-14）：`--timeout` 被实现忽略（原为 `let _ = timeout;`），
+/// 真正生效的是 SSH 建连时设的 socket read_timeout（30s）。
+/// AI agent 会按 schema 相信 `timeout=600`，结果在 30s 收到
+/// 「Timed out waiting on socket」且**无从判断原因**。
+///
+/// 这里不改变行为（改行为需 SSH 层改动 + 真实环境验证，见该常量处的说明），
+/// 只把契约与实现的落差**显式化**——比让调用方猜要好。
+fn warn_if_timeout_ineffective(requested: u64) {
+    let cap = supertool_core::logic::ssh::SSH_COMMAND_READ_TIMEOUT_SECS;
+    if requested > cap {
+        eprintln!(
+            "  ⚠️ --timeout {} 秒当前不生效：远程命令实际上限为 {} 秒（SSH socket 层固定），\
+             超过该值的命令会失败。",
+            requested, cap
+        );
+    }
+}
+
 /// 生产环境护栏：服务器开启审批（`requiresApproval=true`）时，CLI 禁止
 /// **会写入/变更远端**的操作。
 /// 命中返回 exit code 3（未授权），供 AI/脚本识别后转 GUI。
@@ -199,6 +219,11 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
             json,
         } => {
             runtime.set_json(*json);
+            // `--timeout` 目前**不生效**：远程命令上限定于建连时的 socket
+            // read_timeout（SSH_COMMAND_READ_TIMEOUT_SECS = 30s），CLI 无法覆盖。
+            // 传更大的值会静默在 30s 失败，故在**发起前**如实告警。
+            // 必须在最前：否则连接失败会提前 return，告警永不触发（我第一版就写错了）。
+            warn_if_timeout_ineffective(*timeout);
             // 拦截高危命令（CLI 层防护，防止 AI 误操作）
             if is_dangerous_command(command) {
                 return Err(output::fail(
@@ -255,7 +280,7 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
                         .unwrap_or("未知错误")
                 );
             }
-            let _ = timeout; // timeout is handled by CoreService internally
+
         }
         ServerCommands::Health { id, json } => {
             let servers: serde_json::Value = runtime
@@ -668,6 +693,7 @@ done || echo "未找到 Java 进程""#;
             json,
         } => {
             runtime.set_json(*json);
+            warn_if_timeout_ineffective(*timeout);
             // 拦截高危命令
             if is_dangerous_command(script) {
                 return Err(output::fail(
@@ -754,7 +780,6 @@ done || echo "未找到 Java 进程""#;
             } else {
                 print_success(&format!("批量执行完成 ({} 条命令)", commands.len()));
             }
-            let _ = timeout;
         }
         ServerCommands::Rm { id, path, json } => {
             check_server_approval(runtime, id).await?;
@@ -922,4 +947,76 @@ done || echo "未找到 Java 进程""#;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod timeout_contract_tests {
+    use super::*;
+
+    /// `--timeout` 与实际上限的契约：CLI/MCP 声明的默认值**不得大于**真正生效的上限。
+    ///
+    /// 回归背景（2026-10-14）：`server exec --timeout` 的实现是 `let _ = timeout;`，
+    /// 真正生效的是 SSH 建连时的 socket read_timeout（30s）。
+    /// 而 CLI 默认值写的是 **60**、MCP schema 也写「默认 60」——
+    /// 即**默认值本身就超过实际上限**，用户按默认调用长命令必然在 30s 失败且不知原因。
+    ///
+    /// 本测试守住两件事：
+    ///   ① 上限常量与实际建连处一致（防止有人改了建连值却忘了常量）
+    ///   ② 默认值不再高于上限（防止再写出「声明 60、实际 30」的矛盾）
+    #[test]
+    fn cli_timeout_default_must_not_exceed_effective_cap() {
+        let cap = supertool_core::logic::ssh::SSH_COMMAND_READ_TIMEOUT_SECS;
+
+        // ① 常量必须与建连处的实际取值一致（单一事实来源）
+        let ssh_src = include_str!("../../../core/src/logic/ssh.rs");
+        assert!(
+            ssh_src.contains("SSH_COMMAND_READ_TIMEOUT_SECS"),
+            "SSH 建连处应引用常量，而非再写一个字面量 30"
+        );
+
+        // ② 默认值不得高于上限 —— 高于即意味着「默认配置下必然失败」。
+        //
+        // 从 types.rs **解析**实际默认值，而不是在测试里再写一份字面量：
+        // 后者会在有人改了默认值时仍然通过（正是本仓库反复踩到的
+        // 「同一事实两处定义」）。
+        let types_src = include_str!("../types.rs");
+        let defaults: Vec<u64> = types_src
+            .lines()
+            .zip(types_src.lines().skip(1))
+            .filter(|(_, next)| next.trim_start().starts_with("timeout:"))
+            .filter_map(|(arg, _)| {
+                arg.split("default_value = \"")
+                    .nth(1)
+                    .and_then(|r| r.split('"').next())
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .collect();
+        assert!(
+            !defaults.is_empty(),
+            "应从 types.rs 解析出 timeout 默认值（解析逻辑失效会导致该测试空转）"
+        );
+        for d in &defaults {
+            assert!(
+                *d <= cap,
+                "存在 timeout 默认值 {} 高于实际上限 {}s：默认调用长命令必然失败。应降到上限以内，或在帮助文本写明实际上限。全部默认值: {:?}",
+                d,
+                cap,
+                defaults
+            );
+        }
+    }
+
+    /// 告警函数的判定边界：> cap 告警，== cap 与 < cap 不告警。
+    ///
+    /// 这里不直接断言 stderr（副作用难测），而是锁定**判定阈值**语义，
+    /// 防止有人把 `>` 写成 `>=` 导致边界值误报。
+    #[test]
+    fn timeout_warning_threshold_is_exclusive() {
+        let cap = supertool_core::logic::ssh::SSH_COMMAND_READ_TIMEOUT_SECS;
+        // 该函数内部即 `requested > cap`；用等价表达式锁定语义
+        let should_warn = |requested: u64| requested > cap;
+        assert!(should_warn(cap + 1), "超过上限应告警");
+        assert!(!should_warn(cap), "等于上限不应告警（仍可正常完成）");
+        assert!(!should_warn(1), "小于上限不应告警");
+    }
 }

@@ -130,7 +130,9 @@ fn list_tools() -> Value {
             json!({
                 "id": { "type": "string", "description": "服务器 ID" },
                 "command": { "type": "string", "description": "要执行的命令" },
-                "timeout": { "type": "integer", "description": "超时秒数（默认 60）" },
+                // 如实描述：该参数**当前不生效**（实现不读取）。写清实际上限，
+                // 避免 AI 按 schema 相信自己设的超时已生效、失败后无从判断原因。
+                "timeout": { "type": "integer", "description": "超时秒数。⚠️ 当前不生效：远程命令上限定于 SSH socket 层 30 秒，超过该值的命令会失败" },
             }),
             &["id", "command"],
         ),
