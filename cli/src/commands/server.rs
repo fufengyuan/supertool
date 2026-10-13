@@ -5,9 +5,23 @@ use crate::types::*;
 use crate::utils::*;
 use anyhow::Result;
 
-/// 生产环境护栏：服务器开启审批（requiresApproval=true）时，CLI 完全禁止操作（读写都不行）。
+/// 生产环境护栏：服务器开启审批（`requiresApproval=true`）时，CLI 禁止
+/// **会写入/变更远端**的操作。
 /// 命中返回 exit code 3（未授权），供 AI/脚本识别后转 GUI。
-/// 服务器级审批门禁：`servers.requiresApproval = 1` 表示「生产环境，CLI 禁操作」。
+/// 服务器级审批门禁：`servers.requiresApproval = 1` 表示「生产环境，CLI 禁写」。
+///
+/// ## 覆盖范围（2026-10-14 核实，勿凭印象）
+///
+/// 本函数在 `cmd_server` 中只被 6 个**写操作**调用：
+/// Exec · Upload · Mkdir · ExecBatch · Rm · JavaRestart。
+///
+/// **只读命令不走本检查**：Read（SFTP 下载任意路径）、Health、Diagnose、JavaPs。
+/// 这一「写禁读放」的分层与 `database.rs` 一致（那里注释亦写明
+/// 「禁止写操作（只读查询放行）」），是有意的取舍：
+/// 只读诊断是排障的主要手段，全禁会让生产机无法用 CLI 查状态。
+///
+/// ⚠️ 原文写「读写都不行」与实现不符（曾误导排查），已按实际行为更正。
+/// 若将来决定改为「读写全禁」，需同时给上述 4 个只读命令加检查。
 ///
 /// 与 nginx 模块级的 `nginx_requires_approval` 是**两个独立层次**：
 /// 前者按服务器标记（用户显式声明"这台是生产"），后者按模块总开关。
