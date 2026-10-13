@@ -38,6 +38,7 @@ fn build_test_app() -> (
             crate::commands::database::db_disconnect,
             crate::commands::database::db_query,
             crate::commands::database::db_get_tables,
+            crate::commands::database::db_get_schemas,
             crate::commands::database::db_get_databases,
                 // Table introspection
             crate::commands::database::db_get_table_structure,

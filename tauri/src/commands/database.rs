@@ -28,8 +28,13 @@ pub async fn db_execute_write(id: String, sql: String) -> Result<serde_json::Val
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub async fn db_get_tables(id: String, db_name: String) -> Result<serde_json::Value, String> {
-    supertool_core::commands_database::db_get_tables(id, db_name).await
+pub async fn db_get_tables(id: String, db_name: String, schema: Option<String>) -> Result<serde_json::Value, String> {
+    supertool_core::commands_database::db_get_tables(id, db_name, schema).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn db_get_schemas(id: String) -> Result<serde_json::Value, String> {
+    supertool_core::commands_database::db_get_schemas(id).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -69,8 +74,8 @@ pub async fn db_get_table_primary_keys(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub async fn db_get_views(id: String, db_name: String) -> Result<serde_json::Value, String> {
-    supertool_core::commands_database::db_get_views(id, db_name).await
+pub async fn db_get_views(id: String, db_name: String, schema: Option<String>) -> Result<serde_json::Value, String> {
+    supertool_core::commands_database::db_get_views(id, db_name, schema).await
 }
 
 #[tauri::command(rename_all = "camelCase")]

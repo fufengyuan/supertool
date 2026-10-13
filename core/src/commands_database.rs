@@ -962,7 +962,55 @@ pub async fn db_execute_write(id: String, sql: String) -> Result<serde_json::Val
     }
 }
 
-pub async fn db_get_tables(id: String, db_name: String) -> Result<serde_json::Value, String> {
+/// 转义 PostgreSQL 标识符/字符串字面量（只用于 schema 名这类短标识）。
+fn pg_escape_literal(v: &str) -> String {
+    v.replace('\'', "''")
+}
+
+/// PostgreSQL 系统 schema：这些不出现在用户可见的 schema 树里。
+fn is_pg_system_schema(name: &str) -> bool {
+    name == "information_schema" || name == "pg_catalog" || name == "pg_toast" || name.starts_with("pg_temp_") || name.starts_with("pg_toast_temp_")
+}
+
+/// 列出 PostgreSQL 的 schema（用于「数据库 → schema → 表」多层树）。
+///
+/// 之前 PG 只查 `schemaname = 'public'`，非 public schema 的表完全不可见，
+/// 且树里缺少 schema 这一层。
+pub async fn db_get_schemas(id: String) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] db_get_schemas() called");
+    let conn = {
+        let pool = CONNECTION_POOL.lock().await;
+        pool.get(&id).cloned().ok_or_else(|| "Connection not found".to_string())?
+    };
+    match &conn {
+        DbConnection::Postgres(c) => {
+            let result = execute_postgres_query(
+                c.as_ref(),
+                "SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast') AND nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' ORDER BY nspname",
+            )
+            .await;
+            // 兜底过滤：权限/版本差异下仍可能回传系统 schema。
+            result.map(|mut v| {
+                if let Some(rows) = v.get_mut("rows").and_then(|r| r.as_array_mut()) {
+                    rows.retain(|row| {
+                        row.as_object()
+                            .and_then(|obj| obj.values().next())
+                            .and_then(|x| x.as_str())
+                            .map(|name| !is_pg_system_schema(name))
+                            .unwrap_or(true)
+                    });
+                }
+                v
+            })
+        }
+        DbConnection::MySql(_) => Ok(serde_json::json!({ "success": true, "rows": [] })),
+        DbConnection::Sqlite(_) => Ok(serde_json::json!({ "success": true, "rows": [] })),
+        _ => Ok(serde_json::json!({ "success": true, "rows": [] })),
+    }
+}
+
+/// `schema` 仅 PostgreSQL 使用；MySQL/SQLite 传 None。
+pub async fn db_get_tables(id: String, db_name: String, schema: Option<String>) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] db_get_tables() called");
     let conn = {
         let pool = CONNECTION_POOL.lock().await;
@@ -970,7 +1018,14 @@ pub async fn db_get_tables(id: String, db_name: String) -> Result<serde_json::Va
     };
     match &conn {
         DbConnection::MySql(p) => execute_mysql_query(p, &format!("SHOW TABLES FROM {}", quote_ident(&db_name, "mysql"))).await,
-        DbConnection::Postgres(c) => execute_postgres_query(c.as_ref(), "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename").await,
+        DbConnection::Postgres(c) => {
+            let s = pg_escape_literal(schema.as_deref().filter(|s| !s.is_empty()).unwrap_or("public"));
+            execute_postgres_query(
+                c.as_ref(),
+                &format!("SELECT tablename FROM pg_tables WHERE schemaname = '{}' ORDER BY tablename", s),
+            )
+            .await
+        }
         DbConnection::Sqlite(cfg) => execute_sqlite_query(cfg, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").await,
         _ => Err("Unsupported database type for listing tables".to_string()),
     }
@@ -1318,7 +1373,7 @@ pub async fn db_get_table_primary_keys(
     }
 }
 
-pub async fn db_get_views(id: String, db_name: String) -> Result<serde_json::Value, String> {
+pub async fn db_get_views(id: String, db_name: String, schema: Option<String>) -> Result<serde_json::Value, String> {
     let conn = {
         let pool = CONNECTION_POOL.lock().await;
         pool.get(&id).cloned().ok_or_else(|| "Connection not found".to_string())?
@@ -1335,9 +1390,10 @@ pub async fn db_get_views(id: String, db_name: String) -> Result<serde_json::Val
             .await
         }
         DbConnection::Postgres(c) => {
+            let s = pg_escape_literal(schema.as_deref().filter(|s| !s.is_empty()).unwrap_or("public"));
             execute_postgres_query(
                 c,
-                "SELECT table_name FROM information_schema.views WHERE table_schema='public'",
+                &format!("SELECT table_name FROM information_schema.views WHERE table_schema='{}'", s),
             )
             .await
         }
@@ -1394,8 +1450,8 @@ pub async fn db_compare_structures(
     let db_type = get_conn_type(&target_id).await;
 
     // Get table lists from both databases
-    let src_tables_result = db_get_tables(source_id.clone(), source_db.clone()).await;
-    let tgt_tables_result = db_get_tables(target_id.clone(), target_db.clone()).await;
+    let src_tables_result = db_get_tables(source_id.clone(), source_db.clone(), None).await;
+    let tgt_tables_result = db_get_tables(target_id.clone(), target_db.clone(), None).await;
 
     let src_tables: Vec<String> = match &src_tables_result {
         Ok(v) => v
@@ -3587,6 +3643,32 @@ mod tests {
         assert!(m.contains_key("idx_name_age"));
         let composite = &m["idx_name_age"];
         assert_eq!(composite["columns"].as_str().unwrap(), "name,age");
+    }
+
+    // ===== PostgreSQL schema 支持（数据库 → schema → 表/视图）=====
+
+    #[test]
+    fn pg_escape_literal_doubles_single_quotes() {
+        assert_eq!(pg_escape_literal("public"), "public");
+        assert_eq!(pg_escape_literal("o'brien"), "o''brien");
+        // 防注入：分号/注释符在字面量内不再有语义
+        assert_eq!(pg_escape_literal("a'; DROP SCHEMA public; --"), "a''; DROP SCHEMA public; --");
+    }
+
+    #[test]
+    fn is_pg_system_schema_filters_internal_namespaces() {
+        for sys in [
+            "information_schema",
+            "pg_catalog",
+            "pg_toast",
+            "pg_temp_1",
+            "pg_toast_temp_1",
+        ] {
+            assert!(is_pg_system_schema(sys), "{sys} 应被判为系统 schema");
+        }
+        for user in ["public", "app", "pgdata", "myschema"] {
+            assert!(!is_pg_system_schema(user), "{user} 不应被判为系统 schema");
+        }
     }
 
     #[test]

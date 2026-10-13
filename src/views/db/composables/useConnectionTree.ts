@@ -38,8 +38,10 @@ export function useConnectionTree(
     isConnectionExpanded: (id: string) => boolean
     areTablesExpanded: (id: string) => boolean
     isDatabaseExpanded: (connId: string, dbName: string) => boolean
-    areDbTablesExpanded: (connId: string, dbName: string) => boolean
-    areDbViewsExpanded: (connId: string, dbName: string) => boolean
+    areDbTablesExpanded: (connId: string, dbName: string, schema?: string) => boolean
+    areDbViewsExpanded: (connId: string, dbName: string, schema?: string) => boolean
+    /** schema 节点是否展开（仅 PostgreSQL 使用） */
+    isSchemaExpanded?: (connId: string, dbName: string, schema: string) => boolean
     isRedisDatabaseExpanded: (connId: string, dbIndex: number) => boolean
     isRedisFolderExpanded: (connId: string, dbIndex: number, folderPath: string) => boolean
     /** 展开状态的真实 Set：watch 必须追踪 Set 本体，函数式 isXxxExpanded 收集不到依赖 */
@@ -47,6 +49,7 @@ export function useConnectionTree(
       connections: Set<string>
       tables: Set<string>
       databases: Set<string>
+      schemas: Set<string>
       dbTables: Set<string>
       dbViews: Set<string>
       redisDatabases: Set<string>
@@ -83,11 +86,15 @@ const searchQuery = ref('')
 const databases = ref<Record<string, string[]>>({})
 const loadingDatabases = ref<Record<string, boolean>>({})
 
-// Tables per database (key: "connId:dbName")
+// Schemas per database (key: "connId:dbName") — 仅 PostgreSQL 使用
+const dbSchemas = ref<Record<string, string[]>>({})
+const loadingSchemas = ref<Record<string, boolean>>({})
+
+// Tables per database (key: "connId:dbName"，PostgreSQL 为 "connId:dbName:schema")
 const dbTables = ref<Record<string, string[]>>({})
 const loadingTables = ref<Record<string, boolean>>({})
 
-// Views per database (key: "connId:dbName")
+// Views per database (key: "connId:dbName"，PostgreSQL 为 "connId:dbName:schema")
 const dbViews = ref<Record<string, string[]>>({})
 const loadingViews = ref<Record<string, boolean>>({})
 
@@ -122,13 +129,13 @@ function getTableTooltip(connId: string, table: string): string {
   return comment ? `${table} — ${comment}` : table
 }
 
-async function loadTableComments(connId: string, dbName: string, tables: string[]) {
+async function loadTableComments(connId: string, dbName: string, tables: string[], schema?: string) {
   if (!tables || tables.length === 0) {return}
   const conn = props.sortedConnections.find(c => c.id === connId)
   if (!conn || conn.type === 'redis') {return}
 
-  // Skip if already loaded for this db
-  const loadKey = `${connId}:${dbName}`
+  // Skip if already loaded for this db/schema
+  const loadKey = schema ? `${connId}:${dbName}:${schema}` : `${connId}:${dbName}`
   if (loadingTableComments.value[loadKey]) {return}
   loadingTableComments.value[loadKey] = true
 
@@ -139,8 +146,9 @@ async function loadTableComments(connId: string, dbName: string, tables: string[
       const dbCond = safeDb ? `TABLE_SCHEMA = '${safeDb}'` : 'TABLE_SCHEMA = DATABASE()'
       sql = `SELECT TABLE_NAME, TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE ${dbCond} AND TABLE_TYPE = 'BASE TABLE'`
     } else if (conn.type === 'postgresql') {
-      // Use dbName as schema name, fall back to 'public'
-      const safeSchema = dbName ? dbName.replace(/'/g, "''") : 'public'
+      // schema 优先，其次 dbName（历史行为），最后回退 public
+      const rawSchema = schema || dbName || 'public'
+      const safeSchema = rawSchema.replace(/'/g, "''")
       sql = `SELECT t.tablename AS table_name, pg_catalog.obj_description(c.oid, 'pg_class') AS table_comment FROM pg_tables t LEFT JOIN pg_class c ON c.relname = t.tablename AND c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = t.schemaname) WHERE t.schemaname = '${safeSchema}'`
     } else {
       // SQLite: no native table comment support
@@ -170,8 +178,8 @@ async function loadTableComments(connId: string, dbName: string, tables: string[
 
 // ============ Search Filtering ============
 
-function hasMatchingTables(connId: string, dbName: string): boolean {
-  const key = dbKey(connId, dbName)
+function hasMatchingTables(connId: string, dbName: string, schema?: string): boolean {
+  const key = dbKey(connId, dbName, schema)
   const tables = dbTables.value[key] || []
   const views = dbViews.value[key] || []
   return tables.some(t => matchesSearch(t)) || views.some(v => matchesSearch(v))
@@ -180,18 +188,39 @@ function hasMatchingTables(connId: string, dbName: string): boolean {
 function getFilteredDatabases(connId: string): string[] {
   const dbs = databases.value[connId] || []
   if (!searchQuery.value.trim()) {return dbs}
-  return dbs.filter(db => matchesSearch(db) || hasMatchingTables(connId, db))
+  return dbs.filter(db => {
+    if (matchesSearch(db)) {return true}
+    // PostgreSQL：数据库下还有 schema 一层，任一 schema 有匹配即保留该库
+    const schemaList = dbSchemas.value[dbKey(connId, db)] || []
+    if (schemaList.length > 0) {
+      return schemaList.some(s => hasMatchingTables(connId, db, s))
+    }
+    return hasMatchingTables(connId, db)
+  })
 }
 
-function getFilteredTables(connId: string, dbName: string): string[] {
-  const key = dbKey(connId, dbName)
+function getFilteredSchemas(connId: string, dbName: string): string[] {
+  const schemas = dbSchemas.value[dbKey(connId, dbName)] || []
+  if (!searchQuery.value.trim()) {return schemas}
+  return schemas.filter(s => matchesSearch(s) || hasMatchingTables(connId, dbName, s))
+}
+
+/** schema 节点是否展开：优先用父组件传入的 Set（watch 可追踪），回退到函数式判断。 */
+function isSchemaNodeExpanded(connId: string, dbName: string, schema: string): boolean {
+  const set = props.expandedSets?.schemas
+  if (set) {return set.has(dbKey(connId, dbName, schema))}
+  return props.isSchemaExpanded ? props.isSchemaExpanded(connId, dbName, schema) : false
+}
+
+function getFilteredTables(connId: string, dbName: string, schema?: string): string[] {
+  const key = dbKey(connId, dbName, schema)
   const tables = dbTables.value[key] || []
   if (!searchQuery.value.trim()) {return tables}
   return tables.filter(t => matchesSearch(t))
 }
 
-function getFilteredViews(connId: string, dbName: string): string[] {
-  const key = dbKey(connId, dbName)
+function getFilteredViews(connId: string, dbName: string, schema?: string): string[] {
+  const key = dbKey(connId, dbName, schema)
   const views = dbViews.value[key] || []
   if (!searchQuery.value.trim()) {return views}
   return views.filter(v => matchesSearch(v))
@@ -330,6 +359,23 @@ function expandAllForSearch() {
         if (!props.isDatabaseExpanded(conn.id, dbName)) {
           emit('toggle-database', conn.id, dbName)
         }
+        // PostgreSQL：先展开 schema 层，再展开该 schema 下的表/视图分组
+        const schemaList = dbSchemas.value[dbKey(conn.id, dbName)] || []
+        if (schemaList.length > 0) {
+          for (const schema of schemaList) {
+            if (!hasMatchingTables(conn.id, dbName, schema)) {continue}
+            if (props.isSchemaExpanded && !props.isSchemaExpanded(conn.id, dbName, schema)) {
+              emit('toggle-schema', conn.id, dbName, schema)
+            }
+            if (!props.areDbTablesExpanded(conn.id, dbName, schema)) {
+              emit('toggle-db-tables', conn.id, dbName, schema)
+            }
+            if (!props.areDbViewsExpanded(conn.id, dbName, schema)) {
+              emit('toggle-db-views', conn.id, dbName, schema)
+            }
+          }
+          continue
+        }
         if (hasMatchingTables(conn.id, dbName)) {
           if (!props.areDbTablesExpanded(conn.id, dbName)) {
             emit('toggle-db-tables', conn.id, dbName)
@@ -389,30 +435,57 @@ function showContextMenu(x: number, y: number, items: (ContextMenuItem | Context
 
 // ============ Event Handlers ============
 
-function dbKey(connId: string, dbName: string): string {
-  return `${connId}:${dbName}`
+function dbKey(connId: string, dbName: string, schema?: string): string {
+  return schema ? `${connId}:${dbName}:${schema}` : `${connId}:${dbName}`
 }
 
 function onToggleDatabase(connId: string, dbName: string) {
   emit('toggle-database', connId, dbName)
 }
 
-function onToggleDbTables(connId: string, dbName: string) {
-  emit('toggle-db-tables', connId, dbName)
-  // Auto-load table comments when expanding
-  const key = dbKey(connId, dbName)
+function onToggleSchema(connId: string, dbName: string, schema: string) {
+  emit('toggle-schema', connId, dbName, schema)
+}
+
+function onToggleSchemaTables(connId: string, dbName: string, schema: string) {
+  emit('toggle-db-tables', connId, dbName, schema)
+  const key = dbKey(connId, dbName, schema)
   const tables = dbTables.value[key]
   if (tables && tables.length > 0) {
-    loadTableComments(connId, dbName, tables)
+    loadTableComments(connId, dbName, tables, schema)
   }
 }
 
-function onToggleDbViews(connId: string, dbName: string) {
-  emit('toggle-db-views', connId, dbName)
+function onToggleSchemaViews(connId: string, dbName: string, schema: string) {
+  emit('toggle-db-views', connId, dbName, schema)
 }
 
-function onSelectTable(connId: string, table: string, dbName?: string) {
-  emit('select-table', connId, table, dbName)
+function onToggleDbTables(connId: string, dbName: string, schema?: string) {
+  emit('toggle-db-tables', connId, dbName, schema)
+  // Auto-load table comments when expanding
+  const key = dbKey(connId, dbName, schema)
+  const tables = dbTables.value[key]
+  if (tables && tables.length > 0) {
+    loadTableComments(connId, dbName, tables, schema)
+  }
+}
+
+function onToggleDbViews(connId: string, dbName: string, schema?: string) {
+  emit('toggle-db-views', connId, dbName, schema)
+}
+
+/**
+ * PostgreSQL 非 public schema 的表，下游（表数据/结构/pg_qualify_table）靠 search_path
+ * 解析不到，必须让表名自带 schema 限定。public 保持裸表名，避免历史行为变化。
+ */
+function pgQualifiedTable(connId: string, table: string, schema?: string): string {
+  const conn = props.sortedConnections.find(c => c.id === connId)
+  if (conn?.type !== 'postgresql' || !schema || schema === 'public') {return table}
+  return `${schema}.${table}`
+}
+
+function onSelectTable(connId: string, table: string, dbName?: string, schema?: string) {
+  emit('select-table', connId, pgQualifiedTable(connId, table, schema), dbName)
 }
 
 // ============ Redis Helpers ============
@@ -719,17 +792,19 @@ function onFolderContext(event: MouseEvent, conn: DBConnection) {
   showContextMenu(event.clientX, event.clientY, items)
 }
 
-function onTableContext(event: MouseEvent, conn: DBConnection, table: string, dbName?: string) {
+function onTableContext(event: MouseEvent, conn: DBConnection, table: string, dbName?: string, schema?: string) {
+  // PostgreSQL 非 public schema：表名加 schema 限定，下游命令才能定位
+  const ref = pgQualifiedTable(conn.id, table, schema)
   const items: (ContextMenuItem | ContextMenuSeparator)[] = [
     {
       icon: ctxIcon('barChart'),
       label: '查看数据',
-      action: () => { emit('open-table-data', conn.id, table, dbName); closeContextMenu() }
+      action: () => { emit('open-table-data', conn.id, ref, dbName); closeContextMenu() }
     },
     {
       icon: ctxIcon('file'),
       label: '查看结构',
-      action: () => { emit('open-table-structure', conn.id, table, dbName); closeContextMenu() }
+      action: () => { emit('open-table-structure', conn.id, ref, dbName); closeContextMenu() }
     },
     { separator: true },
     {
@@ -744,29 +819,30 @@ function onTableContext(event: MouseEvent, conn: DBConnection, table: string, db
     {
       icon: ctxIcon('pencil'),
       label: '生成 SELECT 查询',
-      action: () => { emit('open-sql', conn.id, table, dbName); closeContextMenu() }
+      action: () => { emit('open-sql', conn.id, ref, dbName); closeContextMenu() }
     },
     { separator: true },
     {
       icon: ctxIcon('trash'),
       label: '删除表',
-      action: () => { emit('delete-table', conn.id, table, dbName); closeContextMenu() }
+      action: () => { emit('delete-table', conn.id, ref, dbName); closeContextMenu() }
     }
   ]
   showContextMenu(event.clientX, event.clientY, items)
 }
 
-function onViewContext(event: MouseEvent, conn: DBConnection, view: string, dbName?: string) {
+function onViewContext(event: MouseEvent, conn: DBConnection, view: string, dbName?: string, schema?: string) {
+  const ref = pgQualifiedTable(conn.id, view, schema)
   const items: (ContextMenuItem | ContextMenuSeparator)[] = [
     {
       icon: ctxIcon('barChart'),
       label: '查看数据',
-      action: () => { emit('open-table-data', conn.id, view, dbName); closeContextMenu() }
+      action: () => { emit('open-table-data', conn.id, ref, dbName); closeContextMenu() }
     },
     {
       icon: ctxIcon('file'),
       label: '查看结构',
-      action: () => { emit('open-table-structure', conn.id, view, dbName); closeContextMenu() }
+      action: () => { emit('open-table-structure', conn.id, ref, dbName); closeContextMenu() }
     },
     { separator: true },
     {
@@ -843,47 +919,117 @@ watch(
   { immediate: true }
 )
 
-// Load tables when database Tables folder expands.
+// Load schemas when a PostgreSQL database node expands.
+// PostgreSQL 的树是「数据库 → schema → 表/视图」，MySQL/SQLite 没有这一层。
+watch(
+  () => {
+    const dbs = props.expandedSets?.databases
+    const dbsSize = dbs ? dbs.size : -1
+    return props.sortedConnections.flatMap(conn => {
+      if (conn.type !== 'postgresql') {return []}
+      const dbList = databases.value[conn.id] || []
+      return dbList.map(dbName => ({
+        connId: conn.id,
+        dbName,
+        conn,
+        k: dbKey(conn.id, dbName),
+        expanded: dbs ? dbs.has(dbKey(conn.id, dbName)) : props.isDatabaseExpanded(conn.id, dbName),
+        _dbsSize: dbsSize,
+      }))
+    })
+  },
+  async (items) => {
+    for (const item of items) {
+      if (item.expanded && dbSchemas.value[item.k] === undefined && !loadingSchemas.value[item.k]) {
+        loadingSchemas.value[item.k] = true
+        try {
+          await ensureConnected(item.conn)
+          const result = await getTauriAPI().dbGetSchemas(item.connId)
+          let list: string[] = []
+          if (result && result.success && Array.isArray(result.schemas)) {
+            list = result.schemas
+          }
+          // 兜底：后端拿不到（旧版本/权限受限）时至少保留 public，避免树整层空白
+          if (list.length === 0) {list = ['public']}
+          dbSchemas.value[item.k] = list
+        } catch (e) {
+          console.error('[ConnectionTree] Failed to load schemas:', e)
+          dbSchemas.value[item.k] = ['public']
+        } finally {
+          loadingSchemas.value[item.k] = false
+        }
+      }
+    }
+  },
+  {}
+)
+
+// Load tables when database/schema Tables folder expands.
 // 依赖追踪说明：`areDbTablesExpanded()` 是函数，watch 收集不到它的内部依赖；
 // 而 Set 直接传给 has() 也不总能建立依赖。这里显式读取 Set 的 size，
-// 并用展开项列表的快照做比较，确保「展开数据库」「展开表分组」都能触发加载。
+// 并用展开项列表的快照做比较，确保「展开数据库」「展开 schema」「展开表分组」都能触发加载。
 watch(
   () => {
     const dbs = props.expandedSets?.databases
     const tabs = props.expandedSets?.dbTables
+    const schemas = props.expandedSets?.schemas
     const dbsSize = dbs ? dbs.size : -1
     const tabsSize = tabs ? tabs.size : -1
-    // 把两个 size 拼进返回值，size 变化即触发（展开/收起必然改变 size）
+    const schemasSize = schemas ? schemas.size : -1
+    // 把几个 size 拼进返回值，size 变化即触发（展开/收起必然改变 size）
     return props.sortedConnections.flatMap(conn => {
       if (conn.type === 'redis') {return []}
       const dbList = databases.value[conn.id] || []
-      return dbList.map(dbName => {
+      return dbList.flatMap(dbName => {
+        // PostgreSQL：表挂在 schema 下，逐 schema 展开
+        if (conn.type === 'postgresql') {
+          const schemaList = dbSchemas.value[dbKey(conn.id, dbName)] || []
+          return schemaList.map(schema => ({
+            connId: conn.id,
+            dbName,
+            schema,
+            conn,
+            key: dbKey(conn.id, dbName, schema),
+            expanded: tabs ? tabs.has(dbKey(conn.id, dbName, schema)) : props.areDbTablesExpanded(conn.id, dbName, schema),
+            _dbsSize: dbsSize,
+            _tabsSize: tabsSize,
+            _schemasSize: schemasSize,
+          }))
+        }
         const k = dbKey(conn.id, dbName)
-        return {
+        return [{
           connId: conn.id,
           dbName,
+          schema: undefined as string | undefined,
           conn,
+          key: k,
           expanded: tabs ? tabs.has(k) : props.areDbTablesExpanded(conn.id, dbName),
           _dbsSize: dbsSize,
           _tabsSize: tabsSize,
-        }
+          _schemasSize: schemasSize,
+        }]
       })
     })
   },
   async (items) => {
     for (const item of items) {
-      const key = dbKey(item.connId, item.dbName)
+      const key = item.key
       if (item.expanded && dbTables.value[key] === undefined && !loadingTables.value[key]) {
         loadingTables.value[key] = true
         try {
           await ensureConnected(item.conn)
-          const result = await getTauriAPI().dbGetTables(item.connId, item.dbName)
+          const result = await getTauriAPI().dbGetTables(item.connId, item.dbName, item.schema)
           if (result && typeof result === 'object' && 'tables' in result) {
             dbTables.value[key] = (result.success ? (result.tables || []) : []) as string[]
           } else if (Array.isArray(result)) {
             dbTables.value[key] = result
           } else {
             dbTables.value[key] = []
+          }
+          // 展开即加载表注释（与 onToggleDbTables 行为一致，覆盖自动展开/搜索展开场景）
+          const loaded = dbTables.value[key]
+          if (loaded && loaded.length > 0) {
+            loadTableComments(item.connId, item.dbName, loaded, item.schema)
           }
         } catch (e) {
           console.error('[ConnectionTree] Failed to load tables:', e)
@@ -897,30 +1043,59 @@ watch(
   {}
 )
 
-// Load views when database Views folder expands
+// Load views when database/schema Views folder expands
 watch(
-  () => props.sortedConnections.flatMap(conn => {
-    if (conn.type === 'redis') {return []}
-    const dbList = databases.value[conn.id] || []
-    return dbList.map(dbName => ({
-      connId: conn.id,
-      dbName,
-      conn,
-      expanded: (() => {
-        const set = props.expandedSets?.dbViews
-        return set ? set.has(dbKey(conn.id, dbName)) : props.areDbViewsExpanded(conn.id, dbName)
-      })()
-    }))
-  }),
+  () => {
+    const dbs = props.expandedSets?.databases
+    const views = props.expandedSets?.dbViews
+    const schemas = props.expandedSets?.schemas
+    const dbsSize = dbs ? dbs.size : -1
+    const viewsSize = views ? views.size : -1
+    const schemasSize = schemas ? schemas.size : -1
+    return props.sortedConnections.flatMap(conn => {
+      if (conn.type === 'redis') {return []}
+      const dbList = databases.value[conn.id] || []
+      return dbList.flatMap(dbName => {
+        if (conn.type === 'postgresql') {
+          const schemaList = dbSchemas.value[dbKey(conn.id, dbName)] || []
+          return schemaList.map(schema => ({
+            connId: conn.id,
+            dbName,
+            schema,
+            conn,
+            key: dbKey(conn.id, dbName, schema),
+            expanded: views ? views.has(dbKey(conn.id, dbName, schema)) : props.areDbViewsExpanded(conn.id, dbName, schema),
+            _dbsSize: dbsSize,
+            _viewsSize: viewsSize,
+            _schemasSize: schemasSize,
+          }))
+        }
+        const k = dbKey(conn.id, dbName)
+        return [{
+          connId: conn.id,
+          dbName,
+          schema: undefined as string | undefined,
+          conn,
+          key: k,
+          expanded: views ? views.has(k) : props.areDbViewsExpanded(conn.id, dbName),
+          _dbsSize: dbsSize,
+          _viewsSize: viewsSize,
+          _schemasSize: schemasSize,
+        }]
+      })
+    })
+  },
   async (items) => {
     for (const item of items) {
-      const key = dbKey(item.connId, item.dbName)
+      const key = item.key
       if (item.expanded && dbViews.value[key] === undefined && !loadingViews.value[key]) {
         loadingViews.value[key] = true
         try {
           await ensureConnected(item.conn)
-          const result = await getTauriAPI().dbGetViews(item.connId, item.dbName)
-          if (result && result.success && result.views) {
+          const result = await getTauriAPI().dbGetViews(item.connId, item.dbName, item.schema)
+          if (Array.isArray(result)) {
+            dbViews.value[key] = result
+          } else if (result && result.success && result.views) {
             dbViews.value[key] = result.views
           } else {
             dbViews.value[key] = []
@@ -1149,6 +1324,14 @@ async function refreshTables(connId: string) {
     delete databases.value[connId]
     loadingDatabases.value[connId] = true
 
+    // PostgreSQL schema 缓存也属于该连接，一并清理（key 前缀 "connId:"）
+    for (const key of Object.keys(dbSchemas.value)) {
+      if (key.startsWith(`${connId}:`)) {delete dbSchemas.value[key]}
+    }
+    for (const key of Object.keys(loadingSchemas.value)) {
+      if (key.startsWith(`${connId}:`)) {delete loadingSchemas.value[key]}
+    }
+
     try {
       const conn = props.sortedConnections.find(c => c.id === connId)
       if (!conn) {return}
@@ -1204,6 +1387,15 @@ async function refreshTables(connId: string) {
           const key = dbKey(connId, dbName)
           delete dbTables.value[key]
           delete dbViews.value[key]
+          // PostgreSQL：schema 列表与各 schema 下的表/视图缓存一并失效
+          delete dbSchemas.value[key]
+          const prefixes = [`${connId}:${dbName}:`]
+          for (const cacheKey of Object.keys(dbTables.value)) {
+            if (prefixes.some(p => cacheKey.startsWith(p))) {delete dbTables.value[cacheKey]}
+          }
+          for (const cacheKey of Object.keys(dbViews.value)) {
+            if (prefixes.some(p => cacheKey.startsWith(p))) {delete dbViews.value[cacheKey]}
+          }
         }
       } else {
         databases.value[connId] = []
@@ -1218,7 +1410,8 @@ async function refreshTables(connId: string) {
 
   return {
     searchQuery, contextMenu,
-    databases, dbTables, dbViews, loadingDatabases, loadingTables, loadingViews, loadingTableComments,
+    databases, dbSchemas, loadingSchemas,
+    dbTables, dbViews, loadingDatabases, loadingTables, loadingViews, loadingTableComments,
     redisDatabases, redisDbExpansionState, redisDbHasMore, loadingRedisDatabases,
     redisKeyTrees, loadingRedisKeyTrees, tableComments,
     esIndices, loadingEsIndices,
@@ -1228,10 +1421,11 @@ async function refreshTables(connId: string) {
     onSearchFocus, onSelectTable,
     onConnContext, onDatabaseContext, onTableContext, onViewContext,
     onToggleDatabase, onToggleDbTables, onToggleDbViews,
+    onToggleSchema, onToggleSchemaTables, onToggleSchemaViews,
     onRedisDatabaseContext, onRedisFolderContext, onRedisKeyContext,
     onToggleRedisDatabase, onToggleRedisFolder, onOpenRedisKey, onFolderContext,
     ensureConnected, getTableTooltip, getTableComment,
-    getFilteredDatabases, getFilteredTables, getFilteredViews,
+    getFilteredDatabases, getFilteredSchemas, getFilteredTables, getFilteredViews, isSchemaNodeExpanded,
     getFilteredRedisDatabases, getRedisRootNodes,
     loadTableComments, loadMoreRedisKeys,
     filterTreeNode, matchesSearch, treeHasMatchingKey,

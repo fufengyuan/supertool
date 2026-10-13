@@ -709,14 +709,27 @@ export function useDatabaseAPI() {
       }
       return { success: !!res.success, error: res.error }
     },
-    getTables: async (id: string, dbName: string): Promise<{ success: boolean; tables?: any; error?: string }> => {
-      const res = await tauriInvoke<any>('db_get_tables', { id, dbName })
+    getTables: async (id: string, dbName: string, schema?: string): Promise<{ success: boolean; tables?: any; error?: string }> => {
+      const res = await tauriInvoke<any>('db_get_tables', { id, dbName, schema })
       if (res.success && res.data && res.data.rows) {
         // SHOW TABLES returns objects like { "Tables_in_dbname": "table1" }
         // Extract just the table names.
         const rows = res.data.rows;
         const tables = rows.map((r: any) => Object.values(r)[0] || r);
         return { success: true, tables: tables, error: res.data.error }
+      }
+      return { success: !!res.success, error: res.error }
+    },
+    getSchemas: async (id: string): Promise<{ success: boolean; schemas?: string[]; error?: string }> => {
+      const res = await tauriInvoke<any>('db_get_schemas', { id })
+      if (res.success && res.data && res.data.rows) {
+        const names = res.data.rows.map((r: any) => {
+          if (typeof r === 'object' && r !== null) {
+            return Object.values(r)[0] as string
+          }
+          return r
+        })
+        return { success: true, schemas: names as string[], error: undefined }
       }
       return { success: !!res.success, error: res.error }
     },
@@ -752,8 +765,8 @@ export function useDatabaseAPI() {
       }
       return { success: false, primaryKeys: [] }
     },
-    dbGetViews: async (id: string, dbName: string): Promise<any> => {
-      const res = await tauriInvoke<any>('db_get_views', { id, dbName })
+    dbGetViews: async (id: string, dbName: string, schema?: string): Promise<any> => {
+      const res = await tauriInvoke<any>('db_get_views', { id, dbName, schema })
       // SHOW FULL TABLES returns rows like { "Tables_in_db": "view_name", "Table_type": "VIEW" }
       if (res.success && res.data && res.data.rows) {
         const rows = res.data.rows;
@@ -2116,11 +2129,12 @@ export interface TauriAPI {
   dbDisconnect: (id: string) => Promise<{ success: boolean; error?: string }>
   dbQuery: (id: string, sql: string) => Promise<{ success: boolean; rows?: any; error?: string }>
   dbExecuteWrite: (id: string, sql: string) => Promise<{ success: boolean; rows?: any; error?: string }>
-  dbGetTables: (id: string, dbName: string) => Promise<{ success: boolean; tables?: any; error?: string }>
+  dbGetTables: (id: string, dbName: string, schema?: string) => Promise<{ success: boolean; tables?: any; error?: string }>
+  dbGetSchemas: (id: string) => Promise<{ success: boolean; schemas?: string[]; error?: string }>
   dbGetDatabases: (id: string) => Promise<{ success: boolean; databases?: any; error?: string }>
   dbGetTableStructure: (id: string, table: string, dbName?: string) => Promise<any>
   dbGetTablePrimaryKeys: (id: string, table: string, dbName: string) => Promise<any>
-  dbGetViews: (id: string, dbName: string) => Promise<any>
+  dbGetViews: (id: string, dbName: string, schema?: string) => Promise<any>
   dbGetCreateSql: (id: string, table: string, dbName?: string) => Promise<string>
   dbCompareStructures: (sourceId: string, sourceDb: string, targetId: string, targetDb: string) => Promise<any>
   dbExecuteStructureSync: (id: string, sqls: string[], dbName: string) => Promise<any>
@@ -2833,6 +2847,7 @@ export function getTauriAPI(): TauriAPI {
     dbQuery: database.dbQuery,
     dbExecuteWrite: database.dbExecuteWrite,
     dbGetTables: database.getTables,
+    dbGetSchemas: database.getSchemas,
     dbGetDatabases: database.getDatabases,
     dbGetTableStructure: database.dbGetTableStructure,
     dbGetTablePrimaryKeys: database.dbGetTablePrimaryKeys,

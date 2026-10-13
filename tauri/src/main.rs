@@ -677,6 +677,7 @@ fn main() {
             commands::database::db_query,
             commands::database::db_execute_write,
             commands::database::db_get_tables,
+            commands::database::db_get_schemas,
             commands::database::db_get_databases,
             // PTY Terminal commands
             commands::terminal::create_terminal,

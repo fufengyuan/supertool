@@ -395,6 +395,7 @@ mod tests {
             "fetch_nginx_config",
             "db_query",
             "db_get_tables",
+            "db_get_schemas",
             "db_get_table_data",
             "wireguard_get_all",
             "wireguard_get_status",

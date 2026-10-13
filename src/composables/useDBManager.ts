@@ -35,8 +35,9 @@ export interface ExpandedState {
   connections: Set<string>
   tables: Set<string>
   databases: Set<string>  // expanded database nodes: "connId:dbName"
-  dbTables: Set<string>   // expanded Tables folders: "connId:dbName"
-  dbViews: Set<string>    // expanded Views folders: "connId:dbName"
+  schemas: Set<string>    // expanded schema nodes (PostgreSQL): "connId:dbName:schema"
+  dbTables: Set<string>   // expanded Tables folders: "connId:dbName" 或 "connId:dbName:schema"
+  dbViews: Set<string>    // expanded Views folders: "connId:dbName" 或 "connId:dbName:schema"
   redisDatabases: Set<string> // expanded Redis db nodes: "connId:dbIndex"
   redisFolders: Set<string>   // expanded Redis key folders: "connId:dbIndex:folderPath"
 }
@@ -71,6 +72,7 @@ const expandedState = ref<ExpandedState>({
   connections: new Set(),
   tables: new Set(),
   databases: new Set(),
+  schemas: new Set(),
   dbTables: new Set(),
   dbViews: new Set(),
   redisDatabases: new Set(),
@@ -228,7 +230,9 @@ export function useDBManager() {
   const areTablesExpanded = (id: string) => expandedState.value.tables.has(id)
 
   // Database-level expansion
-  const dbKey = (connId: string, dbName: string) => `${connId}:${dbName}`
+  /** PostgreSQL 有「数据库 → schema → 表/视图」三层，key 需要带 schema 段。 */
+  const dbKey = (connId: string, dbName: string, schema?: string) =>
+    schema ? `${connId}:${dbName}:${schema}` : `${connId}:${dbName}`
   const toggleDatabase = (connId: string, dbName: string) => {
     const key = dbKey(connId, dbName)
     const s = expandedState.value.databases
@@ -238,23 +242,32 @@ export function useDBManager() {
   const isDatabaseExpanded = (connId: string, dbName: string) =>
     expandedState.value.databases.has(dbKey(connId, dbName))
 
-  const toggleDbTables = (connId: string, dbName: string) => {
-    const key = dbKey(connId, dbName)
+  const toggleSchema = (connId: string, dbName: string, schema: string) => {
+    const key = dbKey(connId, dbName, schema)
+    const s = expandedState.value.schemas
+    if (s.has(key)) {s.delete(key)}
+    else {s.add(key)}
+  }
+  const isSchemaExpanded = (connId: string, dbName: string, schema: string) =>
+    expandedState.value.schemas.has(dbKey(connId, dbName, schema))
+
+  const toggleDbTables = (connId: string, dbName: string, schema?: string) => {
+    const key = dbKey(connId, dbName, schema)
     const s = expandedState.value.dbTables
     if (s.has(key)) {s.delete(key)}
     else {s.add(key)}
   }
-  const areDbTablesExpanded = (connId: string, dbName: string) =>
-    expandedState.value.dbTables.has(dbKey(connId, dbName))
+  const areDbTablesExpanded = (connId: string, dbName: string, schema?: string) =>
+    expandedState.value.dbTables.has(dbKey(connId, dbName, schema))
 
-  const toggleDbViews = (connId: string, dbName: string) => {
-    const key = dbKey(connId, dbName)
+  const toggleDbViews = (connId: string, dbName: string, schema?: string) => {
+    const key = dbKey(connId, dbName, schema)
     const s = expandedState.value.dbViews
     if (s.has(key)) {s.delete(key)}
     else {s.add(key)}
   }
-  const areDbViewsExpanded = (connId: string, dbName: string) =>
-    expandedState.value.dbViews.has(dbKey(connId, dbName))
+  const areDbViewsExpanded = (connId: string, dbName: string, schema?: string) =>
+    expandedState.value.dbViews.has(dbKey(connId, dbName, schema))
 
   // Redis expansion
   const redisDbKey = (connId: string, dbIndex: number) => `${connId}:${dbIndex}`
@@ -514,6 +527,8 @@ export function useDBManager() {
     // Database-level expansion
     toggleDatabase,
     isDatabaseExpanded,
+    toggleSchema,
+    isSchemaExpanded,
     toggleDbTables,
     areDbTablesExpanded,
     toggleDbViews,

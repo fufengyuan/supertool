@@ -174,7 +174,7 @@
                   <span class="flex-1 truncate text-sm leading-tight min-w-0" :title="dbName">{{ dbName }}</span>
                 </div>
 
-                <!-- Database children: Tables + Views -->
+                <!-- Database children: PostgreSQL 多一层 schema -->
                 <Transition
                   enter-from-class="opacity-0 max-h-0"
                   enter-to-class="opacity-100 max-h-[1000px]"
@@ -184,6 +184,130 @@
                   leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
                 >
                   <div v-show="isDatabaseExpanded(conn.id, dbName)" class="tree-indent ml-3 pl-1.5 border-l border-base-content/10">
+                    <template v-if="conn.type === 'postgresql'">
+                      <!-- 加载 schema -->
+                      <div v-if="loadingSchemas[dbKey(conn.id, dbName)]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
+                        <span class="loading loading-spinner loading-xs"></span> 加载中...
+                      </div>
+
+                      <template v-else>
+                        <div v-for="schema in getFilteredSchemas(conn.id, dbName)" :key="schema">
+                          <!-- Schema node -->
+                          <div
+                            class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                            @click.stop="onToggleSchema(conn.id, dbName, schema)"
+                          >
+                            <SvgIcon
+                              :name="isSchemaNodeExpanded(conn.id, dbName, schema) ? 'chevronDown' : 'chevronRight'"
+                              size="12" class="text-base-content/30 flex-shrink-0"
+                            />
+                            <SvgIcon name="folder" size="12" class="text-amber-500 flex-shrink-0" />
+                            <span class="flex-1 truncate text-sm leading-tight min-w-0" :title="schema">{{ schema }}</span>
+                          </div>
+
+                          <!-- Schema children: Tables + Views -->
+                          <Transition
+                            enter-from-class="opacity-0 max-h-0"
+                            enter-to-class="opacity-100 max-h-[1000px]"
+                            enter-active-class="transition-all duration-[180ms] ease overflow-hidden"
+                            leave-from-class="opacity-100 max-h-[1000px]"
+                            leave-to-class="opacity-0 max-h-0"
+                            leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
+                          >
+                            <div
+                              v-show="isSchemaNodeExpanded(conn.id, dbName, schema)"
+                              class="tree-indent ml-3 pl-1.5 border-l border-base-content/10"
+                            >
+                              <!-- Tables folder -->
+                              <div
+                                class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                                @click.stop="onToggleSchemaTables(conn.id, dbName, schema)"
+                                @contextmenu.prevent="onFolderContext($event, conn)"
+                              >
+                                <SvgIcon :name="areDbTablesExpanded(conn.id, dbName, schema) ? 'chevronDown' : 'chevronRight'" size="12" class="text-base-content/30 flex-shrink-0" />
+                                <SvgIcon name="grid" size="12" class="text-green-600 flex-shrink-0" />
+                                <span class="flex-1 truncate text-sm leading-tight min-w-0 font-semibold">表</span>
+                                <span v-if="dbTables[dbKey(conn.id, dbName, schema)] !== undefined" class="tree-count flex-shrink-0 ml-auto">
+                                  {{ dbTables[dbKey(conn.id, dbName, schema)]?.length ?? 0 }}
+                                </span>
+                              </div>
+
+                              <!-- Tables list -->
+                              <Transition
+                                enter-from-class="opacity-0 max-h-0"
+                                enter-to-class="opacity-100 max-h-[1000px]"
+                                enter-active-class="transition-all duration-[180ms] ease overflow-hidden"
+                                leave-from-class="opacity-100 max-h-[1000px]"
+                                leave-to-class="opacity-0 max-h-0"
+                                leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
+                              >
+                                <div v-show="areDbTablesExpanded(conn.id, dbName, schema)" class="ml-2 pl-1">
+                                  <div v-if="loadingTables[dbKey(conn.id, dbName, schema)]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
+                                    <span class="loading loading-spinner loading-xs"></span> 加载中...
+                                  </div>
+                                  <div v-else-if="(getFilteredTables(conn.id, dbName, schema).length ?? 0) === 0" class="px-3 py-2 text-xs text-base-content/40 italic">{{ searchQuery ? '无匹配表' : '无表' }}</div>
+                                  <div
+                                    v-for="table in getFilteredTables(conn.id, dbName, schema)"
+                                    :key="table"
+                                    class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                                    :class="{ 'bg-primary/5': selectedTable === table && activeConnectionId === conn.id }"
+                                    @dblclick.stop="onSelectTable(conn.id, table, dbName, schema)"
+                                    @contextmenu.prevent="onTableContext($event, conn, table, dbName, schema)"
+                                  >
+                                    <SvgIcon name="file" size="12" class="text-base-content/40 flex-shrink-0" />
+                                    <span class="flex-1 truncate text-sm leading-tight min-w-0" :title="getTableTooltip(conn.id, table)">{{ table }}</span>
+                                    <span v-if="getTableComment(conn.id, table)" class="text-xs text-base-content/40 ml-1 truncate hidden sm:inline max-w-[120px]">{{ getTableComment(conn.id, table) }}</span>
+                                  </div>
+                                </div>
+                              </Transition>
+
+                              <!-- Views folder -->
+                              <div
+                                class="tree-row tree-group-gap flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                                @click.stop="onToggleSchemaViews(conn.id, dbName, schema)"
+                                @contextmenu.prevent="onFolderContext($event, conn)"
+                              >
+                                <SvgIcon :name="areDbViewsExpanded(conn.id, dbName, schema) ? 'chevronDown' : 'chevronRight'" size="12" class="text-base-content/30 flex-shrink-0" />
+                                <SvgIcon name="eye" size="12" class="text-purple-500 flex-shrink-0" />
+                                <span class="flex-1 truncate text-sm leading-tight min-w-0 font-semibold">视图</span>
+                                <span v-if="dbViews[dbKey(conn.id, dbName, schema)] !== undefined" class="tree-count flex-shrink-0 ml-auto">
+                                  {{ dbViews[dbKey(conn.id, dbName, schema)]?.length ?? 0 }}
+                                </span>
+                              </div>
+
+                              <!-- Views list -->
+                              <Transition
+                                enter-from-class="opacity-0 max-h-0"
+                                enter-to-class="opacity-100 max-h-[1000px]"
+                                enter-active-class="transition-all duration-[180ms] ease overflow-hidden"
+                                leave-from-class="opacity-100 max-h-[1000px]"
+                                leave-to-class="opacity-0 max-h-0"
+                                leave-active-class="transition-all duration-[120ms] ease overflow-hidden"
+                              >
+                                <div v-show="areDbViewsExpanded(conn.id, dbName, schema)" class="ml-2 pl-1">
+                                  <div v-if="loadingViews[dbKey(conn.id, dbName, schema)]" class="flex items-center gap-2 px-3 py-2 text-xs text-base-content/50">
+                                    <span class="loading loading-spinner loading-xs"></span> 加载中...
+                                  </div>
+                                  <div v-else-if="(getFilteredViews(conn.id, dbName, schema).length ?? 0) === 0" class="px-3 py-2 text-xs text-base-content/40 italic">{{ searchQuery ? '无匹配视图' : '无视图' }}</div>
+                                  <div
+                                    v-for="view in getFilteredViews(conn.id, dbName, schema)"
+                                    :key="view"
+                                    class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+                                    @click.stop="onSelectTable(conn.id, view, dbName, schema)"
+                                    @contextmenu.prevent="onViewContext($event, conn, view, dbName, schema)"
+                                  >
+                                    <SvgIcon name="file" size="12" class="text-purple-500/60 flex-shrink-0" />
+                                    <span class="flex-1 truncate text-sm leading-tight min-w-0">{{ view }}</span>
+                                  </div>
+                                </div>
+                              </Transition>
+                            </div>
+                          </Transition>
+                        </div>
+                      </template>
+                    </template>
+
+                    <template v-else>
                     <!-- Tables folder -->
                     <div
                       class="tree-row flex items-center gap-1.5 px-2.5 py-[2px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
@@ -267,6 +391,7 @@
                         </div>
                       </div>
                     </Transition>
+                    </template>
                   </div>
                 </Transition>
               </div>
@@ -427,8 +552,10 @@ const props = defineProps<{
   isConnectionExpanded: (id: string) => boolean
   areTablesExpanded: (id: string) => boolean
   isDatabaseExpanded: (connId: string, dbName: string) => boolean
-  areDbTablesExpanded: (connId: string, dbName: string) => boolean
-  areDbViewsExpanded: (connId: string, dbName: string) => boolean
+  areDbTablesExpanded: (connId: string, dbName: string, schema?: string) => boolean
+  areDbViewsExpanded: (connId: string, dbName: string, schema?: string) => boolean
+  /** schema 节点是否展开（仅 PostgreSQL 使用） */
+  isSchemaExpanded?: (connId: string, dbName: string, schema: string) => boolean
   isRedisDatabaseExpanded: (connId: string, dbIndex: number) => boolean
   isRedisFolderExpanded: (connId: string, dbIndex: number, folderPath: string) => boolean
   /**
@@ -441,6 +568,7 @@ const props = defineProps<{
     connections: Set<string>
     tables: Set<string>
     databases: Set<string>
+    schemas: Set<string>
     dbTables: Set<string>
     dbViews: Set<string>
     redisDatabases: Set<string>
@@ -459,8 +587,9 @@ const emit = defineEmits<{
   toggle: [id: string]
   'toggle-tables': [id: string]
   'toggle-database': [connId: string, dbName: string]
-  'toggle-db-tables': [connId: string, dbName: string]
-  'toggle-db-views': [connId: string, dbName: string]
+  'toggle-schema': [connId: string, dbName: string, schema: string]
+  'toggle-db-tables': [connId: string, dbName: string, schema?: string]
+  'toggle-db-views': [connId: string, dbName: string, schema?: string]
   'toggle-redis-database': [connId: string, dbIndex: number]
   'toggle-redis-folder': [connId: string, dbIndex: number, folderPath: string]
   'open-redis-key': [connId: string, dbIndex: number, key: string, keyB64?: string]
@@ -476,7 +605,8 @@ const ct = useConnectionTree(props, emit)
 
 const {
   searchQuery, contextMenu,
-  databases, dbTables, dbViews, loadingDatabases, loadingTables, loadingViews, loadingTableComments,
+  databases, dbSchemas, loadingSchemas,
+  dbTables, dbViews, loadingDatabases, loadingTables, loadingViews, loadingTableComments,
   redisDatabases, redisDbExpansionState, redisDbHasMore, loadingRedisDatabases,
   redisKeyTrees, loadingRedisKeyTrees, tableComments,
   esIndices, loadingEsIndices,
@@ -486,10 +616,11 @@ const {
   onSearchFocus, onSelectTable,
   onConnContext, onDatabaseContext, onTableContext, onViewContext,
   onToggleDatabase, onToggleDbTables, onToggleDbViews,
+  onToggleSchema, onToggleSchemaTables, onToggleSchemaViews,
   onRedisDatabaseContext, onRedisFolderContext, onRedisKeyContext,
   onToggleRedisDatabase, onToggleRedisFolder, onOpenRedisKey, onFolderContext,
   ensureConnected, getTableTooltip, getTableComment,
-  getFilteredDatabases, getFilteredTables, getFilteredViews,
+  getFilteredDatabases, getFilteredSchemas, getFilteredTables, getFilteredViews, isSchemaNodeExpanded,
   getFilteredRedisDatabases, getRedisRootNodes,
   loadTableComments, loadMoreRedisKeys,
   filterTreeNode, matchesSearch, treeHasMatchingKey,
