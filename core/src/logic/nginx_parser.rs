@@ -1168,7 +1168,35 @@ fn parse_stream_server(d: &Directive) -> Option<ParsedStream> {
     for child in &d.block {
         match child.name.as_str() {
             "listen" => {
-                s.listen = child.args.join(" ");
+                // listen 1234;  /  listen 1234 ssl;  /  listen 53 udp;
+                //
+                // 处理原则：**有专列的标志位提取出来，其余保留在 listen 串中**。
+                //   - `ssl` 有独立列（s.ssl），提取后由生成侧补回，避免重复输出
+                //     （若整串存入 listen 且 s.ssl 也置 1，生成会得到
+                //      `listen 1235 ssl ssl;`）。
+                //   - `udp` / `proxy_protocol` **无对应列**（属已记录的架构差异），
+                //     故必须留在 listen 串里，否则往返会丢失——这正是原先
+                //     「整串存入」的用意，不能一并拆掉。
+                let mut addr = String::new();
+                let mut extra: Vec<String> = Vec::new();
+                let mut has_ssl = false;
+                for (idx, arg) in child.args.iter().enumerate() {
+                    if idx == 0 {
+                        addr = arg.clone();
+                    } else if arg == "ssl" {
+                        has_ssl = true;
+                    } else {
+                        extra.push(arg.clone());
+                    }
+                }
+                s.listen = if extra.is_empty() {
+                    addr
+                } else {
+                    format!("{} {}", addr, extra.join(" "))
+                };
+                if has_ssl {
+                    s.ssl = 1;
+                }
             }
             "proxy_pass" => {
                 let pass = child.args.join(" ");

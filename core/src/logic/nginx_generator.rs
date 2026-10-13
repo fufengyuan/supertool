@@ -1431,7 +1431,14 @@ fn append_stream_block(conn: &Connection, preset_id: &str, out: &mut String) -> 
             }
         }
         out.push_str(&format!("    server {{\n"));
-        out.push_str(&format!("    listen {};\n", s.listen));
+        // 原版 tcpListenPort 会把 ssl 标志写在 listen 行上（`listen 9000 ssl;`）。
+        // supertool 原先只输出裸端口，而 streams 表的 ssl 列是真实可达的。
+        let listen_line = if s.ssl {
+            format!("    listen {} ssl;\n", s.listen)
+        } else {
+            format!("    listen {};\n", s.listen)
+        };
+        out.push_str(&listen_line);
         if s.ssl {
             if !s.cert_id.is_empty() {
                 let (pem, key) = get_cert_path(conn, &s.cert_id);
@@ -1515,7 +1522,13 @@ fn append_stream_block_decomposed(
             }
         }
         sub.push_str(&format!("    server {{\n"));
-        sub.push_str(&format!("    listen {};\n", s.listen));
+        // 同非分解路径：ssl 标志须写在 listen 行上（原版 tcpListenPort 行为）
+        let listen_line = if s.ssl {
+            format!("    listen {} ssl;\n", s.listen)
+        } else {
+            format!("    listen {};\n", s.listen)
+        };
+        sub.push_str(&listen_line);
         if s.ssl {
             if !s.cert_id.is_empty() {
                 let (pem, key) = get_cert_path(conn, &s.cert_id);
@@ -2961,6 +2974,74 @@ mod tests {
         assert!(conf.contains("return 302 /h5/index;"), "应尊重用户设的 302:\n{}", conf);
         assert!(conf.contains("return 301 https://example.com/x;"), "应尊重用户设的 301:\n{}", conf);
         assert!(conf.contains("return 302 /fallback;"), "空值应默认 302:\n{}", conf);
+    }
+
+    /// stream server 的 listen 行：`ssl` 标志必须输出（对齐原版 `tcpListenPort`）。
+    ///
+    /// 原版 tcpListenPort 会在 listen 行尾依次追加
+    /// `proxy_protocol` / `udp` / `ssl`，且 IPv6 分支走**同一段**逻辑。
+    ///
+    /// supertool 的 stream 路径原先只输出裸 `listen <port>;`。其中
+    /// **`ssl` 是可达缺陷**——`nginx_streams` 表确有 ssl 列，用户勾选后
+    /// 生成的配置却不带 ssl 标志，TLS 不生效。
+    ///
+    /// 另两项（`udp` / `proxy_protocol`）属**架构差异**：原版复用 `servers`
+    /// 表（proxyType=1/2），supertool 用独立 `nginx_streams` 表且**无这两列**，
+    /// 故无法表达。修复需加列+迁移+UI，属独立功能缺口，见
+    /// docs/nginx-parity-audit.md。本测试只覆盖可达的 ssl 情形。
+    #[test]
+    fn compare_stream_listen_ssl_flag_with_reference() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_server(&conn, &NginxServer {
+            id: "s1".into(), preset_id: preset_id.clone(), proxy_type: 1,
+            listen: "9000".into(), ip: "".into(), def: false, ipv6: false,
+            proxy_protocol: false, server_name: "".into(), ssl: false,
+            cert_id: "".into(), rewrite: false, rewrite_listen: "".into(),
+            http2: 0, protocols: "".into(), password_id: "".into(),
+            deny_allow: 0, deny_id: "".into(), allow_id: "".into(),
+            proxy_upstream_id: "".into(), descr: "".into(), key: "".into(),
+            pem: "".into(), enabled: true, sort: 0, param_json: "".into(),
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // 带 ssl 的 stream server
+        crate::db::nginx::add_nginx_stream(&conn, &NginxStream {
+            id: "st1".into(), preset_id: preset_id.clone(),
+            listen: "9443".into(), proxy_upstream_id: "".into(),
+            proxy_pass: "127.0.0.1:5000".into(), ssl: true, cert_id: "".into(),
+            protocol: "".into(), descr: "".into(), enabled: true,
+            param_json: "".into(), sort: 0,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+        // 不带 ssl
+        crate::db::nginx::add_nginx_stream(&conn, &NginxStream {
+            id: "st2".into(), preset_id: preset_id.clone(),
+            listen: "9001".into(), proxy_upstream_id: "".into(),
+            proxy_pass: "127.0.0.1:5001".into(), ssl: false, cert_id: "".into(),
+            protocol: "".into(), descr: "".into(), enabled: true,
+            param_json: "".into(), sort: 1,
+            created_at: now.into(), updated_at: now.into(),
+        }).unwrap();
+
+        // 非分解路径
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        assert!(
+            conf.contains("listen 9443 ssl;"),
+            "ssl 型 stream server 的 listen 行应带 ssl 标志（原版行为）:\n{}", conf
+        );
+        assert!(
+            conf.contains("listen 9001;"),
+            "非 ssl 的不应带标志:\n{}", conf
+        );
+
+        // 分解路径（conf.d）同样
+        let dec = generate_nginx_config_decomposed(&conn, &preset_id).unwrap();
+        let joined: String = dec.sub_files.iter().map(|f| f.content.clone()).collect();
+        assert!(
+            joined.contains("listen 9443 ssl;"),
+            "分解路径的 listen 行也应带 ssl 标志:\n{}", joined
+        );
     }
 
     #[test]

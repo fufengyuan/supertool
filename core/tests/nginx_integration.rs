@@ -333,7 +333,12 @@ fn test_round_trip_full_pipeline() {
     assert!(generated.contains("location /old {"), "redirect location");
     assert!(generated.contains("stream {"), "stream block should exist");
     assert!(generated.contains("listen 1234;"), "stream listen 1");
-    assert!(generated.contains("listen 1235;"), "stream listen 2");
+    // stream-2 的 ssl=1，故 listen 行带 ssl 标志（对齐原版 tcpListenPort：
+    // 原版把 ssl 写在 listen 行上，而非只输出裸端口）
+    assert!(
+        generated.contains("listen 1235 ssl;"),
+        "stream listen 2 应带 ssl 标志"
+    );
 
     // STEP 2: Parse the generated config back
     let parsed = supertool_core::logic::nginx_parser::parse_nginx_config(&generated)
