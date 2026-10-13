@@ -232,6 +232,7 @@ import {
   type ServerBlockSummary,
   type NginxDirective,
 } from '../utils/nginxParser'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{
   server: ServerBlockSummary
@@ -455,8 +456,8 @@ function addOtherDirective(block: any) {
   emitUpdate()
 }
 
-function confirmRemoveServer() {
-  if (confirm(`确定删除 server 块「${displayName.value}」？`)) {
+async function confirmRemoveServer() {
+  if (await confirmDialog(`确定删除 server 块「${displayName.value}」？`, { title: '确认删除', kind: 'warning' })) {
     emit('remove')
   }
 }

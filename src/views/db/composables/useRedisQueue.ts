@@ -4,6 +4,7 @@ import { ref, onMounted, onUnmounted, watch, computed } from 'vue'
 import { useToast } from '../../../composables/useToast'
 import { getErrorMessage } from '../../../utils/helpers'
 import { getTauriAPI } from '../../../utils/tauri-api'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 export interface DBConnection {
   id: string; name: string; type: string; host: string; port: number;
@@ -543,7 +544,7 @@ function openAddMessage() {
 
 async function deleteMessage(messageId: string) {
   if (!selectedStream.value) {return}
-  if (!confirm(`确定删除消息 ${messageId} 吗？`)) {return}
+  if (!(await confirmDialog(`确定删除消息 ${messageId} 吗？`, { title: '确认', kind: 'warning' }))) {return}
   try {
     await withReconnect(() =>
       getTauriAPI().dbRedisStreamDel(props.connectionId, props.redisDbIndex ?? 0, selectedStream.value, messageId)
@@ -557,7 +558,7 @@ async function deleteMessage(messageId: string) {
 
 async function deleteStream() {
   if (!selectedStream.value) {return}
-  if (!confirm(`确定删除整个 Stream "${selectedStream.value}" 吗？此操作不可恢复！`)) {return}
+  if (!(await confirmDialog(`确定删除整个 Stream "${selectedStream.value}" 吗？此操作不可恢复！`, { title: '确认', kind: 'warning' }))) {return}
   try {
     await withReconnect(() =>
       getTauriAPI().dbRedisStreamDelete(props.connectionId, props.redisDbIndex ?? 0, selectedStream.value)
@@ -619,7 +620,7 @@ async function createGroup() {
 
 async function destroyGroup(groupName: string) {
   if (!selectedStream.value) {return}
-  if (!confirm(`确定删除消费组 "${groupName}" 吗？`)) {return}
+  if (!(await confirmDialog(`确定删除消费组 "${groupName}" 吗？`, { title: '确认', kind: 'warning' }))) {return}
   try {
     await withReconnect(() =>
       getTauriAPI().dbRedisStreamGroupDestroy(props.connectionId, props.redisDbIndex ?? 0, selectedStream.value, groupName)
@@ -735,7 +736,7 @@ async function ackPending(messageId: string) {
 
 async function retryPending(messageId: string) {
   if (!selectedStream.value || !selectedGroup.value) {return}
-  if (!confirm(`确定重试消息 ${formatStreamId(messageId)} 吗？将 ACK 旧消息并重新投递。`)) {return}
+  if (!(await confirmDialog(`确定重试消息 ${formatStreamId(messageId)} 吗？将 ACK 旧消息并重新投递。`, { title: '确认', kind: 'warning' }))) {return}
   try {
     const result = await withReconnect(() =>
       getTauriAPI().dbRedisStreamRetry(
@@ -797,7 +798,7 @@ async function loadStats() {
 
 async function trimQueue() {
   if (!selectedStream.value || !trimKeepN.value || trimKeepN.value < 10) {return}
-  if (!confirm(`确定清理队列，仅保留最近 ${trimKeepN.value} 条消息？`)) {return}
+  if (!(await confirmDialog(`确定清理队列，仅保留最近 ${trimKeepN.value} 条消息？`, { title: '确认', kind: 'warning' }))) {return}
   try {
     const result = await withReconnect(() =>
       getTauriAPI().dbRedisStreamTrim(props.connectionId, props.redisDbIndex ?? 0, selectedStream.value, trimKeepN.value)
@@ -901,7 +902,7 @@ async function fireDelayMessage(dm: DelayMessage) {
 
 async function deleteDelayMessage(dm: DelayMessage) {
   if (!selectedDelayQueue.value) {return}
-  if (!confirm('确定删除此延迟消息？')) {return}
+  if (!(await confirmDialog('确定删除此延迟消息？', { title: '确认', kind: 'warning' }))) {return}
   try {
     const result = await withReconnect(() =>
       getTauriAPI().dbRedisZSetRemove(props.connectionId, props.redisDbIndex ?? 0, selectedDelayQueue.value, dm.value)

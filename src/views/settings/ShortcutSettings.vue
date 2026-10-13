@@ -33,6 +33,7 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useToast } from '../../composables/useToast'
 import { getTauriAPI } from '../../utils/tauri-api'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const toast = useToast()
 const tauri = getTauriAPI()
@@ -115,7 +116,7 @@ function startEdit(key: string): void {
 async function saveShortcut(key: string, shortcut: string): Promise<void> {
   const conflict = shortcutItems.value.find(i => i.shortcut === shortcut && i.key !== key)
   if (conflict) {
-    if (!confirm(`"${conflict.label}" 正在使用此快捷键，是否覆盖？`)) {return}
+    if (!(await confirmDialog(`"${conflict.label}" 正在使用此快捷键，是否覆盖？`, { title: '确认', kind: 'warning' }))) {return}
     conflict.shortcut = ''
     await tauri.setSetting(`shortcut_${conflict.key}`, '')
   }
@@ -141,7 +142,7 @@ function resetShortcut(key: string): void {
 }
 
 async function resetAll(): Promise<void> {
-  if (!confirm('确定恢复所有快捷键为默认设置？')) {return}
+  if (!(await confirmDialog('确定恢复所有快捷键为默认设置？', { title: '确认', kind: 'warning' }))) {return}
   for (const item of shortcutItems.value) {
     item.shortcut = item.defaultShortcut
     savedShortcuts.value[item.key] = item.defaultShortcut

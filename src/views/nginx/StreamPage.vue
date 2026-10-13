@@ -153,6 +153,7 @@ import { ref, watch } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
 
@@ -264,7 +265,7 @@ async function onSave() {
 }
 
 async function onDeleteStream(id: string) {
-  if (!confirm('确定删除此 Stream？')) {return}
+  if (!(await confirmDialog('确定删除此 Stream？', { title: '确认', kind: 'warning' }))) {return}
   try {
     await api.deleteNginxStream(id)
     streams.value = streams.value.filter((s) => s.id !== id)

@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import type { Ref } from 'vue';
 import { useErrorHandler } from './useErrorHandler';
 import type { Todo, Comment } from '../types';
+import { confirmDialog } from '@/utils/confirmDialog'
 
 interface TodosApi {
   getUserInfo: () => Promise<{ name: string }>;
@@ -80,7 +81,7 @@ export function useTodoCollaboration(todosApi: TodosApi) {
   const handleMarkdownDoubleClick = async (todo: Todo, onEdit: (todo: Todo) => void): Promise<void> => {
     const currentUser = await todosApi.getUserInfo();
     if (collaboratingUsers.value[todo.id] && collaboratingUsers.value[todo.id] !== currentUser.name) {
-      if (confirm(`${collaboratingUsers.value[todo.id]} 正在编辑此任务，是否要覆盖其编辑？`)) {
+      if (await confirmDialog(`${collaboratingUsers.value[todo.id]} 正在编辑此任务，是否要覆盖其编辑？`, { title: '确认覆盖', kind: 'warning' })) {
         await startCollaborationEdit(todo);
         onEdit(todo);
       }

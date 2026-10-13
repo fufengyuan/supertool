@@ -334,8 +334,8 @@ function removeEnvServer(i: number) {
 }
 
 // 删除模块前确认（已保存模块会删库）
-function confirmDeleteModule(module: { id: string | null; moduleName: string }) {
-  if (module.id && !confirm(`确定删除模块「${module.moduleName || '未命名'}」吗？此操作会从数据库中删除。`)) { return; }
+async function confirmDeleteModule(module: { id: string | null; moduleName: string }) {
+  if (module.id && !(await confirmDialog(`确定删除模块「${module.moduleName || '未命名'}」吗？此操作会从数据库中删除。`, { title: '确认', kind: 'warning' }))) { return; }
   cicd.deleteModule(module.id);
 }
 
@@ -395,4 +395,5 @@ const {
 
 // Re-export types for template
 import type { CicdConfigEntry, DeployModule, DeployServerEntry, ConfigForm } from './composables/useCicdConfig';
+import { confirmDialog } from '@/utils/confirmDialog'
 </script>

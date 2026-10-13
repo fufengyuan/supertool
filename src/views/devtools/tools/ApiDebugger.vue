@@ -246,6 +246,7 @@ import ToolPage from '../components/ToolPage.vue'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { getTauriAPI } from '../../../utils/tauri-api'
 import { useToast } from '@/composables/useToast'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const toast = useToast()
 
@@ -562,7 +563,7 @@ function extractUrlName(url: string): string {
 }
 
 async function deleteRequest(id: string) {
-  if (!confirm('确定删除此接口？')) {return}
+  if (!(await confirmDialog('确定删除此接口？', { title: '确认', kind: 'warning' }))) {return}
   await getTauriAPI().apiRequestsDelete(id)
   if (currentRequestId.value === id) {createNewRequest()}
   await loadRequests()

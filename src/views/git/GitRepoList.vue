@@ -215,6 +215,7 @@ import { useToast } from '../../composables/useToast'
 import { useErrorHandler } from '../../composables/useErrorHandler'
 import { getTauriAPI } from '../../utils/tauri-api'
 import type { GitRepo } from '../../types'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 interface ValidationStatus {
   type: 'success' | 'error' | 'validating';
@@ -448,7 +449,7 @@ const saveRepo = async () => {
 };
 
 const deleteRepo = async (repo: GitRepo) => {
-  if (!confirm(`确定要删除仓库「${repo.name}」吗？\n\n此操作仅从列表中移除，不会删除本地仓库文件。`)) {
+  if (!(await confirmDialog(`确定要删除仓库「${repo.name}」吗？\n\n此操作仅从列表中移除，不会删除本地仓库文件。`, { title: '确认', kind: 'warning' }))) {
     return;
   }
 

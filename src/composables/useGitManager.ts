@@ -1,6 +1,7 @@
 import { ref, computed, watch } from 'vue'
 import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
 import { getTauriAPI } from '../utils/tauri-api'
+import { confirmDialog } from '../utils/confirmDialog'
 import { useToast } from './useToast'
 
 export interface GitRepo {
@@ -1192,9 +1193,13 @@ export function useGitManager(repo: GitRepo | null, _onClose: () => void) {
     stashSaveMessage.value = ''
     stashIncludeUntracked.value = true
   }
-function confirmDeleteBranch(name: string) {
-    if (confirm(`确定删除分支 ${name}?`)) {doDeleteBranch(name, false)}
+// 改用跨端封装：原生 confirm 在桌面端 Tauri webview 里
+// **不弹窗且返回 false**（CLAUDE.md 已记），即桌面端该操作永不执行。
+async function confirmDeleteBranch(name: string) {
+  if (await confirmDialog(`确定删除分支 ${name}?`, { title: '确认删除', kind: 'warning' })) {
+    doDeleteBranch(name, false)
   }
+}
   async function doCompareBranches() {
     if (!repoPath.value || !compareBranchTarget.value) {return}
     try {
@@ -1305,8 +1310,12 @@ function confirmDeleteBranch(name: string) {
       toast.error('添加失败: ' + e.message)
     }
   }
-  function confirmDeleteRemote(name: string) {
-    if (confirm(`确定删除远程仓库 ${name}?`)) {doDeleteRemote(name)}
+  // 改用跨端封装：原生 confirm 在桌面端 Tauri webview 里
+  // **不弹窗且返回 false**（CLAUDE.md 已记），即桌面端该操作永不执行。
+  async function confirmDeleteRemote(name: string) {
+    if (await confirmDialog(`确定删除远程仓库 ${name}?`, { title: '确认删除', kind: 'warning' })) {
+      doDeleteRemote(name)
+    }
   }
   async function doDeleteRemote(name: string) {
     if (!repoPath.value) {return}
@@ -1576,8 +1585,12 @@ async function doGitCleanDryRun() {
   }
   function openTagsDialog() { showTagsDialog.value = true; loadTags() }
   function openCreateTag() { showCreateTagDialog.value = true }
-  function confirmDeleteTag(name: string) {
-    if (confirm(`确定删除标签 ${name}?`)) {doDeleteTag(name)}
+  // 改用跨端封装：原生 confirm 在桌面端 Tauri webview 里
+  // **不弹窗且返回 false**（CLAUDE.md 已记），即桌面端该操作永不执行。
+  async function confirmDeleteTag(name: string) {
+    if (await confirmDialog(`确定删除标签 ${name}?`, { title: '确认删除', kind: 'warning' })) {
+      doDeleteTag(name)
+    }
   }
 
   // 初始化加载

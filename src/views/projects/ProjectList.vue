@@ -87,6 +87,7 @@ import { useProjects } from '../../composables/useProjects';
 import { useErrorHandler } from '../../composables/useErrorHandler';
 import { getTauriAPI } from '../../utils/tauri-api';
 import type { Project } from '../../types';
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const router = useRouter();
 
@@ -220,7 +221,7 @@ const toggleArchive = async (project: Project) => {
 };
 
 const deleteProject = async (project: Project) => {
-  if (!confirm(`确定要删除项目「${project.name}」吗？此操作不可撤销。`)) {return;}
+  if (!(await confirmDialog(`确定要删除项目「${project.name}」吗？此操作不可撤销。`, { title: '确认', kind: 'warning' }))) {return;}
   try {
     await getTauriAPI().deleteProject(project.id);
     await loadProjects();

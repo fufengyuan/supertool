@@ -235,6 +235,7 @@ import { ref, watch } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const props = defineProps<{ presetId: string }>()
 
@@ -554,7 +555,7 @@ async function onCloneUpstream(upstream: any) {
 }
 
 async function onDeleteUpstream(id: string) {
-  if (!confirm('确定删除此 Upstream？其下所有上游服务器也会被删除。')) {return}
+  if (!(await confirmDialog('确定删除此 Upstream？其下所有上游服务器也会被删除。', { title: '确认', kind: 'warning' }))) {return}
   try {
     await api.deleteNginxUpstream(id)
     upstreams.value = upstreams.value.filter(u => u.id !== id)

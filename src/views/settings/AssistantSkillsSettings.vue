@@ -106,6 +106,7 @@ import { onMounted, ref } from 'vue'
 import SvgIcon from '../../components/ui/SvgIcon.vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 interface SkillRow {
   id: string
@@ -207,7 +208,7 @@ async function toggle(s: SkillRow) {
 }
 
 async function remove(s: SkillRow) {
-  if (!confirm(`确定删除技能「${s.name}」吗？${s.builtin ? '内置技能删除后可用「恢复默认」找回。' : ''}`)) {return}
+  if (!(await confirmDialog(`确定删除技能「${s.name}」吗？${s.builtin ? '内置技能删除后可用「恢复默认」找回。' : ''}`, { title: '确认', kind: 'warning' }))) {return}
   try {
     await api().assistantDeleteSkill(s.id)
     toast.info('已删除')
@@ -218,7 +219,7 @@ async function remove(s: SkillRow) {
 }
 
 async function resetBuiltin() {
-  if (!confirm('恢复全部内置技能的默认文案？你自己写的技能不受影响。')) {return}
+  if (!(await confirmDialog('恢复全部内置技能的默认文案？你自己写的技能不受影响。', { title: '确认', kind: 'warning' }))) {return}
   try {
     skills.value = ((await api().assistantResetBuiltinSkills()) || []) as SkillRow[]
     toast.success('已恢复默认技能')

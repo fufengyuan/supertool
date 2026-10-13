@@ -4,6 +4,7 @@ import { useToast } from '../../../composables/useToast';
 import { useErrorHandler } from '../../../composables/useErrorHandler';
 import { useSharedCicdData } from '../../../composables/useSharedCicdData';
 import type { Project, Server } from '../../../types';
+import { confirmDialog } from '@/utils/confirmDialog'
 
 // ─── Interfaces ───
 export interface CicdConfigEntry {
@@ -950,7 +951,7 @@ export function useCicdConfig() {
   }
 
   async function deleteConfig(id: string) {
-    if (!confirm('确定删除此 CI/CD 配置吗？')) {return;}
+    if (!(await confirmDialog('确定删除此 CI/CD 配置吗？', { title: '确认', kind: 'warning' }))) {return;}
     try {
       await getTauriAPI().deleteCicdConfig(id); await loadConfigs();
       if (selectedConfigId.value === id) {createNewConfig();}
