@@ -1454,9 +1454,11 @@ fn append_stream_block(conn: &Connection, preset_id: &str, out: &mut String) -> 
             }
             out.push_str("        ssl_protocols TLSv1.2 TLSv1.3;\n");
         }
-        if !s.protocol.is_empty() {
-            out.push_str(&format!("        protocol {};\n", s.protocol));
-        }
+        // 注：**不输出 `protocol` 指令**——nginx 无此指令（stream 模块也没有），
+        // 实测 `protocol TCP;` 会让 `nginx -t` 报
+        //   "protocol" directive is not allowed here
+        // 原版同样不输出（其 Server 模型只有 `protocols`，用于 ssl_protocols）。
+        // 该字段仅保留用于数据兼容与导入回读，不再参与生成。
         if !s.proxy_upstream_id.is_empty() {
             let upstream_name = get_upstream_name(conn, &s.proxy_upstream_id);
             out.push_str(&format!("        proxy_pass {};\n", upstream_name));
