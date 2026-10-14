@@ -781,3 +781,194 @@ mod commits_for_path_tests {
         assert_eq!(r.len(), 3, "空 since 应视为不过滤，实际 {}", r.len());
     }
 }
+
+/// 单层目录扫描（文件树懒加载用），零 Tauri 耦合。
+///
+/// 原先只在 `tauri/src/commands/git.rs`（`get_file_tree` +
+/// 私有助手 `scan_directory_one_level`），前端 `TreeNode.vue` 用它
+/// 逐层展开 Git 仓库的文件树 —— Web 因此完全看不到文件树。
+///
+/// 语义与桌面端一致：读的是**服务端主机的文件系统**
+/// （Web 版就跑在那台主机上），不是架构边界。
+///
+/// 行为要点（照搬原实现，勿轻易改）：
+/// - 只扫**一层**（子目录的 `children` 为 `None`，展开时再请求）；
+/// - **跳过所有 `.` 开头的条目**（含 `.git`）；
+/// - 排序：目录在前、同类按名称。
+pub fn git_file_tree(
+    repo_path: &str,
+    subdir: Option<String>,
+) -> Result<Vec<Value>, String> {
+    let base = match subdir {
+        Some(sub) => std::path::Path::new(repo_path).join(sub),
+        None => std::path::PathBuf::from(repo_path),
+    };
+    let base_path = std::path::Path::new(repo_path);
+
+    if !base.exists() || !base.is_dir() {
+        return Err(format!("目录不存在或不是目录: {}", base.display()));
+    }
+
+    let mut entries: Vec<(String, String, bool)> = Vec::new();
+    for entry in std::fs::read_dir(&base).map_err(|e| format!("无法读取目录: {}", e))? {
+        let entry = entry.map_err(|e| format!("读取条目失败: {}", e))?;
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        // 跳过隐藏项（含 .git）
+        if name.starts_with('.') {
+            continue;
+        }
+        let relative = p
+            .strip_prefix(base_path)
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or_else(|_| p.to_string_lossy().to_string());
+        entries.push((relative, name, p.is_dir()));
+    }
+
+    entries.sort_by(|a, b| match (a.2, b.2) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.1.cmp(&b.1),
+    });
+
+    Ok(entries
+        .into_iter()
+        .map(|(path, name, is_dir)| {
+            json!({ "path": path, "name": name, "isDir": is_dir, "children": Value::Null })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod file_tree_tests {
+    //! `git_file_tree` 的懒加载契约（用真实目录验证）。
+    //!
+    //! 回归背景（2026-10-14）：该实现原先只在 `tauri/src/commands/git.rs`，
+    //! 前端 `TreeNode.vue` 用它逐层展开文件树 —— Web 端因此完全看不到文件树。
+
+    use super::git_file_tree;
+
+    fn make_tree() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let tmp = tempfile::tempdir().ok()?;
+        let root = tmp.path().to_path_buf();
+        // 一个子目录 + 一个文件 + 一个隐藏项（应被跳过）
+        std::fs::create_dir_all(root.join("subdir")).ok()?;
+        std::fs::write(root.join("a.txt"), b"x").ok()?;
+        std::fs::write(root.join(".hidden"), b"x").ok()?;
+        std::fs::create_dir_all(root.join(".git")).ok()?;
+        Some((tmp, root))
+    }
+
+    #[test]
+    fn scans_one_level_skips_hidden_and_sorts_dirs_first() {
+        let Some((_tmp, root)) = make_tree() else { return };
+        let items = git_file_tree(&root.to_string_lossy(), None).unwrap();
+        let names: Vec<&str> = items.iter().filter_map(|e| e["name"].as_str()).collect();
+
+        assert!(names.contains(&"subdir"), "应含子目录，实际 {:?}", names);
+        assert!(names.contains(&"a.txt"), "应含文件，实际 {:?}", names);
+        // 跳过所有 `.` 开头（含 .git）
+        assert!(
+            !names.iter().any(|n| n.starts_with('.')),
+            "隐藏项不应出现，实际 {:?}",
+            names
+        );
+        // 目录在前
+        assert_eq!(names[0], "subdir", "目录应排在最前，实际 {:?}", names);
+        // 懒加载：children 一律为 null（展开时再请求）
+        assert!(items.iter().all(|e| e["children"].is_null()), "children 应为 null");
+        // 字段名与前端一致
+        for k in ["path", "name", "isDir", "children"] {
+            assert!(items[0].get(k).is_some(), "缺少字段 {}", k);
+        }
+    }
+
+    /// 只扫**一层**：子目录里的内容不得出现（否则懒加载语义被破坏，
+    /// 大仓库会一次性读爆）。
+    #[test]
+    fn does_not_recurse() {
+        let Some((_tmp, root)) = make_tree() else { return };
+        std::fs::write(root.join("subdir/inner.txt"), b"x").unwrap();
+        let items = git_file_tree(&root.to_string_lossy(), None).unwrap();
+        let names: Vec<&str> = items.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(
+            !names.contains(&"inner.txt"),
+            "不应递归进子目录，实际 {:?}",
+            names
+        );
+    }
+
+    /// `subdir` 指定时应扫该子目录，且 `path` 仍相对**仓库根**（前端按此定位）。
+    #[test]
+    fn subdir_is_relative_to_repo_root() {
+        let Some((_tmp, root)) = make_tree() else { return };
+        std::fs::write(root.join("subdir/inner.txt"), b"x").unwrap();
+        let items = git_file_tree(&root.to_string_lossy(), Some("subdir".into())).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "inner.txt");
+        assert_eq!(items[0]["path"], "subdir/inner.txt", "path 应相对仓库根");
+    }
+
+    #[test]
+    fn missing_dir_is_an_error() {
+        let r = git_file_tree("/definitely/not/here/xyz", None);
+        assert!(r.is_err(), "不存在的目录应报错");
+    }
+}
+
+#[cfg(test)]
+mod file_at_revision_shape_tests {
+    //! `git_file_at_revision` 的返回形状契约。
+    //!
+    //! 回归背景（2026-10-14）：Tauri 侧曾对它调 `.as_str()` 再
+    //! `unwrap_or("")` —— 而本函数返回的是**对象** `{content}`，
+    //! 于是**恒返回空串且不报错**。前端 `useGitManager.ts` 的注释
+    //! 「原来永远不会显示」说明该 bug 被发现过，但当时是绕过而非修根因。
+    //!
+    //! 本测试把形状钉死：必须是对象、且含 `content` 字段。
+    //! 任何一层再写 `.as_str()` 都会在类型/断言上暴露。
+
+    // 该函数在**同级**子模块 git_advanced（经 logic::git 的 pub use 重导出）
+    use crate::logic::git::git_file_at_revision;
+
+    fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let tmp = tempfile::tempdir().ok()?;
+        let dir = tmp.path().to_path_buf();
+        let git = super::super::find_git();
+        let run = |args: &[&str]| {
+            std::process::Command::new(&git).args(args).current_dir(&dir).output().ok()
+        };
+        run(&["init", "-q"])?;
+        run(&["config", "user.email", "t@t.t"])?;
+        run(&["config", "user.name", "t"])?;
+        std::fs::write(dir.join("probe.txt"), b"hello-at-revision\n").ok()?;
+        run(&["add", "."])?;
+        run(&["commit", "-qm", "probe"])?;
+        Some((tmp, dir))
+    }
+
+    #[tokio::test]
+    async fn returns_object_with_content_not_bare_string() {
+        let Some((_tmp, dir)) = make_repo() else {
+            return;
+        };
+        let p = dir.to_string_lossy().to_string();
+        let v = git_file_at_revision(&p, "probe.txt", "HEAD").await.unwrap();
+
+        assert!(
+            v.is_object(),
+            "必须是对象 {{content}}，实际: {} —— \
+             若改成裸字符串，Tauri/Web 的读取端会拿到空内容",
+            v
+        );
+        let content = v.get("content").and_then(|c| c.as_str());
+        assert!(content.is_some(), "必须含 content 字段，实际: {}", v);
+        assert_eq!(content.unwrap().trim(), "hello-at-revision");
+        // ★ 反向断言：对对象调 as_str 必须拿不到 —— 这正是旧 bug 的形态
+        assert!(
+            v.as_str().is_none(),
+            "对象不应能被当作字符串读出；若这里变成了 Some，\
+             说明有人把返回改成了裸字符串（或 serde 行为变了），需复查读取端"
+        );
+    }
+}

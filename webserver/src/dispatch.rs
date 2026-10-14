@@ -939,6 +939,45 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // ===== 日志匹配 / 项目扫描 / Git 文件树与历史文件（Web 补）=====
+        //
+        // 逐个读过实现后确认**语义在 Web 成立**（都对**服务端主机**的
+        // 文件系统/git 仓库操作，Web 版就跑在那台主机上），且零 Tauri 耦合：
+        //   - find_log_matches         → core `commands_cicd::find_log_matches_core`
+        //   - scan_project             → core `commands_cicd::scan_project_impl`
+        //   - git_get_file_at_revision → core `logic::git::git_file_at_revision`
+        //   - get_file_tree            → 本轮下沉到 `logic::git::git_file_tree`
+        //
+        // ⚠️ 同批的 `open_in_file_manager` / `notification_test` **不补**：
+        //   前者调 `open`/`xdg-open` 在**服务端主机的桌面**打开（Web 用户看不到），
+        //   后者依赖 Tauri 系统托盘 —— 属架构边界。
+        //   这两个是"看起来零耦合、实则依赖桌面语义"的典型，
+        //   所以本批没有按清单批量照搬，而是逐个读了实现。
+        "find_log_matches" => {
+            let file_path = arg_str(&args, "filePath")?;
+            let keyword = arg_str(&args, "keyword")?;
+            supertool_core::commands_cicd::find_log_matches_core(file_path, keyword)
+        }
+        "scan_project" => {
+            let local_path = arg_str(&args, "localPath")?;
+            Ok(serde_json::to_value(
+                supertool_core::commands_cicd::scan_project_impl(&local_path),
+            )
+            .map_err(|e| e.to_string())?)
+        }
+        "git_get_file_at_revision" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let commit = arg_str(&args, "commit")?;
+            let path = arg_str(&args, "path")?;
+            supertool_core::logic::git::git_file_at_revision(&repo_path, &path, &commit).await
+        }
+        "get_file_tree" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let subdir = arg_str_opt(&args, "subdir");
+            supertool_core::logic::git::git_file_tree(&repo_path, subdir)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+
         // ===== AI 提供商配置（Web 补）=====
         //
         // 这三个是「设置 → AI 模型」的读写接口，也是 AI 助手的前置步骤

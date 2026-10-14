@@ -1426,8 +1426,12 @@ async function confirmDeleteBranch(name: string) {
   async function doGetFileAtRevision() {
     if (!repoPath.value || !getFileCommit.value || !getFilePath.value) {return}
     try {
-      const res = await api.gitGetFileAtRevision(repoPath.value, getFileCommit.value, getFilePath.value)
-      getFileContent.value = res
+      const res: any = await api.gitGetFileAtRevision(repoPath.value, getFileCommit.value, getFilePath.value)
+      // 后端返回 `{content}`（与 core / Web 三端统一）。
+      // 原先这里直接赋值，而后端返回空串，所以「查看某次提交的文件」
+      // **一直是空白且不报错**（前端曾用注释「原来永远不会显示」绕过，
+      // 但绕过的是行为不是根因）。现兼容两种形状以防回退。
+      getFileContent.value = typeof res === 'string' ? res : (res?.content ?? '')
       // 拿到内容后打开预览框（原来永远不会显示）
       showGetFilePreviewDialog.value = true
     } catch (e: any) {

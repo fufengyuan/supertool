@@ -894,12 +894,32 @@ pub async fn git_checkout_remote_branch(
 }
 
 /// Get file at revision
+/// 读取某次提交下的文件内容。
+///
+/// ## ⚠️ 这里曾有一个**静默**缺陷（2026-10-14 修复）
+///
+/// 原实现是
+///
+/// ```text
+/// core::git::git_file_at_revision(...).map(|v| v.as_str().unwrap_or("").to_string())
+/// ```
+///
+/// 而 core 返回的是 **对象** `{"content": "..."}`（见 `git_advanced.rs`），
+/// 对它调 `as_str()` **恒为 `None`** → 经 `unwrap_or("")`
+/// **恒定返回空字符串，且不报任何错**。
+///
+/// 前端 `useGitManager.ts` 的注释留下了旁证：
+/// 「拿到内容后打开预览框（**原来永远不会显示**）」——
+/// 也就是说这个 bug 早就被发现过，但当时是**绕过**（改前端行为）
+/// 而不是修根因，所以"查看某次提交的文件"一直是空的。
+///
+/// 现改为返回与 core 一致的对象 `{content}`，三端形状统一。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn git_get_file_at_revision(
     repo_path: String,
     commit: String,
     path: String,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     log::info!(
         "[Tauri CMD] git_get_file_at_revision() called, commit={}, path={}",
         commit,
@@ -907,7 +927,6 @@ pub async fn git_get_file_at_revision(
     );
     supertool_core::logic::git::git_file_at_revision(&repo_path, &path, &commit)
         .await
-        .map(|v| v.as_str().unwrap_or("").to_string())
         .map_err(|e| format!("获取文件版本失败: {}", e))
 }
 
@@ -1006,24 +1025,39 @@ pub struct FileTreeEntry {
     pub children: Option<Vec<FileTreeEntry>>,
 }
 
-/// Get file tree for a directory (lazy loading, only one level)
+/// 列出仓库某目录的一层条目（文件树懒加载）。
+///
+/// 实现已下沉 `core::logic::git::git_file_tree`，这里只做形状转换。
+/// （⚠️ 修复记录：我替换函数体时把 `#[tauri::command]` 属性连带删掉了，
+///  导致 `generate_handler!` 引用的 `__cmd__get_file_tree` 消失而编译失败 ——
+///  改动 Tauri 命令时，属性是命令标识的一部分，删不得。）
 #[tauri::command(rename_all = "camelCase")]
 pub fn get_file_tree(
     repo_path: String,
     subdir: Option<String>,
 ) -> Result<Vec<FileTreeEntry>, String> {
-    log::info!(
-        "[Tauri CMD] get_file_tree() called, repo_path={}, subdir={:?}",
-        repo_path,
-        subdir
-    );
-    let base_path = if let Some(sub) = subdir {
-        Path::new(&repo_path).join(sub)
-    } else {
-        Path::new(&repo_path).to_path_buf()
-    };
-
-    scan_directory_one_level(&base_path, &repo_path)
+    log::info!("[Tauri CMD] get_file_tree() called, repo_path={}, subdir={:?}", repo_path, subdir);
+    // 实现已下沉 core（三端共用，见 CLAUDE.md 第 19 条）。
+    // 原先只在这里，Web 的文件树（TreeNode.vue）因此完全看不到内容。
+    let items = supertool_core::logic::git::git_file_tree(&repo_path, subdir)?;
+    Ok(items
+        .into_iter()
+        .map(|e| FileTreeEntry {
+            path: e["path"].as_str().unwrap_or("").to_string(),
+            name: e["name"].as_str().unwrap_or("").to_string(),
+            is_dir: e["isDir"].as_bool().unwrap_or(false),
+            children: e["children"].as_array().map(|arr| {
+                arr.iter()
+                    .map(|c| FileTreeEntry {
+                        path: c["path"].as_str().unwrap_or("").to_string(),
+                        name: c["name"].as_str().unwrap_or("").to_string(),
+                        is_dir: c["isDir"].as_bool().unwrap_or(false),
+                        children: None,
+                    })
+                    .collect()
+            }),
+        })
+        .collect())
 }
 
 /// Scan only one level of directory (for lazy loading)
