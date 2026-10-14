@@ -23,7 +23,19 @@ impl super::CoreService {
                         "dueDate": row.get::<_, Option<String>>("dueDate")?,
                         "description": row.get::<_, String>("description")?,
                         "markdownDescription": row.get::<_, Option<String>>("markdownDescription")?,
-                        "tag": row.get::<_, String>("tag")?,
+                        // `tag` 列是 `TEXT`（**可空**，无 NOT NULL / 无 DEFAULT），
+                        // 所以必须按 `Option<String>` 读。
+                        // 原先按 `String` 读：只要有一行 tag 为 NULL，
+                        // 整个 `get_all_todos` 就失败并报
+                        //   Invalid column type Null at index: 7, name: tag
+                        // —— **一条脏数据让全部待办不可读**（2026-10-14 实测）。
+                        // 正常写入路径总会给非空串，但备份导入 / 手工修数据 /
+                        // 外部工具都可能留下 NULL，故读取端必须容错。
+                        // 同文件的 dueDate / completedAt / assignedTo 等可空列
+                        // 都已用 Option<String>，`tag` 是漏掉的那个。
+                        "tag": row
+                            .get::<_, Option<String>>("tag")?
+                            .unwrap_or_default(),
                         "createdAt": row.get::<_, String>("createdAt")?,
                         "updatedAt": row.get::<_, String>("updatedAt")?,
                         "completedAt": row.get::<_, Option<String>>("completedAt")?,
@@ -714,5 +726,62 @@ mod subtask_completion_tests {
         assert_eq!(r["allCompleted"], json!(true), "不应被其它任务的未完成子任务影响");
         assert!(todo_completed(&s, &t1).await);
         assert!(!todo_completed(&s, &t2).await, "t2 不应被改动");
+    }
+}
+
+#[cfg(test)]
+mod nullable_tag_tests {
+    //! `tag` 列可空，读取端必须容错。
+    //!
+    //! 回归背景（2026-10-14 实测）：`todos.tag` 的 DDL 是裸 `TEXT`
+    //! （无 NOT NULL、无 DEFAULT），而 `get_all_todos` 按 `String` 读它。
+    //! 只要库里有一行 `tag IS NULL`，**整个待办列表**就报
+    //!   `Invalid column type Null at index: 7, name: tag`
+    //! 而完全无法读取 —— 一条脏数据摧毁整个功能。
+    //!
+    //! NULL 的正常来源：备份导入、手工修数据、外部工具写入
+    //! （应用自身的 `add_todo` 总写非空串，所以日常用不出来）。
+
+    use crate::logic::CoreService;
+
+    fn svc(dir: &std::path::Path) -> crate::logic::CoreService {
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        CoreService::new(db, dir.to_path_buf())
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("todo_nulltag_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn null_tag_does_not_break_the_whole_list() {
+        let d = tmp("one");
+        let s = svc(&d);
+        s.add_todo(serde_json::json!({ "text": "正常任务", "tag": "work" }))
+            .await
+            .unwrap();
+
+        // 直接写入一行 tag 为 NULL 的脏数据（模拟导入/外部写入）
+        s.with_db(|db| {
+            db.conn_mut()
+                .execute(
+                    "INSERT INTO todos (id,text,completed,priority,dueDate,description,createdAt,updatedAt,tag)
+                     VALUES ('dirty','脏数据',0,'medium','','','2026-01-01','2026-01-01',NULL)",
+                    [],
+                )
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        // 关键：列表必须仍能读出来（修复前这里直接 Err）
+        let all = s.get_all_todos().await.expect("有一行 tag NULL 不应让整个列表失败");
+        let arr = all.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "两行都应返回");
+        let dirty = arr.iter().find(|t| t["id"] == "dirty").expect("脏数据行也应返回");
+        assert_eq!(dirty["tag"], serde_json::json!(""), "NULL 应降级为空串");
+        let ok = arr.iter().find(|t| t["id"] != "dirty").unwrap();
+        assert_eq!(ok["tag"], serde_json::json!("work"), "正常行的 tag 不应被影响");
     }
 }
