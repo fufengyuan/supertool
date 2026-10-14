@@ -510,3 +510,91 @@ pub fn get_lan_setting(conn: &Connection, key: &str) -> Result<Option<String>, r
     )
     .optional()
 }
+
+#[cfg(test)]
+mod file_transfer_schema_tests {
+    //! `file_transfers` 的 **schema 与 INSERT 必须一致**。
+    //!
+    //! 回归背景（2026-10-14 扫描发现）：`FileTransfer` 结构体有 `local_user_id`、
+    //! `insert_file_transfer` 的 INSERT 也写了 `localUserId` 列，
+    //! 但建表语句里**没有这一列** → 每次插入都报
+    //!   `table file_transfers has no column named localUserId`
+    //! 即**局域网文件传输记录完全无法保存**。
+    //!
+    //! 编译期发现不了（SQL 是字符串），只有真正执行才炸。
+    //! 本模块用**临时库跑真实 schema**来验证，而不是比对硬编码清单。
+
+    use super::*;
+    use rusqlite::Connection;
+
+    /// 用**应用真实的建表语句**建库（走 `Database::new`），
+    /// 而不是在测试里另写一份 CREATE —— 后者会与真表脱节，测了等于没测。
+    ///
+    /// 返回 `(Database, Connection)`：`Database` 必须**保活**，
+    /// 否则它的连接先被关闭、独立 `Connection` 又指向同一路径时
+    /// 会出现 SQLITE_BUSY（我第一版 drop 掉再 reopen 就踩到了）。
+    fn fresh_db() -> (crate::db::Database, Connection) {
+        // 目录带测试名 + 进程号，避免并发用例互相串库
+        let dir = std::env::temp_dir().join(format!(
+            "lan_ft_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        let conn = Connection::open(dir.join("t.db")).unwrap();
+        (db, conn)
+    }
+
+    #[test]
+    fn local_user_id_column_exists() {
+        let (_keep, conn) = fresh_db();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(file_transfers)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(
+            cols.contains(&"localUserId".to_string()),
+            "INSERT 语句引用了 localUserId，表里必须有该列。实际列: {:?}",
+            cols
+        );
+    }
+
+    /// 真正的端到端：插入一条带 localUserId 的记录，必须成功且能读回。
+    #[test]
+    fn insert_file_transfer_succeeds_and_round_trips() {
+        let (_keep, conn) = fresh_db();
+        let ft = FileTransfer {
+            id: "ft-1".into(),
+            from_user_id: "u1".into(),
+            from_user_name: "Alice".into(),
+            to_user_id: "u2".into(),
+            to_user_name: "Bob".into(),
+            file_name: "a.bin".into(),
+            file_size: 10,
+            file_path: Some("/tmp/a.bin".into()),
+            status: "pending".into(),
+            progress: 0,
+            created_at: "2026-01-01".into(),
+            completed_at: None,
+            local_user_id: Some("u1".into()),
+        };
+        // 修复前这里直接 Err(no column named localUserId)
+        insert_file_transfer(&conn, &ft).expect("insert_file_transfer 不应因缺列而失败");
+
+        let got: Option<String> = conn
+            .query_row(
+                "SELECT localUserId FROM file_transfers WHERE id = ?1",
+                rusqlite::params!["ft-1"],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(got.as_deref(), Some("u1"), "写入的 localUserId 应能读回");
+    }
+}

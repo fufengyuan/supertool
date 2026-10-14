@@ -358,7 +358,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             status TEXT NOT NULL DEFAULT 'pending',
             progress REAL DEFAULT 0,
             createdAt TEXT NOT NULL,
-            completedAt TEXT
+            completedAt TEXT,
+            localUserId TEXT
         );
 
         CREATE TABLE IF NOT EXISTS calculator_history (
@@ -818,6 +819,18 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     // 幂等：列已存在时 execute 报错被忽略。
     let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN source_ip TEXT DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN source_kind TEXT DEFAULT ''", []);
+      // Migration: `file_transfers.localUserId`
+      //
+      // 背景（2026-10-14 扫描发现）：`FileTransfer` 结构体有 `local_user_id`、
+      // `insert_file_transfer` 的 INSERT 也写了 `localUserId` 列，
+      // 但**建表语句里没有这一列** → 每次插入文件传输记录都报
+      //   `table file_transfers has no column named localUserId`
+      // 即**局域网文件传输记录完全无法保存**。
+      //
+      // 按 CLAUDE.md 第 5 条：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表
+      // 补列，因此改建表语句**必须同时**加这条迁移，否则老库仍缺列。
+      // 幂等：列已存在时 execute 报错被忽略。
+      let _ = conn.execute("ALTER TABLE file_transfers ADD COLUMN localUserId TEXT", []);
     // Migration: add smtp_encryption column for databases created before v4.1
     let _ = conn.execute(
         "ALTER TABLE alert_email_config ADD COLUMN smtp_encryption TEXT NOT NULL DEFAULT 'starttls'",
