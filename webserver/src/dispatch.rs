@@ -1701,7 +1701,22 @@ async fn dispatch_command(
             let remark = arg_str(&args, "remark")?;
             lan_cmd(core_lan::lan_set_peer_remark(peer_id, remark))
         }
-        "lan_get_peer_remarks" => lan_cmd(core_lan::lan_get_peer_remarks()),
+        // ★ 必须解掉 core 自带的信封。
+        //
+        // `core_lan::lan_get_peer_remarks()` 返回
+        // `{success:true, data:{remarks:{…}}}`（为兼容 Tauri 命令契约）。
+        // 桌面端 `invoke` 原样返回它 → 前端 `isStandardResponse` 解一层
+        // → 消费端拿到 `{remarks}`；而 Web 的 HTTP 层**已经**包了一层，
+        // 原样返回就成双层 → `tauri-api.ts` 里
+        // `res.data.remarks ?? {}` 恒为 `{}` →
+        // **「局域网用户备注名」在浏览器里永远显示不出来**（静默失效）。
+        //
+        // 存量缺陷（2026-09-12 引入），2026-10-15 用
+        // `scripts/probe_response_shapes.py` 的**运行时形状探测**发现 ——
+        // 静态扫源码会因 arm 边界过宽报出大量误报。
+        "lan_get_peer_remarks" => lan_cmd(core_lan::lan_get_peer_remarks()).map(|v| {
+            v.get("data").cloned().unwrap_or(v)
+        }),
         "lan_assign_task" => {
             let peer_id = arg_str(&args, "peerId")?;
             let task = arg_value(&args, "task");
@@ -2700,6 +2715,33 @@ mod response_shape_tests {
              实际分支：\n{}\n\
              注：桌面端命令确实返回自带信封，但那是因为它**没有** HTTP 外层包装；\n\
              两端要一致的是「消费端拿到的类型」，不是「分支字面形状」。",
+            arm
+        );
+    }
+
+    /// `lan_get_peer_remarks` 同理：core 自带信封，Web 分支必须解内层 data。
+    ///
+    /// 否则 `tauri-api.ts` 的 `res.data.remarks ?? {}` 恒为 `{}`
+    /// —— **局域网用户备注名在浏览器里永远显示不出来**（静默失效）。
+    /// 这是 2026-09-12 引入的**存量**缺陷，
+    /// 2026-10-15 由运行时形状探测（`scripts/probe_response_shapes.py`）发现。
+    #[test]
+    fn lan_peer_remarks_arm_unwraps_the_inner_data() {
+        let raw = include_str!("dispatch.rs");
+        let start = raw.find(r#""lan_get_peer_remarks" =>"#).expect("分支不存在");
+        let rest = &raw[start..];
+        // ⚠️ 实现是**多行**的（`.map(|v| { v.get("data")… })`），
+        //    只取单行会漏掉 —— 我第一版这么写，测试误报"未解包"。
+        let end = rest
+            .find("\n        \"")
+            .or_else(|| rest.find("\n        }\n"))
+            .map(|r| start + r)
+            .unwrap_or(raw.len());
+        let arm = &raw[start..end];
+        assert!(
+            arm.contains(r#"v.get("data")"#),
+            "lan_get_peer_remarks 必须解掉 core 自带的信封（取内层 data），\n\
+             否则浏览器里「局域网用户备注名」恒为空。\n实际：{}",
             arm
         );
     }
