@@ -1267,6 +1267,11 @@ async fn dispatch_command(
         // =====================================================================
         // ★ 以下命令**必须**留在手写的 dispatch.rs。
         //
+        // ⚠️ 2026-10-15 修正：我最初把这批命令**同时**留了一份在文件后段，
+        //   导致 9 个 `unreachable pattern` 警告（后段副本永不执行）。
+        //   编译器直接给出了权威判定（第一份生效、后面的不可达），
+        //   已删除重复副本。**别在这里再抄一遍**。
+        //
         //   两个生成文件（dispatch_generated.rs / dispatch_verbatim.rs）头部都写着
         //   「请勿手动编辑，重跑生成即可覆盖」—— 本会话我两次把手工内容写进
         //   生成文件，两次都被重跑静默抹掉（先是 mfa_parse_uri，
@@ -1283,98 +1288,6 @@ async fn dispatch_command(
         //       生成器产出的强制版本会让「完整备份」必然失败）。
         // =====================================================================
 
-        "get_data_dir" => {
-            let resolve = supertool_core::logic::data_dir::resolve_data_dir;
-            let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
-            let config_file = home.join(".supertool_dir");
-            let default_path = home.join(".supertool").to_string_lossy().to_string();
-            let (current_path, is_custom) = match std::fs::read_to_string(&config_file) {
-                Ok(content) if !content.trim().is_empty() => (content.trim().to_string(), true),
-                _ => (resolve().to_string_lossy().to_string(), false),
-            };
-            Ok(serde_json::json!({
-                "success": true,
-                "path": current_path,
-                "isCustom": is_custom,
-                "defaultPath": default_path,
-            }))
-        },
-
-        // ===== core::data_backup :: export_all_data_core =====
-        //
-        // `pathStr` 必须是**可选**的：前端 `exportAllData()` 不传参数
-        // （`tauriInvoke('export_all_data')`），因为桌面端由
-        // `commands/data_backup.rs` 弹**原生保存文件对话框**让用户选路径 ——
-        // 浏览器没有这个能力。
-        // 原先这里用 `arg_str(...)?` 强制要求 pathStr →
-        // Web 点「完整备份」必然报 `missing param: pathStr`（2026-10-14 实测）。
-        // 缺省时回退到「数据目录/默认备份名」，与桌面端对话框的默认文件名一致。
-        "export_all_data" => {
-            let path_str = match args.get("pathStr").and_then(|v| v.as_str()) {
-                Some(p) if !p.trim().is_empty() => p.to_string(),
-                _ => {
-                    let dir = supertool_core::logic::data_dir::resolve_data_dir();
-                    dir.join(supertool_core::commands_data_backup::backup_default_name())
-                        .to_string_lossy()
-                        .to_string()
-                }
-            };
-            supertool_core::commands_data_backup::export_all_data_core(&state.core, &path_str).await
-        },
-
-        // ===== 磁盘清理 =====
-        //
-        // 这 7 个命令此前只在 Tauri 注册，Web 端全部报
-        // 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用
-        // （2026-10-14 实测：`get_disk_info` / `get_cache_paths` 均失败）。
-        //
-        // 此前误判为"桌面独占"，实际它依赖的是**服务端主机的文件系统**，
-        // 而 Web 版就跑在那台主机上，语义与桌面端一致。
-        //
-        // ★ 安全前提：`delete_items` 的路径护栏在 core 的
-        //   `delete_items_impl` 内（经 `validate_delete_path`），属**汇聚点**校验
-        //   （CLAUDE.md 第 19 条），所以从 Web 进来同样受保护 ——
-        //   不必、也不应该在 dispatch 层重复一遍。
-        //   参数名对齐前端 `DiskCleaner.vue` 的调用（path / limit / minSize / paths）。
-        "get_disk_info" => serde_json::to_value(
-            supertool_core::logic::disk_cleaner::get_disk_info(),
-        )
-        .map_err(|e| e.to_string()),
-        "get_cache_paths" => serde_json::to_value(
-            supertool_core::logic::disk_cleaner::get_cache_paths(),
-        )
-        .map_err(|e| e.to_string()),
-        "get_home_dir" => Ok(serde_json::json!(
-            supertool_core::logic::disk_cleaner::get_home_dir()
-        )),
-        "scan_directory" => {
-            let path = arg_str(&args, "path")?;
-            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_directory(path))
-                .map_err(|e| e.to_string())
-        }
-        "scan_by_category" => {
-            let path = arg_str(&args, "path")?;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
-            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_by_category(
-                path, limit,
-            ))
-            .map_err(|e| e.to_string())
-        }
-        "find_duplicates" => {
-            let path = arg_str(&args, "path")?;
-            let min_size = args.get("minSize").and_then(|v| v.as_u64()).unwrap_or(1024 * 1024);
-            serde_json::to_value(supertool_core::logic::disk_cleaner::find_duplicates(
-                path, min_size,
-            ))
-            .map_err(|e| e.to_string())
-        }
-        // 删除：护栏在 core（见上方说明），此处只做参数解析与 JSON 转换。
-        "delete_items" => {
-            let paths: Vec<String> = serde_json::from_value(arg_value(&args, "paths"))
-                .map_err(|e| format!("paths 参数格式错误: {}", e))?;
-            serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
-                .map_err(|e| e.to_string())
-        }
         "get_git_repos" => {
             state.core.db_read(|conn| supertool_core::db::git_repo::get_all(conn).map_err(|e| e.to_string()))?
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
@@ -2595,5 +2508,117 @@ mod disk_cleaner_web_tests {
                 cmd
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod web_commands_lock_tests {
+    //! Web 注册表快照比对 —— **任何命令凭空消失都会变红**。
+    //!
+    //! ## 为什么不用手工清单
+    //!
+    //! 上一版的 `previously_missing_web_commands_stay_registered`
+    //! 靠一份**手写的**"必须存在"清单（16 项）。
+    //! 2026-10-15 自查发现：本会话实际注册了 **61 个**命令，
+    //! 也就是说 **45 个没有被任何测试钉住** —— 它们若被删掉，无人报警。
+    //!
+    //! 而这不是假想：本会话已真实发生两次
+    //! "手工内容被生成器重跑静默抹掉"（`mfa_parse_uri`、磁盘清理那批 7 个），
+    //! 两次都是**没有测试覆盖**才让问题存活到下一次偶然发现。
+    //!
+    //! 手写清单的根因问题是**它自己会漂移**：
+    //! 写下时是全的，之后每加一个命令都要有人记得回来补 —— 不会有人记得。
+    //! 所以改成快照：基线是**自动生成的全量**，
+    //! 新增命令跑一次 `--write` 即可，**消失**则立刻失败。
+    //!
+    //! ## 更新基线
+    //!
+    //!     python3 scripts/web_commands_lock.py --write
+
+    use std::collections::HashSet;
+
+    fn snapshot() -> HashSet<String> {
+        include_str!("../web_commands.lock")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// 与 `scripts/web_commands_lock.py` 的 `registered()` 保持同一判据：
+    /// 三个 dispatch 文件、截断测试模块、剥掉注释，再抓 `"cmd" =>` 与 `| "cmd"`。
+    fn current() -> HashSet<String> {
+        let mut out = HashSet::new();
+        for raw in [
+            include_str!("dispatch.rs"),
+            include_str!("dispatch_generated.rs"),
+            include_str!("dispatch_verbatim.rs"),
+        ] {
+            let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+            let code: String = raw[..end]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let bytes = code.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] != b'"' {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    break;
+                }
+                let name = &code[i + 1..j];
+                let is_cmd_shape = !name.is_empty()
+                    && name.len() < 50
+                    && name.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+                    });
+                if is_cmd_shape {
+                    let tail = code[j + 1..].trim_start();
+                    if tail.starts_with("=>") || (tail.starts_with('|') && !name.contains("=>")) {
+                        // `| "cmd"` 只在它是 match 分支的一部分时算
+                        let head = code[..i].trim_end();
+                        if tail.starts_with("=>") || head.ends_with('|') {
+                            out.insert(name.to_string());
+                        }
+                    }
+                }
+                i = j + 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn snapshot_is_non_trivial() {
+        // 防"解析失效导致基线为空 → 断言空洞通过"
+        let n = current().len();
+        assert!(n > 400, "只解析出 {n} 个注册命令，解析逻辑可能失效");
+        assert!(snapshot().len() > 400, "快照命令数异常偏少");
+    }
+
+    #[test]
+    fn no_registered_command_vanished() {
+        let base = snapshot();
+        let cur = current();
+        let gone: Vec<&String> = base.difference(&cur).collect();
+        assert!(
+            gone.is_empty(),
+            "以下命令从 Web 注册表**消失**（共 {} 个）：{:?}\n\
+             最常见原因：把分支写进了生成文件（dispatch_generated.rs /\n\
+             dispatch_verbatim.rs），重跑生成器时被整体覆盖 —— 本会话发生过两次。\n\
+             手工分支必须写在手写的 dispatch.rs（生成器会跳过其中已注册的命令）。\n\
+             若确属有意删除，跑：python3 scripts/web_commands_lock.py --write",
+            gone.len(),
+            gone
+        );
     }
 }
