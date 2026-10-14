@@ -614,6 +614,19 @@ async function loadTabComponent(tabKey: NginxTabKey) {
       'ParamPage.vue': () => import('./ParamPage.vue'),
       'DenyAllowPage.vue': () => import('./DenyAllowPage.vue'),
       'PasswordPage.vue': () => import('./PasswordPage.vue'),
+      // ↓ 这两个此前**漏登记**，导致「静态站点」「日志」两个 tab 必然失败。
+      //
+      // 现象（2026-10-14 浏览器实测）：点开任一 tab 显示
+      //   「子页面 WwwPage.vue 加载失败」
+      // 因为 `tabComponentMap` 声明了 12 个组件，而 `MODULE_MAP`
+      // 只登记了 10 个 → `MODULE_MAP[fileName]` 为 undefined →
+      // 抛 `Unknown component` → 被 catch 标记为 'error'。
+      //
+      // 注意这**不是** Web 端特有问题：文件一直存在，
+      // 只是没接上 loader，桌面端同样打不开这两个 tab。
+      // 两个 map 必须**逐一对应**（有专门测试锁定，见 __tests__/nginxTabComponents.test.ts）。
+      'WwwPage.vue': () => import('./WwwPage.vue'),
+      'NginxLogPage.vue': () => import('./NginxLogPage.vue'),
     }
     const loader = MODULE_MAP[fileName]
     if (!loader) {throw new Error(`Unknown component: ${fileName}`)}
