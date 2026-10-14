@@ -254,6 +254,12 @@ git commit -m "chore: update dependencies"       # 版本号不变
      ② `python3 scripts/web_commands_lock.py`（报「命令消失」即回归）；
         新增命令确认无误后 `--write` 更新基线；
      ③ `cargo test --workspace --no-fail-fast`（含 lib / tests/ / doc）。
+  25. **三条"跨层契约"必须靠脚本扫，不能靠人记得**。本会话用三个可重复的探测脚本抓到十余个"不报错、只是功能不对"的缺陷（都是 `unwrap_or`/`||` 把缺失静默兜底）。收尾或改完接口后按需跑：
+     - `scripts/sql_schema_check.py` —— SQL 里引用的列 vs 真实 schema（第 21 条的自动化）。建库必须走应用真实 `Database::new`（否则表与真表脱节）。⚠️ 解析前**必须把 Rust 的续行反斜杠折成空格**，否则会得到 `'\n         deployPath'` 这类假列名（初版就这么误报过 3 处）。
+     - `scripts/cli_key_mismatch.py` —— CLI 读的 JSON 键 vs 后端产出的键。⚠️ **命令返回空数组时任何键都"缺失"**，必须先造出数据再判定（初版报过 31 个假候选）。
+     - `scripts/phantom_fields.py` —— 前端类型声明了但表里没有的字段（幻影字段：用户能传/UI 会读、值被静默丢弃、永远显示默认值）。⚠️ 只取**顶层**字段，否则嵌套对象（`Project.stats: {total,…}`）会误报成"缺 4 列"。
+     另有运行时的 `scripts/probe_response_shapes.py`（双层信封）与 `scripts/probe_param_keys.py`（后端要求的键前端从不发送），都需要先起一个**隔离 HOME** 的实例并登录。
+     **共同教训**：这类脚本的误报率与人肉核实成本都很高，所以每个脚本头部都要写清"我第一版怎么误报的、使用前提是什么"；报出的候选**一律要人工确认**才能定性为缺陷。
   23. **测试绝不可操作真实数据目录 —— 会删东西的函数必须先拆出「可注入目录」的版本**。本会话实际造成破坏：给 `clean_temp_dir` 写测试时，用例直接指向真实路径 `~/.supertool/tmp/image`，其中 `max_age_hours = 0` 那条（语义＝"超过 0 秒的都清掉"）**删掉了该目录里用户的 4 个真实文件，无法还原**。
      规则：
      - 凡函数体内含 `remove_file` / `remove_dir_all` / 写文件 / 改配置，**先拆成 `fn 逻辑(dir: &Path, …)` + `pub fn 生产入口()` 薄封装**，测试只测前者、且一律用 `tempfile::tempdir()`。项目里 `wireguard.rs` 的测试一直这么做，是既有范式。
