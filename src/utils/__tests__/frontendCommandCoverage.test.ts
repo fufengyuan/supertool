@@ -71,23 +71,43 @@ function rustSource(): string {
  * 加新条目前先确认：这是有意保留的死代码，还是又一个"UI 摆着但功能不存在"。
  */
 const ALLOWED_MISSING: Record<string, string> = {
-  // ── API 调试器（接口调试）的请求历史持久化：Web 端未实现 ──
+  // ── API 调试器（接口调试）：5 个命令**三端都不存在** ──
   //
-  // ⚠️ 这里**不是**"无调用方"——`ApiDebugger.vue` 确实会调用它们
-  // （`apiRequestsGetAll` 在挂载时加载历史、`apiRequestsAdd` 在发请求后存历史）。
-  // 实测打开接口调试会打 console：
-  //   [ApiDebugger] Load failed: Web 端暂未实现命令: api_requests_get_all
-  // 但**没有用户可见的错误提示**（异常被 catch），且工具的**核心功能
-  // （发送 HTTP 请求）在 Web 端照常可用** —— 只是"历史记录"这一项静默降级。
+  // ⚠️ 本条理由**订正过一次**，教训值得留在这里。
   //
-  // 归入此类是因为「接口调试」本身就在
-  // `docs/web-unimplemented-domains.md` 的桌面端独占清单里。
-  // 若将来要在 Web 支持历史，需要建表 + dispatch 分支，而不是改这个白名单。
-  api_http_request: '接口调试的请求发送，Web 端未实现；调用方 ApiDebugger.vue（异常被 catch，核心功能不受影响）',
-  api_requests_add: '接口调试的历史写入，Web 端未实现；调用方 ApiDebugger.vue（静默降级）',
-  api_requests_delete: '同上',
-  api_requests_get_all: '同上（挂载时加载历史，失败仅打 console）',
-  api_requests_update: '同上',
+  // 我原先写的是「Web 端未实现、但核心功能（发送 HTTP 请求）照常可用」——
+  // 那是**不实之词**：只查了 Web 侧就推断桌面有。
+  // 2026-10-14 逐个 grep 全部 Rust 源码核实：
+  //
+  //     api_http_request / api_requests_add / api_requests_get_all /
+  //     api_requests_update / api_requests_delete
+  //       → tauri/src/main.rs 注册数：0
+  //       → 出现在任何 .rs 文件的次数：0
+  //
+  // 即**没有任何一层实现过它们**。接口调试器在
+  // **桌面端与 Web 端都不能用**（不是降级，是整个工具空转）：
+  // 前端对着一个从未存在的后端写了完整 UI（方法选择 / 已保存接口 / cURL 导入）。
+  //
+  // 用户实际感受：
+  //  - 发送：`sendRequest` 的 catch 把错误写进响应面板（`status: 0`），
+  //    桌面端会看到 Tauri 的 unknown command 文案；
+  //  - 历史：`loadRequests` 的 catch **只打 console**，列表静默为空。
+  //
+  // ⚠️ 另有一处**潜伏缺陷**（现在被"命令根本不存在"掩盖）：
+  //
+  //     savedRequests.value = (result.success && result.rows) ? result.rows : []
+  //
+  // 而 `tauriCall` 的契约是**返回已解包的 data**（与 AuditView 那次同型）。
+  // 即使将来补上后端，这一行仍会恒判 false、历史列表永远为空且不报错。
+  // 补后端时必须一并改。
+  //
+  // 处置：这是**产品决策**（补一套 HTTP 客户端 + 历史表，或摘掉入口），
+  // 与看板同类 —— 不由我单方面选。
+  api_http_request: '★ 三端皆无实现（不只是 Web）；ApiDebugger 的 sendRequest，错误写进响应面板',
+  api_requests_add: '★ 三端皆无实现；接口调试历史的写入',
+  api_requests_delete: '★ 三端皆无实现；接口调试历史的删除',
+  api_requests_get_all: '★ 三端皆无实现；挂载时加载历史，失败只打 console（列表静默为空）',
+  api_requests_update: '★ 三端皆无实现；接口调试历史的更新',
 
   // ── 局域网协作广播：Web 端无此概念，静默 no-op ──
   //
