@@ -163,7 +163,13 @@ async function load() {
       PAGE_SIZE,
       0,
     )
-    entries.value = res?.success ? (res.data ?? []) : []
+    // ⚠️ `auditList` 走 `tauriCall`，其契约是「**返回已解包的 data**、失败抛错」，
+    // 不是 `{success, data}` 信封。原先按 `res?.success` 判断 →
+    // 该字段恒为 undefined → 永远走 `: []` 分支 →
+    // **API 明明返回了数据，页面却显示「0 条记录」**（2026-10-14 实测：
+    // 直连 `audit_list` 得 5 条、首条 `auth_login`，页面却是 0 条）。
+    // 失败路径由下面的 catch 负责。
+    entries.value = Array.isArray(res) ? res : (res?.data ?? [])
   } catch (e) {
     entries.value = []
     console.error('audit load failed:', e)
@@ -183,7 +189,8 @@ async function loadMore() {
       PAGE_SIZE,
       entries.value.length,
     )
-    const more = res?.success ? (res.data ?? []) : []
+    // 同上：`tauriCall` 已解包，直接拿数组（兼容旧信封形态以防万一）
+    const more = Array.isArray(res) ? res : (res?.data ?? [])
     entries.value = [...entries.value, ...more]
     hasMore.value = more.length >= PAGE_SIZE
   } catch (e) {

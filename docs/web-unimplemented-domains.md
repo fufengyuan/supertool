@@ -18,7 +18,7 @@ Web 端（`webserver/src/dispatch*.rs`）注册 **413 个命令**；
 | 看板 Kanban | 0 | 未实现 |
 | 磁盘清理 | 0 | 未实现 |
 | TOTP 二次验证 | 0 | 未实现 |
-| 审计日志 | 0 | 未实现 |
+| 审计日志 | 1 | ✅ **已实现**（2026-10-14）——写入 + 查询 + admin 门禁 |
 | 日志预设 | 0 | 未实现 |
 | AI 助手 | 0 | 未实现 |
 | API 调试器 | 0 | 未实现 |
@@ -92,3 +92,37 @@ HOME=/tmp/w ./target/release/stool serve --host 127.0.0.1 --port 1430
 ```bash
 grep -c '"get_server_groups"' webserver/src/dispatch*.rs   # → 0
 ```
+
+---
+
+## 补记（2026-10-14 晚）：审计日志已从本清单移出
+
+| 层 | 内容 |
+| :-- | :-- |
+| **写入** | `invoke_handler` 唯一调用点埋点，按动词前缀判定变更类命令（`is_audited_command`），落 `audit_logs`（`web_user` / 操作者 / 来源 IP / 结果） |
+| **查询** | 注册 `audit_list`（core 的 `list_audit` 早已存在，Web 只需薄分支） |
+| **访问控制** | `audit_list` 加入 `requires_admin` —— 审计含操作轨迹 + 来源 IP + 是否走公网隧道，属敏感信息 |
+
+### 实测（隔离库 + 真实浏览器）
+
+    写入：add_todo → audit_logs 出现 {actor: admin, result: success}
+    读回：audit_list → 页面显示 93 条记录、渲染真实行
+    门禁：普通用户 audit_list → 「无权执行该操作（仅管理员）」
+          同时 get_all_todos 仍可用（未误伤）
+
+### 顺带修掉的一个**跨层契约**缺陷
+
+页面显示「0 条记录」而 API 直连返回 93 条 —— 根因是
+`AuditView.vue` 按 `{success, data}` 信封解析，而 `tauriCall`
+的契约是**返回已解包的 data**：
+
+    entries.value = res?.success ? (res.data ?? []) : []   // ← 恒为 []
+
+`res?.success` 恒为 `undefined` 且**不报任何错**（`?.` 与三元都安全求值），
+vue-tsc 也看不出（返回类型是 `any`）。已加源码级断言
+（`auditListContract.test.ts`）锁住两侧契约。
+
+### 剩余（仍在清单内的域）
+
+看板、磁盘清理、TOTP、日志预设、AI 助手、API 调试器 —— 均属**桌面端独占**
+（依赖本机文件系统 / 隐藏 WebView / 本机进程），是架构边界而非缺陷。
