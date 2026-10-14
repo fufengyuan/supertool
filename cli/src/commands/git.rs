@@ -57,16 +57,74 @@ pub async fn cmd_git(runtime: &mut CliRuntime, action: &GitCommands) -> Result<(
             if *json || runtime.json_mode {
                 print_json(&resp);
             } else {
-                let branch = resp
-                    .get("currentBranch")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let clean = resp
-                    .get("isClean")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let ahead = resp.get("ahead").and_then(|v| v.as_u64()).unwrap_or(0);
-                let behind = resp.get("behind").and_then(|v| v.as_u64()).unwrap_or(0);
+                // ★ 只能读 `git_status` **真的返回**的东西。
+                //
+                // core 的 `git_status` 是 `{files: [{path,status,isStaged,type}]}`
+                // （前端 `useGitManager` 读的就是 `res.files`）。
+                // 这里原先读的是 `currentBranch` / `isClean` / `ahead` / `behind`
+                // —— **四个键 core 从不产出**，于是每个都走 `unwrap_or` 兜底，
+                // 结果是 CLI **给出一个错误答案**（比报错更糟）：
+                //
+                //     $ stool git status --path <一个干净的仓库>
+                //       Git 状态: /path (?):
+                //         干净: ❌ 有未提交更改     ← 实际是干净的！
+                //
+                // 因为 `isClean` 缺失 → `unwrap_or(false)` → 永远显示"有未提交更改"。
+                // 分支同理恒为 `(?)`。
+                //
+                // 正确做法：**由 files 推导**干净与否；
+                // 分支/领先落后用 core 真正提供的 `git_branches` 取。
+                // ★ 只能读 core **真的返回**的东西。
+                //
+                // core 的 `git_status` → `{files: [{path,status,isStaged,type}]}`
+                // （前端 `useGitManager` 读的就是 `res.files`）。
+                // 这里原先读的是 `currentBranch` / `isClean` / `ahead` / `behind`
+                // —— 四个键 core 从不产出，每个都走 `unwrap_or` 兜底，
+                // 于是 CLI **给出一个错误答案**（比报错更糟）：
+                //
+                //     $ stool git status --path <一个干净的仓库>
+                //       Git 状态: /path (?):
+                //         干净: ❌ 有未提交更改      ← 仓库其实是干净的！
+                //
+                // 因为 `isClean` 缺失 → `unwrap_or(false)` → 恒显示"有未提交更改"，
+                // 分支恒为 `(?)`。任何靠 `stool git status` 判断的脚本/Agent
+                // 都会被稳定地误导。
+                //
+                // 正确做法：干净与否**由 files 推导**；
+                // 分支与领先/落后用 core 的 `git_branches`
+                // （返回 `{name, upstream, isCurrent, ahead, behind}`，
+                // ahead/behind 由 core 实际计算）。
+                let files = resp
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let clean = files.is_empty();
+                let (branch, ahead, behind) = runtime
+                    .core
+                    .git_branches(path)
+                    .await
+                    .ok()
+                    .and_then(|b| {
+                        // core 的 `git_branches` 返回 `{branches: [...]}`
+                        // （我第一版按裸数组取，结果恒走到 "?" 兜底）。
+                        // 两种形状都兼容，避免 core 将来改回去又踩一次。
+                        let list = b
+                            .get("branches")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .or_else(|| b.as_array().cloned())
+                            .unwrap_or_default();
+                        let cur = list.iter().find(|x| {
+                            x.get("isCurrent").and_then(|v| v.as_bool()).unwrap_or(false)
+                        })?;
+                        Some((
+                            cur.get("name").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+                            cur.get("ahead").and_then(|v| v.as_u64()).unwrap_or(0),
+                            cur.get("behind").and_then(|v| v.as_u64()).unwrap_or(0),
+                        ))
+                    })
+                    .unwrap_or_else(|| ("?".to_string(), 0, 0));
                 println!("\n  Git 状态: {} ({}):", path, branch);
                 println!("  {}", "─".repeat(40));
                 println!(
