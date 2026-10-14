@@ -841,9 +841,46 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         "ALTER TABLE notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
         [],
     );
-    // Migration: 清理周报空 weekStart 垃圾数据（旧版字段名不匹配存的空串）并按周建唯一索引（upsert 去重）
+    // Migration: 周报表的**旧列名**迁移（CLAUDE.md 第 5 条的标准程序）。
+    //
+    // 老库的 weekly_reports 是 `id, startDate, endDate, data, createdAt`
+    // （2026-10-15 在真实数据目录上确认），而现行 `logic/weekly.rs` 读写的是
+    // `weekStart / weekEnd / content`。`CREATE TABLE IF NOT EXISTS` **不会**
+    // 给已存在的表补列 → 老库上任何周报写入都会 `no such column: weekStart` 失败。
+    //
+    // ⚠️ 这里原先只有一句
+    //     DELETE FROM weekly_reports WHERE weekStart = ''
+    //   作为"清理旧版字段名不匹配存的空串"的补丁 —— **那是删数据而不是迁移**：
+    //   它把因键名错位产生的行直接抹掉，等于把症状藏起来
+    //   （我排查时就因此一度看到 0 行）；而在老库上这句本身也会因缺列
+    //   **静默失败**（`let _ =`），所以老库永远停在旧 schema。
+    //
+    // 正确做法：**先补列 → 再回填 → 最后才清理**。
     let _ = conn.execute(
-        "DELETE FROM weekly_reports WHERE weekStart = ''",
+        "ALTER TABLE weekly_reports ADD COLUMN weekStart TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE weekly_reports ADD COLUMN weekEnd TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE weekly_reports ADD COLUMN content TEXT",
+        [],
+    );
+    // 回填：只在旧列真的存在时成功；失败（新库本就没有旧列）则静默跳过。
+    // 用 COALESCE/NULLIF 保住已有新值，**有日期的行一条都不丢**。
+    let _ = conn.execute(
+        "UPDATE weekly_reports \
+            SET weekStart = COALESCE(NULLIF(weekStart, ''), startDate), \
+                weekEnd   = COALESCE(NULLIF(weekEnd, ''), endDate), \
+                content   = COALESCE(NULLIF(content, ''), data) \
+          WHERE startDate IS NOT NULL OR endDate IS NOT NULL OR data IS NOT NULL",
+        [],
+    );
+    // 只清理回填后**仍然没有任何周次**的行（这类行来自 CLI 键名错位）。
+    let _ = conn.execute(
+        "DELETE FROM weekly_reports WHERE COALESCE(weekStart, '') = ''",
         [],
     );
     let _ = conn.execute(

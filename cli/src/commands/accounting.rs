@@ -278,12 +278,33 @@ fn print_budgets(result: &serde_json::Value) {
 }
 
 fn print_stats(result: &serde_json::Value) {
-    let income = result.get("income").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let expense = result
-        .get("expense")
+    // ★ 键名必须与 core / 前端一致：`totalIncome` / `totalExpense`。
+    //
+    // 原实现读的是短名 `income` / `expense` —— core 从不产出这两个键，
+    // 于是 `unwrap_or(0.0)` 一律兜底为 0，**用户看到的是全零账目**：
+    //
+    //     库里真实: expense = 100.00
+    //     core 返回: {"totalIncome":0.0,"totalExpense":100.0,"balance":-100.0,…}
+    //     CLI 显示:  收入: 0.00   支出: 0.00   结余: 0.00   ← 全零
+    //
+    // 前端 `useAccountingBook.ts` 读的是 `result.totalIncome` / `totalExpense`，
+    // 与 core 一致 —— 所以只有 CLI 这条路径是错的。
+    //
+    // 由 2026-10-15 的「CLI 读取的键 vs core 产出的键」交叉扫描发现。
+    // 注意 `balance` 也用 core 给的值：自己算 `income - expense` 在
+    // 有 pendingAmount 等口径时会与 core 不一致。
+    let income = result
+        .get("totalIncome")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let balance = income - expense;
+    let expense = result
+        .get("totalExpense")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let balance = result
+        .get("balance")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(income - expense);
     println!("收入: \x1b[32m{:.2}\x1b[0m", income);
     println!("支出: \x1b[31m{:.2}\x1b[0m", expense);
     println!("结余: \x1b[36m{:.2}\x1b[0m", balance);
@@ -293,8 +314,10 @@ fn print_trend(result: &serde_json::Value) {
     if let Some(arr) = result.as_array() {
         for t in arr {
             let month = t.get("month").and_then(|v| v.as_str()).unwrap_or("");
-            let income = t.get("income").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let expense = t.get("expense").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            // 同 `print_stats`：core 的键是 totalIncome / totalExpense。
+            // 这里原先也读短名 → 趋势图每一行都是 0。
+            let income = t.get("totalIncome").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let expense = t.get("totalExpense").and_then(|v| v.as_f64()).unwrap_or(0.0);
             println!("{}  收入:{:.2}  支出:{:.2}", month, income, expense);
         }
     }
