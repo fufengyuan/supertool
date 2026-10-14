@@ -245,7 +245,15 @@ git commit -m "chore: update dependencies"       # 版本号不变
   22. **`webserver/src/dispatch_generated.rs` 是生成产物，手工改动等于没改**。文件头部即写明「请勿手动编辑本文件，重新生成即可覆盖」，由 `python3 scripts/gen_dispatch_v2.py` 从 `tauri/src/commands/` 解析生成（只收录「函数体恰好是单个 core 调用」的纯直通命令）。两条约束：
      - **需要自定义参数解析/形状适配的命令（如取内层 `data` 避免双层信封），必须写在手写的 `dispatch.rs`**，不能写进生成文件。本会话实际踩过：把 `mfa_parse_uri` 手工加进生成文件（提交 `3087ddb4`），后来重跑生成器把它**静默抹掉**，MFA 粘贴 otpauth 链接的功能当场坏掉——不是编译错、不是测试红，只有专门跑一次生成器才会发现。
      - **生成产物会随源码演进滞后**：Tauri 命令在被重构后可能变成"可自动生成的纯直通"形态，此时必须重跑生成器才会收录。本会话一次重跑就让 Web 分支数从 63 涨到 73（补上 ACME 签发/续签、WWW 目录、Nginx 日志等 10+ 命令）。
-     防护：`web_command_gap_regression_tests` 钉住「曾缺失、已补齐」的命令清单，并在失败信息里直接提示「多半是忘了重跑生成器」。**收尾固定跑一次 `python3 scripts/gen_dispatch_v2.py` 再看 `git diff`**。
+     防护：`web_commands_lock_tests` + `webserver/web_commands.lock`（**自动生成的全量注册表快照**）。
+     ⚠️ 别用「手工维护的必须存在清单」当防线：本会话实际注册了 61 个命令，
+     而最初那份手写清单只有 16 项 —— 另外 45 个被删掉也不报警。
+     手写清单必然漂移（写下时是全的，之后每加一个都要有人记得回来补）。
+     **收尾固定三步**：
+     ① `python3 scripts/gen_dispatch_v2.py && python3 scripts/gen_verbatim.py` 后看 `git diff`；
+     ② `python3 scripts/web_commands_lock.py`（报「命令消失」即回归）；
+        新增命令确认无误后 `--write` 更新基线；
+     ③ `cargo test --workspace --no-fail-fast`（含 lib / tests/ / doc）。
   23. **测试绝不可操作真实数据目录 —— 会删东西的函数必须先拆出「可注入目录」的版本**。本会话实际造成破坏：给 `clean_temp_dir` 写测试时，用例直接指向真实路径 `~/.supertool/tmp/image`，其中 `max_age_hours = 0` 那条（语义＝"超过 0 秒的都清掉"）**删掉了该目录里用户的 4 个真实文件，无法还原**。
      规则：
      - 凡函数体内含 `remove_file` / `remove_dir_all` / 写文件 / 改配置，**先拆成 `fn 逻辑(dir: &Path, …)` + `pub fn 生产入口()` 薄封装**，测试只测前者、且一律用 `tempfile::tempdir()`。项目里 `wireguard.rs` 的测试一直这么做，是既有范式。
