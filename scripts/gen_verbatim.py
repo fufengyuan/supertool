@@ -83,6 +83,38 @@ def snake_to_camel(s):
     return out
 
 
+def emit_binding(param_name, param_type):
+    """为形参生成分支里的绑定语句。
+
+    ★ 规则：Rust 形参以 `_` 开头表示**故意不使用**该参数
+    （Tauri 命令里常见于"接口要求但实现不读"的历史参数，如
+    `sync_nginx_preset_to_servers` 的 `_comment`）。
+
+    原先按类型套模板，对 `String` 会生成
+    `let _comment = arg_str(&args, "Comment")?;` ——
+    带 `?` 的强制读取。而 `rename_all="camelCase"` 下
+    Tauri 实际期望的线上键是 `Comment`（吞掉前导下划线并首段大写），
+    可前端 `tauri-api.ts` 发的是 `comment`：
+
+        tauriCall('sync_nginx_preset_to_servers', { presetId, content, comment, confirmed })
+
+    于是 Web 侧**必然**报 `missing param: Comment`，
+    整条 nginx 一键同步在浏览器里走不通（2026-10-14 实测）。
+
+    既然这个值实现里根本不用，正确做法就是**不强制要求它**：
+    一律用可选读取，同时避免了对大小写约定的猜测。
+    （真正的修复不该是"猜对键名"——键名对不上时功能同样静默坏着。）
+    """
+    if param_name.startswith("_"):
+        return 'let {p} = arg_str_opt(&args, "{k}");'.format(
+            p=param_name, k=snake_to_camel(param_name)
+        )
+    tmpl = TYPE_MAP.get(param_type)
+    if not tmpl:
+        return None
+    return tmpl.format(p=param_name, k=snake_to_camel(param_name))
+
+
 # ====== core 模块直调模式（database 等已下沉 core 的命令）======
 # 源文件在 core/src/，函数无 #[tauri::command] 属性、参数无 State/AppHandle。
 # 生成 `supertool_core::commands_database::fn_name(args...).await`，不逐字搬函数体。
@@ -200,7 +232,12 @@ def gen_core_direct(module, src_path, call_prefix, existing, seen):
         for name, typ in params:
             key = snake_to_camel(name)
             base = typ.lstrip("&").strip()
-            lines.append("            " + TYPE_MAP[base].format(p=name, k=key))
+            # `_` 前缀形参（故意不使用）一律可选读取，见 emit_binding 的说明
+            _b = emit_binding(name, base)
+            if _b is None:
+                skipped.append(f"{fn_name}(参数类型 {base} 未知)")
+                break
+            lines.append("            " + _b)
         lines.append(body_line)
         lines.append("        },")
         arms.append(f"        // ===== core::{module} :: {fn_name} =====")
@@ -322,7 +359,12 @@ def port_command(fn_name, params_raw, body):
     lines = [f'        "{fn_name}" => {{']
     for name, typ in params:
         key = snake_to_camel(name)
-        lines.append("            " + TYPE_MAP[typ].format(p=name, k=key))
+        # `_` 前缀形参（故意不使用）一律可选读取，见 emit_binding 的说明
+        _b = emit_binding(name, typ)
+        if _b is None:
+            skipped.append(f"{cmd_name}(参数类型 {typ} 未知)")
+            continue
+        lines.append("            " + _b)
     # 函数体逐字复制（去掉最外层大括号），剥离 log 宏、core. → state.core.
     inner = strip_log_stmts(body).strip()
     if "json!" in inner and "serde_json::json!" not in inner:

@@ -881,39 +881,134 @@ pub async fn dispatch_verbatim(
         Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 
         },
+        // ===== nginx :: set_nginx_preset_targets =====
+        "set_nginx_preset_targets" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let targets: Vec<Value> = from_args_or_default(&args, "targets");
+
+    let parsed: Vec<supertool_core::db::nginx::NginxPresetTarget> = targets
+            .into_iter()
+            .map(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = state.core.set_nginx_preset_targets(&preset_id, parsed).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: sync_nginx_preset_to_servers =====
+        "sync_nginx_preset_to_servers" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            let content = arg_str(&args, "content")?;
+            let _comment = arg_str_opt(&args, "Comment");
+            let confirmed = args.get("confirmed").and_then(|v| v.as_bool());
+
+    // 审批门禁必须与单机部署一致，否则「同步」会成为绕过审批的旁路
+        let approval = state.core.get_setting("nginx_requires_approval").await?;
+        let approval_enabled = approval.as_str().map(|s| s == "true").unwrap_or(false);
+        if approval_enabled && confirmed != Some(true) {
+            return Ok(serde_json::json!({
+                "success": false,
+                "requiresApproval": true,
+                "message": "Nginx 已开启部署审批，请确认后再同步"
+            }));
+        }
+        let result = state.core.sync_nginx_preset_to_servers_ex(&preset_id, &content, confirmed, true).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_www_dir =====
+        "add_nginx_www_dir" => {
+            let item = arg_value(&args, "item");
+
+    let w: supertool_core::db::nginx::NginxWwwDir =
+            serde_json::from_value(item).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_www_dir(&w).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_www_dir =====
+        "update_nginx_www_dir" => {
+            let item = arg_value(&args, "item");
+
+    let w: supertool_core::db::nginx::NginxWwwDir =
+            serde_json::from_value(item).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_www_dir(&w).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: add_nginx_log =====
+        "add_nginx_log" => {
+            let item = arg_value(&args, "item");
+
+    let l: supertool_core::db::nginx::NginxLogEntry =
+            serde_json::from_value(item).map_err(|e| e.to_string())?;
+        let result = state.core.add_nginx_log(&l).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: update_nginx_log =====
+        "update_nginx_log" => {
+            let item = arg_value(&args, "item");
+
+    let l: supertool_core::db::nginx::NginxLogEntry =
+            serde_json::from_value(item).map_err(|e| e.to_string())?;
+        let result = state.core.update_nginx_log(&l).await?;
+        Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+
+        },
+        // ===== nginx :: build_nginx_log_tail_cmd =====
+        "build_nginx_log_tail_cmd" => {
+            let id = arg_str(&args, "id")?;
+            let max_lines = args.get("maxLines").and_then(|v| v.as_i64());
+
+    // 返回 {serverId, command}，前端用它调用既有的 logs_start_stream
+        let resolved = state.core.resolve_nginx_log_server(&id).await?;
+        let data = match resolved.data {
+            Some(v) => v,
+            None => return Ok(serde_json::json!({"success": false, "error": resolved.error})),
+        };
+        let server_id = data
+            .get("resolvedServerId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let path = data
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let command = state.core.build_nginx_log_tail_cmd(&path, max_lines.unwrap_or(200));
+        Ok(serde_json::json!({
+            "success": true,
+            "serverId": server_id,
+            "command": command,
+            "logName": data.get("name"),
+        }))
+
+        },
         // ===== servers :: test_connection =====
-        //
-        // 这里**必须在 verbatim 层手写**：`test_connection` 的签名是"全部参数可选"
-        // （只传 serverId 时由后端从库里取凭据），生成器把它判为无法直通而跳过，
-        // generated 层不再收录它。若不在此实现，Web 端会直接报 unknown command。
-        //
-        // 参数全部可选，两种用法：
-        //   1. `{ serverId }` —— 后端自取凭据（**推荐**，明文密码不经过前端）
-        //   2. `{ host, port, username, password | sshKeyPath }` —— 未保存的表单测试
         "test_connection" => {
-            let host = arg_str_opt(&args, "host").unwrap_or_default();
-            let port = args.get("port").and_then(|v| v.as_i64()).unwrap_or(22);
-            let username = arg_str_opt(&args, "username").unwrap_or_default();
+            let host = arg_str_opt(&args, "host");
+            let port = args.get("port").and_then(|v| v.as_i64());
+            let username = arg_str_opt(&args, "username");
             let password = arg_str_opt(&args, "password");
             let ssh_key_path = arg_str_opt(&args, "sshKeyPath");
-            let server_id = arg_str_opt(&args, "serverId")
-                .or_else(|| arg_str_opt(&args, "server_id"))
-                .or_else(|| arg_str_opt(&args, "id"))
-                .unwrap_or_default();
+            let server_id = arg_str_opt(&args, "serverId");
             let auth_type = arg_str_opt(&args, "authType");
 
-            let params = serde_json::json!({
-                // 两个键都给：core 侧兼容读取（历史上只读 id，而 Web 层传 serverId）
-                "serverId": server_id,
-                "id": server_id,
-                "host": host,
-                "port": port,
-                "username": username,
-                "password": password,
-                "sshKeyPath": ssh_key_path,
-                "authType": auth_type,
-            });
-            state.core.ssh_test_connection(params).await
+    let params = serde_json::json!({
+            // 同时给 serverId 与 id 两个键：core 侧兼容读取（历史上只读 id，
+            // 而 Web 层传的是 serverId，导致按 id 取凭据的路径从未生效）
+            "serverId": server_id.clone().unwrap_or_default(),
+            "id": server_id.unwrap_or_default(),
+            "host": host.unwrap_or_default(),
+            "port": port.unwrap_or(22),
+            "username": username.unwrap_or_default(),
+            "password": password,
+            "sshKeyPath": ssh_key_path,
+            "authType": auth_type,
+        });
+        state.core.ssh_test_connection(params).await
+
         },
         // ===== servers :: sftp_upload_file =====
         "sftp_upload_file" => {
@@ -990,17 +1085,17 @@ pub async fn dispatch_verbatim(
             let sql = arg_str(&args, "sql")?;
             supertool_core::commands_database::db_execute_write(id, sql).await
         },
+        // ===== core::database :: db_get_schemas =====
+        "db_get_schemas" => {
+            let id = arg_str(&args, "id")?;
+            supertool_core::commands_database::db_get_schemas(id).await
+        },
         // ===== core::database :: db_get_tables =====
         "db_get_tables" => {
             let id = arg_str(&args, "id")?;
             let db_name = arg_str(&args, "dbName")?;
             let schema = arg_str_opt(&args, "schema");
             supertool_core::commands_database::db_get_tables(id, db_name, schema).await
-        },
-        // ===== core::database :: db_get_schemas =====
-        "db_get_schemas" => {
-            let id = arg_str(&args, "id")?;
-            supertool_core::commands_database::db_get_schemas(id).await
         },
         // ===== core::database :: db_get_databases =====
         "db_get_databases" => {
@@ -1079,11 +1174,7 @@ pub async fn dispatch_verbatim(
         },
         // ===== core::database :: db_backup_list =====
         "db_backup_list" => {
-            // ★ 键名应为 camelCase `id`（前端 `tauriInvoke('db_backup_list', { id })`
-            //   与 Tauri 的 rename_all="camelCase" 都是 `id`）。
-            //   原先写 `"Id"` 永远匹配不到；当前 core 里该参数是 `_id`（忽略），
-            //   所以没有可见影响，但同样是将来实现时的陷阱。
-            let _id = arg_str_opt(&args, "id");
+            let _id = arg_str_opt(&args, "Id");
             supertool_core::commands_database::db_backup_list(_id).await
         },
         // ===== core::database :: db_backup_restore =====
@@ -1569,53 +1660,6 @@ pub async fn dispatch_verbatim(
         "git_sync_push" => {
             supertool_core::commands_git_sync::git_sync_push_core(&state.core).await
         },
-        // ===== 数据目录（Web 补）=====
-        //
-        // 备份页的「数据目录」区读它；未注册时该区报
-        // 「Web 端暂未实现命令: get_data_dir」（2026-10-14 实测）。
-        //
-        // 行为对齐 Tauri 的 `commands::settings::get_data_dir`：
-        // 读 `~/.supertool_dir` 判断是否自定义，返回同一组字段
-        // （注意它自带 `success`，前端 `tauriCall` 解包后直接读 `path`）。
-        // `~/.supertool_dir` 是**本机**配置，浏览器场景下由服务端主机决定，
-        // 语义仍然成立（Web 版就跑在那台主机上）。
-        "get_data_dir" => {
-            let resolve = supertool_core::logic::data_dir::resolve_data_dir;
-            let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
-            let config_file = home.join(".supertool_dir");
-            let default_path = home.join(".supertool").to_string_lossy().to_string();
-            let (current_path, is_custom) = match std::fs::read_to_string(&config_file) {
-                Ok(content) if !content.trim().is_empty() => (content.trim().to_string(), true),
-                _ => (resolve().to_string_lossy().to_string(), false),
-            };
-            Ok(serde_json::json!({
-                "success": true,
-                "path": current_path,
-                "isCustom": is_custom,
-                "defaultPath": default_path,
-            }))
-        },
-        // ===== core::data_backup :: export_all_data_core =====
-        //
-        // `pathStr` 必须是**可选**的：前端 `exportAllData()` 不传参数
-        // （`tauriInvoke('export_all_data')`），因为桌面端由
-        // `commands/data_backup.rs` 弹**原生保存文件对话框**让用户选路径 ——
-        // 浏览器没有这个能力。
-        // 原先这里用 `arg_str(...)?` 强制要求 pathStr →
-        // Web 点「完整备份」必然报 `missing param: pathStr`（2026-10-14 实测）。
-        // 缺省时回退到「数据目录/默认备份名」，与桌面端对话框的默认文件名一致。
-        "export_all_data" => {
-            let path_str = match args.get("pathStr").and_then(|v| v.as_str()) {
-                Some(p) if !p.trim().is_empty() => p.to_string(),
-                _ => {
-                    let dir = supertool_core::logic::data_dir::resolve_data_dir();
-                    dir.join(supertool_core::commands_data_backup::backup_default_name())
-                        .to_string_lossy()
-                        .to_string()
-                }
-            };
-            supertool_core::commands_data_backup::export_all_data_core(&state.core, &path_str).await
-        },
         // ===== core::data_backup :: import_json_core =====
         "import_json" => {
             let path_str = arg_str(&args, "pathStr")?;
@@ -1698,59 +1742,6 @@ pub async fn dispatch_verbatim(
             let path = arg_str(&args, "path")?;
             serde_json::to_value(supertool_core::commands_logs::read_log_cache_file_core(path).await?).map_err(|e| e.to_string())
         },
-        // ===== 磁盘清理 =====
-        //
-        // 这 7 个命令此前只在 Tauri 注册，Web 端全部报
-        // 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用
-        // （2026-10-14 实测：`get_disk_info` / `get_cache_paths` 均失败）。
-        //
-        // 此前误判为"桌面独占"，实际它依赖的是**服务端主机的文件系统**，
-        // 而 Web 版就跑在那台主机上，语义与桌面端一致。
-        //
-        // ★ 安全前提：`delete_items` 的路径护栏在 core 的
-        //   `delete_items_impl` 内（经 `validate_delete_path`），属**汇聚点**校验
-        //   （CLAUDE.md 第 19 条），所以从 Web 进来同样受保护 ——
-        //   不必、也不应该在 dispatch 层重复一遍。
-        //   参数名对齐前端 `DiskCleaner.vue` 的调用（path / limit / minSize / paths）。
-        "get_disk_info" => serde_json::to_value(
-            supertool_core::logic::disk_cleaner::get_disk_info(),
-        )
-        .map_err(|e| e.to_string()),
-        "get_cache_paths" => serde_json::to_value(
-            supertool_core::logic::disk_cleaner::get_cache_paths(),
-        )
-        .map_err(|e| e.to_string()),
-        "get_home_dir" => Ok(serde_json::json!(
-            supertool_core::logic::disk_cleaner::get_home_dir()
-        )),
-        "scan_directory" => {
-            let path = arg_str(&args, "path")?;
-            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_directory(path))
-                .map_err(|e| e.to_string())
-        }
-        "scan_by_category" => {
-            let path = arg_str(&args, "path")?;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
-            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_by_category(
-                path, limit,
-            ))
-            .map_err(|e| e.to_string())
-        }
-        "find_duplicates" => {
-            let path = arg_str(&args, "path")?;
-            let min_size = args.get("minSize").and_then(|v| v.as_u64()).unwrap_or(1024 * 1024);
-            serde_json::to_value(supertool_core::logic::disk_cleaner::find_duplicates(
-                path, min_size,
-            ))
-            .map_err(|e| e.to_string())
-        }
-        // 删除：护栏在 core（见上方说明），此处只做参数解析与 JSON 转换。
-        "delete_items" => {
-            let paths: Vec<String> = serde_json::from_value(arg_value(&args, "paths"))
-                .map_err(|e| format!("paths 参数格式错误: {}", e))?;
-            serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
-                .map_err(|e| e.to_string())
-        }
             _ => return Err(NOT_FOUND.into()),
         }
     }
@@ -1758,229 +1749,5 @@ pub async fn dispatch_verbatim(
     match result {
         Err(e) if e == NOT_FOUND => None,
         other => Some(other),
-    }
-}
-
-#[cfg(test)]
-mod dispatch_optional_param_tests {
-    //! 前端「不传参数」调用的命令，dispatch 分支**不得强制要求**该参数。
-    //!
-    //! ## 回归背景（2026-10-14 浏览器实测）
-    //!
-    //! `export_all_data` 的 web 分支写的是 `arg_str(&args, "pathStr")?` ——
-    //! 强制要求路径。但前端
-    //!
-    //! ```ts
-    //! exportAllData: async () => { const res = await tauriInvoke('export_all_data') }
-    //! ```
-    //!
-    //! **一个参数都不传**，因为桌面端由 `commands/data_backup.rs` 弹
-    //! **原生保存文件对话框**让用户选路径 —— 浏览器没有这个能力。
-    //!
-    //! 结果：Web 点「完整备份」必然报 `missing param: pathStr`。
-    //!
-    //! 修法：缺省时回退到「数据目录 / 默认备份名」，
-    //! 与桌面端对话框的默认文件名保持一致。
-    //!
-    //! ## 本测试锁什么
-    //!
-    //! 源码级：`export_all_data` 分支里**不得**对 `pathStr` 用 `?` 强解。
-    //! （行为验证在 `tests_optional_param_behaviour` 里用真实调用完成。）
-
-    /// 取**去掉注释**后的源码文本。
-    ///
-    /// ⚠️ 必须先剥注释：本模块的说明文字里会引用**错误写法**作为反例
-    /// （如 `arg_str(&args, "pathStr")?`），不剥就会匹配到自己的注释而自锁 ——
-    /// 我第一版就因此得到「测试失败但代码明明已修好」的假告警。
-    /// （本会话在 `TableName` 那条上也踩过同一个坑。）
-    fn verbatim_code() -> String {
-        let raw = include_str!("dispatch_verbatim.rs");
-        // ⚠️ 两处必须处理，否则会自锁（都实际踩过）：
-        //  ① `include_str!` 会**把本测试模块自己也包含进来** ——
-        //     不截断的话，`src.find("\"export_all_data\" =>")` 会先命中
-        //     本文件里的断言文本，而不是真正的 dispatch 分支。
-        //  ② 说明性注释里引用了错误写法作为反例，必须剥掉。
-        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
-        raw[..end]
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn export_all_data_does_not_require_path_str() {
-        let owned = verbatim_code();
-        let src: &str = &owned;
-        // 找到该分支的开头
-        let start = src
-            .find("\"export_all_data\" =>")
-            .expect("未找到 export_all_data 分支");
-        // 取分支体（到下一个 `},` 之前的合理长度）
-        // 取**该分支自身**的范围：到下一个 `=>` 分支开头为止。
-        // 不能用固定长度窗口 —— 我第一版用 1200 字符，
-        // 结果越过 `export_all_data` 落进了紧随其后的 `import_json`
-        // （后者**本就该**要求 pathStr），于是误报"仍未修复"。
-        let after = &src[start + 20..];
-        let end_rel = after
-            .find("\n            \"")
-            .or_else(|| after.find("\n        \""))
-            .unwrap_or(after.len());
-        let body = &src[start..start + 20 + end_rel];
-        assert!(
-            !body.contains("arg_str(&args, \"pathStr\")?"),
-            "export_all_data 不得强制要求 pathStr —— 前端 exportAllData() 不传任何参数，\n\
-             桌面端是弹原生保存对话框选路径，Web 必须回退到默认路径。\n\
-             强制要求会让「完整备份」必然报 missing param: pathStr。"
-        );
-        // 必须仍然**读取**该参数（显式传路径时应当尊重）
-        assert!(
-            body.contains("pathStr"),
-            "export_all_data 仍应支持显式传入 pathStr（调用方可指定导出位置）"
-        );
-    }
-
-    /// 同样检查其它「前端不传参」的命令有没有同类问题。
-    #[test]
-    fn no_zero_arg_frontend_call_is_forced_in_dispatch() {
-        let owned = verbatim_code();
-        let src: &str = &owned;
-        // 前端不传参的调用（人工核对过的一小批，新增时补进来）
-        let zero_arg_cmds = ["export_all_data", "get_data_dir"];
-        let mut problems = Vec::new();
-        for cmd in zero_arg_cmds {
-            if let Some(start) = src.find(&format!("\"{}\" =>", cmd)) {
-                // 同样按分支边界截取，避免越界到下一个命令
-                let after = &src[start + 20..];
-                let end_rel = after
-                    .find("\n            \"")
-                    .or_else(|| after.find("\n        \""))
-                    .unwrap_or(after.len());
-                let body = &src[start..start + 20 + end_rel];
-                // 该分支里若出现任何 `arg_str(&args, "...")?`，说明强制要参数
-                if body.contains("arg_str(&args,") && body.contains(")?") {
-                    // 允许显式参数但不得用 `?` 强解
-                    let forced = body.contains("arg_str(&args, \"pathStr\")?")
-                        || body.contains("arg_str(&args, \"path\")?");
-                    if forced {
-                        problems.push(cmd.to_string());
-                    }
-                }
-            }
-        }
-        assert!(
-            problems.is_empty(),
-            "以下命令前端不传参数，但 dispatch 强制要求：{:?}",
-            problems
-        );
-    }
-}
-
-#[cfg(test)]
-mod disk_cleaner_web_tests {
-    //! 磁盘清理在 Web 端的**可达性**与**删除护栏**。
-    //!
-    //! ## 背景（2026-10-14）
-    //!
-    //! 这 7 个命令原先只在 Tauri 注册，Web 全部报
-    //! 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用。
-    //! 此前被误判为"桌面独占"，其实它依赖的是**服务端主机的文件系统**，
-    //! 而 Web 版就跑在那台主机上，语义一致。
-    //!
-    //! ## 为什么删除护栏不必在 dispatch 层重复
-    //!
-    //! CLAUDE.md 第 19 条：护栏要下移到**汇聚点**。
-    //! `delete_items_impl`（core）内部已调 `validate_delete_path`，
-    //! 所有调用方（Tauri / Web / CLI）自动受保护。
-    //! 本测试正是要证明：**从 Web 这条路进来，护栏确实生效**。
-
-    use super::*;
-
-    /// 危险路径必须被 core 的护栏拒绝，且**拒绝理由出自护栏**。
-    ///
-    /// 断言理由文本而非仅断言失败 —— 否则"/etc 删除失败"可能只是
-    /// 系统权限拦下的，换个环境（root/Linux）就会真的删掉
-    /// （CLAUDE.md 第 18 条记录的假通过）。
-    #[test]
-    fn dangerous_paths_are_rejected_by_the_guard_not_by_permissions() {
-        let dangerous = [
-            "",
-            "/",
-            "//",
-            "/etc",
-            "/usr",
-            "/var",
-            "/tmp/../etc",
-            "relative/path",
-        ];
-        for p in dangerous {
-            let r = supertool_core::logic::disk_cleaner::delete_items(vec![p.to_string()]);
-            assert!(
-                !r.failed.is_empty(),
-                "路径 {:?} 应被拒绝，但 failed 为空（可能真的删了！）",
-                p
-            );
-            let reason = &r.failed[0].1;
-            assert!(
-                reason.contains("拒绝删除"),
-                "路径 {:?} 的失败理由应出自**护栏**（含「拒绝删除」），\
-                 而不是碰巧因系统权限失败；实际理由: {}",
-                p,
-                reason
-            );
-        }
-    }
-
-    /// 反向：安全路径必须真的能删（证明护栏不是"一律拒绝"）。
-    #[test]
-    fn safe_path_is_actually_deleted() {
-        let base = std::env::temp_dir().join(format!(
-            "dc_probe_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let child = base.join("sub");
-        std::fs::create_dir_all(&child).unwrap();
-        std::fs::write(child.join("f.txt"), b"x").unwrap();
-
-        let r = supertool_core::logic::disk_cleaner::delete_items(vec![
-            child.to_string_lossy().to_string()
-        ]);
-        assert!(
-            r.failed.is_empty(),
-            "安全路径应能删除，却被拒: {:?}",
-            r.failed
-        );
-        assert!(!child.exists(), "目录应已被真的删除");
-        assert!(base.exists(), "不应误删父目录");
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// 源码级：这 7 个命令必须出现在 Web 的 dispatch 里。
-    #[test]
-    fn disk_cleaner_commands_are_registered_for_web() {
-        let raw = include_str!("dispatch_verbatim.rs");
-        // 截断测试模块自身（include_str! 会包含本模块，否则自匹配）
-        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
-        let code = &raw[..end];
-        for cmd in [
-            "get_disk_info",
-            "get_cache_paths",
-            "get_home_dir",
-            "scan_directory",
-            "scan_by_category",
-            "find_duplicates",
-            "delete_items",
-        ] {
-            assert!(
-                code.contains(&format!("\"{}\" =>", cmd)),
-                "{} 必须在 Web dispatch 中注册（否则磁盘清理页在浏览器里不可用）",
-                cmd
-            );
-        }
     }
 }

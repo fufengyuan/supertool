@@ -1116,7 +1116,25 @@ mod arg_key_casing_tests {
                                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
                             && key.len() < 40
                         {
-                            out.push((name.to_string(), key.to_string()));
+                            // ★ 例外：**故意不使用的形参**的可选读取，键名对不上也无害。
+                            //
+                            // 形参 `_comment` 这类是"接口里有、实现里不读"的历史参数。
+                            // Tauri `rename_all="camelCase"` 把它映射成 `Comment`（吞前导下划线并首段大写），
+                            // 而前端发的是 `comment` —— 于是桌面端与 Web 都收不到值，
+                            // 但因值本来不用，谁都不该因此失败。
+                            //
+                            // 真正的缺陷是"强制要求一个前端不会发的键"（`arg_str(...)?`），
+                            // 那会让整条命令报 missing param。本会话实测
+                            // `sync_nginx_preset_to_servers` 正是这样让 **nginx 一键同步在 Web 完全走不通**。
+                            //
+                            // 所以判据：仅当接收变量非 `_` 前缀、或用了带 `?` 的强制读取，才算违规。
+                            let line_start = code[..abs].rfind('\n').map(|x| x + 1).unwrap_or(0);
+                            let decl = code[line_start..abs].trim_start();
+                            let to_unused = decl.starts_with("let _");
+                            let optional = code[abs..].starts_with("arg_str_opt") || code[abs..].starts_with("arg_i64_opt");
+                            if !(to_unused && optional) {
+                                out.push((name.to_string(), key.to_string()));
+                            }
                         }
                     }
                 }

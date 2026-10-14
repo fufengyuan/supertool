@@ -842,6 +842,214 @@ async fn dispatch_command(
             let v = supertool_core::logic::mfa::parse_otp_auth_uri(&uri)?;
             Ok(v.get("data").cloned().unwrap_or(v))
         }
+        // =====================================================================
+        // ★ 以下命令**必须**留在手写的 dispatch.rs，不要挪去生成文件
+        //   （`dispatch_generated.rs` / `dispatch_verbatim.rs` 头部都写着
+        //    「请勿手动编辑，重跑生成即可覆盖」，本会话两次被抹掉过）。
+        //
+        //   放这里就能自动生效：两个生成器都会读**本文件**、
+        //   把已在此注册的命令视为「已存在」并跳过，
+        //   所以重跑生成器不会重复、也不会覆盖（已实测幂等）。
+        //
+        //   且手写 match 在 generated/verbatim **之后**求值，
+        //   因此这里是"覆盖生成产物中错误行为"的唯一持久位置
+        //   （如 export_all_data 的 pathStr 改为可选）。
+        // =====================================================================
+
+        "get_data_dir" => {
+            let resolve = supertool_core::logic::data_dir::resolve_data_dir;
+            let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
+            let config_file = home.join(".supertool_dir");
+            let default_path = home.join(".supertool").to_string_lossy().to_string();
+            let (current_path, is_custom) = match std::fs::read_to_string(&config_file) {
+                Ok(content) if !content.trim().is_empty() => (content.trim().to_string(), true),
+                _ => (resolve().to_string_lossy().to_string(), false),
+            };
+            Ok(serde_json::json!({
+                "success": true,
+                "path": current_path,
+                "isCustom": is_custom,
+                "defaultPath": default_path,
+            }))
+        },
+
+        "export_all_data" => {
+            let path_str = match args.get("pathStr").and_then(|v| v.as_str()) {
+                Some(p) if !p.trim().is_empty() => p.to_string(),
+                _ => {
+                    let dir = supertool_core::logic::data_dir::resolve_data_dir();
+                    dir.join(supertool_core::commands_data_backup::backup_default_name())
+                        .to_string_lossy()
+                        .to_string()
+                }
+            };
+            supertool_core::commands_data_backup::export_all_data_core(&state.core, &path_str).await
+        }
+
+        // ===== 磁盘清理 =====
+        //
+        // 这 7 个命令此前只在 Tauri 注册，Web 端全部报
+        // 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用
+        // （2026-10-14 实测：`get_disk_info` / `get_cache_paths` 均失败）。
+        //
+        // 此前误判为"桌面独占"，实际它依赖的是**服务端主机的文件系统**，
+        // 而 Web 版就跑在那台主机上，语义与桌面端一致。
+        //
+        // ★ 安全前提：`delete_items` 的路径护栏在 core 的
+        //   `delete_items_impl` 内（经 `validate_delete_path`），属**汇聚点**校验
+        //   （CLAUDE.md 第 19 条），所以从 Web 进来同样受保护 ——
+        //   不必、也不应该在 dispatch 层重复一遍。
+        //   参数名对齐前端 `DiskCleaner.vue` 的调用（path / limit / minSize / paths）。
+        "get_disk_info" => serde_json::to_value(
+            supertool_core::logic::disk_cleaner::get_disk_info(),
+        )
+        .map_err(|e| e.to_string()),
+        "get_cache_paths" => serde_json::to_value(
+            supertool_core::logic::disk_cleaner::get_cache_paths(),
+        )
+        .map_err(|e| e.to_string()),
+        "get_home_dir" => Ok(serde_json::json!(
+            supertool_core::logic::disk_cleaner::get_home_dir()
+        )),
+        "scan_directory" => {
+            let path = arg_str(&args, "path")?;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_directory(path))
+                .map_err(|e| e.to_string())
+        }
+        "scan_by_category" => {
+            let path = arg_str(&args, "path")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_by_category(
+                path, limit,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        "find_duplicates" => {
+            let path = arg_str(&args, "path")?;
+            let min_size = args.get("minSize").and_then(|v| v.as_u64()).unwrap_or(1024 * 1024);
+            serde_json::to_value(supertool_core::logic::disk_cleaner::find_duplicates(
+                path, min_size,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        // 删除：护栏在 core（见上方说明），此处只做参数解析与 JSON 转换。
+        "delete_items" => {
+            let paths: Vec<String> = serde_json::from_value(arg_value(&args, "paths"))
+                .map_err(|e| format!("paths 参数格式错误: {}", e))?;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
+                .map_err(|e| e.to_string())
+        }
+        // =====================================================================
+        // ★ 以下命令**必须**留在手写的 dispatch.rs。
+        //
+        //   两个生成文件（dispatch_generated.rs / dispatch_verbatim.rs）头部都写着
+        //   「请勿手动编辑，重跑生成即可覆盖」—— 本会话我两次把手工内容写进
+        //   生成文件，两次都被重跑静默抹掉（先是 mfa_parse_uri，
+        //   后是这一批：磁盘清理 7 个 + get_data_dir + export_all_data）。
+        //
+        //   放在本文件才持久，且有两个机制保证：
+        //   ① 两个生成器都会读**本文件**、把已在此注册的命令视为「已存在」并跳过
+        //      （`existing = re.findall(r'^\s+"(\w+)"\s*=>', HANDWRITTEN)`），
+        //      所以重跑不会重复注册；
+        //   ② 分发链是 generated → verbatim → 本文件，
+        //      但前两者**跳过**这些命令后才会落到这里，因此这里是
+        //      「覆盖生成产物错误行为」的唯一持久位置
+        //      （典型：export_all_data 的 pathStr 必须是可选的，
+        //       生成器产出的强制版本会让「完整备份」必然失败）。
+        // =====================================================================
+
+        "get_data_dir" => {
+            let resolve = supertool_core::logic::data_dir::resolve_data_dir;
+            let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
+            let config_file = home.join(".supertool_dir");
+            let default_path = home.join(".supertool").to_string_lossy().to_string();
+            let (current_path, is_custom) = match std::fs::read_to_string(&config_file) {
+                Ok(content) if !content.trim().is_empty() => (content.trim().to_string(), true),
+                _ => (resolve().to_string_lossy().to_string(), false),
+            };
+            Ok(serde_json::json!({
+                "success": true,
+                "path": current_path,
+                "isCustom": is_custom,
+                "defaultPath": default_path,
+            }))
+        },
+
+        // ===== core::data_backup :: export_all_data_core =====
+        //
+        // `pathStr` 必须是**可选**的：前端 `exportAllData()` 不传参数
+        // （`tauriInvoke('export_all_data')`），因为桌面端由
+        // `commands/data_backup.rs` 弹**原生保存文件对话框**让用户选路径 ——
+        // 浏览器没有这个能力。
+        // 原先这里用 `arg_str(...)?` 强制要求 pathStr →
+        // Web 点「完整备份」必然报 `missing param: pathStr`（2026-10-14 实测）。
+        // 缺省时回退到「数据目录/默认备份名」，与桌面端对话框的默认文件名一致。
+        "export_all_data" => {
+            let path_str = match args.get("pathStr").and_then(|v| v.as_str()) {
+                Some(p) if !p.trim().is_empty() => p.to_string(),
+                _ => {
+                    let dir = supertool_core::logic::data_dir::resolve_data_dir();
+                    dir.join(supertool_core::commands_data_backup::backup_default_name())
+                        .to_string_lossy()
+                        .to_string()
+                }
+            };
+            supertool_core::commands_data_backup::export_all_data_core(&state.core, &path_str).await
+        },
+
+        // ===== 磁盘清理 =====
+        //
+        // 这 7 个命令此前只在 Tauri 注册，Web 端全部报
+        // 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用
+        // （2026-10-14 实测：`get_disk_info` / `get_cache_paths` 均失败）。
+        //
+        // 此前误判为"桌面独占"，实际它依赖的是**服务端主机的文件系统**，
+        // 而 Web 版就跑在那台主机上，语义与桌面端一致。
+        //
+        // ★ 安全前提：`delete_items` 的路径护栏在 core 的
+        //   `delete_items_impl` 内（经 `validate_delete_path`），属**汇聚点**校验
+        //   （CLAUDE.md 第 19 条），所以从 Web 进来同样受保护 ——
+        //   不必、也不应该在 dispatch 层重复一遍。
+        //   参数名对齐前端 `DiskCleaner.vue` 的调用（path / limit / minSize / paths）。
+        "get_disk_info" => serde_json::to_value(
+            supertool_core::logic::disk_cleaner::get_disk_info(),
+        )
+        .map_err(|e| e.to_string()),
+        "get_cache_paths" => serde_json::to_value(
+            supertool_core::logic::disk_cleaner::get_cache_paths(),
+        )
+        .map_err(|e| e.to_string()),
+        "get_home_dir" => Ok(serde_json::json!(
+            supertool_core::logic::disk_cleaner::get_home_dir()
+        )),
+        "scan_directory" => {
+            let path = arg_str(&args, "path")?;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_directory(path))
+                .map_err(|e| e.to_string())
+        }
+        "scan_by_category" => {
+            let path = arg_str(&args, "path")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_by_category(
+                path, limit,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        "find_duplicates" => {
+            let path = arg_str(&args, "path")?;
+            let min_size = args.get("minSize").and_then(|v| v.as_u64()).unwrap_or(1024 * 1024);
+            serde_json::to_value(supertool_core::logic::disk_cleaner::find_duplicates(
+                path, min_size,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        // 删除：护栏在 core（见上方说明），此处只做参数解析与 JSON 转换。
+        "delete_items" => {
+            let paths: Vec<String> = serde_json::from_value(arg_value(&args, "paths"))
+                .map_err(|e| format!("paths 参数格式错误: {}", e))?;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
+                .map_err(|e| e.to_string())
+        }
         "get_git_repos" => {
             state.core.db_read(|conn| supertool_core::db::git_repo::get_all(conn).map_err(|e| e.to_string()))?
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
@@ -1745,5 +1953,322 @@ mod web_command_gap_regression_tests {
              `python3 scripts/gen_dispatch_v2.py`（该文件是生成产物，别手改）。",
             missing
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_optional_param_tests {
+    //! 前端「不传参数」调用的命令，dispatch 分支**不得强制要求**该参数。
+    //!
+    //! ## 回归背景（2026-10-14 浏览器实测）
+    //!
+    //! `export_all_data` 的 web 分支写的是 `arg_str(&args, "pathStr")?` ——
+    //! 强制要求路径。但前端
+    //!
+    //! ```ts
+    //! exportAllData: async () => { const res = await tauriInvoke('export_all_data') }
+    //! ```
+    //!
+    //! **一个参数都不传**，因为桌面端由 `commands/data_backup.rs` 弹
+    //! **原生保存文件对话框**让用户选路径 —— 浏览器没有这个能力。
+    //!
+    //! 结果：Web 点「完整备份」必然报 `missing param: pathStr`。
+    //!
+    //! 修法：缺省时回退到「数据目录 / 默认备份名」，
+    //! 与桌面端对话框的默认文件名保持一致。
+    //!
+    //! ## 本测试锁什么
+    //!
+    //! 源码级：`export_all_data` 分支里**不得**对 `pathStr` 用 `?` 强解。
+    //! （行为验证在 `tests_optional_param_behaviour` 里用真实调用完成。）
+
+    /// 取**去掉注释**后的源码文本。
+    ///
+    /// ⚠️ 必须先剥注释：本模块的说明文字里会引用**错误写法**作为反例
+    /// （如 `arg_str(&args, "pathStr")?`），不剥就会匹配到自己的注释而自锁 ——
+    /// 我第一版就因此得到「测试失败但代码明明已修好」的假告警。
+    /// （本会话在 `TableName` 那条上也踩过同一个坑。）
+    fn verbatim_code() -> String {
+        // 该块现已迁到手写 dispatch.rs（见
+        // `handwritten_registrations_stay_out_of_generated_files`）
+        let raw = include_str!("dispatch.rs");
+        // ⚠️ 两处必须处理，否则会自锁（都实际踩过）：
+        //  ① `include_str!` 会**把本测试模块自己也包含进来** ——
+        //     不截断的话，`src.find("\"export_all_data\" =>")` 会先命中
+        //     本文件里的断言文本，而不是真正的 dispatch 分支。
+        //  ② 说明性注释里引用了错误写法作为反例，必须剥掉。
+        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+        raw[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn export_all_data_does_not_require_path_str() {
+        let owned = verbatim_code();
+        let src: &str = &owned;
+        // 找到该分支的开头
+        let start = src
+            .find("\"export_all_data\" =>")
+            .expect("未找到 export_all_data 分支");
+        // 取分支体（到下一个 `},` 之前的合理长度）
+        // 取**该分支自身**的范围：到下一个 `=>` 分支开头为止。
+        // 不能用固定长度窗口 —— 我第一版用 1200 字符，
+        // 结果越过 `export_all_data` 落进了紧随其后的 `import_json`
+        // （后者**本就该**要求 pathStr），于是误报"仍未修复"。
+        //
+        // 缩进层级不是固定的（verbatim 与手写 dispatch.rs 的 arm 缩进不同），
+        // 所以候选边界必须取**最早出现的那个**，
+        // 不能"先试 12 空格、失败再试 8 空格" ——
+        // 我第一版的 `or_else` 就会先命中远处同缩进的 arm，
+        // 把后面 `arg_str(&args, "path")?` 也算进本块，误报"强制要求"。
+        let after = &src[start + 20..];
+        let end_rel = [12usize, 8, 4]
+            .iter()
+            .filter_map(|n| after.find(&format!("\n{}\"", " ".repeat(*n))))
+            .min()
+            .unwrap_or(after.len());
+        let body = &src[start..start + 20 + end_rel];
+        assert!(
+            !body.contains("arg_str(&args, \"pathStr\")?"),
+            "export_all_data 不得强制要求 pathStr —— 前端 exportAllData() 不传任何参数，\n\
+             桌面端是弹原生保存对话框选路径，Web 必须回退到默认路径。\n\
+             强制要求会让「完整备份」必然报 missing param: pathStr。"
+        );
+        // 必须仍然**读取**该参数（显式传路径时应当尊重）
+        assert!(
+            body.contains("pathStr"),
+            "export_all_data 仍应支持显式传入 pathStr（调用方可指定导出位置）"
+        );
+    }
+
+    /// 同样检查其它「前端不传参」的命令有没有同类问题。
+    #[test]
+    fn no_zero_arg_frontend_call_is_forced_in_dispatch() {
+        let owned = verbatim_code();
+        let src: &str = &owned;
+        // 前端不传参的调用（人工核对过的一小批，新增时补进来）
+        let zero_arg_cmds = ["export_all_data", "get_data_dir"];
+        let mut problems = Vec::new();
+        for cmd in zero_arg_cmds {
+            if let Some(start) = src.find(&format!("\"{}\" =>", cmd)) {
+                // 同样按分支边界截取（取最早候选，理由见上一个测试的注释）
+                let after = &src[start + 20..];
+                let end_rel = [12usize, 8, 4]
+                    .iter()
+                    .filter_map(|n| after.find(&format!("\n{}\"", " ".repeat(*n))))
+                    .min()
+                    .unwrap_or(after.len());
+                let body = &src[start..start + 20 + end_rel];
+                // 该分支里若出现任何 `arg_str(&args, "...")?`，说明强制要参数
+                if body.contains("arg_str(&args,") && body.contains(")?") {
+                    // 允许显式参数但不得用 `?` 强解
+                    let forced = body.contains("arg_str(&args, \"pathStr\")?")
+                        || body.contains("arg_str(&args, \"path\")?");
+                    if forced {
+                        problems.push(cmd.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "以下命令前端不传参数，但 dispatch 强制要求：{:?}",
+            problems
+        );
+    }
+}
+
+    /// 读三个 dispatch 文件、剥掉注释与 `#[cfg(test)]` 之后的纯代码文本。
+    ///
+    /// 三层都要剥，因为：
+    ///  - `include_str!` 会把**本测试模块自己**包含进来（不截断会自匹配）；
+    ///  - 注释里会引用错误写法作为反例（不剥会自锁）。
+    fn all_dispatch_code() -> String {
+        let mut out = String::new();
+        for raw in [
+            include_str!("dispatch.rs"),
+            include_str!("dispatch_generated.rs"),
+            include_str!("dispatch_verbatim.rs"),
+        ] {
+            let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+            out.push_str(&raw[..end]);
+            out.push('\n');
+        }
+        out.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// ★ 手工写的分支**必须**放在手写的 `dispatch.rs`，不能放在生成文件里。
+    ///
+    /// 这两个生成器的产物会整体覆盖目标文件（文件头即写明
+    /// 「请勿手动编辑，重跑生成即可覆盖」）。本会话两次把手工内容
+    /// 写进生成文件、两次都被重跑静默抹掉：先是 `mfa_parse_uri`
+    /// （生成文件），后是这一批（verbatim）——
+    /// 第二次是**我在记下第 22 条之后仍然犯的**，说明只靠记忆不可靠，
+    /// 必须有测试兜底。
+    ///
+    /// 判据：这些命令的 `"cmd" =>` 只应出现在 `dispatch.rs`。
+    #[test]
+    fn handwritten_registrations_stay_out_of_generated_files() {
+        let gen = {
+            let raw = include_str!("dispatch_generated.rs");
+            let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+            raw[..end]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let vb = {
+            let raw = include_str!("dispatch_verbatim.rs");
+            let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+            raw[..end]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for cmd in [
+            "get_disk_info",
+            "get_cache_paths",
+            "get_home_dir",
+            "scan_directory",
+            "scan_by_category",
+            "find_duplicates",
+            "delete_items",
+            "get_data_dir",
+            "export_all_data",
+            "mfa_parse_uri",
+            "audit_list",
+            "get_git_branches",
+        ] {
+            let pat = format!("\"{}\" =>", cmd);
+            assert!(
+                !gen.contains(&pat) && !vb.contains(&pat),
+                "{} 的注册出现在**生成文件**里 —— 重跑生成器会静默抹掉它。\n\
+                 手工分支（自定义参数解析、可选参数、形状适配）必须写在 dispatch.rs。",
+                cmd
+            );
+            assert!(
+                all_dispatch_code().contains(&pat),
+                "{} 在三个 dispatch 文件里都没有注册（Web 不可调用）",
+                cmd
+            );
+        }
+    }
+
+#[cfg(test)]
+mod disk_cleaner_web_tests {
+    //! 磁盘清理在 Web 端的**可达性**与**删除护栏**。
+    //!
+    //! ## 背景（2026-10-14）
+    //!
+    //! 这 7 个命令原先只在 Tauri 注册，Web 全部报
+    //! 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用。
+    //! 此前被误判为"桌面独占"，其实它依赖的是**服务端主机的文件系统**，
+    //! 而 Web 版就跑在那台主机上，语义一致。
+    //!
+    //! ## 为什么删除护栏不必在 dispatch 层重复
+    //!
+    //! CLAUDE.md 第 19 条：护栏要下移到**汇聚点**。
+    //! `delete_items_impl`（core）内部已调 `validate_delete_path`，
+    //! 所有调用方（Tauri / Web / CLI）自动受保护。
+    //! 本测试正是要证明：**从 Web 这条路进来，护栏确实生效**。
+
+    use super::*;
+
+    /// 危险路径必须被 core 的护栏拒绝，且**拒绝理由出自护栏**。
+    ///
+    /// 断言理由文本而非仅断言失败 —— 否则"/etc 删除失败"可能只是
+    /// 系统权限拦下的，换个环境（root/Linux）就会真的删掉
+    /// （CLAUDE.md 第 18 条记录的假通过）。
+    #[test]
+    fn dangerous_paths_are_rejected_by_the_guard_not_by_permissions() {
+        let dangerous = [
+            "",
+            "/",
+            "//",
+            "/etc",
+            "/usr",
+            "/var",
+            "/tmp/../etc",
+            "relative/path",
+        ];
+        for p in dangerous {
+            let r = supertool_core::logic::disk_cleaner::delete_items(vec![p.to_string()]);
+            assert!(
+                !r.failed.is_empty(),
+                "路径 {:?} 应被拒绝，但 failed 为空（可能真的删了！）",
+                p
+            );
+            let reason = &r.failed[0].1;
+            assert!(
+                reason.contains("拒绝删除"),
+                "路径 {:?} 的失败理由应出自**护栏**（含「拒绝删除」），\
+                 而不是碰巧因系统权限失败；实际理由: {}",
+                p,
+                reason
+            );
+        }
+    }
+
+    /// 反向：安全路径必须真的能删（证明护栏不是"一律拒绝"）。
+    #[test]
+    fn safe_path_is_actually_deleted() {
+        let base = std::env::temp_dir().join(format!(
+            "dc_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let child = base.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("f.txt"), b"x").unwrap();
+
+        let r = supertool_core::logic::disk_cleaner::delete_items(vec![
+            child.to_string_lossy().to_string()
+        ]);
+        assert!(
+            r.failed.is_empty(),
+            "安全路径应能删除，却被拒: {:?}",
+            r.failed
+        );
+        assert!(!child.exists(), "目录应已被真的删除");
+        assert!(base.exists(), "不应误删父目录");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 源码级：这 7 个命令必须在 Web 的 dispatch 里注册。
+    ///
+    /// 扫描范围是**三个 dispatch 文件**（generated / verbatim / 手写），
+    /// 因为注册位置本身不是契约的一部分 ——
+    /// 但"从 verbatim 搬到手写 dispatch.rs"这件事有独立测试锁定：
+    /// `handwritten_registrations_stay_out_of_generated_files`。
+    #[test]
+    fn disk_cleaner_commands_are_registered_for_web() {
+        let code = all_dispatch_code();
+        for cmd in [
+            "get_disk_info",
+            "get_cache_paths",
+            "get_home_dir",
+            "scan_directory",
+            "scan_by_category",
+            "find_duplicates",
+            "delete_items",
+        ] {
+            assert!(
+                code.contains(&format!("\"{}\" =>", cmd)),
+                "{} 必须在 Web dispatch 中注册（否则磁盘清理页在浏览器里不可用）",
+                cmd
+            );
+        }
     }
 }
