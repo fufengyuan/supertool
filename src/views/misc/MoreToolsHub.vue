@@ -71,12 +71,23 @@ const items = [
     label: '任务报告',
     description: '按时间维度查看任务完成情况与统计',
   },
-  {
-    path: '/kanban',
-    icon: '🗂️',
-    label: '看板',
-    description: '任务看板视图，拖拽管理任务状态',
-  },
+  // ⚠️ 「看板」入口已移除（2026-10-14）。
+  //
+  // `KanbanBoard.vue` 的 UI 是完整的（六个状态列 + New Task 表单 + Dispatch），
+  // 但它的 **16 个 `kanban_*` 命令在 core / tauri / webserver 三端都不存在** ——
+  // 实测打开 /kanban 后点 Refresh 即报
+  // 「Web 端暂未实现命令: kanban_list_boards / kanban_list_tasks」。
+  //
+  // 危害不是"少个功能"，而是**把一个完全不可用的功能摆成可用**：
+  // 用户看到完整看板和新建表单，填完点 Create 才发现整条链路不存在，
+  // 比压根没有入口更差（浪费用户时间 + 损害对其它功能的信任）。
+  //
+  // 为什么此前一直没被发现：`KanbanBoard.test.ts` 用
+  // `vi.mock('@/utils/tauri-api')` 把整层后端打桩了，
+  // 13 个用例全绿，而真实后端一次都没被调用过。
+  //
+  // 处置：**先摘掉入口**，组件与路由保留（实现完成后把这一项加回来即可）。
+  // 若决定不做这个功能，再连同 `src/components/kanban/` 与路由一并删除。
   {
     path: '/projects',
     icon: '📁',
