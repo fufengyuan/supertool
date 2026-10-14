@@ -95,6 +95,19 @@ pub fn requires_admin(cmd: &str) -> bool {
         "export_all_data"
             | "import_all_data"
             | "import_json"
+        // —— 审计日志查询（2026-10-14 补）——
+        //
+        // 为什么必须 admin-only：审计内容包含**谁执行了什么命令、
+        // 参数摘要、来源 IP、以及是否经公网隧道**。
+        // 让普通用户读取，等于把管理员的操作轨迹与网络来源全部摊开
+        // （真实部署里 web_users 同时存在 admin 与普通用户）。
+        //
+        // 背景：本会话刚为 Web 补上「命令级审计**写入**」，
+        // 随后要把读接口 `audit_list` 注册进 Web dispatch ——
+        // **由我引入可达性，就必须同时定好访问控制**，
+        // 否则等于一边记录敏感轨迹、一边对全体登录用户公开。
+        // 桌面端无此问题（本机单用户，Tauri 也没有多角色概念）。
+        | "audit_list"
         // —— 本地文件 / 日志 ——
         | "read_log_file"
             | "find_log_matches"
@@ -940,6 +953,13 @@ mod tests {
     ///
     /// ⚠️ 它不替代人工判断：新增命令仍可能落进「都不属于」的缝隙。
     /// 但至少让已知的边界有据可依，且改动会显式失败。
+    /// `audit_list` 必须 admin-only（审计含操作轨迹与来源 IP）。
+    #[test]
+    fn audit_query_is_admin_only() {
+        assert!(requires_admin("audit_list"), "审计日志不应对普通用户开放");
+        assert!(!requires_admin("get_all_todos"), "普通读命令不该被误加门禁");
+    }
+
     #[test]
     fn audited_boundaries_are_stable() {
         // ① 服务器操作类**刻意不门禁**：归类注释里没有这一类。

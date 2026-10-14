@@ -776,7 +776,33 @@ async fn dispatch_command(
         "get_weekly_report" => { state.core.get_weekly_report(args.get("id").and_then(|v| v.as_i64()).unwrap_or(0)).await }
         "save_weekly_report" => { state.core.save_weekly_report(arg_value(&args, "report")).await }
 
-        // ===== 审计（TODO: 待实现） =====
+        // ===== 审计查询 =====
+        //
+        // 原先这里是「TODO: 待实现」，导致 Web 审计页一打开就报
+        // 「Web 端暂未实现命令: audit_list」（浏览器实测）。
+        //
+        // 尤其不该缺：本会话刚把 Web 的**命令级审计写入**补上
+        // （见 `is_audited_command` 与 `invoke_handler` 里的埋点），
+        // 若读侧仍断，就是「记了但没人能看到」—— 写侧的价值发挥不出来。
+        //
+        // 参数名对齐前端 `tauri-api.ts::auditList`
+        // （传 actor / result / limit / offset，不传 actorName），
+        // 行为与 Tauri 侧 `commands::audit::audit_list` 一致
+        // （core 的 `list_audit` 内部已把 limit 夹到 1..=1000）。
+        "audit_list" => {
+            let actor = args.get("actor").and_then(|v| v.as_str()).map(String::from);
+            let actor_name = args.get("actorName").and_then(|v| v.as_str()).map(String::from);
+            let result = args.get("result").and_then(|v| v.as_str()).map(String::from);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            state.core.list_audit(
+                actor.as_deref(),
+                actor_name.as_deref(),
+                result.as_deref(),
+                limit,
+                offset,
+            )
+        }
 
         // ===== Git 仓库（db 闭包直调，移植自 tauri/commands/git_repo.rs）=====
         "get_git_repos" => {
