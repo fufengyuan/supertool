@@ -117,8 +117,14 @@ def collect_gaps(verbose=False):
     else:
         for p, cs in sorted(per_file.items(), key=lambda x: -len(x[1])):
             print(f"  {p}  ({len(cs)}): {', '.join(sorted(cs))}")
-    total = sum(len(v) for v in per_file.values())
-    print(f"\n  合计 {total} 个缺口，分布在 {len(per_file)} 个文件")
+    # ★ 两个口径都要打印，别只给一个：
+    #   「调用点数」按文件累加，同一命令被 3 个文件调用会算 3 次；
+    #   「唯一命令数」才是"还差多少根线"。
+    #   我一开始只打印前者，导致文档里写的数与实际唯一数差 1
+    #   （`kanban_get_task_log` 与 KanbanBoard 的 15 个被分别计入）。
+    sites = sum(len(v) for v in per_file.values())
+    unique = {c for cs in per_file.values() for c in cs}
+    print(f"\n  缺口唯一命令 {len(unique)} 个 / 调用点 {sites} 处 / 涉及 {len(per_file)} 个文件")
     print(f"  （Web 已注册命令 {len(web)} 个；方法名映射 {len(m2c)} 条）")
     return per_file
 
