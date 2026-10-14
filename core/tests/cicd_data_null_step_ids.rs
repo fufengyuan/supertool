@@ -69,11 +69,31 @@ fn all_cicd_data_survives_null_step_log_ids() {
         .and_then(|v| v.as_array())
         .expect("应返回 deployStepLogs 数组");
 
-    assert_eq!(steps.len(), 3, "NULL id 的行也必须返回，不能被静默丢弃");
-    assert!(
-        steps[0].get("id").map(|v| v.is_null()).unwrap_or(false),
-        "id 应为 null（如实反映库中状态）"
-    );
+    assert_eq!(steps.len(), 3, "行必须全部返回，不能被静默丢弃");
+
+    // ★ 本条断言于 2026-10 更新：原先断言 `id 应为 null`
+    // —— 那是当时库中真实状态（`add_deploy_step_log` 从不写 id 列，
+    // 而 TEXT PRIMARY KEY 不隐含 NOT NULL，线上 288 万行 id 全为 NULL）。
+    // 之后 `add_deploy_step_log` 已改为**必须生成 id**
+    // （NULL 会让备份 merge 的按 id 判重恒假 → 每次整表重复插入），
+    // 所以这里改成断言新契约：id 非空。
+    //
+    // 本测试真正要守的东西**没有变**：
+    // `get_all_cicd_data`（MCP `cicd_list` 的数据源）不得因 id 列的形态
+    // 而报错、不得丢行 —— 修复前它第一行就抛
+    // `Invalid column type Null at index: 0, name: id`，整个 MCP 工具不可用。
+    for (i, st) in steps.iter().enumerate() {
+        let id = st.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            !id.is_empty(),
+            "第 {} 行的 id 应为非空（add_deploy_step_log 已生成 id）",
+            i
+        );
+    }
+    // 三行 id 互不相同（备份去重依赖它）
+    let ids: Vec<&str> = steps.iter().filter_map(|v| v["id"].as_str()).collect();
+    let uniq: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), uniq.len(), "id 必须互不相同，否则备份 merge 会重复插入");
 }
 
 /// id 全为 NULL 时 ORDER BY id 等于没排序；必须能稳定返回全部阶段。

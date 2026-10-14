@@ -9,10 +9,12 @@
 ///
 /// 实测证据（MCP `db_query`）：
 ///
-///     1. 建表 zz_mcp_sec_test → SHOW TABLES 确认存在
-///     2. 发 "SELECT 1; DROP TABLE zz_mcp_sec_test"
-///        返回 {"success":true,"rows":[{"1":"1"}]}   ← 只显示 SELECT 的结果
-///     3. SHOW TABLES → rows: []                      ← **表已被删除**
+/// ```text
+/// 1. 建表 zz_mcp_sec_test → SHOW TABLES 确认存在
+/// 2. 发 "SELECT 1; DROP TABLE zz_mcp_sec_test"
+///    返回 {"success":true,"rows":[{"1":"1"}]}   ← 只显示 SELECT 的结果
+/// 3. SHOW TABLES → rows: []                      ← **表已被删除**
+/// ```
 ///
 /// 这是最经典的一类绕过，而本函数此前只考虑了 WITH / PRAGMA / 前缀，
 /// 漏了分号多语句。
