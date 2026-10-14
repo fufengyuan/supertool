@@ -939,6 +939,16 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // 提交历史（Web 补）：Git 面板 / 项目页要用，实现已下沉 core。
+        "get_git_commits" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let since = arg_str_opt(&args, "since");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+            supertool_core::logic::git::git_commits_for_path(&repo_path, since, limit)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+
         // =====================================================================
         // ★ 以下命令**必须**留在手写的 dispatch.rs。
         //

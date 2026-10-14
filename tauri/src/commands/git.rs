@@ -57,58 +57,25 @@ pub async fn get_git_branches(repo_path: String) -> Result<Vec<GitBranch>, Strin
     Ok(out)
 }
 
-/// Get recent commits for a git repo
 #[tauri::command(rename_all = "camelCase")]
-pub fn get_git_commits(
+pub async fn get_git_commits(
     repo_path: String,
     since: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<GitCommit>, String> {
     log::info!("[Tauri CMD] get_git_commits() called");
-
-    let n = limit.unwrap_or(50);
-    let fmt = "%H|||%s|||%an|||%ai";
-
-    let mut cmd = Command::new(supertool_core::logic::git::find_git());
-    cmd.current_dir(&repo_path);
-    cmd.arg("log");
-    cmd.arg(format!("--format={}", fmt));
-    cmd.arg(format!("-n{}", n));
-    if let Some(since_date) = since {
-        if !since_date.is_empty() {
-            cmd.arg(format!("--after={}", since_date));
-        }
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run git log: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("git log failed: {}", stderr.trim()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let commits: Vec<GitCommit> = stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split("|||").collect();
-            if parts.len() >= 4 {
-                Some(GitCommit {
-                    hash: parts[0].to_string(),
-                    subject: parts[1].to_string(),
-                    author: parts[2].to_string(),
-                    date: parts[3].to_string(),
-                })
-            } else {
-                None
-            }
+    // 实现已下沉 core（三端共用，见 CLAUDE.md 第 19 条）。
+    // 与 git_branches_for_path 同因：原先只在 Tauri，导致 Web 的 Git 面板缺提交历史。
+    let commits = supertool_core::logic::git::git_commits_for_path(&repo_path, since, limit).await?;
+    Ok(commits
+        .into_iter()
+        .map(|c| GitCommit {
+            hash: c["hash"].as_str().unwrap_or("").to_string(),
+            subject: c["subject"].as_str().unwrap_or("").to_string(),
+            author: c["author"].as_str().unwrap_or("").to_string(),
+            date: c["date"].as_str().unwrap_or("").to_string(),
         })
-        .collect();
-
-    Ok(commits)
+        .collect())
 }
 
 /// Scan specified directories for local git repositories

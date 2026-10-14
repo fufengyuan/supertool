@@ -516,17 +516,20 @@ mod branches_for_path_tests {
 
     use super::git_branches_for_path;
 
-    /// 建一个带若干分支的临时仓库；返回 (目录, 分支名列表)。
-    fn make_repo() -> Option<(std::path::PathBuf, Vec<String>)> {
-        let dir = std::env::temp_dir().join(format!(
-            "gitbr_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).ok()?;
+    /// 建一个带若干分支的临时仓库；返回 (TempDir 守卫, 目录, 分支名列表)。
+    ///
+    /// ★ 必须用 `tempfile::tempdir()`，**不要**自己拼
+    ///   `temp_dir()/gitbr_{pid}_{nanos}` —— 我第一版那么写过，
+    ///   结果两个测试并行时**目录名碰撞**，一个测试的
+    ///   `remove_dir_all` 把另一个的仓库删了，报
+    ///   `Failed to run git log: No such file or directory`，
+    ///   且**单跑通过、并发才失败**（典型的"看着像实现 bug 的测试 bug"）。
+    ///   返回守卫并由调用方持有，才能在测试期间保证目录不被提前清理；
+    ///    dropping 时自动删除，也就不需要手写 `remove_dir_all`。
+    ///   （项目里 `wireguard.rs` 的测试一直是这个写法，属既有范式。）
+    fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf, Vec<String>)> {
+        let tmp = tempfile::tempdir().ok()?;
+        let dir = tmp.path().to_path_buf();
         let git = super::super::find_git();
         let run = |args: &[&str]| {
             std::process::Command::new(&git)
@@ -545,12 +548,12 @@ mod branches_for_path_tests {
         let cur = String::from_utf8_lossy(&branch.stdout).trim().to_string();
         // 再造一个分支（分支名随默认名而变，不假设是 main）
         run(&["branch", "feature-probe"])?;
-        Some((dir, vec![cur, "feature-probe".to_string()]))
+        Some((tmp, dir, vec![cur, "feature-probe".to_string()]))
     }
 
     #[tokio::test]
     async fn lists_local_branches_with_current_flag() {
-        let Some((dir, expected)) = make_repo() else {
+        let Some((_tmp, dir, expected)) = make_repo() else {
             eprintln!("跳过：环境无 git");
             return;
         };
@@ -575,7 +578,6 @@ mod branches_for_path_tests {
         for f in ["name", "isCurrent", "isRemote"] {
             assert!(branches[0].get(f).is_some(), "返回缺少字段 {}", f);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 符号引用行（`remotes/x/HEAD -> y`）必须被过滤。
@@ -587,7 +589,7 @@ mod branches_for_path_tests {
     /// 而非 mock 输出 —— 才能证明过滤的是 git 真实产出的那行。
     #[tokio::test]
     async fn symbolic_ref_lines_are_filtered() {
-        let Some((dir, _)) = make_repo() else {
+        let Some((_tmp, dir, _)) = make_repo() else {
             eprintln!("跳过：环境无 git");
             return;
         };
@@ -632,7 +634,6 @@ mod branches_for_path_tests {
             "符号引用所在 remote 的真实分支应保留，实际 {:?}",
             names
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 不存在的本地路径必须**明确报错**，而不是返回空列表。
@@ -645,5 +646,138 @@ mod branches_for_path_tests {
             r.unwrap_err().contains("不存在"),
             "错误信息应点明路径不存在"
         );
+    }
+}
+
+/// 提交列表（含 `since` 过滤），供三端共用。
+///
+/// ## 与 `git_log` 的区别（别混用）
+///
+/// - `git_log(repo_path, limit)`：返回 `Value` 数组，字段更全（含作者邮箱等）。
+/// - 本函数：返回 `hash` / `subject` / `author` / `date` 四字段，
+///   并支持 `since`（映射到 `git log --after=`）。前端
+///   `ProjectGitPanel` / `useProjects` / `useGitManager` 用的是这一组字段。
+///
+/// ## 为什么下沉到 core
+///
+/// 原先只在 `tauri/src/commands/git.rs`（`get_git_commits`），零 Tauri 耦合。
+/// 与 `git_branches_for_path` 同因：Git 面板在 Web 端因此缺失提交历史。
+pub async fn git_commits_for_path(
+    repo_path: &str,
+    since: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<Value>, String> {
+    let n = limit.unwrap_or(50);
+    let fmt = "%H|||%s|||%an|||%ai";
+
+    let mut cmd = std::process::Command::new(super::find_git());
+    cmd.current_dir(repo_path);
+    cmd.arg("log");
+    cmd.arg(format!("--format={}", fmt));
+    cmd.arg(format!("-n{}", n));
+    if let Some(since_date) = since {
+        // 空串表示"不过滤"；直接透传会变成 `--after=`（语义变为无效过滤）
+        if !since_date.is_empty() {
+            cmd.arg(format!("--after={}", since_date));
+        }
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run git log: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git log failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let commits: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split("|||").collect();
+            // 少于 4 段说明行格式异常（如 subject 里含换行被截断），丢弃而非崩
+            if parts.len() >= 4 {
+                Some(json!({
+                    "hash": parts[0], "subject": parts[1],
+                    "author": parts[2], "date": parts[3],
+                }))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    Ok(commits)
+}
+
+#[cfg(test)]
+mod commits_for_path_tests {
+    //! `git_commits_for_path` 的解析与过滤契约（用真实临时仓库验证）。
+
+    use super::git_commits_for_path;
+
+    /// 同 `make_repo`：必须用 `tempfile::tempdir()`，避免并发测试目录碰撞。
+    fn make_repo_with_commits() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let tmp = tempfile::tempdir().ok()?;
+        let dir = tmp.path().to_path_buf();
+        let git = super::super::find_git();
+        let run = |args: &[&str]| {
+            std::process::Command::new(&git)
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .ok()
+        };
+        run(&["init", "-q"])?;
+        run(&["config", "user.email", "t@t.t"])?;
+        run(&["config", "user.name", "tester"])?;
+        for i in 0..3 {
+            std::fs::write(dir.join(format!("f{}.txt", i)), b"x").ok()?;
+            run(&["add", "."])?;
+            run(&["commit", "-qm", &format!("probe subject {}", i)])?;
+        }
+        Some((tmp, dir))
+    }
+
+    #[tokio::test]
+    async fn parses_four_fields_and_honours_limit() {
+        let Some((_tmp, dir)) = make_repo_with_commits() else {
+            eprintln!("跳过：环境无 git");
+            return;
+        };
+        let p = dir.to_string_lossy().to_string();
+
+        let all = git_commits_for_path(&p, None, None).await.unwrap();
+        assert_eq!(all.len(), 3, "应返回 3 条提交");
+        for c in &all {
+            for k in ["hash", "subject", "author", "date"] {
+                assert!(c.get(k).is_some(), "缺少字段 {}", k);
+            }
+            // 关键：分隔符不得残留（`|||` 是内部格式，漏 split 会显在 UI 上）
+            for k in ["hash", "subject", "author", "date"] {
+                let v = c[k].as_str().unwrap();
+                assert!(!v.contains("|||"), "字段 {} 残留分隔符: {}", k, v);
+            }
+        }
+        assert_eq!(all[0]["author"], "tester");
+        assert!(all[0]["subject"].as_str().unwrap().starts_with("probe subject"));
+
+        let limited = git_commits_for_path(&p, None, Some(2)).await.unwrap();
+        assert_eq!(limited.len(), 2, "limit 未生效");
+    }
+
+    /// `since` 传**空串**时不得变成 `--after=`（那会让过滤语义失效）。
+    /// 这与 Tauri 版行为一致（它显式判了 `!since_date.is_empty()`）。
+    #[tokio::test]
+    async fn empty_since_does_not_filter_everything_out() {
+        let Some((_tmp, dir)) = make_repo_with_commits() else {
+            eprintln!("跳过：环境无 git");
+            return;
+        };
+        let p = dir.to_string_lossy().to_string();
+        let r = git_commits_for_path(&p, Some(String::new()), None).await.unwrap();
+        assert_eq!(r.len(), 3, "空 since 应视为不过滤，实际 {}", r.len());
     }
 }
