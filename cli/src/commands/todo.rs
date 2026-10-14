@@ -454,14 +454,50 @@ pub async fn cmd_clear(runtime: &mut CliRuntime) -> Result<()> {
                 .unwrap_or(false)
         })
         .collect();
-    let count = completed.len();
+    // ★ 必须**如实汇报**：删了几个、失败几个。
+    //
+    // 原实现先算好 `count = completed.len()`，然后
+    //     let _ = runtime.core.delete_todo(id).await;   // ← 丢弃 Err
+    // 最后**无条件**打印「已清空 N 个已完成任务」。
+    // 于是删除全部失败时（DB 忙、外键、锁库……）用户仍看到成功，
+    // 而任务一条都没少 —— 这是"报成功但没做成"的一类里最危险的形态：
+    // 用户会**基于这条确认去继续操作**（例如接着备份、或以为空间已释放）。
+    //
+    // 现在：统计实际成功数；有失败就在输出里点名并让进程以非 0 退出，
+    // 这样脚本 / Agent 能正确判断结果。
+    let mut deleted = 0usize;
+    let mut failed: Vec<String> = Vec::new();
     for t in &completed {
-        if let Some(id) = t.get("id").and_then(|v| v.as_str()) {
-            let _ = runtime.core.delete_todo(id).await;
+        let Some(id) = t.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        match runtime.core.delete_todo(id).await {
+            Ok(_) => deleted += 1,
+            Err(e) => failed.push(format!("{}: {}", id, e)),
         }
     }
-    print_success(&format!("已清空 {} 个已完成任务", count));
-    Ok(())
+    if failed.is_empty() {
+        print_success(&format!("已清空 {} 个已完成任务", deleted));
+        return Ok(());
+    }
+    // 部分/全部失败：明确说明真实结果，并返回 Err 让退出码非 0。
+    eprintln!(
+        "\x1b[31m✗\x1b[0m 仅删除 {}/{} 个已完成任务，{} 个失败：",
+        deleted,
+        completed.len(),
+        failed.len()
+    );
+    for f in failed.iter().take(10) {
+        eprintln!("    {}", f);
+    }
+    if failed.len() > 10 {
+        eprintln!("    …另有 {} 个失败", failed.len() - 10);
+    }
+    Err(anyhow::anyhow!(
+        "清空已完成任务未全部成功（成功 {} / 失败 {}）",
+        deleted,
+        failed.len()
+    ))
 }
 
 pub async fn cmd_search(runtime: &mut CliRuntime, keyword: &str, json: bool) -> Result<()> {
