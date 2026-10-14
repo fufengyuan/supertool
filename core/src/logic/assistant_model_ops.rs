@@ -197,3 +197,106 @@ pub async fn fetch_ai_models(
     }
     Ok(json!({ "ok": true, "models": ids }))
 }
+
+#[cfg(test)]
+mod assistant_model_ops_tests {
+    //! 连通性测试与模型拉取的**契约**（不发起真实网络请求）。
+    //!
+    //! ## 为什么必须有这些用例
+    //!
+    //! 这三条命令原先只在 Tauri，2026-10-15 随 `assistant_llm` 一起
+    //! 下沉并接入 Web。下沉过程我犯过两个**只有核对原文才发现的**错误：
+    //!
+    //! ① 硬编码 `context_window: 8000`，而真实常量
+    //!    `DEFAULT_CONTEXT_WINDOW` = **8192**；
+    //! ② 漏了 `vision: false` 字段。
+    //!
+    //! 两者都不会让编译失败（一个是数值、一个是默认值），
+    //! 于是这里把**校验分支与错误文案**钉住 ——
+    //! 它们是与桌面端行为一致性的可观测部分。
+
+    use crate::logic::assistant_model_ops::{fetch_ai_models, test_ai_model_raw};
+    use crate::logic::ai_provider::DEFAULT_CONTEXT_WINDOW;
+
+    /// 常量必须仍是 8192：我搬代码时曾想当然写成 8000。
+    /// 若有人"顺手"改这个值，两端探测窗口就悄悄不一致了。
+    #[test]
+    fn default_context_window_is_the_documented_value() {
+        assert_eq!(
+            DEFAULT_CONTEXT_WINDOW, 8_192,
+            "DEFAULT_CONTEXT_WINDOW 变了 —— 请确认桌面端与 Web 的探测行为是否仍一致"
+        );
+    }
+
+    /// 缺接口地址：必须先于任何网络请求返回（否则会白等一次超时）。
+    #[tokio::test]
+    async fn raw_test_rejects_empty_base_url() {
+        let r = test_ai_model_raw("".into(), "k".into(), "openai".into(), "m".into()).await;
+        assert_eq!(r.unwrap_err(), "缺少接口地址");
+        // 只有斜杠也算空
+        let r2 = test_ai_model_raw("   ".into(), "k".into(), "openai".into(), "m".into()).await;
+        assert!(r2.is_err(), "纯空白地址应被拒绝");
+    }
+
+    /// 缺模型 ID：同样应在发起请求前拦下。
+    /// ⚠️ 注意校验顺序：地址先于模型 ID（与原实现一致）。
+    #[tokio::test]
+    async fn raw_test_rejects_empty_model_id_after_base_check() {
+        let r = test_ai_model_raw(
+            "http://127.0.0.1:9/v1".into(),
+            "k".into(),
+            "openai".into(),
+            "  ".into(),
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), "缺少模型 ID");
+    }
+
+    /// `fetch_ai_models` 的两条前置校验（文案与桌面端逐字一致）。
+    #[tokio::test]
+    async fn fetch_models_validates_base_url_and_key() {
+        let svc = {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = crate::db::Database::new(&tmp.path().join("t.db")).unwrap();
+            // tempdir 必须保活到调用结束
+            (crate::logic::CoreService::new(db, tmp.path().to_path_buf()), tmp)
+        };
+        let (core, _tmp) = svc;
+
+        let e1 = fetch_ai_models(&core, None, None, Some("k".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e1, "缺少接口地址");
+
+        let e2 = fetch_ai_models(&core, None, Some("http://x/v1".into()), None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            e2.contains("缺少 apiKey"),
+            "缺 key 的文案应与桌面端一致，实际: {}",
+            e2
+        );
+    }
+
+    /// 连不通的端点必须返回**结构化的业务错误**（`ok:false`），
+    /// 而不是抛异常 —— 前端据此在向导里显示"连接失败"而不是崩溃。
+    #[tokio::test]
+    async fn unreachable_endpoint_returns_structured_failure() {
+        let r = test_ai_model_raw(
+            "http://127.0.0.1:9/v1".into(),
+            "k".into(),
+            "openai".into(),
+            "m".into(),
+        )
+        .await
+        .expect("连不通不应抛异常，应返回 {ok:false,error}");
+        assert_eq!(r["ok"], false, "应标记 ok:false，实际 {}", r);
+        assert!(r["error"].is_string(), "应带 error 字段");
+        // 提供商名固定为"临时测试"（与原实现一致，前端会显示它）
+        assert!(
+            r["error"].as_str().unwrap().contains("临时测试"),
+            "错误文案应含 providerName，实际: {}",
+            r["error"]
+        );
+    }
+}
