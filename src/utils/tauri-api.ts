@@ -2113,7 +2113,13 @@ export function useWireGuardAPI() {
     },
     wireguardPasswordlessStatus: async (): Promise<{ installed: boolean }> => {
       const res = await tauriInvoke<any>('wireguard_passwordless_status')
-      return { installed: !!res?.installed }
+      // ★ 必须读 data.installed：`tauriInvoke` 返回**信封** {success, data, error}，
+      //   载荷在 data 里。原实现读 `res?.installed` → 永远 undefined，
+      //   于是 installed **恒为 false**（无论是否已配置）。
+      //   连带后果：VPNManager 安装成功后会重读状态、读到 false，
+      //   误弹「未完成配置，请重试」。
+      //   （2026-10-15 由「tauriInvoke 返回值是否被检查」的全站扫描发现。）
+      return { installed: !!res?.data?.installed }
     },
     wireguardPasswordlessInstall: async (): Promise<any> => tauriInvoke('wireguard_passwordless_install'),
     wireguardPasswordlessUninstall: async (): Promise<any> => tauriInvoke('wireguard_passwordless_uninstall'),

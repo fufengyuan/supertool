@@ -117,3 +117,43 @@ describe('调用点不得绕过分类器回显原文', () => {
     ).toEqual([])
   })
 })
+
+/**
+ * 信封契约：`tauriInvoke` 返回 `{success, data, error}`，载荷在 `data` 里。
+ *
+ * ## 回归背景（2026-10-15）
+ *
+ * `wireguardPasswordlessStatus` 原实现读 `res?.installed`（少了一层 `data`）——
+ * 于是 `installed` **恒为 false**，无论是否已配置免密。
+ *
+ * 连带后果：`VPNManager.installWgPasswordless()` 安装成功后会重读状态、
+ * 读到 false → **误弹「未完成配置，请重试」**。
+ *
+ * 这是用「tauriInvoke 返回值是否被检查」的全站扫描发现的：
+ * 扫 7 处"未检查"里 6 处是我的正则窗口太窄造成的误报，
+ * 最后 1 处是真缺陷。
+ */
+describe('tauriInvoke 信封契约', () => {
+  const API = import.meta.glob('/src/utils/tauri-api.ts', {
+    query: '?raw', import: 'default', eager: true,
+  }) as Record<string, string>
+
+  it('wireguardPasswordlessStatus 必须从 data 里取字段', () => {
+    const hit = Object.entries(API).find(([k]) => k.endsWith('tauri-api.ts'))
+    expect(hit, '未扫到 tauri-api.ts').toBeTruthy()
+    const src = hit![1]
+    const m = src.match(/wireguardPasswordlessStatus:[\s\S]{0,700}?\n\s*\},/)
+    expect(m, '未找到 wireguardPasswordlessStatus 实现').toBeTruthy()
+    const body = m![0]
+    expect(
+      /res\?*\.\s*data\?*\.\s*installed/.test(body),
+      '必须读 `res.data.installed` —— 直接读 `res.installed` 会恒为 undefined，' +
+        '导致免密状态永远显示"未配置"，且安装成功后误报失败。\n实际片段：' + body.slice(0, 200),
+    ).toBe(true)
+  })
+
+  it('扫描本身有效', () => {
+    const hit = Object.entries(API).find(([k]) => k.endsWith('tauri-api.ts'))
+    expect(hit![1].length).toBeGreaterThan(10000)
+  })
+})
