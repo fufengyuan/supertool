@@ -116,6 +116,14 @@ impl super::CoreService {
         let account = params.get("account").and_then(|v| v.as_str()).unwrap_or("");
         let digits = params["digits"].as_u64().unwrap_or(6);
         let period = params["period"].as_u64().unwrap_or(30);
+        // 与 `update_mfa_secret` 同一套校验（第 19 条：规则放汇聚点，
+        // 两个写入路径用同一个判据，避免"新增能过、编辑不能过"这类不一致）。
+        if digits == 0 || digits > 10 {
+            return Err(format!("digits 必须是 1~10 之间的整数（收到 {}）", digits));
+        }
+        if period == 0 || period > 600 {
+            return Err(format!("period 必须是 1~600 之间的秒数（收到 {}）", period));
+        }
         let algorithm = params["algorithm"].as_str().unwrap_or("SHA1");
         let now = chrono::Utc::now().to_rfc3339();
         self.with_db(|db| {
@@ -145,10 +153,33 @@ impl super::CoreService {
         if let Some(account) = params.get("account").and_then(|v| v.as_str()) {
             updates.push(format!("account='{}'", account.replace('\'', "''")));
         }
+        // ★ 写入侧**必须校验** `digits` / `period`（CLAUDE.md 第 19 条：
+        //   护栏放在多路径汇聚的最内层，而不是靠读取侧兜）。
+        //
+        // 这两个值直接进 SQL 且随后参与算术：
+        //   `code % 10u32.pow(digits)`、`epoch.as_secs() / period`
+        // 允许 0 会分别导致 **panic**（除零 / pow 语义异常）——
+        // 我在读取侧加的兜底只是"别再炸"，真正该拦的地方在这里：
+        // 一旦落库就无法分辨"用户真想要 0"还是"误填/导入脏数据"。
+        //
+        // 范围依据 RFC 6238 常见实现：digits 6~8（允许 4/5 无意义但无害，
+        // 故这里只拒绝 0 与明显越界值）；period 1~600 秒。
         if let Some(digits) = params["digits"].as_u64() {
+            if digits == 0 || digits > 10 {
+                return Err(format!(
+                    "digits 必须是 1~10 之间的整数（收到 {}）：0 位或过大都会让验证码生成异常",
+                    digits
+                ));
+            }
             updates.push(format!("digits={}", digits));
         }
         if let Some(period) = params["period"].as_u64() {
+            if period == 0 || period > 600 {
+                return Err(format!(
+                    "period 必须是 1~600 之间的秒数（收到 {}）：0 会导致除零，过大则验证码长期不变",
+                    period
+                ));
+            }
             updates.push(format!("period={}", period));
         }
         if let Some(algorithm) = params["algorithm"].as_str() {
@@ -571,5 +602,112 @@ mod totp_param_guard_tests {
             s.generate_totp("不是base32!!!", 6, 30, "SHA1").await.is_err(),
             "非法密钥必须报错 —— 兜底只针对 period/digits，不是把错误也吞掉"
         );
+    }
+}
+
+#[cfg(test)]
+mod mfa_param_write_validation_tests {
+    //! **写入侧**必须拒绝 `digits` / `period` 的非法值。
+    //!
+    //! ## 为什么写侧要管（CLAUDE.md 第 19 条：护栏放汇聚点）
+    //!
+    //! 这两个值直接进 SQL，随后参与算术：
+    //!
+    //!     code % 10u32.pow(digits)           ← digits = 0
+    //!     epoch.as_secs() / period as u64    ← period = 0 → **除零 panic**
+    //!
+    //! 我最初只在**读取侧**（`generate_totp`）加了兜底 —— 那只是"别再炸"。
+    //! 真正该拦的地方是写入侧：一旦落库，就无法分辨
+    //! "用户真想要 0" 还是"误填 / 导入脏数据"。
+    //! 两个写入路径（`add_mfa_secret` / `update_mfa_secret`）**用同一套判据**，
+    //! 避免出现"新增能过、编辑不能过"的不一致。
+
+    use crate::db::Database;
+    use crate::logic::CoreService;
+    use serde_json::json;
+
+    fn svc(name: &str) -> CoreService {
+        let d = std::env::temp_dir().join(format!("mfaval_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let db = Database::new(&d.join("t.db")).unwrap();
+        CoreService::new(db, d)
+    }
+
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    #[tokio::test]
+    async fn add_rejects_zero_period() {
+        let s = svc("add_p0");
+        let r = s
+            .add_mfa_secret(json!({"name":"x","secret":SECRET,"period":0}))
+            .await;
+        assert!(
+            r.is_err(),
+            "period=0 必须在**写入时**被拒绝（否则后续 generate_totp 会除零）"
+        );
+        assert!(
+            r.unwrap_err().contains("period"),
+            "错误信息要点明是 period 不合法，方便用户定位"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_rejects_zero_digits() {
+        let s = svc("add_d0");
+        let r = s
+            .add_mfa_secret(json!({"name":"x","secret":SECRET,"digits":0}))
+            .await;
+        assert!(r.is_err(), "digits=0 必须被拒绝");
+    }
+
+    #[tokio::test]
+    async fn add_accepts_normal_values() {
+        let s = svc("add_ok");
+        s.add_mfa_secret(json!({"name":"ok","secret":SECRET,"digits":6,"period":30}))
+            .await
+            .expect("正常参数必须通过（校验不能误伤）");
+        // 且真的能出码
+        s.generate_totp(SECRET, 6, 30, "SHA1")
+            .await
+            .expect("正常参数应能生成验证码");
+    }
+
+    #[tokio::test]
+    async fn update_rejects_zero_period() {
+        let s = svc("upd_p0");
+        let created = s
+            .add_mfa_secret(json!({"name":"u","secret":SECRET}))
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let r = s.update_mfa_secret(&id, json!({"period": 0})).await;
+        assert!(r.is_err(), "编辑时把 period 改成 0 也必须被拒绝");
+    }
+
+    /// 两路径判据必须一致：同一个值，add 与 update 的接受/拒绝应当相同。
+    #[tokio::test]
+    async fn add_and_update_apply_the_same_rule() {
+        let s = svc("consistency");
+        let created = s
+            .add_mfa_secret(json!({"name":"c","secret":SECRET}))
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        for bad_period in [0u64, 601, 9999] {
+            let add_bad = s
+                .add_mfa_secret(json!({"name":"x","secret":SECRET,"period":bad_period}))
+                .await
+                .is_err();
+            let upd_bad = s
+                .update_mfa_secret(&id, json!({"period": bad_period}))
+                .await
+                .is_err();
+            assert_eq!(
+                add_bad, upd_bad,
+                "period={bad_period} 在 add 与 update 上的判定必须一致（add 拒绝={add_bad}，update 拒绝={upd_bad}）"
+            );
+            assert!(add_bad, "period={bad_period} 本应被两条路径都拒绝");
+        }
     }
 }
