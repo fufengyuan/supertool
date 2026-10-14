@@ -42,12 +42,33 @@ pub async fn cmd_project(runtime: &mut CliRuntime, action: &ProjectCommands) -> 
             }
         }
         ProjectCommands::Add { name, description } => {
+            // ★ 必须构造**完整**的 Project 对象。
+            //
+            // `CoreService::add_project` 走的是
+            //     serde_json::from_value::<Project>(params)
+            // —— **强类型反序列化**，缺任何非 Option 字段直接报错。
+            // 原实现只发了 `{name, description, active}`，于是：
+            //     $ stool project add "X"
+            //     ✗ missing field `color`
+            // **`project add` 完全不可用**（实测 2026-10-15）。
+            //
+            // Project 的必填字段（core/src/db/mod.rs）：
+            //   id / name / description / color / createdAt / updatedAt / archived
+            // 其余（repoPath/branch/gitUrl*/category…）是 Option，可省略。
+            //
+            // 另：原先那个 `"active": true` 是**幻影字段** ——
+            // Project 里没有 active（归档语义用 `archived`），
+            // 一并去掉，避免误导。
+            let now = chrono::Utc::now().to_rfc3339();
             let _ = runtime
                 .core
                 .add_project(serde_json::json!({
                     "name": name,
                     "description": description.as_deref().unwrap_or(""),
-                    "active": true
+                    "color": "",
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "archived": false
                 }))
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;

@@ -24,6 +24,26 @@ impl super::CoreService {
         if params.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
             params["id"] = Value::String(format!("proj_{}", uuid::Uuid::new_v4().simple()));
         }
+        // 其余**非 Option** 字段同样兜底（CLAUDE.md 第 4 条）。
+        //
+        // `Project` 的必填字段是 id/name/description/color/createdAt/updatedAt/archived。
+        // 只给 id 兜底时，任何"只传名字"的调用方（如 CLI 的 `project add`）
+        // 依然会撞 `missing field 'color'` 而**完全不可用**：
+        //     $ stool project add "X"   →  ✗ missing field `color`
+        // GUI 每次传完整对象，掩盖了这一点。
+        let now = chrono::Utc::now().to_rfc3339();
+        for (key, default) in [
+            ("name", Value::String(String::new())),
+            ("description", Value::String(String::new())),
+            ("color", Value::String(String::new())),
+            ("createdAt", Value::String(now.clone())),
+            ("updatedAt", Value::String(now.clone())),
+            ("archived", Value::Bool(false)),
+        ] {
+            if params.get(key).is_none() {
+                params[key] = default;
+            }
+        }
         let project = serde_json::from_value::<Project>(params).map_err(|e| e.to_string())?;
         let result = self.with_db(|db| projects::add_project(db, project));
         if result.success {
