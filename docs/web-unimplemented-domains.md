@@ -192,3 +192,64 @@ vue-tsc 也看不出（返回类型是 `any`）。已加源码级断言
 **专为验证护栏测试而存在** —— 翻成 `false` 后
 `delete_guard_tests`(6) / `sftp_delete_guard_tests` / `disk_cleaner_web_tests`(3)
 必须全部失败（本轮实测过）。它也是自我保护的：误提交 `false` 会立即被 CI 发现。
+
+---
+
+## 最终分类（2026-10-14 收尾，逐个读过实现）
+
+盘点脚本 `scripts/web_command_gaps.py` 的可复用输出。
+判据：**只看 Web 能否调用**（不看桌面有没有）。
+
+    前端调用命令 534；Web 已注册 418 → 463（本会话补齐 45 个）
+    剩余 44 个，全部已分类，无「可补但没补」的遗留项
+
+### ✅ 本会话已补齐（45 个）
+
+| 域 | 命令 |
+| :-- | :-- |
+| 审计 | `audit_list` |
+| 备份 | `get_data_dir`、`export_all_data`（并修 `pathStr` 强制问题） |
+| 磁盘清理 | `get_disk_info`、`get_cache_paths`、`get_home_dir`、`scan_directory`、`scan_by_category`、`find_duplicates`、`delete_items` |
+| Nginx | ACME `detect_acme_sh`/`issue_nginx_cert`/`renew_nginx_cert`、WWW 目录 4 个、日志 3 个、`get_nginx_preset_targets` 等 |
+| Git | `get_git_branches`、`get_git_commits`、`get_file_tree`、`read_file_content`、`git_raw_command`（+admin 门禁）、`scan_local_repos`、`validate_repo_path`、`git_get_file_at_revision` |
+| 部署预检 | `check_java`、`check_maven`、`check_node` |
+| AI 配置 | `list_ai_providers`、`save_ai_provider`、`delete_ai_provider` |
+| MFA | `mfa_parse_uri` |
+| 其它 | `sftp_get_downloads_dir`、`clean_temp_dir`、`wireguard_passwordless_install/uninstall`（+admin 门禁）、`find_log_matches`、`scan_project`、`update_todo_completion_based_on_subtasks` |
+
+### ⛔ 架构边界（有证据，**不该补**）
+
+不是"没接根线"，而是**实现本身依赖只有桌面才有的设施**：
+
+| 命令 | 证据 |
+| :-- | :-- |
+| `install_cli` / `check_cli_version` | `app: AppHandle` + `bundled_cli_path(&app)` —— 读的是**安装包内嵌资源** |
+| `sync_user_skills` | `AppHandle` + `resource_dir` |
+| `fetch_page_content_js` | `AppHandle` + **隐藏 WebView**（CLAUDE.md 有整节） |
+| `assistant_*`（4） | `AppHandle` 做**流式事件推送** |
+| `close/set/toggle_floating_todo` | **原生浮窗**（`WebviewWindow`） |
+| `update_frequent_menu` | 构建 **Tauri 原生菜单栏**（`Menu`/`MenuItem`）——浏览器无菜单栏 |
+| `notification_test` | Tauri **系统托盘**通知 |
+| `open_in_file_manager` | `open`/`xdg-open` 打开**服务端主机的桌面**（浏览器用户看不到） |
+| `lan_start` / `lan_start_if_stopped` / `broadcast_task_*` | **本机 UDP 组播**（端口 49152）发现同物理局域网设备；服务端组播发现的是机房设备，与浏览器用户无关 |
+| `ai_lama_inpaint` / `rembg_install` / `remove_bg_cancel` | AppHandle + 服务端 pip/模型安装 + 桌面进程内任务表 |
+
+> 反例提醒：本会话我**两次**把"看起来是架构边界"的域误判过 ——
+> 审计与磁盘清理都只是缺薄分支。所以上表每一行都**读过实现**取证据，
+> 不靠命令名猜。
+
+### ❓ 需要产品决策（三端全无，共 20 个）
+
+| 功能 | 命令数 | 现状 |
+| :-- | :-- | :-- |
+| **看板** | 15 | 前端有完整 UI；后端三端皆无。入口已从「更多功能」摘除，组件保留 |
+| **接口调试器** | 5 | 同上：UI 完整（方法选择/已保存接口/cURL 导入），**桌面与 Web 都不能用**。另在 `loadRequests` 发现 1 处潜伏的信封解析 bug（补后端时须一并改） |
+
+两者都是「补一套后端（含建表，须按 CLAUDE.md 第 2/4 条登记备份与主键兜底）」
+或「摘掉入口」的取舍，**不由实现方单方面决定**。
+
+### 🗑 死代码（已确认）
+
+`export_word_report` —— 后端从未存在；
+`WeeklyReport.vue` 已注释说明「改用前端生成 HTML 包装的 .doc」，
+调用链（`useTodoSync` → `useTodos` 转发）**无任何真实消费方**。
