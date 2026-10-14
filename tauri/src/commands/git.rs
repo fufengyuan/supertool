@@ -1115,17 +1115,10 @@ fn scan_directory_one_level(dir: &Path, base_path: &str) -> Result<Vec<FileTreeE
 #[tauri::command(rename_all = "camelCase")]
 pub fn read_file_content(repo_path: String, file_path: String) -> Result<String, String> {
     log::info!("[Tauri CMD] read_file_content() called, file={}", file_path);
-    let full_path = Path::new(&repo_path).join(&file_path);
-
-    if !full_path.exists() {
-        return Err(format!("文件不存在: {}", file_path));
-    }
-
-    if full_path.is_dir() {
-        return Err(format!("是目录，不是文件: {}", file_path));
-    }
-
-    std::fs::read_to_string(&full_path).map_err(|e| format!("读取文件失败: {}", e))
+    // 实现已下沉 core（三端共用，见 CLAUDE.md 第 19 条）。
+    // 原先这里自己写了一份 std::fs 逻辑，与 core 的 `git_read_file` 重复 ——
+    // 任何一侧修错误提示/加校验，另一侧都不会跟着变。
+    supertool_core::logic::git::git_read_file(&repo_path, &file_path)
 }
 
 /// Save file content
