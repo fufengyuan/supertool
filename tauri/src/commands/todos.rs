@@ -160,3 +160,22 @@ pub async fn create_repeat_instance(
     Ok(resp)
 }
 
+
+/// 子任务变更后回写父任务完成状态。
+///
+/// 前端 `SubtaskList.vue` 在增删/勾选子任务后都会调用
+/// `updateTodoCompletionBasedOnSubtasks`，但该命令**三端都没有实现** ——
+/// `webserver/src/events.rs` 只在「写操作名单」里登记了它，
+/// 没有 dispatch 分支、Tauri 也没注册、core 更没有函数。
+///
+/// 实测表现为：**删除子任务后弹「更新任务完成状态」错误**
+/// （与 Kanban 同型：命令名到处出现，实现一处都没有）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn update_todo_completion_based_on_subtasks(
+    core: State<'_, CoreService>,
+    todo_id: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] update_todo_completion_based_on_subtasks() called");
+    let result = core.update_todo_completion_based_on_subtasks(&todo_id).await?;
+    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+}

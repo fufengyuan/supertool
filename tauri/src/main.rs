@@ -706,6 +706,7 @@ fn main() {
             commands::todos::update_subtask,
             commands::todos::delete_subtask,
             commands::todos::get_subtasks_for_todo,
+            commands::todos::update_todo_completion_based_on_subtasks,
             // Settings commands
             commands::settings::get_encryption_key,
             commands::settings::rotate_encryption_key,

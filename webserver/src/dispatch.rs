@@ -699,6 +699,14 @@ async fn dispatch_command(
         "get_subtasks_for_todo" => { let id = arg_str(&args, "todoId")?; state.core.get_subtasks_for_todo(&id).await }
         "add_subtask" => { state.core.add_subtask(arg_value(&args, "subtask")).await }
         "delete_subtask" => { let id = arg_str(&args, "id")?; state.core.delete_subtask(&id).await }
+        // 子任务变更后回写父任务完成状态。
+        // 此前 web 侧没有这个分支（core 也没有实现），而
+        // `SubtaskList.vue` 在增删/勾选子任务后都会调它 →
+        // 实测报「Web 端暂未实现命令」，表现为删除子任务后弹错误提示。
+        "update_todo_completion_based_on_subtasks" => {
+            let todo_id = arg_str(&args, "todoId")?;
+            state.core.update_todo_completion_based_on_subtasks(&todo_id).await
+        }
         "get_all_tags" => state.core.get_all_tags().await,
         "add_tag" => { let name = arg_str(&args, "name")?; state.core.add_tag(&name).await }
         "delete_tag" => { let name = arg_str(&args, "name")?; state.core.delete_tag(&name).await }

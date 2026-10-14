@@ -361,23 +361,49 @@ impl super::CoreService {
 
     pub async fn add_subtask(&self, params: Value) -> Result<Value, String> {
         let now = chrono::Utc::now().to_rfc3339();
-        let id = uuid::Uuid::new_v4().to_string();
+        // ★ 主键与 completed 都必须尊重调用方传入值（CLAUDE.md 第 4 条）。
+        //
+        // 原先此处**无条件** `uuid::new_v4()`，且 SQL 里把 completed **硬编码为 0**，
+        // 造成两个静默失效（2026-10-14 实测）：
+        //
+        // ① id 被丢弃：前端 `addSubtask` 自己生成 `crypto.randomUUID()` 并
+        //    `subtasks.value.push(newSubtask)`（用**那个** id），于是内存对象的
+        //    id ≠ 库中行的 id → 之后按该 id 勾选/编辑/删除子任务**全部静默 no-op**
+        //    （`UPDATE ... WHERE id = ?` 匹配 0 行，不报错、不提示）。
+        //    实测：传 `id: "MY_OWN_ID_12345"` → 落库变成另一个 UUID。
+        //
+        // ② completed 被丢弃：实测传 `completed: true` → 存成 false。
+        //
+        // 与 `add_nginx_preset` 同一范式：**传空才兜底生成**，非空沿用调用方 id。
+        let caller_id = params["id"].as_str().unwrap_or("").trim().to_string();
+        let id = if caller_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            caller_id
+        };
+        let completed = params["completed"].as_bool().unwrap_or(false);
+        let todo_id = params["todoId"].as_str().unwrap_or("").to_string();
+        let text = params["text"].as_str().unwrap_or("").to_string();
+        let description = params["description"].as_str().unwrap_or("").to_string();
         self.with_db(|db| {
             db.conn_mut()
                 .execute(
-                    "INSERT INTO subtasks (id, todoId, text, description, completed, createdAt) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                    params![
-                        id,
-                        params["todoId"].as_str().unwrap_or(""),
-                        params["text"].as_str().unwrap_or(""),
-                        params["description"].as_str().unwrap_or(""),
-                        now,
-                    ],
+                    "INSERT INTO subtasks (id, todoId, text, description, completed, createdAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, todo_id, text, description, completed as i64, now],
                 )
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| e.to_string())?;
-        Ok(json!({"id": id, "text": params["text"]}))
+        // 返回**完整记录**（同 `add_note` 的教训：前端会把它直接塞进列表，
+        // 字段不全会让后续读取到 undefined）
+        Ok(json!({
+            "id": id,
+            "todoId": todo_id,
+            "text": text,
+            "description": description,
+            "completed": completed,
+            "createdAt": now,
+        }))
     }
 
     pub async fn update_subtask(&self, params: Value) -> Result<Value, String> {
@@ -408,6 +434,60 @@ impl super::CoreService {
         })
         .map_err(|e| e.to_string())?;
         Ok(json!({"id": id}))
+    }
+
+    /// 按子任务完成度回写父任务的完成状态。
+    ///
+    /// 前端 `SubtaskList.vue` 在**新增/删除/勾选子任务后**都会调用它
+    /// （`updateTodoCompletion()`），因此它必须存在。
+    ///
+    /// ## 为什么补这个实现
+    ///
+    /// 该方法此前**三端都没有**：`webserver/src/events.rs` 把
+    /// `update_todo_completion_based_on_subtasks` 列进了「写操作名单」，
+    /// 但**没有任何 dispatch 分支**，Tauri 的 `generate_handler!` 里也没有，
+    /// core 更没有对应函数 —— 即只登记了分类、漏了实现。
+    /// 实测调用即报「Web 端暂未实现命令」，表现为
+    /// **删除子任务后弹「更新任务完成状态」错误**。
+    /// （与 Kanban 同型：命令名到处出现，实现一处都没有。）
+    ///
+    /// ## 语义
+    ///
+    /// - **没有任何子任务时不改父任务状态**，返回 `false`。
+    ///   这点很关键：若按「所有子任务都完成（空集为真）」的字面逻辑，
+    ///   删掉最后一个子任务就会**把父任务自动标记为完成**，属于错误行为。
+    /// - 有子任务时：全部完成 → 父任务完成；否则父任务未完成。
+    /// - 返回 `allCompleted`，供前端决定是否广播「子任务全部完成」事件。
+    pub async fn update_todo_completion_based_on_subtasks(
+        &self,
+        todo_id: &str,
+    ) -> Result<Value, String> {
+        let todo_id = todo_id.to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        let all_completed = self
+            .with_db(move |db| -> Result<bool, String> {
+                let conn = db.conn_mut();
+                let (total, done): (i64, i64) = conn
+                    .query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(completed), 0) FROM subtasks WHERE todoId = ?1",
+                        params![todo_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                // 无子任务：不动父任务，避免「删掉最后一个子任务就把父任务标记完成」
+                if total == 0 {
+                    return Ok(false);
+                }
+                let complete = done == total;
+                conn.execute(
+                    "UPDATE todos SET completed = ?1, updatedAt = ?2 WHERE id = ?3",
+                    params![complete as i64, now, todo_id],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(complete)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "allCompleted": all_completed }))
     }
 
     // ============ Tags ============
@@ -442,4 +522,197 @@ impl super::CoreService {
     }
 
     // ============ Settings ============
+}
+
+#[cfg(test)]
+mod subtask_completion_tests {
+    //! `update_todo_completion_based_on_subtasks` 的语义契约。
+    //!
+    //! 回归背景（2026-10-14）：该命令**三端都没有实现** ——
+    //! `webserver/src/events.rs` 把它列进了「写操作名单」，但没有
+    //! dispatch 分支、Tauri 没注册、core 没函数。
+    //! 实测删除子任务后弹「Web 端暂未实现命令」错误。
+    //!
+    //! 同时锁住一条容易写错的边界：**没有子任务时不得改父任务状态**。
+
+    use crate::logic::CoreService;
+    use serde_json::json;
+
+    fn svc(dir: &std::path::Path) -> crate::logic::CoreService {
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        CoreService::new(db, dir.to_path_buf())
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("todo_sub_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 建父任务并**返回它真实的 id**。
+    ///
+    /// ⚠️ 不能传固定 id 然后按那个 id 查：`add_todo` 会**无条件自生成主键**
+    /// （CLAUDE.md 第 4 条记录的同一族缺陷），于是"按 t1 查"永远查不到，
+    /// `todo_completed` 恒返回 false ——
+    /// 我第一版就因此写出了一条**假通过**的用例（断言 false 恰好蒙对），
+    /// 正是第 18 条警告的情形。这里显式取返回值里的 id，杜绝该陷阱。
+    async fn seed_todo(s: &CoreService, _label: &str) -> String {
+        let r = s
+            .add_todo(json!({ "text": "父任务", "completed": false }))
+            .await
+            .unwrap();
+        let id = r["id"].as_str().unwrap_or("").to_string();
+        assert!(!id.is_empty(), "seed 的父任务应拿到非空 id");
+        id
+    }
+
+    async fn add_sub(s: &CoreService, id: &str, todo_id: &str, completed: bool) {
+        s.add_subtask(json!({
+            "id": id, "todoId": todo_id, "text": "子", "completed": completed
+        }))
+        .await
+        .unwrap();
+    }
+
+    async fn todo_completed(s: &CoreService, id: &str) -> bool {
+        let all = s.get_all_todos().await.unwrap();
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .map(|t| t["completed"].as_bool().unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn all_subtasks_done_marks_parent_completed() {
+        let d = tmp("all");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+        add_sub(&s, "s1", &t1, true).await;
+        add_sub(&s, "s2", &t1, true).await;
+
+        let r = s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+        assert_eq!(r["allCompleted"], json!(true));
+        assert!(todo_completed(&s, &t1).await, "子任务全完成时父任务应标记完成");
+    }
+
+    #[tokio::test]
+    async fn partial_completion_leaves_parent_incomplete() {
+        let d = tmp("partial");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+        add_sub(&s, "s1", &t1, true).await;
+        add_sub(&s, "s2", &t1, false).await;
+
+        let r = s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+        assert_eq!(r["allCompleted"], json!(false));
+        assert!(!todo_completed(&s, &t1).await, "尚有未完成子任务时父任务不应完成");
+    }
+
+    /// ★ 最容易写错的边界：删掉最后一个子任务后**不能**把父任务自动完成。
+    ///
+    /// 若按「所有子任务都完成」的字面逻辑，空集会被判为真（vacuous truth），
+    /// 于是「删光子任务」= 「父任务完成」—— 这是错误行为。
+    #[tokio::test]
+    async fn no_subtasks_must_not_touch_parent() {
+        let d = tmp("empty");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+
+        // 先有一条已完成子任务，使父任务被置为完成
+        add_sub(&s, "s1", &t1, true).await;
+        s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+        assert!(todo_completed(&s, &t1).await, "前置条件：父任务应已被置为完成");
+
+        // 删掉唯一的子任务后再算一次
+        s.delete_subtask("s1").await.unwrap();
+        let r = s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+
+        assert_eq!(r["allCompleted"], json!(false), "无子任务时应返回 false");
+        assert!(
+            todo_completed(&s, &t1).await,
+            "无子任务时**不得**改动父任务状态（删光子任务不能等于完成，也不该把它改回未完成）"
+        );
+    }
+
+    /// 未完成 → 全部勾选后应转为完成（前端勾选子任务的真实路径）。
+    #[tokio::test]
+    async fn completing_remaining_subtask_completes_parent() {
+        let d = tmp("toggle");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+        add_sub(&s, "s1", &t1, false).await;
+
+        s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+        assert!(!todo_completed(&s, &t1).await, "前置条件：有未完成子任务时父任务不该完成");
+
+        // 勾选该子任务
+        s.update_subtask(json!({ "id": "s1", "completed": true })).await.unwrap();
+        let r = s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+        assert_eq!(r["allCompleted"], json!(true));
+        assert!(todo_completed(&s, &t1).await);
+    }
+
+    /// ★ `add_subtask` 必须尊重调用方的 id 与 completed（本会话第 4 次踩到同一族缺陷）。
+    ///
+    /// 原先 id 无条件自生成、completed 在 SQL 里硬编码 0，
+    /// 而前端 `SubtaskList.vue` 会 `subtasks.value.push(newSubtask)` 用自己的 id，
+    /// 于是内存 id ≠ 库中 id → 后续按该 id 勾选/编辑/删除**静默 no-op**。
+    #[tokio::test]
+    async fn add_subtask_honors_caller_id_and_completed() {
+        let d = tmp("subfields");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+
+        let r = s
+            .add_subtask(json!({
+                "id": "MY_OWN_ID_12345", "todoId": &t1, "text": "子", "completed": true
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(r["id"], json!("MY_OWN_ID_12345"), "调用方给的 id 不能被丢弃");
+        assert_eq!(r["completed"], json!(true), "completed 不能被硬编码为 false");
+        // 返回值形状要完整（前端会直接塞进列表）
+        for f in ["id", "todoId", "text", "completed", "createdAt"] {
+            assert!(r.get(f).is_some(), "add_subtask 返回缺少 {} 字段", f);
+        }
+
+        // 落库核对（不是只看返回值）
+        let subs = s.get_subtasks_for_todo(&t1).await.unwrap();
+        let row = subs.as_array().unwrap().iter().find(|x| x["id"] == "MY_OWN_ID_12345");
+        assert!(row.is_some(), "按调用方 id 应能查到该行");
+        assert_eq!(row.unwrap()["completed"], json!(true));
+    }
+
+    /// id 传空时才兜底生成（不能反过来强制覆盖调用方的 id）。
+    #[tokio::test]
+    async fn add_subtask_generates_id_only_when_empty() {
+        let d = tmp("subid");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+        let r = s
+            .add_subtask(json!({ "id": "", "todoId": &t1, "text": "子" }))
+            .await
+            .unwrap();
+        let id = r["id"].as_str().unwrap();
+        assert!(!id.is_empty() && !id.contains("::"), "空 id 应生成非空主键，实际: {}", id);
+    }
+
+    /// 只统计**本任务**的子任务（别把别人的算进来）。
+    #[tokio::test]
+    async fn other_todos_subtasks_are_not_counted() {
+        let d = tmp("isolate");
+        let s = svc(&d);
+        let t1 = seed_todo(&s, "t1").await;
+        let t2 = seed_todo(&s, "t2").await;
+        add_sub(&s, "s1", &t1, true).await;
+        add_sub(&s, "s2", &t2, false).await; // 属于另一个任务
+
+        let r = s.update_todo_completion_based_on_subtasks(&t1).await.unwrap();
+        assert_eq!(r["allCompleted"], json!(true), "不应被其它任务的未完成子任务影响");
+        assert!(todo_completed(&s, &t1).await);
+        assert!(!todo_completed(&s, &t2).await, "t2 不应被改动");
+    }
 }
