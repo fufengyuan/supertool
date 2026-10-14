@@ -369,7 +369,14 @@ async fn dispatch_command(
             let source_db = arg_str(&args, "sourceDb")?;
             let target_id = arg_str(&args, "targetId")?;
             let target_db = arg_str(&args, "targetDb")?;
-            let table_name = arg_str_opt(&args, "TableName");
+            // ★ 键名必须是 camelCase 的 `tableName`，不是 `TableName`。
+            //
+            // 桌面端命令签名是 `_table_name` + `#[tauri::command(rename_all = "camelCase")]`，
+            // 因此**两端约定的线上键名都是 `tableName`**；写成 `TableName` 永远匹配不到。
+            // 今天看不出来，是因为调用方目前不传这个参数（且 core 里是 `_table_name`，忽略）。
+            // 但一旦有人给 UI 加"按表过滤"，桌面端能收到、Web 端静默收到 None
+            // → 变成"只比较了全部表"这种**难查的行为差异**。
+            let table_name = arg_str_opt(&args, "tableName");
             let events = state.events.clone();
             let sink: supertool_core::commands_database::ProgressSink = Some(std::sync::Arc::new(
                 move |cur, total, table| {

@@ -1043,3 +1043,93 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod arg_key_casing_tests {
+    //! Web dispatch 读取的参数键名必须是 camelCase（首字母小写）。
+    //!
+    //! ## 为什么锁这条
+    //!
+    //! 两端参数键名的约定来源不同但**必须一致**：
+    //!
+    //! - 桌面端：Rust 签名 `table_name` + `#[tauri::command(rename_all = "camelCase")]`
+    //!   → 线上键名是 **`tableName`**
+    //! - 前端：`tauriInvoke('cmd', { tableName })` → 也是 **`tableName`**
+    //! - Web：`arg_str_opt(&args, "...")` 由人手写 → **可能写错**
+    //!
+    //! 实测曾发现两处写成首字母大写的 `"TableName"` / `"Id"`（2026-10-14），
+    //! 它们**永远匹配不到任何请求**。当时没暴露，是因为：
+    //!   ① 调用方目前不传这两个参数；
+    //!   ② core 里对应形参是 `_table_name` / `_id`（带下划线、忽略）。
+    //! 但只要有人给功能补上该参数，桌面端能收到、Web 端静默收到 `None`，
+    //! 表现为**"两端行为不一致且没有任何报错"**——最难查的一类缺陷。
+    //!
+    //! 本测试扫描 dispatch 三个文件里所有 `arg_*(&args, "key")`，
+    //! 断言 key 首字母为小写（或全小写蛇形由其它约定管理）。
+
+    /// 收集 dispatch 文件里手写的参数键名。
+    fn arg_keys() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (name, src) in [
+            ("dispatch.rs", include_str!("dispatch.rs")),
+            ("dispatch_generated.rs", include_str!("dispatch_generated.rs")),
+            ("dispatch_verbatim.rs", include_str!("dispatch_verbatim.rs")),
+        ] {
+            // 先剥掉注释：本模块自身与修正说明里会引用错误的键名作为反面例子，
+            // 不剥掉会把这些示例误判为违规（我第一版就因此自锁）。
+            let code = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut idx = 0usize;
+            while let Some(pos) = code[idx..].find("arg_") {
+                let abs = idx + pos;
+                // 找到该调用里第一个字符串字面量
+                if let Some(q1) = code[abs..].find('"') {
+                    if let Some(q2) = code[abs + q1 + 1..].find('"') {
+                        let key = &code[abs + q1 + 1..abs + q1 + 1 + q2];
+                        // 只关心参数键名形态（字母/数字/下划线）
+                        if !key.is_empty()
+                            && key
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && key.len() < 40
+                        {
+                            out.push((name.to_string(), key.to_string()));
+                        }
+                    }
+                }
+                idx = abs + 4;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn arg_keys_are_camel_case_not_capitalized() {
+        let keys = arg_keys();
+        assert!(keys.len() > 100, "扫描到的键名过少（{}），扫描逻辑可能失效", keys.len());
+        let bad: Vec<String> = keys
+            .iter()
+            .filter(|(_, k)| k.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            .map(|(f, k)| format!("{}: \"{}\"", f, k))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "Web dispatch 读取了首字母大写的参数键名：\n  {}\n\
+             前端与 Tauri(rename_all=\"camelCase\") 线上键名都是 camelCase，\
+             大写首字母会**永远匹配不到**，导致两端静默行为不一致。",
+            bad.join("\n  ")
+        );
+    }
+
+    /// 曾经的两处缺陷必须已修正（直接断言正确键名存在）。
+    #[test]
+    fn previously_wrong_keys_are_fixed() {
+        let all = arg_keys();
+        let keys: Vec<&str> = all.iter().map(|(_, k)| k.as_str()).collect();
+        assert!(keys.contains(&"tableName"), "db_compare_structures 应读 tableName");
+        assert!(!keys.contains(&"TableName"), "\"TableName\" 应已修正为 tableName");
+    }
+}

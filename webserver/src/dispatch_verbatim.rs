@@ -1079,7 +1079,11 @@ pub async fn dispatch_verbatim(
         },
         // ===== core::database :: db_backup_list =====
         "db_backup_list" => {
-            let _id = arg_str_opt(&args, "Id");
+            // ★ 键名应为 camelCase `id`（前端 `tauriInvoke('db_backup_list', { id })`
+            //   与 Tauri 的 rename_all="camelCase" 都是 `id`）。
+            //   原先写 `"Id"` 永远匹配不到；当前 core 里该参数是 `_id`（忽略），
+            //   所以没有可见影响，但同样是将来实现时的陷阱。
+            let _id = arg_str_opt(&args, "id");
             supertool_core::commands_database::db_backup_list(_id).await
         },
         // ===== core::database :: db_backup_restore =====
