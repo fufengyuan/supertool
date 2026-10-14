@@ -1994,3 +1994,107 @@ mod cert_field_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod generic_query_column_contract_tests {
+    //! `get_all_by_preset` 的列依赖必须被满足。
+    //!
+    //! ## 为什么锁这条（CLAUDE.md 第 6 条）
+    //!
+    //! `get_all_by_preset` 是**泛型助手**，会拼：
+    //!
+    //! ```sql
+    //! SELECT * FROM {table} WHERE presetId = ?1 ORDER BY sort ASC, createdAt DESC
+    //! ```
+    //!
+    //! 因此任何传给它的表**必须同时有 `sort` 与 `createdAt` 列**。
+    //! 新表漏了 `sort` 时，编译器毫无察觉（表名是字符串参数），
+    //! 只有运行时查询才报 `no such column: sort` ——
+    //! 与第 21 条同源：**SQL 是字符串，编译器不校验列名**。
+    //!
+    //! 本测试不硬编码表清单，而是**从源码里抓出实际传给该助手的表名**，
+    //! 再核对建表后的真实 schema。将来新增一张 nginx_* 表并接进这个助手时，
+    //! 只要忘了 `sort` 列就会立刻失败。
+
+    use rusqlite::Connection;
+
+    /// 建一个跑过完整建表 + 迁移的真实库。
+    fn real_schema() -> (crate::db::Database, Connection) {
+        let dir = std::env::temp_dir().join(format!(
+            "ngx_cols_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        let conn = Connection::open(dir.join("t.db")).unwrap();
+        (db, conn)
+    }
+
+    fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+        let sql = format!("PRAGMA table_info({})", table);
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn every_table_passed_to_get_all_by_preset_has_sort_and_created_at() {
+        let source = include_str!("nginx.rs");
+        // 抓 `get_all_by_preset(conn, "表名"` 的实参（允许跨行）
+        let mut tables: Vec<String> = Vec::new();
+        let bytes = source.as_bytes();
+        let needle = "get_all_by_preset(";
+        let mut idx = 0usize;
+        while let Some(pos) = source[idx..].find(needle) {
+            let start = idx + pos + needle.len();
+            // 在该调用片段里找第一个字符串字面量
+            let seg_end = (start + 160).min(bytes.len());
+            let seg = &source[start..seg_end];
+            if let Some(q1) = seg.find('"') {
+                if let Some(q2) = seg[q1 + 1..].find('"') {
+                    let name = &seg[q1 + 1..q1 + 1 + q2];
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !tables.contains(&name.to_string())
+                    {
+                        tables.push(name.to_string());
+                    }
+                }
+            }
+            idx = start;
+        }
+        assert!(
+            tables.len() >= 8,
+            "只抓到 {} 张表，扫描逻辑可能失效：{:?}",
+            tables.len(),
+            tables
+        );
+
+        let (_keep, conn) = real_schema();
+        let mut problems: Vec<String> = Vec::new();
+        for t in &tables {
+            let cols = table_columns(&conn, t);
+            assert!(!cols.is_empty(), "表 {} 不存在", t);
+            for required in ["sort", "createdAt"] {
+                if !cols.contains(&required.to_string()) {
+                    problems.push(format!(
+                        "{} 缺少 {} 列（get_all_by_preset 会拼 ORDER BY sort ASC, createdAt DESC，缺列即查询失败）",
+                        t, required
+                    ));
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "以下表接入了 get_all_by_preset 但列不满足要求：\n  {}",
+            problems.join("\n  ")
+        );
+    }
+}
