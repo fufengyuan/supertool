@@ -968,6 +968,15 @@ async function checkRembg() {
 
 async function installRembg() {
   if (installingRembg.value) { return }
+  // ★ 与同文件 `runCutout` 一致的守卫：桌面专属能力在浏览器里
+  //   必须给出**可理解的说明**，而不是让后端错误原文
+  //   （`Web 端暂未实现命令: rembg_install`）显示在提示条上。
+  //   这里会**在本机下载 AI 模型 / 装 Python 依赖**，
+  //   本质上只能在运行桌面客户端的那台机器上做。
+  if (!isTauri()) {
+    errorMsg.value = '安装抠图依赖需要桌面端支持（会在本机下载 AI 模型）'
+    return
+  }
   installingRembg.value = true
   errorMsg.value = ''
   rembgInstallResult.value = ''
@@ -986,6 +995,12 @@ async function installRembg() {
 }
 
 async function cancelRemoveBg() {
+  // 取消的是**桌面端进程内**正在跑的抠图任务（依赖 Tauri 侧任务表），
+  // 浏览器里没有这个上下文。守卫同 `runCutout`。
+  if (!isTauri()) {
+    errorMsg.value = '取消抠图需要桌面端支持'
+    return
+  }
   await getTauriAPI().removeBgCancel()
 }
 
@@ -1813,6 +1828,11 @@ async function refreshAiStatus() {
  */
 async function ensureAiModel(model: 'sam' | 'lama' | 'face-hyperswap' | 'face-hyperswap_1a') {
   if (eraseDownloading.value) { return }
+  // 守卫同 `runCutout`：模型下载发生在桌面客户端所在的主机上。
+  if (!isTauri()) {
+    errorMsg.value = '该功能需要桌面端支持（AI 模型需在本地下载）'
+    return
+  }
   eraseDownloading.value = true
   errorMsg.value = ''
   try {
