@@ -1215,3 +1215,77 @@ mod arg_key_casing_tests {
         assert!(!keys.contains(&"TableName"), "\"TableName\" 应已修正为 tableName");
     }
 }
+
+#[cfg(test)]
+mod account_commands_not_web_reachable_tests {
+    //! **安全不变量**：账号管理命令对 Web / 公网**结构性不可达**。
+    //!
+    //! ## 为什么值得专门锁
+    //!
+    //! `account_*` 由桌面端经 Tauri IPC 直连 core（无需 JWT、无需本机 Web 服务），
+    //! 见 `tauri-api.ts` 中 `adminApi` 上方的说明。
+    //! Web dispatch **刻意不注册**它们 ——
+    //! 于是"账号管理"对公网是不可达的，而**不是**"靠运行时判断来源 IP 拒绝"。
+    //!
+    //! 结构性风险在于：本会话有大量「Web 未注册命令 → 补上注册」的工作，
+    //! 而盘点工具（`scripts/web_command_gaps.py`）会把 `account_*`
+    //! **也报成缺口**。若有人照单补注册，就会把
+    //! 创建/删除管理员账号、改密码这类能力**开放到公网入口**
+    //! —— 那不是"修了个缺口"，而是**打开了一个洞**。
+    //!
+    //! 所以这里反向断言：它们必须**继续不存在**于 Web dispatch。
+    //! 若确要变更，必须显式修改本测试并配套鉴权/门禁设计。
+
+    fn web_registered(cmd: &str) -> bool {
+        let pat = format!("\"{cmd}\" =>");
+        [
+            include_str!("dispatch.rs"),
+            include_str!("dispatch_generated.rs"),
+            include_str!("dispatch_verbatim.rs"),
+        ]
+        .iter()
+        .any(|src| {
+            let end = src.find("#[cfg(test)]").unwrap_or(src.len());
+            let code: String = src[..end]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            code.contains(&pat)
+        })
+    }
+
+    #[test]
+    fn account_management_commands_stay_unreachable_from_web() {
+        let forbidden = [
+            "account_list_users",
+            "account_add_user",
+            "account_delete_user",
+            "account_set_password",
+            "account_set_role",
+            "account_update_self",
+        ];
+        let leaked: Vec<&str> = forbidden.iter().copied().filter(|c| web_registered(c)).collect();
+        assert!(
+            leaked.is_empty(),
+            "以下账号管理命令**出现在 Web dispatch** 中：{:?}\n\
+             这会把它们开放到公网入口（原设计：仅桌面 IPC 可达，结构性不可达）。\n\
+             如确需变更，请配套 admin 门禁 + 来源限制，并显式修改本测试。",
+            leaked
+        );
+    }
+
+    /// 自检：确认 `web_registered` 真的能识别**已注册**命令，
+    /// 否则上面的断言会因为"永远返回 false"而空洞通过。
+    #[test]
+    fn detector_can_see_registered_commands() {
+        assert!(
+            web_registered("get_all_todos"),
+            "检测器失效：读不出已知已注册的命令（此时上面的安全断言无意义）"
+        );
+        assert!(
+            !web_registered("account_totally_made_up_command"),
+            "检测器对不存在的命令也返回 true —— 断言将失去意义"
+        );
+    }
+}
