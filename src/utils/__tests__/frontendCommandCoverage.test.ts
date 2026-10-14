@@ -304,3 +304,53 @@ function pipe_cmd(cmd: string, rust: string, allowed: Record<string, string>): b
 
 // 让 lint 不报 pipe_cmd 未使用（它被上面用例引用，这里显式导出一次）
 export { pipe_cmd }
+
+/**
+ * 参数键名三方一致性（前端发送 ↔ 桌面端签名 ↔ Web 分支）。
+ *
+ * ## 回归背景（2026-10-15）
+ *
+ * `deleteTag` 声明成 `(id: string)` 并发 `{ id }`，但三端都以 **name** 为准：
+ *
+ *     桌面端  tauri/commands/todos.rs::delete_tag(name: String)
+ *     Web     dispatch.rs 的 arg_str(&args, "name")
+ *     core    logic::todo.rs::delete_tag(name) → UPDATE todos SET tag='' WHERE tag=?1
+ *
+ * 于是**删除标签在桌面端与 Web 上都必然失败**（`missing param: name`）。
+ * 唯一调用方 `useTodos.ts` 传的其实也是 name —— 纯粹是封装层写错了形参名与键名。
+ *
+ * 由「运行时参数探测」发现：对每个命令空参调用后端，拿到它**要求**的键名，
+ * 再与前端**实际发送**的键比对（全站 220 个命令扫出这 1 处）。
+ *
+ * ## 为什么用源码断言而不是跑后端
+ *
+ * 单测环境起不了 webserver；而这条缺陷的可观测特征就在源码里：
+ * 发送的对象里必须含 `name`。断言写成"包含 name"而非"不包含 id"，
+ * 这样将来真要加 id 也不会误伤。
+ */
+describe('deleteTag 的参数键名', () => {
+  const FILES = import.meta.glob('/src/utils/tauri-api.ts', {
+    query: '?raw', import: 'default', eager: true,
+  }) as Record<string, string>
+
+  it('必须发送 name（三端都以 name 为准）', () => {
+    const hit = Object.entries(FILES).find(([k]) => k.endsWith('tauri-api.ts'))
+    expect(hit, '未扫到 tauri-api.ts').toBeTruthy()
+    const m = hit![1].match(/deleteTag:\s*async[^]*?'delete_tag'\s*,\s*\{([^}]*)\}/)
+    expect(m, '未找到 deleteTag 的实现').toBeTruthy()
+    expect(
+      /\bname\b/.test(m![1]),
+      `delete_tag 必须收 name（core 是 WHERE tag = ?1）。实际发送: { ${m![1].trim()} }`,
+    ).toBe(true)
+  })
+
+  it('接口声明的形参名也应与语义一致（不是 id）', () => {
+    const hit = Object.entries(FILES).find(([k]) => k.endsWith('tauri-api.ts'))
+    const dec = hit![1].match(/deleteTag:\s*\((\w+)\s*:\s*string\)\s*=>\s*Promise<void>/)
+    expect(dec, '未找到 TauriAPI 接口里的 deleteTag 声明').toBeTruthy()
+    expect(
+      dec![1],
+      '接口形参名要写 name —— 叫 id 会误导调用方（core 按标签名删除）',
+    ).toBe('name')
+  })
+})

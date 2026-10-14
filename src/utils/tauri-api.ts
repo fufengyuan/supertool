@@ -1476,8 +1476,19 @@ export function useTodosAPI() {
       if (!res.success) {throw new Error(res.error)}
       return res.data!
     },
-    deleteTag: async (id: string): Promise<void> => {
-      const res = await tauriInvoke<string>('delete_tag', { id })
+    // ★ 形参是**标签名**（不是 id），发给后端的键必须是 `name`。
+    //
+    // 三端都以 name 为准：
+    //   · 桌面端 `tauri/commands/todos.rs::delete_tag(name: String)`
+    //   · Web     `dispatch.rs` 里 `arg_str(&args, "name")`
+    //   · core    `logic::todo.rs::delete_tag(name)` → `WHERE tag = ?1`
+    // 原先声明成 `(id: string)` 并发 `{ id }` → 两端都收不到 name，
+    // **删除标签在桌面端与 Web 上都必然失败**（missing param: name）。
+    // 唯一调用方 `useTodos.ts` 传的其实也是 name，所以是封装层写错了。
+    // （2026-10-15 由「运行时参数探测」发现：空参调后端拿到它要求的键名，
+    //   再与前端实际发送的键比对，全站扫出这一处。）
+    deleteTag: async (name: string): Promise<void> => {
+      const res = await tauriInvoke<string>('delete_tag', { name })
       if (!res.success) {throw new Error(res.error)}
     },
     addSubtask: async (subtask: Partial<Subtask>): Promise<Subtask> => {
@@ -2285,7 +2296,7 @@ export interface TauriAPI {
   deleteTodo: (id: string) => Promise<void>
   getAllTags: () => Promise<Tag[]>
   addTag: (name: string) => Promise<Tag>
-  deleteTag: (id: string) => Promise<void>
+  deleteTag: (name: string) => Promise<void>
   addSubtask: (subtask: Partial<Subtask>) => Promise<Subtask>
   updateSubtask: (subtask: Partial<Subtask>) => Promise<Subtask>
   deleteSubtask: (id: string) => Promise<void>
