@@ -4,6 +4,33 @@ use serde_json::{Value, json};
 /// Notes module — extracted from mod.rs
 ///
 
+/// 笔记行的**统一投影 SQL**（含 JOIN 出的 `groupName`）。
+///
+/// 关键：必须 `LEFT JOIN note_groups` 带出 `groupName` ——
+/// `add_note` / `update_note` / `get_all_notes` 三条路径的返回形状必须一致
+/// （测试 `add_note_returns_every_field_the_list_endpoint_does` 锁定），
+/// 否则前端把返回值塞进列表后会出现 undefined 字段。
+/// `LEFT JOIN` 而非内连接：未分组 / 分组已删时得 NULL，绝不丢笔记行。
+const NOTE_SELECT: &str = "SELECT n.id, n.title, n.content, n.groupId, n.pinned, n.createdAt, n.updatedAt, \
+     g.name AS groupName FROM notes n \
+     LEFT JOIN note_groups g ON g.id = n.groupId";
+
+/// 由一行 note 记录构造统一形状的 JSON（含 `groupName`）。
+fn note_row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, String>("id")?,
+        "title": row.get::<_, String>("title")?,
+        "content": row.get::<_, String>("content")?,
+        "groupId": row.get::<_, Option<String>>("groupId")?,
+        "pinned": row.get::<_, i64>("pinned")? != 0,
+        "createdAt": row.get::<_, String>("createdAt")?,
+        "updatedAt": row.get::<_, String>("updatedAt")?,
+        // 分组名（LEFT JOIN 得到；未分组为 null）
+        "groupName": row.get::<_, Option<String>>("groupName")?,
+    }))
+}
+
+
 impl super::CoreService {
     pub async fn get_all_notes(
         &self,
@@ -14,16 +41,22 @@ impl super::CoreService {
         let gid = group_id.unwrap_or_default();
         let result = self.with_db(|db| {
             // 参数化查询：groupId 与搜索词均绑定参数，LIKE 通配符 %/_ 转义避免误命中全表
-            let mut sql = "SELECT * FROM notes WHERE 1=1".to_string();
+            // ★ 必须 LEFT JOIN 出 `groupName`。CLI（`cli/src/commands/notes.rs` 列表打印）
+            // 读的是 `n.get("groupName")`，而原实现只 `SELECT * FROM notes`（表里无此列）
+            // → **`stool note list` 的分组名永远空白**（实测：设了 groupId 仍不显示）。
+            // 与上一轮修的 `get_all_note_groups` 丢列同类（CLAUDE.md 第 21 条）。
+            // LEFT JOIN：未分组/分组已删时得 NULL，不能因此丢行。
+            let mut sql =
+                "SELECT n.*, g.name AS groupName FROM notes n \n                 LEFT JOIN note_groups g ON g.id = n.groupId \n                 WHERE 1=1".to_string();
             let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
             if !gid.is_empty() {
-                sql.push_str(" AND groupId = ?1");
+                sql.push_str(" AND n.groupId = ?1");
                 params.push(Box::new(gid.clone()));
             }
             if !q.is_empty() {
                 let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
                 sql.push_str(&format!(
-                    " AND (title LIKE ?{} ESCAPE '\\' OR content LIKE ?{} ESCAPE '\\')",
+                    " AND (n.title LIKE ?{} ESCAPE '\\' OR n.content LIKE ?{} ESCAPE '\\')",
                     params.len() + 1,
                     params.len() + 2
                 ));
@@ -35,17 +68,7 @@ impl super::CoreService {
             let mut stmt = db.conn().prepare(&sql).map_err(|e| e.to_string())?;
             let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
             let rows = stmt
-                .query_map(param_refs.as_slice(), |row| {
-                    Ok(json!({
-                        "id": row.get::<_, String>("id")?,
-                        "title": row.get::<_, String>("title")?,
-                        "content": row.get::<_, String>("content")?,
-                        "groupId": row.get::<_, Option<String>>("groupId")?,
-                        "pinned": row.get::<_, i64>("pinned")? != 0,
-                        "createdAt": row.get::<_, String>("createdAt")?,
-                        "updatedAt": row.get::<_, String>("updatedAt")?,
-                    }))
-                })
+                .query_map(param_refs.as_slice(), |row| note_row_to_json(row))
                 .map_err(|e| e.to_string())?;
             let notes: Result<Vec<Value>, _> = rows.collect();
             notes.map_err(|e| e.to_string())
@@ -81,15 +104,17 @@ impl super::CoreService {
         // 注：`todoStore.addTodo` 早就用「合并传入的完整数据」绕过同一个后端缺陷
         // （见其注释「后端返回不完整」），笔记侧没有这层兜底所以直接崩。
         // 从源头返回完整记录，比在每个调用方各补一次更可靠。
-        Ok(json!({
-            "id": id,
-            "title": title,
-            "content": content,
-            "groupId": group_id,
-            "pinned": pinned,
-            "createdAt": now,
-            "updatedAt": now,
-        }))
+        // 返回**统一形状**（含 JOIN 出的 groupName）：
+        // 三路径形状必须一致，否则前端把返回值塞进列表会出现 undefined 字段
+        // （有测试锁定这一点）。
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn()
+                .prepare(&format!("{NOTE_SELECT} WHERE n.id = ?1"))
+                .map_err(|e| e.to_string())?;
+            stmt.query_row(params![id], note_row_to_json)
+                .map_err(|e| e.to_string())
+        })
     }
 
     pub async fn update_note(&self, id: &str, params: Value) -> Result<Value, String> {
@@ -107,19 +132,11 @@ impl super::CoreService {
                 let mut stmt = db
                     .conn()
                     .prepare(
-                        "SELECT id, title, content, groupId, pinned, createdAt, updatedAt FROM notes WHERE id = ?1",
+                        &format!("{NOTE_SELECT} WHERE n.id = ?1"),
                     )
                     .map_err(|e| e.to_string())?;
                 stmt.query_row(params![id], |row| {
-                    Ok(json!({
-                        "id": row.get::<_, String>("id")?,
-                        "title": row.get::<_, String>("title")?,
-                        "content": row.get::<_, String>("content")?,
-                        "groupId": row.get::<_, Option<String>>("groupId")?,
-                        "pinned": row.get::<_, i64>("pinned")? != 0,
-                        "createdAt": row.get::<_, String>("createdAt")?,
-                        "updatedAt": row.get::<_, String>("updatedAt")?,
-                    }))
+                    note_row_to_json(row)
                 })
                 .map_err(|e| e.to_string())
             });
@@ -177,20 +194,12 @@ impl super::CoreService {
             let mut stmt2 = db
                 .conn()
                 .prepare(
-                    "SELECT id, title, content, groupId, pinned, createdAt, updatedAt FROM notes WHERE id = ?1",
+                    &format!("{NOTE_SELECT} WHERE n.id = ?1"),
                 )
                 .map_err(|e| e.to_string())?;
             let note = stmt2
                 .query_row(params![id], |row| {
-                    Ok(json!({
-                        "id": row.get::<_, String>("id")?,
-                        "title": row.get::<_, String>("title")?,
-                        "content": row.get::<_, String>("content")?,
-                        "groupId": row.get::<_, Option<String>>("groupId")?,
-                        "pinned": row.get::<_, i64>("pinned")? != 0,
-                        "createdAt": row.get::<_, String>("createdAt")?,
-                        "updatedAt": row.get::<_, String>("updatedAt")?,
-                    }))
+                    note_row_to_json(row)
                 })
                 .map_err(|e| e.to_string())?;
 
@@ -610,5 +619,136 @@ mod note_group_required_columns_tests {
             })
             .unwrap();
         assert_ne!(after, before, "更新后 updatedAt 应变化");
+    }
+}
+
+#[cfg(test)]
+mod note_group_name_projection_tests {
+    //! `get_all_notes` 必须投影 `groupName`，且 JOIN 不得改变行集/转义语义。
+
+    use crate::db::Database;
+    use crate::logic::CoreService;
+    use serde_json::json;
+
+    fn svc(name: &str) -> CoreService {
+        let d = std::env::temp_dir().join(format!("notegn_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let db = Database::new(&d.join("t.db")).unwrap();
+        CoreService::new(db, d)
+    }
+
+    async fn seed(s: &CoreService) -> String {
+        let g = s.add_note_group(json!({"name": "工作笔记"})).await.unwrap();
+        let gid = g["id"].as_str().unwrap().to_string();
+        s.add_note(json!({"title": "有分组的笔记", "content": "a", "groupId": gid}))
+            .await
+            .unwrap();
+        s.add_note(json!({"title": "未分组的笔记", "content": "b"}))
+            .await
+            .unwrap();
+        gid
+    }
+
+    /// ★ 核心回归：CLI 读 `groupName`，原实现从不投影 → 分组列永久空白。
+    #[tokio::test]
+    async fn notes_carry_group_name() {
+        let s = svc("carry");
+        seed(&s).await;
+        let all = s.get_all_notes(None, None).await.unwrap();
+        let arr = all.as_array().unwrap();
+        let named: Vec<&str> = arr
+            .iter()
+            .filter_map(|r| r.get("groupName").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            named.contains(&"工作笔记"),
+            "有分组的笔记必须带出 groupName（CLI 列表依赖它）。\
+             原实现只 SELECT * FROM notes，该键根本不存在 → \
+             `stool note list` 的分组名永远空白。实际：{}",
+            all
+        );
+    }
+
+    /// LEFT JOIN 不得丢行：未分组的笔记要返回（`groupName` 为 null）。
+    #[tokio::test]
+    async fn ungrouped_notes_are_not_dropped() {
+        let s = svc("drop");
+        seed(&s).await;
+        let all = s.get_all_notes(None, None).await.unwrap();
+        let arr = all.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "两条笔记都应返回（JOIN 不能变内连接）");
+        let un = arr
+            .iter()
+            .find(|r| r["title"] == json!("未分组的笔记"))
+            .unwrap();
+        assert!(
+            un.get("groupName").is_some() && un["groupName"].is_null(),
+            "未分组应显式为 null（键要存在，CLI 才能区分「无分组」与「没投影」）"
+        );
+    }
+
+    /// 分组被删后笔记仍在（LEFT JOIN + NULL，而不是丢行）。
+    #[tokio::test]
+    async fn notes_survive_group_deletion() {
+        let s = svc("delgroup");
+        let gid = seed(&s).await;
+        s.delete_note_group(&gid).await.unwrap();
+        let all = s.get_all_notes(None, None).await.unwrap();
+        assert_eq!(
+            all.as_array().unwrap().len(),
+            2,
+            "删分组不应连带丢笔记行（且它们仍在库里）"
+        );
+    }
+
+    /// 按分组过滤仍要工作（我把列名加了 `n.` 前缀，此处防改错）。
+    #[tokio::test]
+    async fn group_filter_still_works() {
+        let s = svc("filter");
+        let gid = seed(&s).await;
+        let all = s.get_all_notes(None, Some(gid.clone())).await.unwrap();
+        let arr = all.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "按 groupId 过滤应只剩一条");
+        assert_eq!(arr[0]["title"], json!("有分组的笔记"));
+    }
+
+    /// ★ 搜索路径 + 通配符转义（`n.title` / `n.content` 前缀别改错）。
+    ///
+    /// `%` 与 `_` 必须**按字面**匹配，不能当通配符命中全表
+    /// （原代码用 `ESCAPE '\'` 显式转义，这里锁住它不被 JOIN 改造破坏）。
+    #[tokio::test]
+    async fn search_escapes_like_wildcards() {
+        let s = svc("escape");
+        s.add_note(json!({"title": "百分比%special", "content": "含下划线_a"}))
+            .await
+            .unwrap();
+        s.add_note(json!({"title": "普通笔记", "content": "plain"}))
+            .await
+            .unwrap();
+
+        for pat in ["%", "_"] {
+            let hit = s
+                .get_all_notes(Some(pat.to_string()), None)
+                .await
+                .unwrap();
+            let arr = hit.as_array().unwrap();
+            assert_eq!(
+                arr.len(),
+                1,
+                "搜索 {pat:?} 只应命中字面含该字符的那条，\
+                 命中 {} 条说明 LIKE 通配符未被转义（会误命中全表）。\
+                 实际：{}",
+                arr.len(),
+                hit
+            );
+            assert_eq!(arr[0]["title"], json!("百分比%special"));
+        }
+
+        // 普通关键词仍走同一表达式
+        let hit = s
+            .get_all_notes(Some("普通".to_string()), None)
+            .await
+            .unwrap();
+        assert_eq!(hit.as_array().unwrap().len(), 1, "普通关键词应命中 1 条");
     }
 }
