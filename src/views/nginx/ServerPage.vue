@@ -56,7 +56,7 @@
             <td class="font-mono text-xs">{{ formatListen(svr) }}</td>
             <td class="text-xs">{{ svr.serverName || '-' }}</td>
             <td class="text-center">
-              <span v-if="svr.ssl == 1" class="badge badge-xs badge-success">SSL</span>
+              <span v-if="svr.ssl" class="badge badge-xs badge-success">SSL</span>
               <span v-else class="badge badge-xs badge-ghost">否</span>
             </td>
             <td class="text-center">
@@ -220,13 +220,22 @@
             <div class="border border-base-content/10 rounded-xl bg-base-200/20">
               <div class="flex items-center justify-between px-5 py-2.5 border-b border-base-content/10">
                 <h4 class="text-sm font-semibold">SSL 配置</h4>
-                <select v-model.number="form.ssl" class="select select-xs select-bordered w-16">
-                  <option :value="0">关闭</option>
-                  <option :value="1">开启</option>
+                <!--
+                  `form.ssl` 必须是**布尔**（后端 `NginxServer.ssl: bool`）。
+                  原先用 `v-model.number` + `:value="0/1"`，前端发的是数字 `0`，
+                  而 web 侧 `add_nginx_server` 走
+                  `serde_json::from_value::<NginxServer>` 严格反序列化 →
+                  保存直接失败：「invalid type: integer `0`, expected a boolean」
+                  （2026-10-14 浏览器实测）。
+                  注意 `http2` 是 i64（0/1/2 三态），**保持** `.number` 不动。
+                -->
+                <select v-model="form.ssl" class="select select-xs select-bordered w-16">
+                  <option :value="false">关闭</option>
+                  <option :value="true">开启</option>
                 </select>
               </div>
               <div class="p-4">
-                <template v-if="form.ssl == 1">
+                <template v-if="form.ssl">
                   <div class="flex flex-col gap-3">
                     <div class="flex flex-col gap-1">
                       <label class="text-xs text-base-content/70">证书</label>
@@ -641,7 +650,7 @@ const form = ref({
   ipv6: false,
   proxyProtocol: false,
   serverName: '',
-  ssl: 0,
+  ssl: false,
   certId: '',
   pem: '',
   key: '',
@@ -776,7 +785,7 @@ function resetForm() {
     ipv6: false,
     proxyProtocol: false,
     serverName: '',
-    ssl: 0,
+    ssl: false,
     certId: '',
     pem: '',
     key: '',
