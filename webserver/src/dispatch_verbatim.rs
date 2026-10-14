@@ -1698,6 +1698,59 @@ pub async fn dispatch_verbatim(
             let path = arg_str(&args, "path")?;
             serde_json::to_value(supertool_core::commands_logs::read_log_cache_file_core(path).await?).map_err(|e| e.to_string())
         },
+        // ===== 磁盘清理 =====
+        //
+        // 这 7 个命令此前只在 Tauri 注册，Web 端全部报
+        // 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用
+        // （2026-10-14 实测：`get_disk_info` / `get_cache_paths` 均失败）。
+        //
+        // 此前误判为"桌面独占"，实际它依赖的是**服务端主机的文件系统**，
+        // 而 Web 版就跑在那台主机上，语义与桌面端一致。
+        //
+        // ★ 安全前提：`delete_items` 的路径护栏在 core 的
+        //   `delete_items_impl` 内（经 `validate_delete_path`），属**汇聚点**校验
+        //   （CLAUDE.md 第 19 条），所以从 Web 进来同样受保护 ——
+        //   不必、也不应该在 dispatch 层重复一遍。
+        //   参数名对齐前端 `DiskCleaner.vue` 的调用（path / limit / minSize / paths）。
+        "get_disk_info" => serde_json::to_value(
+            supertool_core::logic::disk_cleaner::get_disk_info(),
+        )
+        .map_err(|e| e.to_string()),
+        "get_cache_paths" => serde_json::to_value(
+            supertool_core::logic::disk_cleaner::get_cache_paths(),
+        )
+        .map_err(|e| e.to_string()),
+        "get_home_dir" => Ok(serde_json::json!(
+            supertool_core::logic::disk_cleaner::get_home_dir()
+        )),
+        "scan_directory" => {
+            let path = arg_str(&args, "path")?;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_directory(path))
+                .map_err(|e| e.to_string())
+        }
+        "scan_by_category" => {
+            let path = arg_str(&args, "path")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::scan_by_category(
+                path, limit,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        "find_duplicates" => {
+            let path = arg_str(&args, "path")?;
+            let min_size = args.get("minSize").and_then(|v| v.as_u64()).unwrap_or(1024 * 1024);
+            serde_json::to_value(supertool_core::logic::disk_cleaner::find_duplicates(
+                path, min_size,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        // 删除：护栏在 core（见上方说明），此处只做参数解析与 JSON 转换。
+        "delete_items" => {
+            let paths: Vec<String> = serde_json::from_value(arg_value(&args, "paths"))
+                .map_err(|e| format!("paths 参数格式错误: {}", e))?;
+            serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
+                .map_err(|e| e.to_string())
+        }
             _ => return Err(NOT_FOUND.into()),
         }
     }
@@ -1820,5 +1873,114 @@ mod dispatch_optional_param_tests {
             "以下命令前端不传参数，但 dispatch 强制要求：{:?}",
             problems
         );
+    }
+}
+
+#[cfg(test)]
+mod disk_cleaner_web_tests {
+    //! 磁盘清理在 Web 端的**可达性**与**删除护栏**。
+    //!
+    //! ## 背景（2026-10-14）
+    //!
+    //! 这 7 个命令原先只在 Tauri 注册，Web 全部报
+    //! 「Web 端暂未实现命令」—— 磁盘清理页在浏览器里完全不可用。
+    //! 此前被误判为"桌面独占"，其实它依赖的是**服务端主机的文件系统**，
+    //! 而 Web 版就跑在那台主机上，语义一致。
+    //!
+    //! ## 为什么删除护栏不必在 dispatch 层重复
+    //!
+    //! CLAUDE.md 第 19 条：护栏要下移到**汇聚点**。
+    //! `delete_items_impl`（core）内部已调 `validate_delete_path`，
+    //! 所有调用方（Tauri / Web / CLI）自动受保护。
+    //! 本测试正是要证明：**从 Web 这条路进来，护栏确实生效**。
+
+    use super::*;
+
+    /// 危险路径必须被 core 的护栏拒绝，且**拒绝理由出自护栏**。
+    ///
+    /// 断言理由文本而非仅断言失败 —— 否则"/etc 删除失败"可能只是
+    /// 系统权限拦下的，换个环境（root/Linux）就会真的删掉
+    /// （CLAUDE.md 第 18 条记录的假通过）。
+    #[test]
+    fn dangerous_paths_are_rejected_by_the_guard_not_by_permissions() {
+        let dangerous = [
+            "",
+            "/",
+            "//",
+            "/etc",
+            "/usr",
+            "/var",
+            "/tmp/../etc",
+            "relative/path",
+        ];
+        for p in dangerous {
+            let r = supertool_core::logic::disk_cleaner::delete_items(vec![p.to_string()]);
+            assert!(
+                !r.failed.is_empty(),
+                "路径 {:?} 应被拒绝，但 failed 为空（可能真的删了！）",
+                p
+            );
+            let reason = &r.failed[0].1;
+            assert!(
+                reason.contains("拒绝删除"),
+                "路径 {:?} 的失败理由应出自**护栏**（含「拒绝删除」），\
+                 而不是碰巧因系统权限失败；实际理由: {}",
+                p,
+                reason
+            );
+        }
+    }
+
+    /// 反向：安全路径必须真的能删（证明护栏不是"一律拒绝"）。
+    #[test]
+    fn safe_path_is_actually_deleted() {
+        let base = std::env::temp_dir().join(format!(
+            "dc_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let child = base.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("f.txt"), b"x").unwrap();
+
+        let r = supertool_core::logic::disk_cleaner::delete_items(vec![
+            child.to_string_lossy().to_string()
+        ]);
+        assert!(
+            r.failed.is_empty(),
+            "安全路径应能删除，却被拒: {:?}",
+            r.failed
+        );
+        assert!(!child.exists(), "目录应已被真的删除");
+        assert!(base.exists(), "不应误删父目录");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 源码级：这 7 个命令必须出现在 Web 的 dispatch 里。
+    #[test]
+    fn disk_cleaner_commands_are_registered_for_web() {
+        let raw = include_str!("dispatch_verbatim.rs");
+        // 截断测试模块自身（include_str! 会包含本模块，否则自匹配）
+        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+        let code = &raw[..end];
+        for cmd in [
+            "get_disk_info",
+            "get_cache_paths",
+            "get_home_dir",
+            "scan_directory",
+            "scan_by_category",
+            "find_duplicates",
+            "delete_items",
+        ] {
+            assert!(
+                code.contains(&format!("\"{}\" =>", cmd)),
+                "{} 必须在 Web dispatch 中注册（否则磁盘清理页在浏览器里不可用）",
+                cmd
+            );
+        }
     }
 }

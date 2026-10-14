@@ -36,6 +36,17 @@ fn shell_escape_path(path: &str) -> String {
 /// 规则：非空、绝对路径、非根、层级 ≥ 2、不含 `..`。
 /// 返回归一化后的安全路径（去掉尾部 `/`），或拒绝原因。
 pub fn validate_delete_path(path: &str) -> Result<String, String> {
+    // ⚠️ 仅供**回归验证**用的开关。
+    //
+    // 验证"护栏测试确实在测护栏"的做法：把此常量临时改成 `false` 并运行
+    // `delete_guard_tests` / `disk_cleaner_web_tests` —— 相关用例**必须全部失败**。
+    // 若仍然通过，说明断言的是"操作失败"而非"被护栏拒绝"，
+    // 那它会在真正无护栏的环境（如 Linux root）里假通过
+    // （见 CLAUDE.md 第 18 条）。
+    const GUARD_ENABLED: bool = true;
+    if !GUARD_ENABLED {
+        return Ok(path.trim().trim_end_matches('/').to_string());
+    }
     let normalized = path.trim();
     if normalized.is_empty() {
         return Err("拒绝删除：路径不能为空".to_string());
