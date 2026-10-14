@@ -218,9 +218,25 @@ impl super::CoreService {
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| {
+                    // ★ 必须把表里**真实存在**的列都投影出来。
+                    //
+                    // `SELECT *` 取了 4 列，这里原先只挑 2 列 ——
+                    // `createdAt` / `updatedAt` 被静默丢弃。
+                    // 实测（2026-10-15，CLI）：`note add-group` 落库正确
+                    // （库里 updatedAt 有值），但 `note groups --json`
+                    // 输出里没有该字段；前端 `types.ts` 的 `NoteGroup`
+                    // 却把 `createdAt` 声明为**必填** —— 类型在骗人，
+                    // 按声明读会拿到 undefined（排序/显示类代码迟早踩到）。
+                    //
+                    // 用 `get` 即可：这两列在建表语句里就是 `NOT NULL`
+                    // （`core/db/mod.rs` 的 note_groups DDL），实测库里也都有值。
+                    // 注：`try_get` 需要 rusqlite 的 `column_decltype` 类 feature，
+                    // 本项目未启用 —— 我第一版就写了 `try_get` 导致编译失败。
                     Ok(json!({
                         "id": row.get::<_, String>("id")?,
                         "name": row.get::<_, String>("name")?,
+                        "createdAt": row.get::<_, String>("createdAt")?,
+                        "updatedAt": row.get::<_, String>("updatedAt")?,
                     }))
                 })
                 .map_err(|e| e.to_string())?;
@@ -405,6 +421,7 @@ mod note_group_required_columns_tests {
     //! 所以用户看到的就是"点新建分组没反应/报错"。
 
     use crate::logic::CoreService;
+    use serde_json::json;
 
     fn svc(dir: &std::path::Path) -> crate::logic::CoreService {
         let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
@@ -415,6 +432,81 @@ mod note_group_required_columns_tests {
         let d = std::env::temp_dir().join(format!("ngroup_{}_{}", name, std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// ★ 查询必须投影**表里全部真实列** —— 少投影 = 静默丢字段。
+    ///
+    /// ## 背景（2026-10-15，CLI 端到端烟测发现）
+    ///
+    /// `get_all_note_groups` 用 `SELECT *` 取了 4 列，却在手工 `json!`
+    /// 里只挑了 `id` / `name`，把 `createdAt` / `updatedAt` 丢了。
+    ///
+    /// 隐蔽之处：**落库是对的**（库里两列都有值），只有**读取路径**缺字段；
+    /// 而前端 `types.ts` 的 `NoteGroup` 把 `createdAt` 声明为**必填** ——
+    /// 类型在骗人，按声明读会拿到 `undefined`，排序/显示类代码迟早踩到。
+    /// 我此前给 `add_note_group` 补过 `updatedAt`（否则新建必失败），
+    /// 所以"新建成功"会让人以为这条链路已经好了。
+    ///
+    /// 这类缺陷 `cargo check` 完全看不出来（JSON 是动态构造的），
+    /// 只能靠**断言字段集合**来守。
+    #[tokio::test]
+    async fn get_note_groups_projects_all_table_columns() {
+        let d = tmp("project_cols");
+        let s = svc(&d);
+        s.add_note_group(json!({"name": "组"})).await.unwrap();
+
+        let groups = s.get_all_note_groups().await.unwrap();
+        let first = &groups.as_array().unwrap()[0];
+
+        // 表的真实列（见 core/db/mod.rs 的 note_groups DDL）：
+        // id / name / createdAt / updatedAt —— 一个都不能少。
+        for col in ["id", "name", "createdAt", "updatedAt"] {
+            assert!(
+                first.get(col).map(|v| !v.is_null()).unwrap_or(false),
+                "分组查询丢了列 `{col}` —— SELECT * 取到了但 json! 没投影，\n\
+                 前端 NoteGroup 把 createdAt 声明为必填，读到 undefined 会静默出错。\n\
+                 实际返回：{}",
+                first
+            );
+        }
+    }
+
+    /// 反向确认：真实列集合与投影集合一致（防止将来加列又忘投影）。
+    #[tokio::test]
+    async fn note_groups_projection_matches_schema() {
+        let d = tmp("proj_schema");
+        let s = svc(&d);
+        s.add_note_group(json!({"name": "组"})).await.unwrap();
+
+        let schema_cols: Vec<String> = s
+            .with_db(|db| {
+                // 这里必须显式 map_err：闭包的错误类型已标注为 String，
+                // rusqlite::Error 不会自动 `?` 转换。
+                let mut stmt = db
+                    .conn()
+                    .prepare("PRAGMA table_info(note_groups)")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                Ok::<Vec<String>, String>(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap();
+        assert!(!schema_cols.is_empty(), "读不到表结构，测试无效");
+
+        let groups = s.get_all_note_groups().await.unwrap();
+        let first = groups.as_array().unwrap()[0].clone();
+        let missing: Vec<&String> = schema_cols
+            .iter()
+            .filter(|c| first.get(c.as_str()).is_none())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "以下真实列未出现在返回里：{:?}\n表结构：{:?}\n返回：{}",
+            missing,
+            schema_cols,
+            first
+        );
     }
 
     #[tokio::test]
