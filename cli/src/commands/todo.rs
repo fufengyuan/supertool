@@ -110,10 +110,16 @@ pub async fn cmd_subtask(runtime: &mut CliRuntime, action: &SubtaskCommands) -> 
             let text = find_subtask_text(runtime, id).await;
             let _ = runtime
                 .core
+                // ★ 只能传 `id` + `completed`。
+                //
+                // `update_subtask` 是 **PATCH 语义**（只更新提供的字段，
+                // 见 CLAUDE.md「core todo 更新是 PATCH 语义」条）。
+                // 原先这里照抄了 `add` 的"全字段默认值"形状，显式传了
+                // `text: ""` / `description: ""` —— 于是
+                // **`stool subtask complete` 会把子任务的文本抹掉**。
+                // 实测（2026-10-15）：完成一条子任务后库里 text 变成空串。
                 .update_subtask(serde_json::json!({
                     "id": id,
-                    "text": "",
-                    "description": "",
                     "completed": true
                 }))
                 .await
@@ -308,14 +314,21 @@ pub async fn cmd_complete(runtime: &mut CliRuntime, id: &str) -> Result<()> {
     let text = resolve_todo_text(runtime, id).await;
     let _ = runtime
         .core
+        // ★ 同上：PATCH 语义下**只能传要改的字段**。
+        //
+        // 原先显式带上 6 个字段，等于把一条任务**整条清空**：
+        //   text / dueDate / description / tag → 空串
+        //   priority → 被重置成 "medium"（连用户设的高优先级都没了）
+        // 实测（2026-10-15，`stool todo complete`）：
+        //   前：text='重要任务：季度财报复核' priority='high'
+        //       tag='finance' dueDate='2026-12-31' description='含三个子公司'
+        //   后：text='' priority='medium' tag='' dueDate='' description=''
+        // **这是用户数据的永久丢失** —— 完成一个动作即毁掉一条任务，
+        // 而且命令还打印"任务「…」已标记为完成"（用的是清空前读到的文本），
+        // 输出看起来完全正常，所以长期没人发现。
         .update_todo(serde_json::json!({
             "id": id,
-            "text": "",
-            "completed": true,
-            "priority": "medium",
-            "dueDate": "",
-            "description": "",
-            "tag": ""
+            "completed": true
         }))
         .await
         .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -603,14 +616,11 @@ pub async fn cmd_uncomplete(runtime: &mut CliRuntime, id: &str) -> Result<()> {
     let text = resolve_todo_text(runtime, id).await;
     let _ = runtime
         .core
+        // ★ 同 `complete`：只传 `id` + `completed`。
+        //   （`uncomplete` 是同一份复制粘贴的产物，破坏程度一样。）
         .update_todo(serde_json::json!({
             "id": id,
-            "text": "",
-            "completed": false,
-            "priority": "medium",
-            "dueDate": "",
-            "description": "",
-            "tag": ""
+            "completed": false
         }))
         .await
         .map_err(|e| anyhow::anyhow!("{}", e))?;

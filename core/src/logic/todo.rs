@@ -420,18 +420,62 @@ impl super::CoreService {
 
     pub async fn update_subtask(&self, params: Value) -> Result<Value, String> {
         let id = params["id"].as_str().unwrap_or("").to_string();
-        let completed = params["completed"].as_bool().unwrap_or(false);
-        self.with_db(|db| {
+        if id.is_empty() {
+            return Err("update_subtask: missing id".to_string());
+        }
+
+        // ★ **PATCH 语义** —— 与 `update_todo` 保持一致（CLAUDE.md 明确写着
+        //   "update_todo 只更新请求中提供的字段，不会误清空未传字段"）。
+        //
+        // 原实现是**整行覆盖**：
+        //     UPDATE subtasks SET text=?2, description=?3, completed=?4
+        //   配 `params["text"].as_str().unwrap_or("")`
+        // 于是**任何调用方漏传 text，就会把子任务文本静默清空**。
+        //
+        // 实测踩到（2026-10-15，CLI 端到端烟测）：
+        //   `stool subtask complete <id>` 完成后，库里该子任务 text=''，
+        //   内容永久丢失。CLI 原先"照抄 add 的全字段形状"传了 text:""，
+        //   而我把 CLI 改成只传 `{id, completed}` 之后**仍然被清空** ——
+        //   因为根因在 core 不在调用方。
+        //
+        // 按 CLAUDE.md 第 19 条（护栏/规则要下移到汇聚点）：
+        // 修在 core 这一层，才能同时保护 GUI / CLI / Web / 未来调用方。
+        // GUI（`useTodos.updateSubtask`）每次都传完整对象，改成 PATCH
+        // 后行为不变；漏传字段的调用方从此安全。
+        // 与 `update_todo` 同款：动态拼 SET，用位置参数按序绑定。
+        let mut sets: Vec<&str> = Vec::new();
+        let mut vals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(v) = params.get("text").and_then(|v| v.as_str()) {
+            sets.push("text = ?");
+            vals.push(Box::new(v.to_string()));
+        }
+        if let Some(v) = params.get("description").and_then(|v| v.as_str()) {
+            sets.push("description = ?");
+            vals.push(Box::new(v.to_string()));
+        }
+        if let Some(v) = params.get("completed") {
+            // 兼容布尔与 0/1（与 update_todo 同款处理，避免 "1" 被误判为 false）
+            let completed = v
+                .as_bool()
+                .unwrap_or_else(|| v.as_i64().map(|n| n != 0).unwrap_or(false));
+            sets.push("completed = ?");
+            vals.push(Box::new(if completed { 1i64 } else { 0i64 }));
+        }
+
+        // 什么都没传就什么都不改（不是"把所有字段清空"）
+        if sets.is_empty() {
+            return Ok(json!({"id": id}));
+        }
+
+        let sql = format!(
+            "UPDATE subtasks SET {} WHERE id = ?",
+            sets.join(", ")
+        );
+        vals.push(Box::new(id.clone()));
+        self.with_db(move |db| {
             db.conn_mut()
-                .execute(
-                    "UPDATE subtasks SET text=?2, description=?3, completed=?4 WHERE id=?1",
-                    params![
-                        id,
-                        params["text"].as_str().unwrap_or(""),
-                        params["description"].as_str().unwrap_or(""),
-                        if completed { 1 } else { 0 },
-                    ],
-                )
+                .execute(&sql, rusqlite::params_from_iter(vals.iter().map(|b| b.as_ref())))
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| e.to_string())?;
@@ -783,5 +827,141 @@ mod nullable_tag_tests {
         assert_eq!(dirty["tag"], serde_json::json!(""), "NULL 应降级为空串");
         let ok = arr.iter().find(|t| t["id"] != "dirty").unwrap();
         assert_eq!(ok["tag"], serde_json::json!("work"), "正常行的 tag 不应被影响");
+    }
+}
+
+#[cfg(test)]
+mod subtask_patch_semantics_tests {
+    //! `update_subtask` 必须是 **PATCH 语义**（与 `update_todo` 一致）。
+    //!
+    //! ## 缺陷（2026-10-15，CLI 端到端烟测发现）
+    //!
+    //! 原实现是**整行覆盖**：
+    //!
+    //!     UPDATE subtasks SET text=?2, description=?3, completed=?4 WHERE id=?1
+    //!     ... params["text"].as_str().unwrap_or("")
+    //!
+    //! → **任何调用方漏传 `text`，子任务文本就被静默清空**。
+    //!
+    //! 实测破坏路径：`stool subtask complete <id>` 之后库里 `text=''`，
+    //! 内容永久丢失。CLI 原先还额外"照抄 add 的全字段形状"显式传 `text: ""`；
+    //! 但**把 CLI 改成只传 `{id, completed}` 之后仍然被清空** ——
+    //! 因为根因在 core，不在调用方。
+    //!
+    //! 同批还发现 `stool todo complete` / `todo uncomplete` 会
+    //! **整条清空任务**（text/tag/dueDate/description → 空，priority 重置为
+    //! medium）—— 那两个是 CLI 侧传了全字段，已单独修。
+    //!
+    //! 按 CLAUDE.md 第 19 条：规则要修在**汇聚点**（core），
+    //! 才能同时保护 GUI / CLI / Web / 未来调用方。
+
+    // `CoreService` 定义在 `crate::service`（本文件只 impl 它），
+    // `super::*` 不含该名字 —— 我第一版漏了这行，导致一批 E0425/E0433。
+    use crate::logic::CoreService;
+    use crate::db::Database;
+    use serde_json::json;
+
+    fn svc(name: &str) -> CoreService {
+        let d = std::env::temp_dir().join(format!("subpatch_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let db = Database::new(&d.join("t.db")).unwrap();
+        CoreService::new(db, d)
+    }
+
+    async fn seed(s: &CoreService) -> (String, String) {
+        let t = s
+            .add_todo(json!({"text": "父任务", "priority": "high"}))
+            .await
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        let st = s
+            .add_subtask(json!({"todoId": tid, "text": "子任务X", "description": "子描述"}))
+            .await
+            .unwrap();
+        let sid = st["id"].as_str().unwrap().to_string();
+        (tid, sid)
+    }
+
+    /// ★ 核心回归：只传 `id` + `completed`，**不得动 text / description**。
+    #[tokio::test]
+    async fn completing_subtask_does_not_wipe_text() {
+        let s = svc("wipe");
+        let (tid, sid) = seed(&s).await;
+
+        s.update_subtask(json!({"id": sid, "completed": true}))
+            .await
+            .unwrap();
+
+        let list = s.get_subtasks_for_todo(&tid).await.unwrap();
+        let row = &list.as_array().unwrap()[0];
+        assert_eq!(
+            row["text"], json!("子任务X"),
+            "只改 completed 不该动 text —— 原实现会清空（实测 text=''）"
+        );
+        assert_eq!(
+            row["description"], json!("子描述"),
+            "只改 completed 不该动 description"
+        );
+        assert_eq!(row["completed"], json!(true), "completed 应已置真");
+    }
+
+    /// 传 text 时仍要能改（PATCH 不是"忽略 text"）。
+    #[tokio::test]
+    async fn explicit_text_still_updates() {
+        let s = svc("explicit");
+        let (tid, sid) = seed(&s).await;
+        s.update_subtask(json!({"id": sid, "text": "改过的文本"}))
+            .await
+            .unwrap();
+        let list = s.get_subtasks_for_todo(&tid).await.unwrap();
+        assert_eq!(list.as_array().unwrap()[0]["text"], json!("改过的文本"));
+    }
+
+    /// 一个字段都不传 → 不改任何东西（而不是"全清空"）。
+    #[tokio::test]
+    async fn empty_patch_changes_nothing() {
+        let s = svc("empty");
+        let (tid, sid) = seed(&s).await;
+        s.update_subtask(json!({"id": sid})).await.unwrap();
+        let list = s.get_subtasks_for_todo(&tid).await.unwrap();
+        let row = &list.as_array().unwrap()[0];
+        assert_eq!(row["text"], json!("子任务X"), "空 PATCH 不该清空 text");
+        assert_eq!(row["description"], json!("子描述"), "空 PATCH 不该清空 description");
+    }
+
+    /// 缺 id 要明确报错，而不是"更新了 0 行"静默成功。
+    #[tokio::test]
+    async fn missing_id_errors() {
+        let s = svc("noid");
+        let r = s.update_subtask(json!({"completed": true})).await;
+        assert!(r.is_err(), "缺 id 应报错（原实现会静默更新 0 行并返回成功）");
+    }
+
+    /// 对照组：`update_todo` 的 PATCH 语义必须同样成立
+    /// （它是既有正确实现，此处防将来被"改成整行覆盖"而无人察觉）。
+    #[tokio::test]
+    async fn update_todo_is_also_patch() {
+        let s = svc("todopatch");
+        let t = s
+            .add_todo(json!({"text": "重要任务", "priority": "high", "tag": "finance"}))
+            .await
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+
+        s.update_todo(json!({"id": tid, "completed": true}))
+            .await
+            .unwrap();
+
+        let all = s.get_all_todos().await.unwrap();
+        let row = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(tid))
+            .unwrap();
+        assert_eq!(row["text"], json!("重要任务"), "只改 completed 不该清空 text");
+        assert_eq!(row["priority"], json!("high"), "不该把 priority 重置成 medium");
+        assert_eq!(row["tag"], json!("finance"), "不该清空 tag");
+        assert_eq!(row["completed"], json!(true));
     }
 }
