@@ -39,6 +39,19 @@ function classifyError(err: unknown): ErrorCategory {
     return 'database';
   }
 
+  // ★ 环境不支持类：**必须排在 validation / unknown 之前**，
+  //   否则内部命令名会被原样透出（本会话修过助手面板与图像处理页的同类问题，
+  //   那两处是各自兜底；这里是全站统一入口 —— 一处修、171 个调用点受益）。
+  if (
+    msg.includes('暂未实现') ||
+    msg.includes('未实现命令') ||
+    msg.includes('not implemented') ||
+    msg.includes('unsupported') ||
+    msg.includes('not supported')
+  ) {
+    return 'unsupported';
+  }
+
   if (
     msg.includes('validation') ||
     msg.includes('invalid') ||
@@ -64,6 +77,11 @@ function getUserMessage(err: unknown, category: ErrorCategory): string {
       return '网络连接失败，请检查网络设置后重试';
     case 'database':
       return '数据库操作失败，请检查磁盘空间或重启应用';
+    case 'unsupported':
+      // 不回显原文（含内部命令名），改为可行动的说明。
+      // 具体哪个功能不支持由调用方的 `context` 补充
+      // （`getToastMessage` 会拼成 `[测试通知] 该功能需要在桌面客户端中使用…`）。
+      return '该功能需要在桌面客户端中使用（当前为浏览器版，未提供此能力）';
     case 'validation':
       return typeof err === 'string' ? err : (err as Error)?.message || '输入数据格式不正确';
     default:

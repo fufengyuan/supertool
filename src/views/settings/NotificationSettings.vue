@@ -243,8 +243,13 @@ const testNotification = async () => {
       testResult.value = null;
     }, 3000);
   } catch (error: any) {
-    handleError(error, { context: '测试通知', showToast: true });
-    testResult.value = { success: false, message: '测试失败: ' + error.message };
+    // ★ 用 handleError 归类后的 userMessage，而不是自己拼 error.message ——
+    //   浏览器版下 `notification_test` 未注册，原文是
+    //   `Web 端暂未实现命令: notification_test`；直接拼进提示条会把
+    //   内部命令名显示给用户（2026-10-15 实测：toast 已因分类器修好，
+    //   但这条内联提示仍在泄露）。
+    const { userMessage } = handleError(error, { context: '测试通知', showToast: true });
+    testResult.value = { success: false, message: userMessage };
 
     setTimeout(() => {
       testResult.value = null;

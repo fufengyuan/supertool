@@ -169,7 +169,21 @@ export interface ErrorHandlerOptions {
   rethrow?: boolean;
 }
 
-export type ErrorCategory = 'network' | 'database' | 'validation' | 'unknown';
+export type ErrorCategory =
+  | 'network'
+  | 'database'
+  | 'validation'
+  /**
+   * 该能力在当前运行环境（浏览器版 Web）不可用 —— 例如只有桌面客户端
+   * 才有的本机 AI 模型、系统托盘、原生菜单。
+   *
+   * 单独分类的意义：这类错误的**原文**是内部命令名
+   * （`Web 端暂未实现命令: notification_test`），
+   * 直接显示给用户既泄露实现细节、又完全没指导性；
+   * 归到 `unknown` 会让 `getUserMessage` 原样透出它。
+   */
+  | 'unsupported'
+  | 'unknown';
 
 export interface MfaSecret {
   id: string;

@@ -1,0 +1,119 @@
+/**
+ * 全站错误分类器必须识别「当前环境不支持」，不能把内部命令名透给用户。
+ *
+ * ## 背景（2026-10-15）
+ *
+ * 后端 dispatch 在命令未注册时返回固定文案：
+ *
+ *     Web 端暂未实现命令: notification_test
+ *
+ * 而 `handleError`（全站 171 个调用点）原先只分类
+ * network / database / validation / unknown —— `暂未实现` 落进 `unknown`，
+ * `getUserMessage` 于是**原样透出**这句内部文案。
+ *
+ * 用户看到的是"通知设置 → 测试通知"提示
+ * 「测试失败: Web 端暂未实现命令: notification_test」：
+ * 既泄露实现细节，又完全没告诉他该怎么做。
+ *
+ * 本会话此前在**助手面板**和**图像处理页**分别兜过一次同类问题 ——
+ * 那两处是各自修补，这里才是统一入口。
+ *
+ * ## 本测试锁什么
+ *
+ * ① `classifyError` 必须把这类文案归为 `unsupported`
+ *    （而不是落进 unknown）；
+ * ② `getUserMessage` 对 `unsupported` **不得**回显原文，
+ *    且要给出可行动的说明。
+ *
+ * 判定用**真实文案**（与后端 dispatch 的实现一致），
+ * 而不是我编的样例 —— 否则后端改文案时这里会静默失效。
+ */
+
+import { describe, it, expect } from 'vitest'
+import { classifyError, getUserMessage } from '../useErrorHandler'
+
+/** 与 `webserver/src/dispatch.rs` 里 NOT_FOUND 的返回文案保持一致。 */
+const REAL_UNIMPL_MESSAGES = [
+  'Web 端暂未实现命令: notification_test',
+  'Web 端暂未实现命令: rembg_install',
+  '暂未实现命令: assistant_get_state',
+  'not implemented',
+]
+
+describe('错误分类器：环境不支持', () => {
+  it('把「暂未实现」类文案归为 unsupported（而不是 unknown）', () => {
+    for (const msg of REAL_UNIMPL_MESSAGES) {
+      expect(classifyError(new Error(msg)), `消息: ${msg}`).toBe('unsupported')
+      // 也支持直接抛字符串（项目里两种都有）
+      expect(classifyError(msg), `字符串: ${msg}`).toBe('unsupported')
+    }
+  })
+
+  it('unsupported 的用户消息不回显原文，且给出可行动说明', () => {
+    const msg = getUserMessage(new Error('Web 端暂未实现命令: notification_test'), 'unsupported')
+    expect(msg).not.toContain('暂未实现')
+    expect(msg).not.toContain('notification_test')
+    expect(msg).toContain('桌面客户端')
+  })
+
+  it('不得误伤既有分类（回归保护）', () => {
+    expect(classifyError(new Error('network timeout'))).toBe('network')
+    expect(classifyError(new Error('sqlite disk error'))).toBe('database')
+    expect(classifyError(new Error('名称不能为空'))).toBe('validation')
+  })
+
+  it('扫描自检：真实文案确实来自后端 dispatch', () => {
+    // 若后端换了文案而本测试没跟着改，上面的断言会失效 ——
+    // 这里用"至少有一条样例来自源码"的方式提醒。
+    const samples = import.meta.glob('/webserver/src/dispatch*.rs', {
+      query: '?raw',
+      import: 'default',
+      eager: true,
+    }) as Record<string, string>
+    const joined = Object.values(samples).join('\n')
+    expect(joined, '未读到后端 dispatch 源码').toContain('暂未实现命令')
+  })
+})
+
+describe('调用点不得绕过分类器回显原文', () => {
+  const FILES = import.meta.glob('/src/**/*.vue', {
+    query: '?raw', import: 'default', eager: true,
+  }) as Record<string, string>
+
+  it('扫描本身有效', () => {
+    expect(Object.keys(FILES).length).toBeGreaterThan(50)
+  })
+
+  /**
+   * ★ 为什么需要这条：修好 `handleError` 之后，我在浏览器实测发现
+   * 「通知设置 → 测试通知」的**内联提示**仍在显示
+   * `测试失败: Web 端暂未实现命令: notification_test` ——
+   * 因为它直接拼了 `error.message`，**绕过了分类器**。
+   * toast 走 handleError 所以是好的，内联提示不是。
+   *
+   * 故：凡是自己拼 `error.message` / `e.message` 的地方，
+   * 若同一 catch 里已经调了 handleError，就应当用它的 `userMessage`。
+   */
+  it('已调用 handleError 的 catch 不应再手工拼接 error.message 作为用户可见文案', () => {
+    const offenders: string[] = []
+    for (const [path, src] of Object.entries(FILES)) {
+      // 粗略按 catch 块切分（每个 catch 到下一个 catch 之前）
+      const blocks = src.split(/\} catch\s*\(/).slice(1)
+      blocks.forEach((b, i) => {
+        const head = b.slice(0, 1200)
+        const usesHandleError = head.includes('handleError(')
+        const handRolled = /message:\s*[^,\n]*\+\s*(error|e|err)\??\.message/.test(head)
+        if (usesHandleError && handRolled) {
+          offenders.push(`${path.replace('/src/', '')} (第 ${i + 1} 个 catch)`)
+        }
+      })
+    }
+    expect(
+      offenders,
+      '以下位置在 catch 里既调了 handleError，又手工拼接 error.message 作为用户文案：\n' +
+        offenders.join('\n') +
+        '\n后果：内部命令名（如「Web 端暂未实现命令: xxx」）会被直接显示。\n' +
+        '改用 `const { userMessage } = handleError(...)` 的结果。',
+    ).toEqual([])
+  })
+})
