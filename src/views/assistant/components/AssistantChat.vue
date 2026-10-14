@@ -31,7 +31,7 @@
       <template v-else>
         <SvgIcon name="alert" size="12" class="text-warning shrink-0" />
         <span class="flex-1 min-w-0 truncate text-base-content/80">
-          {{ stateError || '还没有配置 AI 模型，助手暂不可用' }}
+          {{ friendlyStateError }}
         </span>
         <button class="btn btn-warning btn-xs shrink-0" @click="gotoSettings">去配置模型</button>
       </template>
@@ -263,6 +263,34 @@ const {
 } = useAssistantChat((to: RouteLocationRaw) => router.push(to), { persist: props.showSidebar })
 
 const sidebarCollapsed = ref(false)
+
+/**
+ * 把后端错误转成**面向用户**的提示。
+ *
+ * 背景（2026-10-14 浏览器实测）：AI 助手整个后端只存在于
+ * `tauri/src/assistant/`（7797 行、依赖 `AppHandle` 做流式事件），
+ * Web 端未实现 —— 但「AI 配置助手」入口在 Web 上**可达**。
+ * 于是用户在面板里直接看到内部串：
+ *
+ *     Web 端暂未实现命令: assistant_get_state
+ *
+ * 这既泄露实现细节，对用户也没有任何指导意义（他不知道"命令"是什么，
+ * 更不知道该怎么办）。改为给出可行动的说明。
+ *
+ * 注意这里**不是**把功能藏起来：面板仍会提示当前不可用并引导去配置，
+ * 只是不再把内部错误原文摊给用户看。
+ */
+const friendlyStateError = computed(() => {
+  const raw = stateError.value || ''
+  if (!raw) {
+    return '还没有配置 AI 模型，助手暂不可用'
+  }
+  // 「暂未实现命令」是 Web 端未提供该后端能力的信号
+  if (/暂未实现|not implemented|未实现命令/i.test(raw)) {
+    return 'AI 助手需要在桌面客户端中使用（当前为浏览器版，未提供该能力）'
+  }
+  return raw
+})
 function onNewSession() {
   openNewSession()
 }
