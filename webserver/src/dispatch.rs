@@ -981,13 +981,27 @@ async fn dispatch_command(
         //
         // ⚠️ `remove_bg_cancel` **不补**：它取消的是**桌面端进程内**的
         //   抠图任务（依赖 AppHandle 侧的任务表），Web 无此上下文。
-        "sftp_get_downloads_dir" => Ok(serde_json::json!({
-            "success": true,
-            "data": dirs::download_dir()
+        // ★ 返回**裸路径字符串**，不要再包 `{success, data}`。
+        //
+        // 桌面端 `sftp_get_downloads_dir` 返回 `Ok(json!({"success":true,"data":"/path"}))`，
+        // 而 Tauri 的 `invoke` **原样返回命令值** → 前端 `isStandardResponse` 判定为真 →
+        // 透传 → `tauriCall` 取 `.data` → 调用方拿到**字符串**。
+        //
+        // 而 Web 的 HTTP 层**已经**把命令返回值包成 `{success, data}`；
+        // 若这里再自带一层，就成了 `{success,{success,data}}`，
+        // `tauriCall` 取出的仍是**对象** → 调用方
+        // `downloadsDir.endsWith(...)` 直接 TypeError：
+        //   `SftpPanel.vue` 的「下载」与 `LogAggregator.vue` 的「导出日志」在
+        //   浏览器里必失败（2026-10-15 浏览器实测确认）。
+        //
+        // 不改全局包装（那会让 `wireguard_disconnect` 等"返回 success:false
+        // 表示业务失败"的命令变成 IPC 异常），只修这一处。
+        "sftp_get_downloads_dir" => Ok(serde_json::json!(
+            dirs::download_dir()
                 .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
                 .ok_or_else(|| "Cannot determine downloads directory".to_string())?
                 .to_string_lossy()
-        })),
+        )),
         "clean_temp_dir" => {
             let max_age_hours = args.get("maxAgeHours").and_then(|v| v.as_u64()).unwrap_or(24);
             // 逻辑已下沉 core（与桌面端**同一份**）。
@@ -2619,6 +2633,76 @@ mod web_commands_lock_tests {
              若确属有意删除，跑：python3 scripts/web_commands_lock.py --write",
             gone.len(),
             gone
+        );
+    }
+}
+
+#[cfg(test)]
+mod response_shape_tests {
+    //! `sftp_get_downloads_dir` 必须返回**裸路径字符串**。
+    //!
+    //! ## 为什么只锁这一处（以及为什么不用"全局扫描"）
+    //!
+    //! 桌面端 Tauri `invoke` 原样返回命令值；若命令自己返回
+    //! `{success, data}`，前端 `isStandardResponse` 判定为真 → 透传 →
+    //! `tauriCall` 取 `.data` → 调用方拿到**内层载荷**（这里是字符串）。
+    //!
+    //! 而 Web 的 HTTP 层**已经**包了一层 `{success, data}`。
+    //! 我最初接线时照抄了桌面端的自带信封，于是变成
+    //! `{success,{success,data}}` —— `tauriCall` 取出的仍是**对象**，
+    //! 调用方 `downloadsDir.endsWith('/')` 当场 TypeError：
+    //! **「SFTP 下载」与「日志导出」在浏览器里必然失败**。
+    //!
+    //! 我一度写了"扫描所有分支、凡自带 `{success:true,data:…}` 即失败"的
+    //! 通用测试，报出 107 个命令 —— 但抽样实测（如 `lan_get_peers`）
+    //! 证明它们**返回的是裸值**（那些分支走 `lan_cmd()` 之类的助手），
+    //! 是我的 arm 边界判定过宽导致的**大面积误报**。
+    //!
+    //! 所以：
+    //! - 通用静态扫描**不可信**，已放弃；
+    //! - 只锁**已被 HTTP 实测证实**的这一处；
+    //! - 判据是"消费端拿到的类型是否与桌面端一致"，
+    //!   而那只能靠**实际调用**验证 —— 这也符合 CLAUDE.md 第 1 条
+    //!   "验证要跑到真实路径上"。
+
+    /// 取 `"sftp_get_downloads_dir" =>` 那一小段源码文本。
+    fn arm_source() -> String {
+        let raw = include_str!("dispatch.rs");
+        let start = raw
+            .find(r#""sftp_get_downloads_dir" =>"#)
+            .expect("分支不存在（被删了？SFTP 下载与日志导出会立刻坏）");
+        // 取到该分支结束（下一个同缩进的 `"…"` 之前）
+        let rest = &raw[start..];
+        let end = rest
+            .find("\n        \"")
+            .or_else(|| rest.find("\n        }
+"))
+            .unwrap_or_else(|| rest.len());
+        rest[..end + 12].to_string()
+    }
+
+    #[test]
+    fn downloads_dir_arm_must_not_self_wrap_an_envelope() {
+        let arm = arm_source();
+        assert!(
+            !arm.contains(r#""success": true"#),
+            "该分支不得自带 {{success:true,…}} 信封 —— HTTP 层会再包一层，\n\
+             前端 tauriCall 取出的就是对象而非字符串，\n\
+             `SftpPanel` 下载与 `LogAggregator` 日志导出会 TypeError。\n\
+             实际分支：\n{}\n\
+             注：桌面端命令确实返回自带信封，但那是因为它**没有** HTTP 外层包装；\n\
+             两端要一致的是「消费端拿到的类型」，不是「分支字面形状」。",
+            arm
+        );
+    }
+
+    /// 反向确认：分支仍然实现了取目录 + 取不到时报错（不是返回空串糊过去）。
+    #[test]
+    fn downloads_dir_arm_still_errors_when_dir_unknown() {
+        let arm = arm_source();
+        assert!(
+            arm.contains("Cannot determine downloads directory"),
+            "取不到下载目录时应报错（与桌面端一致），而不是返回空串"
         );
     }
 }
