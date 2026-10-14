@@ -16,6 +16,14 @@ impl super::CoreService {
         Ok(result?)
     }
     pub async fn add_project(&self, params: Value) -> Result<Value, String> {
+        // 先补主键再反序列化：`Project.id` 是必填 `String`，
+        // 调用方不传时 serde 会直接报 `missing field 'id'`，
+        // 根本走不到 db 层的兜底逻辑（CLAUDE.md 第 4 条）。
+        // GUI 由前端 crypto.randomUUID() 掩盖了这一点。
+        let mut params = params;
+        if params.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+            params["id"] = Value::String(format!("proj_{}", uuid::Uuid::new_v4().simple()));
+        }
         let project = serde_json::from_value::<Project>(params).map_err(|e| e.to_string())?;
         let result = self.with_db(|db| projects::add_project(db, project));
         if result.success {

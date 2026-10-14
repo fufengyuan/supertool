@@ -242,23 +242,30 @@ impl super::CoreService {
         self.with_db(|db| {
             db.conn_mut()
                 .execute(
-                    "INSERT INTO note_groups (id, name, createdAt) VALUES (?1, ?2, ?3)",
-                    params![id, name, created_at],
+                    // ★ 必须写入 `updatedAt`：该列是 `NOT NULL` **且无 DEFAULT**
+                    // （见 core/src/db/mod.rs 的建表语句）。
+                    // 原先只插 (id, name, createdAt) → 每次「新建分组」直接报
+                    //   NOT NULL constraint failed: note_groups.updatedAt
+                    // 即**笔记分组功能完全不可用**（2026-10-14 浏览器实测确认）。
+                    "INSERT INTO note_groups (id, name, createdAt, updatedAt) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, name, created_at, now],
                 )
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| e.to_string())?;
-        Ok(json!({"id": id, "name": name}))
+        Ok(json!({"id": id, "name": name, "createdAt": created_at, "updatedAt": now}))
     }
 
     pub async fn update_note_group(&self, id: &str, params: Value) -> Result<Value, String> {
         if params.get("name").is_some() {
             let name = params["name"].as_str().unwrap_or("").to_string();
+            // 顺带维护 `updatedAt`（该列 NOT NULL，语义上也应随修改更新）
+            let now = chrono::Utc::now().to_rfc3339();
             self.with_db(|db| {
                 db.conn_mut()
                     .execute(
-                        "UPDATE note_groups SET name=?2 WHERE id=?1",
-                        params![id, name],
+                        "UPDATE note_groups SET name=?2, updatedAt=?3 WHERE id=?1",
+                        params![id, name, now],
                     )
                     .map_err(|e| e.to_string())
             })
@@ -380,5 +387,136 @@ mod add_note_shape_tests {
         assert_eq!(row["content"], created["content"], "content 应一致");
         assert_eq!(row["pinned"], created["pinned"], "pinned 应一致");
         assert_eq!(row["pinned"], serde_json::json!(true));
+    }
+}
+
+#[cfg(test)]
+mod note_group_required_columns_tests {
+    //! `note_groups` 的 **NOT NULL 列必须被写入**。
+    //!
+    //! 回归背景（2026-10-14 浏览器实测）：
+    //! `add_note_group` 的 INSERT 只写 `(id, name, createdAt)`，
+    //! 而建表语句里 `updatedAt` 是 `NOT NULL` **且无 DEFAULT** →
+    //! 每次「新建分组」都报
+    //!   `NOT NULL constraint failed: note_groups.updatedAt`
+    //! 即**笔记分组功能完全不可用**。
+    //!
+    //! 应用层的 `with_db` 会把 SQL 错误原样上抛，前端 toast 提示失败，
+    //! 所以用户看到的就是"点新建分组没反应/报错"。
+
+    use crate::logic::CoreService;
+
+    fn svc(dir: &std::path::Path) -> crate::logic::CoreService {
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        CoreService::new(db, dir.to_path_buf())
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ngroup_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn add_note_group_succeeds() {
+        let d = tmp("add");
+        let s = svc(&d);
+        // 修复前这里直接 Err("NOT NULL constraint failed: note_groups.updatedAt")
+        let r = s
+            .add_note_group(serde_json::json!({ "name": "新分组" }))
+            .await
+            .expect("add_note_group 不应因缺 NOT NULL 列而失败");
+        assert_eq!(r["name"], serde_json::json!("新分组"));
+        assert!(!r["id"].as_str().unwrap_or("").is_empty());
+
+        let groups = s.get_all_note_groups().await.unwrap();
+        assert_eq!(groups.as_array().unwrap().len(), 1, "分组应真的落库");
+    }
+
+    /// 所有 NOT NULL 且无 DEFAULT 的列，写入后都不得为空。
+    ///
+    /// 这条比"能建出来"更强：它直接核对**每列的数据**，
+    /// 将来加新的 NOT NULL 列而忘记赋值时会立即暴露。
+    #[tokio::test]
+    async fn every_not_null_column_is_populated() {
+        let d = tmp("cols");
+        let s = svc(&d);
+        s.add_note_group(serde_json::json!({ "name": "列校验" })).await.unwrap();
+
+        let missing = s
+            .with_db(|db| -> Result<Vec<String>, String> {
+                let mut out = Vec::new();
+                // 只查 NOT NULL 且无 DEFAULT 的 TEXT 列
+                let mut cols = db
+                    .conn()
+                    .prepare("PRAGMA table_info(note_groups)")
+                    .map_err(|e| e.to_string())?;
+                let names: Vec<String> = cols
+                    .query_map([], |r| {
+                        let name: String = r.get(1)?;
+                        let notnull: i64 = r.get(3)?;
+                        let dflt: Option<String> = r.get(4)?;
+                        Ok((name, notnull, dflt))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|r| r.ok())
+                    .filter(|(_, nn, d)| *nn == 1 && d.is_none())
+                    .map(|(n, _, _)| n)
+                    .collect();
+                for name in names {
+                    let sql = format!(
+                        "SELECT COUNT(*) FROM note_groups WHERE {} IS NULL OR {} = ''",
+                        name, name
+                    );
+                    let n: i64 = db
+                        .conn()
+                        .query_row(&sql, [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    if n > 0 {
+                        out.push(format!("{} 有 {} 行为空", name, n));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert!(
+            missing.is_empty(),
+            "note_groups 存在 NOT NULL 但为空的列（说明 INSERT 漏写）：{:?}",
+            missing
+        );
+    }
+
+    /// 更新名称后 `updatedAt` 应随之变化（该列 NOT NULL，语义上也应维护）。
+    #[tokio::test]
+    async fn update_note_group_maintains_updated_at() {
+        let d = tmp("upd");
+        let s = svc(&d);
+        let created = s
+            .add_note_group(serde_json::json!({ "name": "旧名" }))
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let before = created["updatedAt"].as_str().unwrap_or("").to_string();
+
+        // 拉开时间差，避免同毫秒导致断言无意义
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let updated = s
+            .update_note_group(&id, serde_json::json!({ "name": "新名" }))
+            .await
+            .unwrap();
+        assert_eq!(updated["name"], serde_json::json!("新名"));
+
+        let after = s
+            .with_db(|db| -> Result<String, String> {
+                db.conn()
+                    .query_row(
+                        "SELECT updatedAt FROM note_groups WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_ne!(after, before, "更新后 updatedAt 应变化");
     }
 }
