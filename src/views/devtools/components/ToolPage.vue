@@ -46,11 +46,24 @@ withDefaults(defineProps<{
   icon: string
   name: string
   description: string
+  /**
+   * 是否需要联网。
+   *
+   * ⚠️ 默认值必须是 `true`（绝大多数开发工具是纯本地计算，34/39），
+   * 只有真正联网的工具（接口调试/WebSocket/IP查询/ARM-HEX）才显式传
+   * `:offline="false"`。
+   *
+   * 历史缺陷：默认值曾是 `false`，而 34 个本地工具页**都没有传这个 prop**
+   * —— 结果全部错误地显示「需联网」徽标，徽标失去意义
+   * （2026-10-14 浏览器实测：哈希计算纯本地算出正确 MD5/SHA256，
+   *  却挂着「需联网」）。
+   * 4 个联网工具页已显式传 `:offline="false"`，翻转默认值不影响它们。
+   */
   offline?: boolean
   /** 子组件自管理滚动（应用型布局如接口调试），内容区不包裹滚动容器 */
   noScroll?: boolean
 }>(), {
-  offline: false,
+  offline: true,
   noScroll: false,
 })
 

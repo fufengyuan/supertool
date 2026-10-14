@@ -3,6 +3,7 @@
     icon="download"
     name="HTML 转 Markdown"
     description="左侧输入 HTML，右侧实时预览与 Markdown 转换结果"
+    :offline="false"
     no-scroll
     @back="$emit('back')"
   >
