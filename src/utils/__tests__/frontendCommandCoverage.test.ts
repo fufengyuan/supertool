@@ -227,6 +227,55 @@ describe('白名单中「无调用方」的说法必须属实', () => {
   })
 })
 
+/**
+ * ★ 白名单卫生：已注册的命令**不该继续留在**白名单里。
+ *
+ * ## 为什么需要这条
+ *
+ * 白名单是"允许的例外"。例外一旦消失（命令后来被实现了），
+ * 条目就变成**过期豁免** —— 它不再遮蔽任何东西，但会：
+ * ① 让人误以为该命令仍未实现；
+ * ② 更重要的：让"白名单"整体失去可信度，
+ *    后来者会怀疑里面的每一条是否都还成立。
+ *
+ * 本会话就实际发生过：`audit_list` 原先算 Web 缺口，
+ * 我把它实现后，若它留在白名单里就会变成假豁免。
+ *
+ * 做法：对每个白名单条目，反查它是否已经能在 Web 调用
+ * （dispatch 里有 `"cmd" =>` 分支或 `| "cmd"` 共用分支）。
+ * 已能调用 → 要求删掉该条目。
+ */
+describe('白名单不得包含已实现的命令', () => {
+  const WEB_SOURCES = import.meta.glob('../../../webserver/src/dispatch*.rs', {
+    query: '?raw', import: 'default', eager: true,
+  }) as Record<string, string>
+
+  it('每个白名单条目都必须仍然缺失', () => {
+    const entries = Object.entries(WEB_SOURCES)
+    expect(entries.length, '未读到 webserver 的 dispatch 源码').toBeGreaterThan(0)
+    const registered = new Set<string>()
+    for (const [, src] of entries) {
+      for (const m of src.matchAll(/^\s{4,}"([a-z0-9_]+)"\s*=>/gm)) registered.add(m[1])
+      for (const m of src.matchAll(/\|\s*"([a-z0-9_]+)"/g)) registered.add(m[1])
+    }
+    // 自检：解析必须真的抓到命令，否则 `registered` 为空会让上面的断言
+    // **空洞通过**（我在这个文件的第一版就因 glob 路径写错而空转过一次）。
+    expect(
+      registered.size,
+      '未从 dispatch 源码解析出任何命令 —— 正则或 glob 路径失效，' +
+        '此时 stale 恒为空，断言毫无意义',
+    ).toBeGreaterThan(200)
+
+    // 白名单里不能出现已注册的命令
+    const stale = Object.keys(ALLOWED_MISSING).filter((c) => registered.has(c))
+    expect(
+      stale,
+      `以下命令已在 Web 端注册，应从 ALLOWED_MISSING 删除：${stale.join(', ')}\n` +
+        '保留过期豁免会让白名单整体失去可信度。',
+    ).toEqual([])
+  })
+})
+
 /** 判定是否允许缺失（抽出以便复用与单测）。 */
 function pipe_cmd(cmd: string, rust: string, allowed: Record<string, string>): boolean {
   if (cmd in allowed) return true
