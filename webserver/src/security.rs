@@ -182,6 +182,12 @@ pub fn requires_admin(cmd: &str) -> bool {
             | "wireguard_add"
             | "wireguard_update"
             | "wireguard_delete"
+            // ★ wireguard_passwordless_*：会写 `/etc/sudoers.d/supertool-wg`
+            //   （**提权配置**），属"改宿主安全边界"，比改 VPN 配置更重。
+            //   桌面端不设限（单用户本机、用户本就是该机管理员），
+            //   但 Web 是公网入口 —— 管理员专属。
+            | "wireguard_passwordless_install"
+            | "wireguard_passwordless_uninstall"
             | "wireguard_parse_conf"
     )
 }
@@ -973,6 +979,23 @@ mod tests {
             "git_raw_command 可执行任意 git 子命令，必须管理员专属 —— \
              否则普通用户可经由它绕过 git_push / git_force_push 的门禁"
         );
+        // ★ wireguard_passwordless_* 会写 /etc/sudoers.d/（提权配置）
+        for c in ["wireguard_passwordless_install", "wireguard_passwordless_uninstall"] {
+            assert!(
+                requires_admin(c),
+                "{} 会写 /etc/sudoers.d/supertool-wg（提权配置），必须管理员专属",
+                c
+            );
+        }
+        // 反向：只读 / 无害命令不该被误加门禁
+        for c in ["sftp_get_downloads_dir", "clean_temp_dir"] {
+            assert!(
+                !requires_admin(c),
+                "{} 不修改任何安全边界，不应加门禁（否则普通用户日常功能受损）",
+                c
+            );
+        }
+
         // 反向：只读的 git 命令不该被误加门禁
         assert!(
             !requires_admin("read_file_content"),

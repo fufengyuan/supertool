@@ -939,6 +939,60 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // ===== SFTP 下载目录 / 图片临时目录 / WireGuard 免密（Web 补）=====
+        //
+        // 逐个读过实现后确认语义在 Web 成立（都对**服务端主机**操作）：
+        //   - sftp_get_downloads_dir        → 返回下载目录（SFTP 上传/下载用）
+        //   - clean_temp_dir                → 清理服务端图片输出目录的过期文件
+        //   - wireguard_passwordless_install/uninstall
+        //                                   → core 纯委托
+        //
+        // ⚠️ `wireguard_passwordless_*` 会写 `/etc/sudoers.d/supertool-wg`
+        //   （提权配置），已在 `security.rs` 列为管理员专属，
+        //   与 `wireguard_add/update/delete` 同级。
+        //
+        // ⚠️ `remove_bg_cancel` **不补**：它取消的是**桌面端进程内**的
+        //   抠图任务（依赖 AppHandle 侧的任务表），Web 无此上下文。
+        "sftp_get_downloads_dir" => Ok(serde_json::json!({
+            "success": true,
+            "data": dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+                .ok_or_else(|| "Cannot determine downloads directory".to_string())?
+                .to_string_lossy()
+        })),
+        "clean_temp_dir" => {
+            let max_age_hours = args.get("maxAgeHours").and_then(|v| v.as_u64()).unwrap_or(24);
+            // 与桌面端同一处：data_dir/tmp/image（见 tauri/commands/image.rs::output_dir）
+            let dir = supertool_core::logic::data_dir::tmp_dir().join("image");
+            if !dir.exists() {
+                return Ok(serde_json::json!(0u64));
+            }
+            let now = std::time::SystemTime::now();
+            let mut deleted = 0u64;
+            for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+                let path = entry.path();
+                let too_old = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map(|d| d.as_secs() / 3600 >= max_age_hours)
+                    .unwrap_or(false);
+                if too_old && std::fs::remove_file(&path).is_ok() {
+                    deleted += 1;
+                }
+            }
+            Ok(serde_json::json!(deleted))
+        }
+        "wireguard_passwordless_install" => {
+            supertool_core::logic::wireguard::install_passwordless().await?;
+            Ok(serde_json::json!({ "success": true }))
+        }
+        "wireguard_passwordless_uninstall" => {
+            supertool_core::logic::wireguard::uninstall_passwordless().await?;
+            Ok(serde_json::json!({ "success": true }))
+        }
+
         // ===== Git 文件读取 / 原始命令（Web 补）=====
         //
         // - `read_file_content`：实现本轮下沉 `logic::git::git_read_file`
