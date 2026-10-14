@@ -506,18 +506,34 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
                 if let Some(scan) = output.get("projectScan") {
                     println!();
                     println!("  项目扫描:");
-                    let has_pom = scan
-                        .get("hasPomXml")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let has_gradle = scan
-                        .get("hasBuildGradle")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let has_pkg = scan
-                        .get("hasPackageJson")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    // ★ 只能读 core **真的返回**的东西。
+                    //
+                    // `scan_project_modules`（core/src/logic/cicd_tools.rs）
+                    // 返回的是 `{success, modules: [{name, path, type, children}]}`
+                    // —— **没有** `hasPomXml` / `hasBuildGradle` / `hasPackageJson`
+                    // 这三个键。原先读它们 → 全部 `unwrap_or(false)` →
+                    // **三个恒显示 ❌**，即使仓库里明明有 package.json：
+                    //
+                    //     $ stool cicd tools --scan-path <有 package.json 的仓库>
+                    //       pom.xml: ❌ | build.gradle: ❌ | package.json: ❌
+                    //
+                    // 改为**从 modules 的 type 推导**（core 已判定：
+                    // npm / maven / gradle …），这才是真实依据。
+                    let shapes: Vec<String> = scan
+                        .get("modules")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("type").and_then(|t| t.as_str()))
+                                .map(|t| t.to_ascii_lowercase())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let has_pom = shapes.iter().any(|t| t.contains("maven") || t.contains("pom"));
+                    let has_gradle = shapes.iter().any(|t| t.contains("gradle"));
+                    let has_pkg = shapes
+                        .iter()
+                        .any(|t| t.contains("npm") || t.contains("node") || t.contains("pnpm") || t.contains("yarn"));
                     println!(
                         "    pom.xml: {} | build.gradle: {} | package.json: {}",
                         if has_pom { "✅" } else { "❌" },
