@@ -1079,17 +1079,60 @@ async fn dispatch_command(
         // 这三组是「设置 → AI 模型」的核心动作：
         //   get/set_active_ai_model  选择当前生效的模型（纯 core 委托，已接）
         //
-        // ⚠️ `test_ai_model` / `test_ai_model_raw` / `fetch_ai_models`
-        //   **本轮未接**：它们的实现落在 Tauri 的 `assistant/llm` 模块里
-        //   （`stream_completion` / `ChatRequest` / `clip` 等），
-        //   要接必须先把这个模块整体下沉到 core —— 那是独立工程，
-        //   不是"补一根线"。我一开始写成了
-        //   `supertool_core::commands_assistant::test_ai_model_core`，
-        //   而**该模块根本不存在**（凭空臆造），编译当场报错才发现。
-        //   结论：这三条归入"待下沉"，与助手本体同类。
-        // 实现全在 core（`ai_provider.rs` / `assistant/llm.rs`），
-        // 逐个确认过**零 Tauri 耦合**（`test_ai_model` 的流式 collector
-        // 是把增量累加到 String，不是事件推送）。
+        //   test_ai_model(_raw) / fetch_ai_models 也已接入：它们依赖
+        //   `assistant/llm`（llm + safety + pi_sse 三个模块），
+        //   已**整体下沉**到 `core::logic::assistant_llm`
+        //   （核实过三者零 Tauri 类型依赖 —— 我一开始以为 llm.rs 有 16 处耦合，
+        //    那是把 `emit` 当**子串**匹配的假计数，命中的是 `usage_emitted`
+        //    这类变量名）。动作实现在 `core::logic::assistant_model_ops`。
+        //   其中 `test_ai_model_raw` 是**首次引导向导**验证连接用的，
+        //   不接的话新用户在浏览器里连 AI 配置的第一步都走不完。
+        //
+        //   ⚠️ 记录两次自我纠正（都靠编译/核对抓到）：
+        //     ① 我一开始写成调用
+        //        `supertool_core::commands_assistant::test_ai_model_core(...)` ——
+        //        **该模块不存在**，是我凭空臆造的，编译当场报错。
+        //        教训：写调用之前先确认符号真的存在，别按命名规律猜。
+        //     ② 搬 `AiRoute` 时我硬编码 `context_window: 8000`，
+        //        而真实常量 `DEFAULT_CONTEXT_WINDOW` = **8192**。
+        //        若没去核对常量定义，两端就会在探测窗口大小上静默不一致。
+        "test_ai_model" => {
+            let provider_id = arg_str(&args, "providerId")?;
+            let model_id = arg_str(&args, "modelId")?;
+            supertool_core::logic::assistant_model_ops::test_ai_model(
+                &state.core,
+                &provider_id,
+                &model_id,
+            )
+            .await
+        }
+        "test_ai_model_raw" => {
+            let base_url = arg_str(&args, "baseUrl")?;
+            let api_key = arg_str(&args, "apiKey")?;
+            let protocol = arg_str(&args, "protocol")?;
+            let model_id = arg_str(&args, "modelId")?;
+            supertool_core::logic::assistant_model_ops::test_ai_model_raw(
+                base_url,
+                api_key,
+                protocol,
+                model_id,
+            )
+            .await
+        }
+        "fetch_ai_models" => {
+            let provider_id = arg_str_opt(&args, "providerId");
+            let base_url = arg_str_opt(&args, "baseUrl");
+            let api_key = arg_str_opt(&args, "apiKey");
+            let protocol = arg_str_opt(&args, "protocol");
+            supertool_core::logic::assistant_model_ops::fetch_ai_models(
+                &state.core,
+                provider_id,
+                base_url,
+                api_key,
+                protocol,
+            )
+            .await
+        }
         "get_active_ai_model" => state
             .core
             .get_active_ai_model()

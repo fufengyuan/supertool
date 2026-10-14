@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::safety::redact_secrets;
-use supertool_core::logic::ai_provider::{AiProtocol, AiRoute};
+use crate::logic::ai_provider::{AiProtocol, AiRoute};
 
 /// 一张图片：媒体类型 + base64 数据（不含 data: 前缀）
 #[derive(Debug, Clone, Serialize, Deserialize)]

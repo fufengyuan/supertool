@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 /// 复用日志脱敏（覆盖 password/token/secret 等常见键名）
-use supertool_core::logic::log_sanitizer::sanitize_value;
+use crate::logic::log_sanitizer::sanitize_value;
 
 /// 额外补齐 camelCase 无分隔的键名（sanitize_value 靠 contains 匹配，漏掉 sshKeyPath 这类）
 const EXTRA_SECRET_NEEDLES: &[&str] = &[

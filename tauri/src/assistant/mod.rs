@@ -11,16 +11,22 @@
 //! - `skills`  —— 技能机制：按功能域拆分的提示词存库，按话题自动注入 + load_skill 主动拉取
 //! - `agent`   —— 多轮工具调用循环 + 上下文窗口预算裁剪
 //! - `commands`—— Tauri 命令与事件出口
+// llm / pi_sse / safety 已整体下沉 core（`logic::assistant_llm`）——
+// 它们零 Tauri 类型依赖，而 Web 的「设置 → AI 模型」连通性测试、
+// 拉取模型列表，以及**新用户首次引导向导**都需要它们。
+// 这里重导出，保持全仓 48 处 `super::llm::X` / `super::safety::…` 引用不变。
+pub use supertool_core::logic::assistant_llm::{llm, pi_sse, safety};
+
 pub mod agent;
 pub mod commands;
 pub mod floating;
 pub mod context;
 pub mod knowledge;
-pub mod llm;
+// （已下沉 core）
 pub mod paths;
-pub mod pi_sse;
+// （已下沉 core）
 pub mod project_knowledge;
-pub mod safety;
+// （已下沉 core）
 pub mod skills;
 pub mod source_tools;
 pub mod tools;

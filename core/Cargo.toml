@@ -1,9 +1,10 @@
 [package]
 name = "supertool-core"
-version = "7.72.0"
+version = "7.73.0"
 edition = "2024"
 
 [dependencies]
+futures = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -37,7 +38,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 hex = "0.4"
 url = "2"
-reqwest = { version = "0.12", features = ["json"] }
+# stream：assistant_llm 的 SSE 流式读取需要 bytes_stream()
+reqwest = { version = "0.12", features = ["json", "stream"] }
 libc = "0.2"
 socket2 = "0.5"
 if-addrs = "0.13"
