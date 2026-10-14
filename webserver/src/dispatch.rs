@@ -1063,7 +1063,15 @@ async fn dispatch_command(
         "find_log_matches" => {
             let file_path = arg_str(&args, "filePath")?;
             let keyword = arg_str(&args, "keyword")?;
-            supertool_core::commands_cicd::find_log_matches_core(file_path, keyword)
+            // ★ core 返回的是**自带信封**的 `{success:true, data:{matchLineNos}}`
+            //   （为兼容 Tauri 命令契约）。桌面端 `invoke` 原样返回它，
+            //   前端 `isStandardResponse` 会解一层 → 消费端拿到 `{matchLineNos}`；
+            //   而 Web 的 HTTP 层**已经**包了一层，若原样返回就成双层，
+            //   消费端 `res?.matchLineNos ?? []` 拿到 undefined →
+            //   **「日志内搜索/上一个下一个」在浏览器里静默返回 0 个匹配**（不报错）。
+            //   所以这里取内层 data —— 与 `mfa_parse_uri` 同法。
+            let v = supertool_core::commands_cicd::find_log_matches_core(file_path, keyword)?;
+            Ok(v.get("data").cloned().unwrap_or(v))
         }
         "scan_project" => {
             let local_path = arg_str(&args, "localPath")?;
@@ -2692,6 +2700,32 @@ mod response_shape_tests {
              实际分支：\n{}\n\
              注：桌面端命令确实返回自带信封，但那是因为它**没有** HTTP 外层包装；\n\
              两端要一致的是「消费端拿到的类型」，不是「分支字面形状」。",
+            arm
+        );
+    }
+
+    /// `find_log_matches` 同理：core 自带信封，Web 分支**必须取内层 data**。
+    ///
+    /// 否则 HTTP 层再包一次 → 消费端
+    /// `tauri-api.ts` 的 `res?.matchLineNos ?? []` 拿到 undefined，
+    /// 「日志内搜索 / 上一个·下一个匹配」在浏览器里
+    /// **静默返回 0 个匹配**（不报错、不崩溃，极难发现）。
+    #[test]
+    fn log_matches_arm_unwraps_the_inner_data() {
+        let raw = include_str!("dispatch.rs");
+        let start = raw
+            .find(r#""find_log_matches" =>"#)
+            .expect("分支不存在");
+        let rest = &raw[start..];
+        let end = rest
+            .find("\n        }")
+            .map(|r| start + r + 9)
+            .unwrap_or(raw.len());
+        let arm = &raw[start..end.min(raw.len())];
+        assert!(
+            arm.contains(r#"v.get("data")"#),
+            "find_log_matches 分支必须解掉 core 自带的信封（取内层 data），\n\
+             否则 Web 上日志搜索会静默返回 0 个匹配。\n实际分支：{}",
             arm
         );
     }
