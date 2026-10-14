@@ -105,6 +105,10 @@ pub struct InvokeResponse {
 pub async fn invoke_handler(
     State(state): State<Arc<AppState>>,
     axum::Extension(user): axum::Extension<CurrentUser>,
+    // 审计用来源信息。用 `Option` 提取器：即使某条挂载路径没开
+    // `into_make_service_with_connect_info`，也只是来源记空，**不能让业务 500**。
+    connect_info: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<InvokeRequest>,
 ) -> Result<Json<InvokeResponse>, AppError> {
     let state_ref: &AppState = &state;
@@ -217,8 +221,11 @@ pub async fn invoke_handler(
             "", // target：命令粒度暂不解析
             status,
             started.elapsed().as_millis() as i64,
-            "",  // source_ip：invoke 层未透出连接信息
-            "",  // source_kind：同上
+            // 与登录审计**共用**同一套解析函数：隧道场景 TCP 对端恒为 127.0.0.1，
+            // 真实 IP 在 CF-Connecting-IP / X-Forwarded-For 里，且仅在回环时采信
+            // （否则直连者可伪造 IP 污染审计）。各写一份必然漂移。
+            &crate::auth::audit_source_ip(connect_info.as_ref(), &headers),
+            &crate::auth::source_kind_of(connect_info.as_ref(), &headers),
         ) {
             tracing::warn!("[审计] 命令事件写入失败 cmd={}: {}", cmd, e);
         }

@@ -183,10 +183,25 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// 安全前提：转发头**仅在 TCP 对端确为回环时**才被采信（与 `gate.rs` 同一原则）——
 /// 否则直连者可以伪造 `cf-connecting-ip` 来绕过限流。
-pub fn client_key_for_limiter(
+/// 解析**真实客户端 IP**，并标明是否取自转发头。
+///
+/// ## 为什么审计与限流必须共用这一个函数
+///
+/// `auth.rs::audit_source_ip`（审计）与本文件的限流 key 曾经是**两份独立实现**，
+/// 规则完全相同（仅回环时采信 `cf-connecting-ip`/`x-forwarded-for`、
+/// XFF 取逗号链最左、CF 头优先于 XFF）。
+///
+/// 两份实现在语义上必须永远一致，否则会出现**危险的分歧**：
+/// 攻击者伪造头让「限流看到的 IP」与「审计记录的 IP」不同 ——
+/// 例如绕过限流的同时把审计指向无辜的第三方 IP，事后无法追责。
+/// 这正是本仓库反复踩到的「同一事实两处定义」，故合并为单一来源。
+///
+/// 返回 `(ip, 是否来自转发头)`；限流侧据此加 `fwd:`/`tcp:` 前缀，
+/// 审计侧直接用 ip。
+pub(crate) fn resolve_real_client(
     connect_addr: Option<&std::net::SocketAddr>,
     headers: &axum::http::HeaderMap,
-) -> String {
+) -> (String, bool) {
     let is_loopback = crate::remote::gate::is_loopback_addr(connect_addr);
     if is_loopback {
         // 回环连接才信任转发头（此时才可能是隧道）
@@ -195,10 +210,25 @@ pub fn client_key_for_limiter(
                 // x-forwarded-for 可能是逗号分隔链，取第一个（最靠近客户端）
                 let first = v.split(',').next().unwrap_or("").trim();
                 if !first.is_empty() {
-                    return format!("fwd:{}", first);
+                    return (first.to_string(), true);
                 }
             }
         }
+    }
+    (
+        connect_addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string()),
+        false,
+    )
+}
+
+pub fn client_key_for_limiter(
+    connect_addr: Option<&std::net::SocketAddr>,
+    headers: &axum::http::HeaderMap,
+) -> String {
+    // 解析规则交给 `resolve_real_client`（与审计共用），这里只加 key 前缀。
+    let (ip, forwarded) = resolve_real_client(connect_addr, headers);
+    if forwarded {
+        return format!("fwd:{}", ip);
     }
     match connect_addr {
         Some(a) => format!("tcp:{}", a.ip()),
@@ -957,5 +987,59 @@ mod tests {
             "deploy_nginx_config 走审批门禁（nginx_requires_approval），\
              不属 requires_admin；两者是不同层级的护栏，勿混用"
         );
+    }
+
+    /// ★ 审计与限流必须对「谁是客户端」给出**同一个答案**。
+    ///
+    /// 这是把两份重复实现合并成一个 `resolve_real_client` 的根本原因：
+    /// 若两者规则漂移，攻击者伪造转发头就能让
+    /// 「限流看到的 IP」≠「审计记录的 IP」——
+    /// 既能绕过限流，又能把行为记到无辜 IP 头上，事后无法追责。
+    ///
+    /// 本测试不依赖 auth.rs（避免跨模块耦合），而是**复刻审计侧的调用方式**：
+    /// 审计取 `resolve_real_client(..).0`，限流取 `client_key_for_limiter(..)`，
+    /// 断言二者指向同一个 IP。
+    #[test]
+    fn audit_and_limiter_agree_on_client_identity() {
+        let cases: Vec<(&str, Option<std::net::SocketAddr>, Vec<(&str, &str)>)> = vec![
+            ("回环 + CF 头", Some(loopback()), vec![("cf-connecting-ip", "198.51.100.7")]),
+            ("回环 + XFF 链", Some(loopback()), vec![("x-forwarded-for", "198.51.100.1, 10.0.0.1")]),
+            ("直连 + 伪造头", Some(remote_addr()), vec![("cf-connecting-ip", "1.2.3.4")]),
+            ("无地址无头", None, vec![]),
+            // ★ 这个用例是防"实现漂移"的关键：x-real-ip 不在受信列表里。
+            // 若有人给限流（或审计）单独加一个头（历史上真实发生过同类漂移），
+            // 两侧对该头的处理不同 —— 没有「不在清单里的头」这个用例，
+            // 一致性测试就会在分歧已引入时仍然全绿（我第一版就犯过）。
+            // 断言方式：只发 x-real-ip → 两侧都必须**忽略**它（都落到 TCP 对端）。
+            ("仅 x-real-ip（不在受信清单）", Some(loopback()), vec![("x-real-ip", "203.0.113.77")]),
+        ];
+        for (label, addr, hs) in cases {
+            let h = hdrs(&hs.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>());
+            let (audit_ip, forwarded) = resolve_real_client(addr.as_ref(), &h);
+            let limiter_key = client_key_for_limiter(addr.as_ref(), &h);
+            // 限流 key 必须是 `前缀:同一个IP`，前缀还要与 forwarded 标志一致
+            let expected_prefix = if forwarded { "fwd" } else { "tcp" };
+            if label == "仅 x-real-ip（不在受信清单）" {
+                // 该头**两侧都不得采信**：一致性的判据不是"输出相同"，
+                // 而是"都没有被诱导去用 203.0.113.77"。
+                assert!(!limiter_key.contains("203.0.113.77"),
+                    "限流采信了不受信的 x-real-ip（key={}），与审计规则漂移", limiter_key);
+                assert_ne!(audit_ip, "203.0.113.77",
+                    "审计采信了不受信的 x-real-ip（ip={}），与限流规则漂移", audit_ip);
+                continue;
+            }
+            if addr.is_some() {
+                assert_eq!(
+                    limiter_key,
+                    format!("{}:{}", expected_prefix, audit_ip),
+                    "场景「{}」下审计 IP 与限流 key 不一致：审计={} 限流={}",
+                    label, audit_ip, limiter_key
+                );
+            } else {
+                // 无 TCP 对端时两者都退化为 unknown
+                assert_eq!(audit_ip, "unknown", "场景「{}」审计应退化", label);
+                assert_eq!(limiter_key, "unknown", "场景「{}」限流应退化", label);
+            }
+        }
     }
 }

@@ -220,22 +220,19 @@ pub fn source_kind_of(
 ///
 /// **安全前提**：转发头**仅在 TCP 对端确为回环时采信**（与门控、限流同一原则），
 /// 否则直连者可以伪造 IP 污染审计日志。
-fn audit_source_ip(
+/// 解析「用于审计的真实客户端 IP」。
+///
+/// 供登录审计与 `/api/invoke` 的命令审计**共用** —— 两者的隧道/转发头
+/// 语义完全相同，各写一份必然漂移（本仓库反复踩到的缺陷模式）。
+pub(crate) fn audit_source_ip(
     connect_info: Option<&ConnectInfo<SocketAddr>>,
     headers: &axum::http::HeaderMap,
 ) -> String {
-    let loopback = crate::remote::gate::is_loopback_addr(connect_info.map(|c| &c.0));
-    if loopback {
-        for name in ["cf-connecting-ip", "x-forwarded-for"] {
-            if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
-                let first = v.split(',').next().unwrap_or("").trim();
-                if !first.is_empty() {
-                    return first.to_string();
-                }
-            }
-        }
-    }
-    client_ip(connect_info.map(|c| &c.0))
+    // 复用 `security::resolve_real_client` —— 审计与限流必须对「谁是客户端」
+    // 给出**同一个答案**，否则伪造头可让两者分歧（绕过限流 + 污染审计）。
+    let (ip, _forwarded) =
+        crate::security::resolve_real_client(connect_info.map(|c| &c.0), headers);
+    ip
 }
 
 /// 写一条登录审计。
