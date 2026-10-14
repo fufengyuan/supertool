@@ -189,6 +189,19 @@ impl super::CoreService {
         let epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?;
+        // ★ `period` / `digits` 来自**库里的一行**（用户可编辑的参数），
+        //   不是编译期常量。脏数据（period=0，可能来自 otpauth 导入、
+        //   备份导入或手改库）会让
+        //     epoch.as_secs() / period as u64
+        //   **除零 panic** —— 而且是**整条命令崩溃**：
+        //   `stool mfa codes` 只要有一条脏行就炸，所有密钥的验证码都拿不到
+        //   （实测 rc=101，`attempt to divide by zero`）。
+        //
+        // 修复：非法值回退到 RFC 6238 的标准默认（period=30、digits=6）。
+        // 选择"宽容降级"而不是报错，是因为调用方（codes 批量循环）
+        // 期望每行都有结果；一行脏数据不该拖垮整批。
+        let period = if period == 0 { 30 } else { period };
+        let digits = if digits == 0 || digits > 10 { 6 } else { digits };
         let time_step = epoch.as_secs() / period as u64;
         let remaining = period - (epoch.as_secs() % period as u64) as u32;
         let otp = totp_at(secret, digits, algorithm, time_step)?;
@@ -456,5 +469,107 @@ mod otp_uri_tests {
     fn rejects_non_otpauth_scheme() {
         assert!(parse("https://example.com").is_err());
         assert!(parse("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod totp_param_guard_tests {
+    //! `generate_totp` 遇到脏 `period` / `digits` 必须**降级而不是 panic**。
+    //!
+    //! ## 缺陷（2026-10-15，CLI 批量出码实测发现）
+    //!
+    //! `period` / `digits` 来自**库里的一行**（用户可编辑参数）。
+    //! 原实现直接
+    //!
+    //!     epoch.as_secs() / period as u64
+    //!
+    //! 于是 `period = 0` 的一行脏数据（可能来自 otpauth 导入、备份导入、
+    //! 手改库）会让它 **除零 panic** —— 而且是**整条命令崩溃**：
+    //!
+    //!     $ stool mfa codes
+    //!     thread 'main' panicked at core/src/logic/mfa.rs:192:
+    //!     attempt to divide by zero          ← rc=101
+    //!
+    //! 最糟的地方在于 `mfa codes` 是**批量**入口（AI 登录被 MFA 拦截时
+    //! 用它挑一个码）：一条脏行会让**所有**密钥的验证码都拿不到，
+    //! 而不是只影响那一行。
+    //!
+    //! 现按 RFC 6238 默认降级（period=30 / digits=6）。
+
+    use crate::db::Database;
+    use crate::logic::CoreService;
+
+    fn svc(name: &str) -> CoreService {
+        let d = std::env::temp_dir().join(format!("totpguard_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let db = Database::new(&d.join("t.db")).unwrap();
+        CoreService::new(db, d)
+    }
+
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    /// ★ 核心回归：period = 0 不得 panic。
+    #[tokio::test]
+    async fn zero_period_does_not_panic() {
+        let s = svc("zero_period");
+        let r = s.generate_totp(SECRET, 6, 0, "SHA1").await;
+        let v = r.expect("period=0 应降级到默认 30，而不是返回 Err 或 panic");
+        let code = v["code"].as_str().unwrap_or("");
+        assert_eq!(code.len(), 6, "应产出 6 位码，实际 {code:?}");
+        assert!(
+            code.chars().all(|c| c.is_ascii_digit()),
+            "码必须是数字，实际 {code:?}"
+        );
+        let rem = v["remaining"].as_u64().unwrap_or(0);
+        assert!(rem > 0 && rem <= 30, "降级后 remaining 应落在 (0,30]，实际 {rem}");
+    }
+
+    /// digits = 0 也不得 panic（TOTP 对 0 位无意义，降级到 6）。
+    #[tokio::test]
+    async fn zero_digits_does_not_panic() {
+        let s = svc("zero_digits");
+        let v = s
+            .generate_totp(SECRET, 0, 30, "SHA1")
+            .await
+            .expect("digits=0 应降级，不应 panic");
+        assert_eq!(
+            v["code"].as_str().unwrap_or("").len(),
+            6,
+            "digits=0 应回退成 6 位"
+        );
+    }
+
+    /// 异常大的 digits 同样降级（避免 totp_at 内部出问题）。
+    #[tokio::test]
+    async fn absurd_digits_is_guarded() {
+        let s = svc("absurd_digits");
+        let v = s
+            .generate_totp(SECRET, 999, 30, "SHA1")
+            .await
+            .expect("digits 过大应降级");
+        assert_eq!(v["code"].as_str().unwrap_or("").len(), 6);
+    }
+
+    /// 正常参数行为不变（回归保护：兜底不能把合法路径改坏）。
+    #[tokio::test]
+    async fn normal_params_unchanged() {
+        let s = svc("normal");
+        let a = s.generate_totp(SECRET, 6, 30, "SHA1").await.unwrap();
+        let b = s.generate_totp(SECRET, 6, 30, "SHA1").await.unwrap();
+        // 同一时间窗内两次调用应给同一个码（TOTP 的确定性），
+        // 且 remaining 落在 (0, 30] 区间
+        assert_eq!(a["code"], b["code"], "同窗口内码应稳定");
+        let rem = a["remaining"].as_u64().unwrap();
+        assert!(rem > 0 && rem <= 30, "remaining 应在 (0,30]，实际 {rem}");
+    }
+
+    /// 真正非法的 secret 仍要报错（不能因为加了兜底就"什么都成功"）。
+    #[tokio::test]
+    async fn invalid_secret_still_errors() {
+        let s = svc("bad_secret");
+        assert!(
+            s.generate_totp("不是base32!!!", 6, 30, "SHA1").await.is_err(),
+            "非法密钥必须报错 —— 兜底只针对 period/digits，不是把错误也吞掉"
+        );
     }
 }
