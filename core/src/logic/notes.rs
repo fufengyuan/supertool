@@ -69,7 +69,27 @@ impl super::CoreService {
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| e.to_string())?;
-        Ok(json!({"id": id, "title": title}))
+        // 返回**完整记录**，字段与 `get_all_notes` 逐一对应。
+        //
+        // 原先只返回 `{id, title}`，而前端 `NoteManager.createNewNote` 会把返回值
+        // 直接 `notes.value.unshift(note)` 塞进列表 —— 于是列表里出现一个
+        // **没有 content/groupId/pinned 的对象**，随后
+        // `filteredNotes` 里的 `n.content.toLowerCase()` 抛
+        // `TypeError: Cannot read properties of undefined (reading 'toLowerCase')`
+        // （2026-10-14 浏览器实测「新建笔记」必现）。
+        //
+        // 注：`todoStore.addTodo` 早就用「合并传入的完整数据」绕过同一个后端缺陷
+        // （见其注释「后端返回不完整」），笔记侧没有这层兜底所以直接崩。
+        // 从源头返回完整记录，比在每个调用方各补一次更可靠。
+        Ok(json!({
+            "id": id,
+            "title": title,
+            "content": content,
+            "groupId": group_id,
+            "pinned": pinned,
+            "createdAt": now,
+            "updatedAt": now,
+        }))
     }
 
     pub async fn update_note(&self, id: &str, params: Value) -> Result<Value, String> {
@@ -272,4 +292,93 @@ impl super::CoreService {
     }
 
     // ============ Weekly Reports ============
+}
+
+#[cfg(test)]
+mod add_note_shape_tests {
+    //! `add_note` 的返回形状契约。
+    //!
+    //! 回归背景（2026-10-14 浏览器实测）：`add_note` 原先只返回
+    //! `{id, title}`，而 `NoteManager.createNewNote` 会把返回值直接
+    //! `notes.value.unshift(note)` 塞进列表 —— 列表里于是出现一个
+    //! 没有 `content`/`groupId`/`pinned` 的对象，随后
+    //! `filteredNotes` 里的 `n.content.toLowerCase()` 抛
+    //! `TypeError: Cannot read properties of undefined (reading 'toLowerCase')`，
+    //! 表现为「点新建笔记就报错」。
+    //!
+    //! 因此断言：返回字段必须与 `get_all_notes` 的行形状**完全一致**。
+
+    use crate::logic::CoreService;
+
+    fn svc(dir: &std::path::Path) -> crate::logic::CoreService {
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        CoreService::new(db, dir.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn add_note_returns_every_field_the_list_endpoint_does() {
+        let dir = std::env::temp_dir().join(format!("note_shape_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = svc(&dir);
+
+        let created = s
+            .add_note(serde_json::json!({
+                "title": "形状", "content": "正文", "groupId": null, "pinned": false
+            }))
+            .await
+            .unwrap();
+
+        let listed = s.get_all_notes(None, None).await.unwrap();
+        let row = listed
+            .as_array()
+            .and_then(|a| a.first())
+            .cloned()
+            .expect("列表里应有这条笔记");
+
+        let mut created_keys: Vec<&String> = created.as_object().unwrap().keys().collect();
+        let mut row_keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+        created_keys.sort();
+        row_keys.sort();
+        assert_eq!(
+            created_keys, row_keys,
+            "add_note 的返回字段必须与 get_all_notes 一致，\
+             否则前端把返回值塞进列表后会出现 undefined 字段"
+        );
+
+        // 关键三个字段单独断言（错误信息更直接）
+        for field in ["content", "groupId", "pinned"] {
+            assert!(
+                created.get(field).is_some(),
+                "add_note 返回缺少 {} —— 前端 unshift 后会导致 \
+                 filteredNotes 里的 .toLowerCase() 抛 TypeError",
+                field
+            );
+        }
+        assert_eq!(created["content"], "正文");
+        assert_eq!(created["title"], "形状");
+    }
+
+    /// 前端依赖「新建后立即可渲染」，所以返回值还要能被列表原样读出。
+    #[tokio::test]
+    async fn created_note_round_trips_through_the_list() {
+        let dir = std::env::temp_dir().join(format!("note_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = svc(&dir);
+
+        let created = s
+            .add_note(serde_json::json!({ "title": "T", "content": "C", "pinned": true }))
+            .await
+            .unwrap();
+        let listed = s.get_all_notes(None, None).await.unwrap();
+        let row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == created["id"])
+            .expect("新建的笔记应出现在列表里");
+
+        assert_eq!(row["content"], created["content"], "content 应一致");
+        assert_eq!(row["pinned"], created["pinned"], "pinned 应一致");
+        assert_eq!(row["pinned"], serde_json::json!(true));
+    }
 }
