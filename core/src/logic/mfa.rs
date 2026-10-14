@@ -202,6 +202,110 @@ impl super::CoreService {
     // ============ Notes ============
 }
 
+/// 解析 `otpauth://` URI，提取 TOTP 参数。
+///
+/// ## 为什么放在 core
+///
+/// 该实现原先**只在 Tauri 层**（`tauri/src/commands/mfa.rs`），
+/// 于是 Web 端无此能力 —— 实测在浏览器「MFA → 添加账户」粘贴标准的
+/// `otpauth://` 链接会报
+/// `OTP URI 格式无效: Web 端暂未实现命令: mfa_parse_uri`，
+/// 而粘贴 otpauth 链接是添加 MFA 账户的**主流方式**（扫描二维码得到的
+/// 就是它）。用户只能手打 Base32 密钥。
+///
+/// 下移到 core 后 Tauri / Web / CLI 共用一份（CLAUDE.md 第 19 条：
+/// 规则不要复制到调用方，放到共同经过的汇聚点）。
+///
+/// 纯字符串处理，无副作用。
+pub fn parse_otp_auth_uri(uri: &str) -> Result<serde_json::Value, String> {
+    // 期望格式：
+    // otpauth://totp/ISSUER:NAME?secret=XXX&issuer=ISSUER&digits=6&period=30&algorithm=SHA1
+    let rest = uri
+        .strip_prefix("otpauth://")
+        .ok_or_else(|| "Invalid URI: must start with otpauth://".to_string())?;
+
+    let parts: Vec<&str> = rest.splitn(2, '/').collect();
+    if parts.len() < 2 {
+        return Err("Invalid URI format".to_string());
+    }
+    let auth_type = parts[0];
+
+    // 拆出 path 与 query
+    let path_and_query = parts[1];
+    let (path, query_string) = match path_and_query.find('?') {
+        Some(idx) => (&path_and_query[..idx], &path_and_query[idx + 1..]),
+        None => (path_and_query, ""),
+    };
+
+    let (issuer_from_path, name) = match path.find(':') {
+        Some(i) => (url_decode(&path[..i]), url_decode(&path[i + 1..])),
+        None => (String::new(), url_decode(path)),
+    };
+
+    let mut secret = String::new();
+    let mut issuer = issuer_from_path.clone();
+    let mut digits: u32 = 6;
+    let mut period: u32 = 30;
+    let mut algorithm = String::from("SHA1");
+
+    for param in query_string.split('&') {
+        if let Some(eq) = param.find('=') {
+            let key = &param[..eq];
+            let value = url_decode(&param[eq + 1..]);
+            match key {
+                "secret" => secret = value.to_uppercase(),
+                "issuer" => issuer = value,
+                "digits" => digits = value.parse().unwrap_or(6),
+                "period" => period = value.parse().unwrap_or(30),
+                "algorithm" => algorithm = value,
+                _ => {}
+            }
+        }
+    }
+
+    if secret.is_empty() {
+        return Err("Missing secret in URI".to_string());
+    }
+
+    Ok(json!({
+        "success": true,
+        "data": {
+            "type": auth_type,
+            "secret": secret,
+            "name": name,
+            "issuer": issuer,
+            "digits": digits,
+            "period": period,
+            "algorithm": algorithm.to_uppercase()
+        }
+    }))
+}
+
+/// URL 解码（处理 %XX 与 `+`）。
+fn url_decode(s: &str) -> String {
+    let mut result = String::new();
+    let mut chars = s.bytes();
+    while let Some(b) = chars.next() {
+        if b == b'%' {
+            let h = chars.next().unwrap_or(b'0');
+            let l = chars.next().unwrap_or(b'0');
+            let hex = format!("{}{}", h as char, l as char);
+            if let Ok(val) = u8::from_str_radix(&hex, 16) {
+                result.push(val as char);
+            } else {
+                result.push('%');
+                result.push(h as char);
+                result.push(l as char);
+            }
+        } else if b == b'+' {
+            result.push(' ');
+        } else {
+            result.push(b as char);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod totp_rfc6238_tests {
     use super::*;
@@ -289,5 +393,68 @@ mod totp_rfc6238_tests {
             base32_decode("!!!not-base32!!!").is_err(),
             "非法 Base32 应返回 Err —— 静默成功会产出与验证器不一致的码"
         );
+    }
+}
+
+#[cfg(test)]
+mod otp_uri_tests {
+    //! `parse_otp_auth_uri` 的解析契约。
+    //!
+    //! 回归背景（2026-10-14 浏览器实测）：该实现原先**只在 Tauri 层**，
+    //! Web 端没有 → 在浏览器「MFA → 添加账户」粘贴标准 `otpauth://` 链接报
+    //! `OTP URI 格式无效: Web 端暂未实现命令: mfa_parse_uri`。
+    //! 而粘贴 otpauth 链接是添加 MFA 账户的**主流方式**（扫码得到的即是它）。
+    //!
+    //! 下移到 core 后三端共用；本测试同时锁住解析语义。
+
+    use super::parse_otp_auth_uri as parse;
+
+    /// 标准形态：`otpauth://totp/ISSUER:NAME?secret=...&issuer=...`
+    #[test]
+    fn parses_canonical_uri() {
+        let v = parse("otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")
+            .expect("标准 URI 应可解析");
+        let d = &v["data"];
+        assert_eq!(d["type"], "totp");
+        assert_eq!(d["secret"], "JBSWY3DPEHPK3PXP");
+        assert_eq!(d["issuer"], "Example");
+        assert_eq!(d["digits"], 6, "未指定时应回退 6 位");
+        assert_eq!(d["period"], 30, "未指定时应回退 30 秒");
+        assert_eq!(d["algorithm"], "SHA1", "未指定时应回退 SHA1");
+    }
+
+    /// 高级参数应被采纳；algorithm 统一转大写（generate_totp 按大写匹配）。
+    #[test]
+    fn honors_advanced_params_and_normalizes_algorithm() {
+        let v = parse("otpauth://totp/A?secret=GEZDGNBVGY3TQOJQ&digits=8&period=60&algorithm=sha256")
+            .unwrap();
+        let d = &v["data"];
+        assert_eq!(d["digits"], 8);
+        assert_eq!(d["period"], 60);
+        assert_eq!(d["algorithm"], "SHA256", "algorithm 应归一为大写");
+    }
+
+    /// secret 应转大写并可直接喂给 generate_totp（RFC 向量链路可用）。
+    #[test]
+    fn secret_is_usable_downstream() {
+        let v = parse("otpauth://totp/T:u?secret=gezdgnbvgy3tqojqgezdgnbvgy3tqojq&issuer=T").unwrap();
+        let secret = v["data"]["secret"].as_str().unwrap();
+        assert_eq!(secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        // 小写输入 → 大写输出后，必须能被 TOTP 计算接受（不报 Base32 错）
+        let code = super::totp_at(secret, 6, "SHA1", 1).expect("解析出的 secret 应可用于计算");
+        assert_eq!(code.len(), 6);
+    }
+
+    /// 缺少 secret 是**错误**而非静默产出空密钥（否则会存下一个不能用的账户）。
+    #[test]
+    fn missing_secret_is_an_error() {
+        let e = parse("otpauth://totp/A?issuer=A").unwrap_err();
+        assert!(e.contains("secret"), "错误信息应点明缺少 secret，实际: {}", e);
+    }
+
+    #[test]
+    fn rejects_non_otpauth_scheme() {
+        assert!(parse("https://example.com").is_err());
+        assert!(parse("").is_err());
     }
 }

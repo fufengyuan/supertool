@@ -107,6 +107,23 @@ pub async fn dispatch_generated(
             let algorithm = arg_str(&args, "algorithm")?;
             serde_json::to_value(state.core.generate_totp(&secret, digits, period, &algorithm).await?).map_err(|e| e.to_string())
         },
+        // ===== mfa :: parse_otp_auth_uri =====
+        //
+        // 实现已下移到 core（`logic::mfa::parse_otp_auth_uri`）。
+        // 此前只在 Tauri 层，导致 Web 端「添加 MFA 账户」粘贴标准的
+        // `otpauth://` 链接会失败（报「Web 端暂未实现命令: mfa_parse_uri」）
+        // —— 而粘贴该链接是添加 MFA 账户的主流方式（扫码得到的就是它）。
+        "mfa_parse_uri" => {
+            let uri = arg_str(&args, "uri")?;
+            // core 返回的是**自带信封**的 `{success, data:{...}}`（与 Tauri 命令一致），
+            // 而 dispatch 外层还会再包一次 `{success, data}` —— 直接返回就成了
+            // 双层信封。前端 `tauriCall` 只解一层，于是拿到的是信封本身，
+            // `result.secret` 为 undefined，表现为「粘贴 otpauth 链接后
+            // 名称显示『未命名』、密钥为空」。
+            // 这里取出内层 data，让最终形状与 Tauri 路径一致。
+            let v = supertool_core::logic::mfa::parse_otp_auth_uri(&uri)?;
+            Ok(v.get("data").cloned().unwrap_or(v))
+        },
         // ===== nginx :: get_all_nginx_presets =====
         "get_all_nginx_presets" => {
             serde_json::to_value(state.core.get_all_nginx_presets().await?).map_err(|e| e.to_string())
