@@ -187,7 +187,42 @@ pub async fn invoke_handler(
         }
     }
 
+    // ===== 审计：变更类命令留痕 =====
+    //
+    // 放在 `dispatch_command` 的**唯一调用点**上，而不是每个分支里 ——
+    // 这样新增命令自动被覆盖，不依赖「记得加」。
+    //
+    // 背景：Web 端此前**完全没有命令级审计**（只有 auth_login），
+    // 而 CLI 与 MCP 都有；Web 是面向公网的入口，缺失更严重。
+    // 判定规则见 `is_audited_command`。
+    let audited = is_audited_command(cmd);
+    let started = std::time::Instant::now();
+    let args_snapshot = if audited {
+        supertool_core::logic::log_sanitizer::sanitize_string(&args.to_string())
+    } else {
+        String::new()
+    };
+
     let result = dispatch_command(state_ref, &user, cmd, args).await;
+
+    if audited {
+        let args_json: String = args_snapshot.chars().take(500).collect();
+        let status = if result.is_ok() { "success" } else { "failed" };
+        // 审计写入失败**不能**影响业务结果：忽略错误，但打日志便于排查
+        if let Err(e) = state_ref.core.record_audit_with_source(
+            "web_user",
+            &user.username,
+            cmd,
+            &args_json,
+            "", // target：命令粒度暂不解析
+            status,
+            started.elapsed().as_millis() as i64,
+            "",  // source_ip：invoke 层未透出连接信息
+            "",  // source_kind：同上
+        ) {
+            tracing::warn!("[审计] 命令事件写入失败 cmd={}: {}", cmd, e);
+        }
+    }
 
     match result {
         Ok(data) => {
@@ -1443,5 +1478,87 @@ mod destructive_path_guard_tests {
             checked >= 1,
             "应至少检查到一处 rm -rf（若实现改为不再拼接 shell 命令，请更新本测试）"
         );
+    }
+}
+
+/// Web 端审计：判断一个命令是否为**变更类**操作。
+///
+/// ## 为什么 Web 端此前没有审计
+///
+/// CLI（`cli/src/main.rs::is_write_operation`）与 MCP（`cli/commands/mcp.rs`）
+/// 都按「敏感/变更操作名单」写审计，但 Web 的 `/api/invoke` **一条都没写** ——
+/// 实测（隔离库）：经 Web 执行 `add_todo` / `add_server` 后业务数据已落库，
+/// 而 `audit_logs` 里只有一条 `auth_login`；同样操作走 CLI 则正常留痕。
+///
+/// Web 是**面向公网**的入口，缺审计比 CLI 缺审计严重得多。
+///
+/// ## 为什么用动词前缀而不是抄一份名单
+///
+/// 抄 CLI 的 `is_write_operation` 需要维护一份 413 个命令的映射，
+/// 且**新增命令时必然忘记登记**（本仓库反复踩到的「清单驱动」缺陷模式）。
+/// 改用动词前缀：新增命令只要遵循既有命名习惯就自动被覆盖。
+///
+/// 噪音控制：`get_*` / `list_*` / `read_*` 等纯读取**不记**，
+/// 与本项目既有约定一致（「纯只读列表类命令不记，避免审计噪音」）。
+pub(crate) fn is_audited_command(cmd: &str) -> bool {
+    // 只读：明确不记
+    const READ_PREFIXES: [&str; 10] = [
+        "get_", "list_", "read_", "fetch_", "query_", "search_", "check_", "test_", "scan_", "load_",
+    ];
+    if READ_PREFIXES.iter().any(|p| cmd.starts_with(p)) {
+        return false;
+    }
+    // 变更/敏感：记
+    const WRITE_PREFIXES: [&str; 14] = [
+        "add_", "update_", "delete_", "save_", "set_", "create_", "remove_", "import_", "export_",
+        "deploy", "exec", "upload_", "write_", "clear_",
+    ];
+    if WRITE_PREFIXES.iter().any(|p| cmd.starts_with(p)) {
+        return true;
+    }
+    // 其余（含 lan_*/im_* 实时协作）不记，避免噪音
+    false
+}
+
+#[cfg(test)]
+mod audit_classifier_tests {
+    //! `is_audited_command` 的规则测试。
+    //!
+    //! 回归背景（2026-10-14）：Web 端**没有命令级审计** —— 实测经 Web 执行
+    //! `add_todo`/`add_server` 后数据已落库，而 `audit_logs` 只有 `auth_login`；
+    //! 同样操作走 CLI 则正常留痕。Web 是公网入口，缺失更严重。
+
+    use super::is_audited_command as audited;
+
+    #[test]
+    fn write_commands_are_audited() {
+        for c in [
+            "add_todo", "update_todo", "delete_todo", "save_weekly_report",
+            "add_server", "delete_server", "set_setting", "create_repeat_instance",
+            "add_nginx_preset", "deploy_nginx_config", "exec_ssh_command",
+            "import_nginx_config", "export_data", "upload_file",
+        ] {
+            assert!(audited(c), "{} 是变更类命令，必须留痕", c);
+        }
+    }
+
+    #[test]
+    fn read_commands_are_not_audited_to_avoid_noise() {
+        // 与项目既有约定一致：「纯只读列表类命令不记，避免审计噪音」
+        for c in [
+            "get_all_servers", "list_sftp_dir", "read_log_file", "fetch_nginx_config",
+            "check_mfa_status", "test_smtp", "scan_directory", "load_config",
+            "db_query", "es_search",
+        ] {
+            assert!(!audited(c), "{} 是只读命令，不应产生审计噪音", c);
+        }
+    }
+
+    /// 实时协作类（lan_/im_）逐条上报会淹没审计表，明确不记。
+    #[test]
+    fn collaboration_traffic_is_not_audited() {
+        for c in ["lan_broadcast_todo_update", "im_send_message", "lan_get_peers"] {
+            assert!(!audited(c), "{} 属高频实时流量，不应逐条留痕", c);
+        }
     }
 }
