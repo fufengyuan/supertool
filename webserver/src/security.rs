@@ -169,6 +169,13 @@ pub fn requires_admin(cmd: &str) -> bool {
             | "git_force_push"
             | "git_push_tags"
             | "git_delete_remote_branch"
+            // ★ git_raw_command：**执行任意 git 子命令**，参数由调用方提供。
+            //   上面几条是按「具体危险动作」逐条枚举的，而这一条理论上
+            //   能表达**其中任何一个**（`git push --force`、`git branch -D` …）——
+            //   绕过本条即等于上面整张表失效。
+            //   桌面端未设门禁（单用户本机、用户本就拥有该仓库），
+            //   但 Web 是**公网入口**，管理员专属。
+            | "git_raw_command"
             // —— CLI 安装（写宿主）——
             | "install_cli"
             // —— WireGuard（改配置/删配置；连接开关是本机行为，单用户自用为主，不加 admin 门）——
@@ -957,6 +964,20 @@ mod tests {
     #[test]
     fn audit_query_is_admin_only() {
         assert!(requires_admin("audit_list"), "审计日志不应对普通用户开放");
+        // ★ git_raw_command 能表达**任意** git 子命令
+        // （`git push --force`、`git branch -D` …），
+        // 即绕过它等于 git_push/git_force_push 那张枚举表整体失效。
+        // Web 是公网入口，必须管理员专属。
+        assert!(
+            requires_admin("git_raw_command"),
+            "git_raw_command 可执行任意 git 子命令，必须管理员专属 —— \
+             否则普通用户可经由它绕过 git_push / git_force_push 的门禁"
+        );
+        // 反向：只读的 git 命令不该被误加门禁
+        assert!(
+            !requires_admin("read_file_content"),
+            "read_file_content 是只读文件预览，不应被加门禁（否则普通用户日常功能受损）"
+        );
         assert!(!requires_admin("get_all_todos"), "普通读命令不该被误加门禁");
     }
 

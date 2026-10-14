@@ -972,3 +972,49 @@ mod file_at_revision_shape_tests {
         );
     }
 }
+
+/// 读取仓库内某个文件的文本内容。
+///
+/// 原先只在 `tauri/src/commands/git.rs`（`read_file_content`），
+/// 前端 `useGitManager` 用它预览文件 —— **Web 端因此打不开文件**。
+/// 逻辑零 Tauri 耦合（`std::fs` + 路径拼接），故下沉供三端共用。
+///
+/// 保留原有的两道校验（对调用方友好，且能挡住误传目录）：
+/// 文件不存在 → 报错并回显路径；传的是目录 → 明确说明"不是文件"。
+pub fn git_read_file(repo_path: &str, file_path: &str) -> Result<String, String> {
+    let full = std::path::Path::new(repo_path).join(file_path);
+
+    if !full.exists() {
+        return Err(format!("文件不存在: {}", file_path));
+    }
+    if full.is_dir() {
+        return Err(format!("是目录，不是文件: {}", file_path));
+    }
+
+    std::fs::read_to_string(&full).map_err(|e| format!("读取文件失败: {}", e))
+}
+
+#[cfg(test)]
+mod read_file_tests {
+    //! `git_read_file` 的读取与校验契约。
+
+    use super::git_read_file;
+
+    #[test]
+    fn reads_file_and_rejects_directory_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello\n").unwrap();
+        let r = root.to_string_lossy().to_string();
+
+        assert_eq!(git_read_file(&r, "a.txt").unwrap(), "hello\n");
+
+        // 目录必须明确报"不是文件"，而不是抛一个模糊的 IO 错
+        let d = git_read_file(&r, "sub").unwrap_err();
+        assert!(d.contains("是目录"), "目录的错误应点明，实际 {}", d);
+
+        let m = git_read_file(&r, "nope.txt").unwrap_err();
+        assert!(m.contains("文件不存在"), "缺失文件的错误应点明，实际 {}", m);
+    }
+}

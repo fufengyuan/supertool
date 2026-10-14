@@ -939,6 +939,31 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // ===== Git 文件读取 / 原始命令（Web 补）=====
+        //
+        // - `read_file_content`：实现本轮下沉 `logic::git::git_read_file`
+        //   （原先只在 Tauri，Web 打不开文件预览）。
+        // - `git_raw_command`：core 早已实现，只是 Web 未注册。
+        //
+        // ★ `git_raw_command` 是**执行任意 git 子命令**的入口，
+        //   参数由调用方提供。Web 是公网入口，故已在
+        //   `security.rs::requires_admin` 里列为管理员专属
+        //   （与 git_push / git_force_push / git_delete_remote_branch 同级）。
+        "read_file_content" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let file_path = arg_str(&args, "filePath")?;
+            supertool_core::logic::git::git_read_file(&repo_path, &file_path)
+                .map(serde_json::Value::String)
+        }
+        "git_raw_command" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            let raw_args: Vec<String> = serde_json::from_value(arg_value(&args, "args"))
+                .map_err(|e| format!("args 参数格式错误: {}", e))?;
+            supertool_core::logic::git::git_raw_command(&repo_path, &raw_args)
+                .await
+                .map(serde_json::Value::String)
+        }
+
         // ===== 日志匹配 / 项目扫描 / Git 文件树与历史文件（Web 补）=====
         //
         // 逐个读过实现后确认**语义在 Web 成立**（都对**服务端主机**的
