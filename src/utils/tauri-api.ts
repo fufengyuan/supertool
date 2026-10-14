@@ -1074,9 +1074,12 @@ export function useDatabaseAPI() {
       // 的清理循环连 catch 都没有日志），失败是**静默**的：
       // 模块删不掉、残留行越积越多，界面上却看不出异常。
       //
-      // 本文件里有**两处**同名实现（1065 与 2979 行附近），
-      // 后者覆盖前者（见 CLAUDE.md「同名两组实现」条）——
-      // 所以**两处都要改**，只改一处等于没改。
+      // 本文件里有**两处同名实现**（`useDatabaseAPI` 的 return 与
+      // `getTauriAPI` 的 return，均在各自的 API 对象内），
+      // 另有一处 `TauriAPI` 接口声明（纯类型）。
+      // `getTauriAPI()` 通过 `database = useDatabaseAPI()` 引用前者 ——
+      // 两个对象各有自己的同名方法，**改一处不会影响另一处**，
+      // 所以**两处实现都要改**（接口声明仅是类型，不改也不影响运行）。
       //
       // 由 `scripts/probe_param_keys.py --writes` 扫 219 个命令发现。
       const res = await tauriInvoke<any>('delete_deploy_module', { moduleId })

@@ -369,8 +369,10 @@ describe('delete_deploy_module 的参数键名（同名实现 ×2）', () => {
   })
 
   /**
-   * ★ 本文件有两组同名实现、后者覆盖前者（CLAUDE.md 记过）——
-   *   所以**两处都必须发 `moduleId`**，只改一处等于没改。
+   * ★ 本文件有**两处同名实现**（分属 `useDatabaseAPI` 与 `getTauriAPI`
+   *   各自的 API 对象）——改一处**不会**影响另一处，
+   *   所以两处都必须发 `moduleId`。
+   *   （另有一处 `TauriAPI` 接口声明，纯类型、不影响运行。）
    *
    * 背景：桌面端 `module_id: String` + rename_all="camelCase" → 线上键 moduleId；
    * Web 分支读 moduleId；前端原先发 `module_id` → 两端都匹配不上。
