@@ -1,6 +1,16 @@
 [build]
 # rustc wrapper — uses sccache if available, else falls through to plain rustc
 rustc-wrapper = ".cargo/rustc-wrapper.sh"
+# ★ 关闭 incremental 编译。
+#
+# 本项目的 `target/debug/incremental` 会膨胀到数十 GB：它按 crate 版本累积
+# 增量缓存，反复 `cargo check` / `cargo test`（尤其是测试二进制）后长期不清理。
+# 已实际导致两次磁盘写满（ENOSPC）—— 表现为编译中途失败、甚至 python heredoc
+# 无法创建临时文件而静默不生效，排查成本高。
+#
+# 代价：改一行代码后重编稍慢（有 sccache 兜底，跨次编译命中率仍高），
+# 收益：磁盘占用稳定可控（debug 目录不再随编译次数单调增长）。
+incremental = false
 
 [target.aarch64-apple-darwin]
 linker = "cc"
