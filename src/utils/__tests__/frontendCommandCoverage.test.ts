@@ -71,13 +71,40 @@ function rustSource(): string {
  * 加新条目前先确认：这是有意保留的死代码，还是又一个"UI 摆着但功能不存在"。
  */
 const ALLOWED_MISSING: Record<string, string> = {
-  // ── 仅 API 声明、无任何调用方（死代码，不影响用户） ──
-  api_http_request: 'API 调试器的备用命令，当前无调用方',
-  api_requests_add: 'API 历史记录命令，当前未接入 UI（无调用方）',
+  // ── API 调试器（接口调试）的请求历史持久化：Web 端未实现 ──
+  //
+  // ⚠️ 这里**不是**"无调用方"——`ApiDebugger.vue` 确实会调用它们
+  // （`apiRequestsGetAll` 在挂载时加载历史、`apiRequestsAdd` 在发请求后存历史）。
+  // 实测打开接口调试会打 console：
+  //   [ApiDebugger] Load failed: Web 端暂未实现命令: api_requests_get_all
+  // 但**没有用户可见的错误提示**（异常被 catch），且工具的**核心功能
+  // （发送 HTTP 请求）在 Web 端照常可用** —— 只是"历史记录"这一项静默降级。
+  //
+  // 归入此类是因为「接口调试」本身就在
+  // `docs/web-unimplemented-domains.md` 的桌面端独占清单里。
+  // 若将来要在 Web 支持历史，需要建表 + dispatch 分支，而不是改这个白名单。
+  api_http_request: '接口调试的请求发送，Web 端未实现；调用方 ApiDebugger.vue（异常被 catch，核心功能不受影响）',
+  api_requests_add: '接口调试的历史写入，Web 端未实现；调用方 ApiDebugger.vue（静默降级）',
   api_requests_delete: '同上',
-  api_requests_get_all: '同上',
+  api_requests_get_all: '同上（挂载时加载历史，失败仅打 console）',
   api_requests_update: '同上',
-  upload_session_add: '分片上传会话命令，当前无调用方',
+
+  // ── 局域网协作广播：Web 端无此概念，静默 no-op ──
+  //
+  // 调用方 `useTodoSync.ts`（被 `useTodos.ts` 复用）。
+  // 关键：两处都用 `handleError(err, { showToast: false })` ——
+  // **刻意不打扰用户**。局域网协同依赖本机组播/发现，
+  // 在浏览器场景没有对应语义，编辑任务本身不受影响。
+  broadcast_task_update: '局域网协作广播（Web 无此概念）；调用方 useTodoSync 用 showToast:false 静默降级',
+  broadcast_task_comment: '同上',
+
+  // ── 以下确认**无任何调用方**（真正的死声明） ──
+  // 注意：判断"有无调用方"必须按**包装方法名**搜，
+  // 不能按命令名字符串搜 —— 我第一版就是这么错的，
+  // 把 9 个有调用方的命令误标成"无调用方"（见下方注释）。
+  assign_task: '仅 API 声明、无调用方（协同指派未接入 UI）',
+  screenshot: '仅 API 声明、无调用方',
+  upload_session_add: '仅 API 声明、无调用方（分片上传未接入 UI）',
   upload_session_cancel: '同上',
   upload_session_check_conflicts: '同上',
   upload_session_start: '同上',
@@ -134,6 +161,68 @@ describe('前端调用的命令必须在 Rust 侧存在', () => {
         '要么实现后端，要么从 UI 摘掉入口；若确属有意保留的死代码，' +
         '请加进 ALLOWED_MISSING 并写明理由：\n  ' +
         missing.join('\n  '),
+    ).toEqual([])
+  })
+})
+
+/**
+ * ★ 白名单里声称「无调用方」的条目，必须**真的**没有调用方。
+ *
+ * ## 为什么要这条
+ *
+ * 我第一版判定"有无调用方"时按**命令名字符串**在整个 `src/` 里搜，
+ * 得出 17 个"无调用方"—— **其中 9 个是错的**：
+ * 调用方写的是包装方法名（`.apiRequestsAdd(...)`），
+ * 而不是命令名字符串（`'api_requests_add'`）。
+ * 把有调用方的命令标成"死代码"，会误导后来者直接删掉它。
+ *
+ * ## 判定方式
+ *
+ * 白名单条目的理由里若出现"无调用方"，则：
+ *   ① 从 `tauri-api.ts` 里找出该命令的包装方法名；
+ *   ② 在 src/ 全域（排除 tauri-api.ts 与 __tests__）搜 `.<方法名>(`；
+ *   ③ 必须为 0 处，否则失败。
+ *
+ * 反向也查：理由里**没有**写"无调用方"的条目，若实际也搜不到调用方，
+ * 不算错误（可能是桌面端独占但仍有调用方），故只做单向断言。
+ */
+describe('白名单中「无调用方」的说法必须属实', () => {
+  function wrapperNameFor(cmd: string, src: string): string | null {
+    // 形态：  methodName: ... tauriCall('cmd' ...)   或跨行写法
+    const lines = src.split('\n')
+    for (const line of lines) {
+      if (line.includes(`'${cmd}'`) || line.includes(`"${cmd}"`)) {
+        const m = line.match(/^\s*([A-Za-z][A-Za-z0-9_]*)\s*:/)
+        if (m) return m[1]
+      }
+    }
+    return null
+  }
+
+  it('声称无调用方的条目，确实搜不到调用点', () => {
+    const apiEntry = Object.entries(FRONTEND).find(([k]) => k.includes('tauri-api.ts'))
+    expect(apiEntry, '未扫到 tauri-api.ts').toBeTruthy()
+    const apiSrc = apiEntry![1]
+
+    const bad: string[] = []
+    let checked = 0
+    for (const [cmd, reason] of Object.entries(ALLOWED_MISSING)) {
+      if (!reason.includes('无调用方')) continue
+      checked++
+      const fn = wrapperNameFor(cmd, apiSrc)
+      if (!fn) continue // 找不到包装方法，跳过（由别的机制覆盖）
+      for (const [path, src] of Object.entries(FRONTEND)) {
+        if (path.includes('__tests__') || path.includes('tauri-api.ts')) continue
+        if (new RegExp(`\\.${fn}\\s*\\(`).test(src)) {
+          bad.push(`${cmd} 声称"无调用方"，但 .${fn}() 被 ${path} 调用`)
+        }
+      }
+    }
+    expect(checked, '没有被检查的条目 —— 理由文案可能变了').toBeGreaterThan(3)
+    expect(
+      bad,
+      '白名单理由与实际不符（判断"有无调用方"必须按**包装方法名**搜，不是命令名）：\n  ' +
+        bad.join('\n  '),
     ).toEqual([])
   })
 })
