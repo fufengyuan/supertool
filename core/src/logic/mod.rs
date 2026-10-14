@@ -40,6 +40,7 @@ pub mod settings;
 pub mod ssh_ops;
 pub mod todo;
 pub mod weekly;
+pub mod assistant_skills_ops;
 pub mod audit;
 pub mod assistant_sessions;
 

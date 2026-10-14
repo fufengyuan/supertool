@@ -95,8 +95,13 @@ def collect_gaps(verbose=False):
                 continue
             t = open(p, encoding='utf-8', errors='ignore').read()
             # 风格②：API 方法名
+            # ★ 三种调用风格都要覆盖（漏一种就会误判"没有缺口"）：
+            #   getTauriAPI().foo() / api.foo() / tauriAPI.foo()
+            #   api().foo()      ← **函数式** API：本会话实际漏过它，
+            #                      导致 `assistant_list_skills` 没被发现，
+            #                      直到全页面巡检才暴露「读取技能失败：暂未实现」
             for mm in re.finditer(
-                r'(?:getTauriAPI\(\)|api|tauriAPI)(?:\s*as\s+any)?\s*\.\s*([A-Za-z][A-Za-z0-9_]*)\s*\(',
+                r'(?:getTauriAPI\(\)|tauriAPI|api)(?:\(\))?(?:\s*as\s+any)?\s*\.\s*([A-Za-z][A-Za-z0-9_]*)\s*\(',
                 t,
             ):
                 c = m2c.get(mm.group(1))

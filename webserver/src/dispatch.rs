@@ -1071,6 +1071,90 @@ async fn dispatch_command(
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
 
+        // ===== AI 模型激活 / 测试 / 拉取列表（Web 补）=====
+        //
+        // 与技能同批：**修正盘点脚本后**才暴露出来的（脚本原先漏了
+        // `api().foo()` 函数式调用风格，本会话 7 个命令因此一直没被统计）。
+        //
+        // 这三组是「设置 → AI 模型」的核心动作：
+        //   get/set_active_ai_model  选择当前生效的模型（纯 core 委托，已接）
+        //
+        // ⚠️ `test_ai_model` / `test_ai_model_raw` / `fetch_ai_models`
+        //   **本轮未接**：它们的实现落在 Tauri 的 `assistant/llm` 模块里
+        //   （`stream_completion` / `ChatRequest` / `clip` 等），
+        //   要接必须先把这个模块整体下沉到 core —— 那是独立工程，
+        //   不是"补一根线"。我一开始写成了
+        //   `supertool_core::commands_assistant::test_ai_model_core`，
+        //   而**该模块根本不存在**（凭空臆造），编译当场报错才发现。
+        //   结论：这三条归入"待下沉"，与助手本体同类。
+        // 实现全在 core（`ai_provider.rs` / `assistant/llm.rs`），
+        // 逐个确认过**零 Tauri 耦合**（`test_ai_model` 的流式 collector
+        // 是把增量累加到 String，不是事件推送）。
+        "get_active_ai_model" => state
+            .core
+            .get_active_ai_model()
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "set_active_ai_model" => {
+            let provider_id = arg_str(&args, "providerId")?;
+            let model_id = arg_str(&args, "modelId")?;
+            state
+                .core
+                .set_active_ai_model(&provider_id, &model_id)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+        "assistant_set_skill_enabled" => {
+            let id = arg_str(&args, "id")?;
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            state
+                .core
+                .assistant_set_skill_enabled(&id, enabled)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "assistant_reset_builtin_skills" => state
+            .core
+            .assistant_reset_builtin_skills()
+            .await
+            .map_err(|e| e.to_string()),
+
+        // ===== AI 助手技能（Web 补）=====
+        //
+        // 2026-10-14 **全页面巡检**发现的缺口 —— 逐个功能测试时没暴露，
+        // 因为它是"设置 → AI 模型 → 技能"子区域，且错误只在异步加载时
+        // 一闪而过（读作「读取技能失败：Web 端暂未实现命令: …」）。
+        //
+        // 我的盘点脚本当时也漏了它：调用链是 `api().assistantListSkills()`
+        // （**函数式** API），而脚本正则只匹配 `api.` / `getTauriAPI().`。
+        // 已修脚本，并补上这三个命令。
+        //
+        // 注意：这三个不是"助手本体"（那个依赖 AppHandle 流式事件，
+        // 属架构边界）。技能是**普通 CRUD**，实现已下沉
+        // `core::logic::assistant_skills_ops`，三端共用。
+        // 其中 save 的 `builtin` 防篡改校验是安全语义，必须走同一份实现。
+        "assistant_list_skills" => state
+            .core
+            .assistant_list_skills()
+            .await
+            .map_err(|e| e.to_string()),
+        "assistant_save_skill" => {
+            let skill = arg_value(&args, "skill");
+            state
+                .core
+                .assistant_save_skill(skill)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "assistant_delete_skill" => {
+            let id = arg_str(&args, "id")?;
+            state
+                .core
+                .assistant_delete_skill(&id)
+                .await
+                .map_err(|e| e.to_string())
+        }
+
         // ===== AI 提供商配置（Web 补）=====
         //
         // 这三个是「设置 → AI 模型」的读写接口，也是 AI 助手的前置步骤

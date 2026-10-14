@@ -357,12 +357,9 @@ use supertool_core::db::assistant_skills::AssistantSkill;
 /// 技能列表（含停用项，设置页管理用）
 #[tauri::command(rename_all = "camelCase")]
 pub async fn assistant_list_skills(core: State<'_, CoreService>) -> Result<Value, String> {
-    let skills = core
-        .db_read(|conn| {
-            supertool_core::db::assistant_skills::list_skills(conn).map_err(|e| e.to_string())
-        })?
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(&skills).map_err(|e| e.to_string())
+    // 实现已下沉 core（三端共用，见 CLAUDE.md 第 19 条）。
+    // 原先只在这里，导致 Web 的「设置 → AI 模型 → 技能」显示"暂未实现"。
+    core.assistant_list_skills().await
 }
 
 /// 新建/保存技能。builtin 标记以库内现值为准（前端不可篡改）；新技能自动生成 id。
@@ -371,30 +368,9 @@ pub async fn assistant_save_skill(
     core: State<'_, CoreService>,
     skill: Value,
 ) -> Result<Value, String> {
-    let mut s: AssistantSkill =
-        serde_json::from_value(skill).map_err(|e| format!("解析技能失败: {e}"))?;
-    if s.id.trim().is_empty() {
-        s.id = format!("skill-{}", chrono::Utc::now().timestamp_millis());
-    }
-    s.name = s.name.trim().to_string();
-    if s.name.is_empty() {
-        return Err("技能名称不能为空".to_string());
-    }
-    if s.prompt.trim().is_empty() {
-        return Err("技能提示词不能为空".to_string());
-    }
-    s.builtin = core
-        .db_read(|conn| {
-            supertool_core::db::assistant_skills::get_skill(conn, &s.id)
-                .map(|opt| opt.map(|e| e.builtin).unwrap_or(false))
-                .map_err(|e| e.to_string())
-        })?
-        .map_err(|e| e.to_string())?;
-    core.db_write(|conn| {
-        supertool_core::db::assistant_skills::save_skill(conn, &s).map_err(|e| e.to_string())
-    })?
-    .map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": true, "id": s.id }))
+    // 实现已下沉 core（三端共用）。★ 其中的 `builtin` 防篡改校验
+    // 是安全语义，必须走同一份实现，不能在两端各写一遍。
+    core.assistant_save_skill(skill).await
 }
 
 /// 切换技能启用状态（独立于 save_skill：不得影响内置技能版本，否则会阻断后续文案升级）
@@ -404,25 +380,16 @@ pub async fn assistant_set_skill_enabled(
     id: String,
     enabled: bool,
 ) -> Result<Value, String> {
-    let n = core
-        .db_write(|conn| {
-            supertool_core::db::assistant_skills::set_skill_enabled(conn, &id, enabled)
-                .map_err(|e| e.to_string())
-        })?
-        .map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": n > 0 }))
+    // 实现已下沉 core（三端共用）。注意切换启用**独立于 save**，
+    // 不影响内置技能版本 —— 否则会阻断后续文案升级。
+    core.assistant_set_skill_enabled(&id, enabled).await
 }
 
 /// 删除技能（内置技能删除后可用「恢复默认」找回）
 #[tauri::command(rename_all = "camelCase")]
 pub async fn assistant_delete_skill(core: State<'_, CoreService>, id: String) -> Result<Value, String> {
-    let n = core
-        .db_write(|conn| {
-            supertool_core::db::assistant_skills::delete_skill(conn, &id)
-                .map_err(|e| e.to_string())
-        })?
-        .map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": n > 0 }))
+    // 实现已下沉 core（三端共用）。
+    core.assistant_delete_skill(&id).await
 }
 
 /// 恢复内置技能默认文案（用户自建技能不受影响）
