@@ -575,28 +575,11 @@ pub fn remove_bg_cancel() -> bool {
 /// 只清理本模块产物，不触碰 tmp 顶层其他模块（lan/cicd 等）的临时文件。
 #[tauri::command(rename_all = "camelCase")]
 pub fn clean_temp_dir(max_age_hours: u64) -> Result<u64, String> {
-    let image_dir = output_dir();
-    if !image_dir.exists() {
-        return Ok(0);
-    }
-    let now = std::time::SystemTime::now();
-    let mut deleted = 0u64;
-    for entry in std::fs::read_dir(&image_dir).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            if let Ok(metadata) = path.metadata() {
-                if let Ok(modified) = metadata.modified() {
-                    if let Ok(duration) = now.duration_since(modified) {
-                        if duration.as_secs() > max_age_hours.saturating_mul(3600) {
-                            let _ = std::fs::remove_file(&path);
-                            deleted += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(deleted)
+    log::info!("[Tauri CMD] clean_temp_dir() called, max_age_hours={}", max_age_hours);
+    // 实现已下沉 core（三端共用）。原先这里手写一份清理逻辑，
+    // 我在 Web 接线时又抄了一份 —— 结果抄丢了 `is_file()` 守卫。
+    // 现统一到 `core::logic::file_ops::clean_image_temp_dir`。
+    supertool_core::logic::file_ops::clean_image_temp_dir(max_age_hours)
 }
 
 // ==================== rembg 环境状态与安装 ====================

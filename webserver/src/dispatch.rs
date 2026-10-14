@@ -990,26 +990,12 @@ async fn dispatch_command(
         })),
         "clean_temp_dir" => {
             let max_age_hours = args.get("maxAgeHours").and_then(|v| v.as_u64()).unwrap_or(24);
-            // 与桌面端同一处：data_dir/tmp/image（见 tauri/commands/image.rs::output_dir）
-            let dir = supertool_core::logic::data_dir::tmp_dir().join("image");
-            if !dir.exists() {
-                return Ok(serde_json::json!(0u64));
-            }
-            let now = std::time::SystemTime::now();
-            let mut deleted = 0u64;
-            for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
-                let path = entry.path();
-                let too_old = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| now.duration_since(t).ok())
-                    .map(|d| d.as_secs() / 3600 >= max_age_hours)
-                    .unwrap_or(false);
-                if too_old && std::fs::remove_file(&path).is_ok() {
-                    deleted += 1;
-                }
-            }
+            // 逻辑已下沉 core（与桌面端**同一份**）。
+            // 我先前在 Web 手抄了一份，抄丢了 `path.is_file()` 守卫、
+            // 且阈值边界写成 `as_secs()/3600 >= n`（差一小时）——
+            // 两处差异都不报错、不会有测试变红，只有逐行对照才发现。
+            // 这就是"同一事实两处定义必然漂移"，故改为调用 core。
+            let deleted = supertool_core::logic::file_ops::clean_image_temp_dir(max_age_hours)?;
             Ok(serde_json::json!(deleted))
         }
         "wireguard_passwordless_install" => {
