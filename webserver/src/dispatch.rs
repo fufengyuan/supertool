@@ -939,6 +939,29 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // ===== 部署预检：工具链探测（Web 补）=====
+        //
+        // `check_java` / `check_maven` / `check_node` 是 CI/CD 配置向导的
+        // **前置步骤**（`useDeployPreflight` 逐项调用，结果决定能否继续）。
+        // core 早已实现（`logic::cicd_tools`）、Tauri 侧只是纯委托，
+        // 但 Web 未注册 → 部署预检在浏览器里走不到底。
+        //
+        // 注意：这里探测的是**服务端主机**的工具链，
+        // 与桌面端"探测本机"语义一致（Web 版就跑在那台主机上）。
+        // 参数 `javaHome`/`mavenHome`/`nodeHome` 可选，用于指定自定义安装路径。
+        "check_java" => Ok(serde_json::to_value(
+            supertool_core::logic::cicd_tools::check_java(arg_str_opt(&args, "javaHome")),
+        )
+        .map_err(|e| e.to_string())?),
+        "check_maven" => Ok(serde_json::to_value(
+            supertool_core::logic::cicd_tools::check_maven(arg_str_opt(&args, "mavenHome")),
+        )
+        .map_err(|e| e.to_string())?),
+        "check_node" => Ok(serde_json::to_value(
+            supertool_core::logic::cicd_tools::check_node(arg_str_opt(&args, "nodeHome")),
+        )
+        .map_err(|e| e.to_string())?),
+
         // 提交历史（Web 补）：Git 面板 / 项目页要用，实现已下沉 core。
         "get_git_commits" => {
             let repo_path = arg_str(&args, "repoPath")?;
