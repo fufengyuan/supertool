@@ -35,14 +35,27 @@ const FILES = import.meta.glob('/src/views/image/ImageProcessor.vue', {
 
 /**
  * 已确认「只能在桌面客户端所在主机执行」的 API
- * （下载/安装本地 AI 模型、取消进程内任务）。
+ * （下载/安装本地 AI 模型、跑模型推理、取消进程内任务）。
  *
- * ⚠️ 判定依据是**读实现**，不是看名字：
- *   rembgInstall / aiModelEnsure → 服务端 pip 安装 + 模型下载
- *   removeBgCancel               → 取消桌面进程内任务表里的任务
- * 而 `imageRemoveBg`（抠图本体）由 `runCutout` 自行守卫，故不在此列。
+ * ⚠️ 判定依据是**读实现**，不是看名字。逐个核对过调用方：
+ *   imageRemoveBg   → runCutout      （rembg 模型推理）
+ *   aiLamaInpaint   → runErase       （lama 模型推理）
+ *   rembgInstall    → installRembg   （本机 pip 安装 + 下载模型）
+ *   aiModelEnsure   → ensureAiModel  （本机下载 AI 模型）
+ *   removeBgCancel  → cancelRemoveBg（取消桌面进程内任务表的抠图任务）
+ *
+ * ★ 清单必须**覆盖全部调用点**：我第一版只列了 3 个，
+ *   漏了 `imageRemoveBg` / `aiLamaInpaint` —— 那两个函数**当下**有守卫，
+ *   但将来谁删掉守卫，测试**不会变红**。
+ *   "防线只覆盖了部分已知点" 比 "没有防线" 更危险，因为它会让人以为有保护。
  */
-const DESKTOP_ONLY_APIS = ['rembgInstall', 'removeBgCancel', 'aiModelEnsure']
+const DESKTOP_ONLY_APIS = [
+  'imageRemoveBg',
+  'aiLamaInpaint',
+  'rembgInstall',
+  'aiModelEnsure',
+  'removeBgCancel',
+]
 
 function source(): string {
   const hit = Object.entries(FILES).find(([k]) => k.endsWith('ImageProcessor.vue'))
