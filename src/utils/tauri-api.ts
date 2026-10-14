@@ -440,25 +440,61 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
     headers['Authorization'] = `Bearer ${token}`
   }
 
-  // 应用层报文加密（在 TLS 之上再加一层，见 msg-crypto.ts 的能力边界说明）。
-  // 服务端不可用/浏览器不支持时**自动降级为明文**，绝不因加密失败而让功能不可用。
-  const plainBody = JSON.stringify({ cmd: command, args })
-  let body = plainBody
-  let sentSeq: number | null = null
-  const enc = await encryptRequest(plainBody)
-  if (enc) {
-    body = enc.body
-    sentSeq = enc.seq
-    headers[ENCRYPTED_HEADER] = '1'
-  }
+   // 应用层报文加密（在 TLS 之上再加一层，见 msg-crypto.ts 的能力边界说明）。
+   // 服务端不可用/浏览器不支持时**自动降级为明文**，绝不因加密失败而让功能不可用。
+   const plainBody = JSON.stringify({ cmd: command, args })
 
-  const res = await fetch(`${API_BASE}/api/invoke`, {
-    method: 'POST',
-    headers,
-    // 同源请求也显式带上 Cookie（部分浏览器/嵌入式 webview 的默认策略不统一）
-    credentials: 'same-origin',
-    body,
-  })
+   /** 发一次请求；返回响应负载与「是否因加密会话失效而失败」。 */
+   const sendOnce = async (): Promise<{ res: Response; payload: any; sessionDead: boolean }> => {
+     const sendHeaders = { ...headers }
+     let body = plainBody
+     let sentSeq: number | null = null
+     const enc = await encryptRequest(plainBody)
+     if (enc) {
+       body = enc.body
+       sentSeq = enc.seq
+       sendHeaders[ENCRYPTED_HEADER] = '1'
+     }
+     const r = await fetch(`${API_BASE}/api/invoke`, {
+       method: 'POST',
+       headers: sendHeaders,
+       // 同源请求也显式带上 Cookie（部分浏览器/嵌入式 webview 的默认策略不统一）
+       credentials: 'same-origin',
+       body,
+     })
+     const payload = await readMaybeEncryptedJson(r, sentSeq)
+     // 服务端中间件对**请求体**解密失败时返回明文
+     // `{success:false, error:"报文解密失败"}`（不泄露细节，防成解密预言机）。
+     // 典型成因：服务端重启后会话密钥已换，而浏览器仍持旧会话。
+     const sessionDead =
+       !!enc &&
+       payload != null &&
+       payload.success === false &&
+       typeof payload.error === 'string' &&
+       payload.error.includes('报文解密失败')
+     return { res: r, payload, sessionDead }
+   }
+
+   const first = await sendOnce()
+   let res = first.res
+   let resultPayload = first.payload
+   const { sessionDead } = first
+
+   // ★ 会话失效自愈：重建会话后**重试一次**。
+   //
+   // 响应侧早有同样的自愈（readMaybeEncryptedJson 里
+   // 「解密失败（多为服务端重启导致会话失效）→ resetCryptoSession()」），
+   // 但**请求侧此前没有**：服务端重启后浏览器持旧会话密钥，
+   // 每个请求都被中间件以「报文解密失败」拒绝，用户只能看到一串
+   // 「加载失败」，必须手动刷新页面才能恢复
+   // （2026-10-14 重编重启服务后在 /alert 实测到，刷新即自愈）。
+   // 只重试一次：若新会话仍失败说明不是会话问题，继续报错而不是循环。
+   if (sessionDead) {
+     resetCryptoSession()
+     const retry = await sendOnce()
+     res = retry.res
+     resultPayload = retry.payload
+   }
 
   // 凭证失效自愈：服务端密钥轮换/数据目录切换后，旧 token 会 InvalidSignature。
   // 自动清除并跳登录页，避免"页面能开但所有接口报 token 无效"的僵尸状态。
@@ -471,7 +507,9 @@ async function invokeWeb(command: string, args: Record<string, unknown>): Promis
     return { success: false, error: '登录已过期，请重新登录' }
   }
 
-  const data = await readMaybeEncryptedJson(res, sentSeq)
+  // 响应已由 `sendOnce` 内的 readMaybeEncryptedJson 解出（含会话失效重试），
+  // 这里直接复用，不再二次读取。
+  const data = resultPayload
   // 业务层 token 失效（HTTP 200 但 error 含签名/无效字样）同样自愈
   if (!isStandardResponse(data) && typeof data?.error === 'string'
       && /token|InvalidSignature|无效/i.test(data.error) && /token|签名/i.test(data.error)) {
