@@ -1063,7 +1063,23 @@ export function useDatabaseAPI() {
       return res.success ? res.data : { success: false, error: res.error }
     },
     deleteDeployModule: async (moduleId: string): Promise<any> => {
-      const res = await tauriInvoke<any>('delete_deploy_module', { module_id: moduleId })
+      // ★ 线上键必须是 `moduleId`（camelCase）。
+      //
+      // 桌面端签名是 `module_id: String` + `#[tauri::command(rename_all = "camelCase")]`
+      //   → Tauri 实际接受的键是 **moduleId**；
+      // Web 分支也是 `arg_str(&args, "moduleId")`。
+      // 而这里原先发 `module_id` —— **两端都匹配不上**，
+      // 删除部署模块必然 `missing param: moduleId`；
+      // 又因调用方 `useCicdConfig.ts` 把它包在 try/catch（且第 942 行
+      // 的清理循环连 catch 都没有日志），失败是**静默**的：
+      // 模块删不掉、残留行越积越多，界面上却看不出异常。
+      //
+      // 本文件里有**两处**同名实现（1065 与 2979 行附近），
+      // 后者覆盖前者（见 CLAUDE.md「同名两组实现」条）——
+      // 所以**两处都要改**，只改一处等于没改。
+      //
+      // 由 `scripts/probe_param_keys.py --writes` 扫 219 个命令发现。
+      const res = await tauriInvoke<any>('delete_deploy_module', { moduleId })
       return res.success ? res.data : { success: false, error: res.error }
     },
     // ── CICD Scan ──
@@ -2977,7 +2993,9 @@ export function getTauriAPI(): TauriAPI {
       return res.success ? res.data : { success: false, error: res.error }
     },
     deleteDeployModule: async (moduleId: string) => {
-      const res = await tauriInvoke<any>('delete_deploy_module', { module_id: moduleId })
+      // ★ 键名必须是 `moduleId`（详见本文件前一处同名实现的完整说明）。
+      //   本文件存在两组同名实现、后者覆盖前者 —— 两处必须同时改。
+      const res = await tauriInvoke<any>('delete_deploy_module', { moduleId })
       return res.success ? res.data : { success: false, error: res.error }
     },
     scanProject: async (localPath: string) => {

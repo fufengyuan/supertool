@@ -354,3 +354,50 @@ describe('deleteTag 的参数键名', () => {
     ).toBe('name')
   })
 })
+
+describe('delete_deploy_module 的参数键名（同名实现 ×2）', () => {
+  const FILES = import.meta.glob('/src/utils/tauri-api.ts', {
+    query: '?raw', import: 'default', eager: true,
+  }) as Record<string, string>
+
+  it('扫描本身有效：同名实现必须仍是 2 处', () => {
+    const hit = Object.entries(FILES).find(([k]) => k.endsWith('utils/tauri-api.ts'))
+    expect(hit, '未扫到 tauri-api.ts（glob 路径可能写错）').toBeTruthy()
+    const src = hit![1]
+    const n = (src.match(/'delete_deploy_module',\s*\{/g) || src.match(/"delete_deploy_module",\s*\{/g) || []).length
+    expect(n, '同名实现数量变了（合并或新增），请同步本测试').toBe(2)
+  })
+
+  /**
+   * ★ 本文件有两组同名实现、后者覆盖前者（CLAUDE.md 记过）——
+   *   所以**两处都必须发 `moduleId`**，只改一处等于没改。
+   *
+   * 背景：桌面端 `module_id: String` + rename_all="camelCase" → 线上键 moduleId；
+   * Web 分支读 moduleId；前端原先发 `module_id` → 两端都匹配不上。
+   * 又因调用方把删除包在 try/catch（清理循环连日志都没有），失败是**静默**的：
+   * 模块删不掉、残留行越积越多，界面上看不出异常。
+   * 由 `scripts/probe_param_keys.py --writes` 扫 219 个命令发现。
+   */
+  it('两处实现都必须发送 moduleId', () => {
+    const hit = Object.entries(FILES).find(([k]) => k.endsWith('utils/tauri-api.ts'))
+    expect(hit, '未扫到 tauri-api.ts（glob 路径可能写错）').toBeTruthy()
+    const src = hit![1]
+    const sites = [...src.matchAll(/'delete_deploy_module',\s*\{([^}]*)\}/g)].map(m => m[1])
+    expect(sites.length, '实现数量').toBe(2)
+    for (const [i, keys] of sites.entries()) {
+      // ★ 断言"发送的对象键**是** moduleId"，而不是"文本里出现 moduleId" ——
+      //   写成 /\bmoduleId\b/ 会被 `{ module_id: moduleId }` 蒙过
+      //   （值里也含这个词），我第一版就是这样，探针模拟漏改一处仍全绿。
+      const sentKey = keys.split(':')[0].trim()
+      const keyIsModuleId =
+        /^(moduleId,?|moduleId)$/.test(keys.trim().replace(/,$/, '')) ||
+        /^moduleId\s*:/.test(sentKey + ':')
+      expect(
+        keyIsModuleId,
+        `第 ${i + 1} 处 delete_deploy_module 发送的**对象键**必须是 moduleId（camelCase）。\n\
+         实际: { ${keys.trim()} } —— 后端两端都只认 moduleId，\n\
+         发 module_id 会让删除静默失败（调用方包了 try/catch）。`,
+      ).toBe(true)
+    }
+  })
+})
