@@ -107,23 +107,6 @@ pub async fn dispatch_generated(
             let algorithm = arg_str(&args, "algorithm")?;
             serde_json::to_value(state.core.generate_totp(&secret, digits, period, &algorithm).await?).map_err(|e| e.to_string())
         },
-        // ===== mfa :: parse_otp_auth_uri =====
-        //
-        // 实现已下移到 core（`logic::mfa::parse_otp_auth_uri`）。
-        // 此前只在 Tauri 层，导致 Web 端「添加 MFA 账户」粘贴标准的
-        // `otpauth://` 链接会失败（报「Web 端暂未实现命令: mfa_parse_uri」）
-        // —— 而粘贴该链接是添加 MFA 账户的主流方式（扫码得到的就是它）。
-        "mfa_parse_uri" => {
-            let uri = arg_str(&args, "uri")?;
-            // core 返回的是**自带信封**的 `{success, data:{...}}`（与 Tauri 命令一致），
-            // 而 dispatch 外层还会再包一次 `{success, data}` —— 直接返回就成了
-            // 双层信封。前端 `tauriCall` 只解一层，于是拿到的是信封本身，
-            // `result.secret` 为 undefined，表现为「粘贴 otpauth 链接后
-            // 名称显示『未命名』、密钥为空」。
-            // 这里取出内层 data，让最终形状与 Tauri 路径一致。
-            let v = supertool_core::logic::mfa::parse_otp_auth_uri(&uri)?;
-            Ok(v.get("data").cloned().unwrap_or(v))
-        },
         // ===== nginx :: get_all_nginx_presets =====
         "get_all_nginx_presets" => {
             serde_json::to_value(state.core.get_all_nginx_presets().await?).map_err(|e| e.to_string())
@@ -305,6 +288,62 @@ pub async fn dispatch_generated(
             let preset_id = arg_str(&args, "presetId")?;
             let config_text = arg_str(&args, "configText")?;
             serde_json::to_value(state.core.import_nginx_config(&preset_id, &config_text).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: get_nginx_preset_targets =====
+        "get_nginx_preset_targets" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            serde_json::to_value(state.core.get_nginx_preset_targets(&preset_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: detect_acme_sh =====
+        "detect_acme_sh" => {
+            let server_id = arg_str(&args, "serverId")?;
+            serde_json::to_value(state.core.detect_acme_sh(&server_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: issue_nginx_cert =====
+        "issue_nginx_cert" => {
+            let cert_id = arg_str(&args, "certId")?;
+            serde_json::to_value(state.core.issue_nginx_cert(&cert_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: renew_nginx_cert =====
+        "renew_nginx_cert" => {
+            let cert_id = arg_str(&args, "certId")?;
+            serde_json::to_value(state.core.renew_nginx_cert(&cert_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: get_www_dirs_by_preset =====
+        "get_www_dirs_by_preset" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            serde_json::to_value(state.core.get_www_dirs_by_preset(&preset_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: delete_nginx_www_dir =====
+        "delete_nginx_www_dir" => {
+            let id = arg_str(&args, "id")?;
+            serde_json::to_value(state.core.delete_nginx_www_dir(&id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: upload_nginx_www_dir =====
+        "upload_nginx_www_dir" => {
+            let id = arg_str(&args, "id")?;
+            let local_dir = arg_str(&args, "localDir")?;
+            serde_json::to_value(state.core.upload_nginx_www_dir(&id, &local_dir).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: clean_nginx_www_dir =====
+        "clean_nginx_www_dir" => {
+            let id = arg_str(&args, "id")?;
+            serde_json::to_value(state.core.clean_nginx_www_dir(&id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: get_nginx_logs_by_preset =====
+        "get_nginx_logs_by_preset" => {
+            let preset_id = arg_str(&args, "presetId")?;
+            serde_json::to_value(state.core.get_logs_by_preset(&preset_id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: delete_nginx_log =====
+        "delete_nginx_log" => {
+            let id = arg_str(&args, "id")?;
+            serde_json::to_value(state.core.delete_nginx_log(&id).await?).map_err(|e| e.to_string())
+        },
+        // ===== nginx :: resolve_nginx_log_server =====
+        "resolve_nginx_log_server" => {
+            let id = arg_str(&args, "id")?;
+            serde_json::to_value(state.core.resolve_nginx_log_server(&id).await?).map_err(|e| e.to_string())
         },
         // ===== servers :: update_server_group =====
         "update_server_group" => {

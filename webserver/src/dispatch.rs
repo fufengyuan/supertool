@@ -821,6 +821,27 @@ async fn dispatch_command(
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
+        // ===== MFA：解析 otpauth:// 链接 =====
+        //
+        // ⚠️ 这条**必须留在手写的 dispatch.rs**，不能放进
+        // `dispatch_generated.rs`：后者是 `scripts/gen_dispatch_v2.py` 的产物
+        // （文件头就写着「请勿手动编辑，重新生成即可覆盖」）。
+        //
+        // 我先前正是手加进了生成文件（提交 3087ddb4），
+        // 这次重跑生成器就把 `mfa_parse_uri` **静默抹掉**了 ——
+        // 是新增的回归测试 `previously_missing_web_commands_stay_registered`
+        // 当场抓出来的。也就是说：改在生成文件里的东西等于没改。
+        "mfa_parse_uri" => {
+            let uri = arg_str(&args, "uri")?;
+            // core 返回的是**自带信封**的 `{success, data:{...}}`
+            // （与 Tauri 命令契约一致），而 dispatch 外层还会再包一次
+            // `{success, data}` —— 直接返回就成了双层信封，
+            // 前端 `tauriCall` 只解一层，会拿到信封本身、
+            // `result.secret` 为 undefined（表现为名称显示「未命名」、密钥为空）。
+            // 因此取内层 data，让最终形状与 Tauri 路径一致。
+            let v = supertool_core::logic::mfa::parse_otp_auth_uri(&uri)?;
+            Ok(v.get("data").cloned().unwrap_or(v))
+        }
         "get_git_repos" => {
             state.core.db_read(|conn| supertool_core::db::git_repo::get_all(conn).map_err(|e| e.to_string()))?
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
@@ -1624,5 +1645,105 @@ mod audit_classifier_tests {
         for c in ["lan_broadcast_todo_update", "im_send_message", "lan_get_peers"] {
             assert!(!audited(c), "{} 属高频实时流量，不应逐条留痕", c);
         }
+    }
+}
+
+#[cfg(test)]
+mod web_command_gap_regression_tests {
+    //! 已补齐的 Web 命令缺口，不得再次静默消失。
+    //!
+    //! ## 背景
+    //!
+    //! 2026-10-14 用「前端调用 vs Web 注册」做全量盘点时，发现一批
+    //! **桌面有、Web 无**的命令 —— 而它们大多只是漏接一根线：
+    //!
+    //! - `get_git_branches`：CI/CD 配置向导要按**远程 URL** 拉分支
+    //!   （尚未克隆阶段），缺失导致流程在 Web 走不下去
+    //! - `issue_nginx_cert` / `renew_nginx_cert` / `detect_acme_sh`、
+    //!   `get_www_dirs_by_preset` / `get_nginx_logs_by_preset` 等：
+    //!   其实 core 早已实现，只是 `dispatch_generated.rs` 是**上次改动前**
+    //!   生成的 —— 源码演进让它们变成"可自动生成的纯直通"，却没重跑生成器。
+    //! - 审计 `audit_list`、磁盘清理 7 个命令、`get_data_dir` 等同型。
+    //!
+    //! ## 为什么要专门钉一份清单
+    //!
+    //! 这类缺失**不报错、不崩溃**：前端 `catch` 后只是列表为空 / toast 一闪，
+    //! 而且 `dispatch_generated.rs` 是机器生成的，重构时很容易被覆盖回旧状态。
+    //! 所以显式钉住"这些命令必须在"，一旦掉回去 CI 立刻红。
+
+    /// 从三个 dispatch 源文件里收集所有已注册命令名。
+    fn registered() -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for src in [
+            include_str!("dispatch.rs"),
+            include_str!("dispatch_generated.rs"),
+            include_str!("dispatch_verbatim.rs"),
+        ] {
+            // 只取 match 分支形态："cmd" =>
+            let mut idx = 0usize;
+            while let Some(p) = src[idx..].find("\"") {
+                let abs = idx + p;
+                if let Some(q) = src[abs + 1..].find('"') {
+                    let name = &src[abs + 1..abs + 1 + q];
+                    let tail = src[abs + 1 + q + 1..].trim_start();
+                    if tail.starts_with("=>")
+                        && !name.is_empty()
+                        && name.len() < 50
+                        && name.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+                    {
+                        out.insert(name.to_string());
+                    }
+                }
+                idx = abs + 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn scanner_is_effective() {
+        let n = registered().len();
+        assert!(
+            n > 400,
+            "只解析出 {} 个命令，解析逻辑可能失效（此时下面的断言会空洞通过）",
+            n
+        );
+    }
+
+    #[test]
+    fn previously_missing_web_commands_stay_registered() {
+        let reg = registered();
+        let must_have = [
+            // Git（CI/CD 向导按远程 URL 列分支）
+            "get_git_branches",
+            // Nginx：ACME / 静态站点 / 日志
+            "detect_acme_sh",
+            "get_nginx_preset_targets",
+            "get_www_dirs_by_preset",
+            "get_nginx_logs_by_preset",
+            // 审计读写闭环
+            "audit_list",
+            // 磁盘清理
+            "get_disk_info",
+            "get_cache_paths",
+            "get_home_dir",
+            "scan_directory",
+            "scan_by_category",
+            "find_duplicates",
+            "delete_items",
+            // 备份
+            "get_data_dir",
+            "export_all_data",
+            // MFA
+            "mfa_parse_uri",
+        ];
+        let missing: Vec<&str> = must_have.iter().copied().filter(|c| !reg.contains(*c)).collect();
+        assert!(
+            missing.is_empty(),
+            "以下命令曾在 Web 缺失、现已补齐，不得再掉回去：{:?}\n\
+             若 `dispatch_generated.rs` 里的条目消失，通常是忘了重跑 \
+             `python3 scripts/gen_dispatch_v2.py`（该文件是生成产物，别手改）。",
+            missing
+        );
     }
 }
