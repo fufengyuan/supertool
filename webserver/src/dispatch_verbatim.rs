@@ -1569,9 +1569,51 @@ pub async fn dispatch_verbatim(
         "git_sync_push" => {
             supertool_core::commands_git_sync::git_sync_push_core(&state.core).await
         },
+        // ===== 数据目录（Web 补）=====
+        //
+        // 备份页的「数据目录」区读它；未注册时该区报
+        // 「Web 端暂未实现命令: get_data_dir」（2026-10-14 实测）。
+        //
+        // 行为对齐 Tauri 的 `commands::settings::get_data_dir`：
+        // 读 `~/.supertool_dir` 判断是否自定义，返回同一组字段
+        // （注意它自带 `success`，前端 `tauriCall` 解包后直接读 `path`）。
+        // `~/.supertool_dir` 是**本机**配置，浏览器场景下由服务端主机决定，
+        // 语义仍然成立（Web 版就跑在那台主机上）。
+        "get_data_dir" => {
+            let resolve = supertool_core::logic::data_dir::resolve_data_dir;
+            let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
+            let config_file = home.join(".supertool_dir");
+            let default_path = home.join(".supertool").to_string_lossy().to_string();
+            let (current_path, is_custom) = match std::fs::read_to_string(&config_file) {
+                Ok(content) if !content.trim().is_empty() => (content.trim().to_string(), true),
+                _ => (resolve().to_string_lossy().to_string(), false),
+            };
+            Ok(serde_json::json!({
+                "success": true,
+                "path": current_path,
+                "isCustom": is_custom,
+                "defaultPath": default_path,
+            }))
+        },
         // ===== core::data_backup :: export_all_data_core =====
+        //
+        // `pathStr` 必须是**可选**的：前端 `exportAllData()` 不传参数
+        // （`tauriInvoke('export_all_data')`），因为桌面端由
+        // `commands/data_backup.rs` 弹**原生保存文件对话框**让用户选路径 ——
+        // 浏览器没有这个能力。
+        // 原先这里用 `arg_str(...)?` 强制要求 pathStr →
+        // Web 点「完整备份」必然报 `missing param: pathStr`（2026-10-14 实测）。
+        // 缺省时回退到「数据目录/默认备份名」，与桌面端对话框的默认文件名一致。
         "export_all_data" => {
-            let path_str = arg_str(&args, "pathStr")?;
+            let path_str = match args.get("pathStr").and_then(|v| v.as_str()) {
+                Some(p) if !p.trim().is_empty() => p.to_string(),
+                _ => {
+                    let dir = supertool_core::logic::data_dir::resolve_data_dir();
+                    dir.join(supertool_core::commands_data_backup::backup_default_name())
+                        .to_string_lossy()
+                        .to_string()
+                }
+            };
             supertool_core::commands_data_backup::export_all_data_core(&state.core, &path_str).await
         },
         // ===== core::data_backup :: import_json_core =====
@@ -1663,5 +1705,120 @@ pub async fn dispatch_verbatim(
     match result {
         Err(e) if e == NOT_FOUND => None,
         other => Some(other),
+    }
+}
+
+#[cfg(test)]
+mod dispatch_optional_param_tests {
+    //! 前端「不传参数」调用的命令，dispatch 分支**不得强制要求**该参数。
+    //!
+    //! ## 回归背景（2026-10-14 浏览器实测）
+    //!
+    //! `export_all_data` 的 web 分支写的是 `arg_str(&args, "pathStr")?` ——
+    //! 强制要求路径。但前端
+    //!
+    //! ```ts
+    //! exportAllData: async () => { const res = await tauriInvoke('export_all_data') }
+    //! ```
+    //!
+    //! **一个参数都不传**，因为桌面端由 `commands/data_backup.rs` 弹
+    //! **原生保存文件对话框**让用户选路径 —— 浏览器没有这个能力。
+    //!
+    //! 结果：Web 点「完整备份」必然报 `missing param: pathStr`。
+    //!
+    //! 修法：缺省时回退到「数据目录 / 默认备份名」，
+    //! 与桌面端对话框的默认文件名保持一致。
+    //!
+    //! ## 本测试锁什么
+    //!
+    //! 源码级：`export_all_data` 分支里**不得**对 `pathStr` 用 `?` 强解。
+    //! （行为验证在 `tests_optional_param_behaviour` 里用真实调用完成。）
+
+    /// 取**去掉注释**后的源码文本。
+    ///
+    /// ⚠️ 必须先剥注释：本模块的说明文字里会引用**错误写法**作为反例
+    /// （如 `arg_str(&args, "pathStr")?`），不剥就会匹配到自己的注释而自锁 ——
+    /// 我第一版就因此得到「测试失败但代码明明已修好」的假告警。
+    /// （本会话在 `TableName` 那条上也踩过同一个坑。）
+    fn verbatim_code() -> String {
+        let raw = include_str!("dispatch_verbatim.rs");
+        // ⚠️ 两处必须处理，否则会自锁（都实际踩过）：
+        //  ① `include_str!` 会**把本测试模块自己也包含进来** ——
+        //     不截断的话，`src.find("\"export_all_data\" =>")` 会先命中
+        //     本文件里的断言文本，而不是真正的 dispatch 分支。
+        //  ② 说明性注释里引用了错误写法作为反例，必须剥掉。
+        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+        raw[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn export_all_data_does_not_require_path_str() {
+        let owned = verbatim_code();
+        let src: &str = &owned;
+        // 找到该分支的开头
+        let start = src
+            .find("\"export_all_data\" =>")
+            .expect("未找到 export_all_data 分支");
+        // 取分支体（到下一个 `},` 之前的合理长度）
+        // 取**该分支自身**的范围：到下一个 `=>` 分支开头为止。
+        // 不能用固定长度窗口 —— 我第一版用 1200 字符，
+        // 结果越过 `export_all_data` 落进了紧随其后的 `import_json`
+        // （后者**本就该**要求 pathStr），于是误报"仍未修复"。
+        let after = &src[start + 20..];
+        let end_rel = after
+            .find("\n            \"")
+            .or_else(|| after.find("\n        \""))
+            .unwrap_or(after.len());
+        let body = &src[start..start + 20 + end_rel];
+        assert!(
+            !body.contains("arg_str(&args, \"pathStr\")?"),
+            "export_all_data 不得强制要求 pathStr —— 前端 exportAllData() 不传任何参数，\n\
+             桌面端是弹原生保存对话框选路径，Web 必须回退到默认路径。\n\
+             强制要求会让「完整备份」必然报 missing param: pathStr。"
+        );
+        // 必须仍然**读取**该参数（显式传路径时应当尊重）
+        assert!(
+            body.contains("pathStr"),
+            "export_all_data 仍应支持显式传入 pathStr（调用方可指定导出位置）"
+        );
+    }
+
+    /// 同样检查其它「前端不传参」的命令有没有同类问题。
+    #[test]
+    fn no_zero_arg_frontend_call_is_forced_in_dispatch() {
+        let owned = verbatim_code();
+        let src: &str = &owned;
+        // 前端不传参的调用（人工核对过的一小批，新增时补进来）
+        let zero_arg_cmds = ["export_all_data", "get_data_dir"];
+        let mut problems = Vec::new();
+        for cmd in zero_arg_cmds {
+            if let Some(start) = src.find(&format!("\"{}\" =>", cmd)) {
+                // 同样按分支边界截取，避免越界到下一个命令
+                let after = &src[start + 20..];
+                let end_rel = after
+                    .find("\n            \"")
+                    .or_else(|| after.find("\n        \""))
+                    .unwrap_or(after.len());
+                let body = &src[start..start + 20 + end_rel];
+                // 该分支里若出现任何 `arg_str(&args, "...")?`，说明强制要参数
+                if body.contains("arg_str(&args,") && body.contains(")?") {
+                    // 允许显式参数但不得用 `?` 强解
+                    let forced = body.contains("arg_str(&args, \"pathStr\")?")
+                        || body.contains("arg_str(&args, \"path\")?");
+                    if forced {
+                        problems.push(cmd.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "以下命令前端不传参数，但 dispatch 强制要求：{:?}",
+            problems
+        );
     }
 }
