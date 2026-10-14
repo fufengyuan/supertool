@@ -19,6 +19,7 @@ Web 端（`webserver/src/dispatch*.rs`）注册 **413 个命令**；
 | 磁盘清理 | 0 | 未实现 |
 | TOTP 二次验证 | 0 | 未实现 |
 | 审计日志 | 1 | ✅ **已实现**（2026-10-14）——写入 + 查询 + admin 门禁 |
+| 磁盘清理 | 7 | ✅ **已实现**（2026-10-14）——7 命令接入；删除护栏在 core 汇聚点，Web 自动受保护 |
 | 日志预设 | 0 | 未实现 |
 | AI 助手 | 0 | 未实现 |
 | API 调试器 | 0 | 未实现 |
@@ -172,3 +173,22 @@ vue-tsc 也看不出（返回类型是 `any`）。已加源码级断言
 - **看板**：需完整领域模型（16 命令 + 表结构），属产品决策。
 - **`update_frequent_menu`**：静默降级，可不动。
 - **TOTP / 日志预设 / AI 助手**：复核后**未发现** Web 缺失（早先的判断过于笼统）。
+
+---
+
+## 再补记：磁盘清理也已实现（同日）
+
+实测其 7 个命令（`get_disk_info` / `get_cache_paths` / `get_home_dir` /
+`scan_directory` / `scan_by_category` / `find_duplicates` / `delete_items`）
+在 Web 全部报错后接入。实现复用 core 的 `disk_cleaner`（Tauri 同源）。
+
+**删除护栏的双向验证**（隔离库 + Web 路径）：
+
+- 8 条危险路径（空串 / `/` / `//` / `/etc` / `/usr` / `/var` / 含 `..` / 相对路径）
+  全部被拒，理由含「拒绝删除」且逐条指明规则；
+- 安全路径真实删除（父目录不受影响）。
+
+配套新增 `GUARD_ENABLED` 常量（`core/src/logic/nginx.rs`）：
+**专为验证护栏测试而存在** —— 翻成 `false` 后
+`delete_guard_tests`(6) / `sftp_delete_guard_tests` / `disk_cleaner_web_tests`(3)
+必须全部失败（本轮实测过）。它也是自我保护的：误提交 `false` 会立即被 CI 发现。
