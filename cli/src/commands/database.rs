@@ -612,27 +612,75 @@ fn print_tables(resp: &serde_json::Value, db_name: &str) {
     }
 }
 
+/// 从 `get_table_structure` 的返回里解析出列（**纯函数，便于单测**）。
+///
+/// 返回 `(名称, 类型, 是否可空, 键, 默认值)`。
+///
+/// 兼容三种驱动的字段名大小写（MySQL/PG 大写、SQLite 小写），
+/// 以及 `IS_NULLABLE` 为 `'YES'/'NO'` 字符串的情形 ——
+/// 范式取自前端 `useTableMeta.ts` 的 `pickCell`。
+fn parse_table_columns(resp: &serde_json::Value) -> Vec<(String, String, bool, String, String)> {
+    let empty = Vec::new();
+    let columns = resp
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .or_else(|| resp.get("columns").and_then(|v| v.as_array()))
+        .unwrap_or(&empty);
+    columns
+        .iter()
+        .map(|col| {
+            let pick = |a: &str, b: &str| -> String {
+                col.get(a)
+                    .or_else(|| col.get(b))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let nullable = match col.get("IS_NULLABLE").or_else(|| col.get("is_nullable")) {
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("YES"),
+                _ => true,
+            };
+            let d = pick("COLUMN_DEFAULT", "column_default");
+            let default = if d.is_empty() || d == "null" { String::new() } else { d };
+            (
+                pick("COLUMN_NAME", "column_name"),
+                pick("COLUMN_TYPE", "column_type"),
+                nullable,
+                pick("COLUMN_KEY", "column_key"),
+                default,
+            )
+        })
+        .collect()
+}
+
 fn print_table_structure(resp: &serde_json::Value, table: &str) {
     println!("  表结构 [{}]:", table);
     println!("  {}", "─".repeat(60));
-    if let Some(columns) = resp.get("columns").and_then(|v| v.as_array()) {
-        for col in columns {
-            let name = col.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let col_type = col
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let nullable = col
-                .get("nullable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let key = col.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let default = col.get("default").map(|v| v.to_string()).unwrap_or_default();
+    // ★ 必须读 core **真的返回**的形状。
+    //
+    // `get_table_structure`（core/src/db_ops.rs）返回的是
+    //   {success:true, rows:[<原始 information_schema 行>], indexes:[...]}
+    // —— 列在**顶层 `rows`**，且**字段名就是 SQL 列名**：
+    //   COLUMN_NAME / COLUMN_TYPE / IS_NULLABLE / COLUMN_DEFAULT / COLUMN_KEY。
+    //
+    // 原实现读的是 `columns` 数组 + 小写短名 `name`/`type`/`nullable`/`key`/`default`
+    // —— **一个都对不上**，于是 `stool db structure` 永远落到最后的
+    // "格式未知"分支，把原始 JSON 原样吐出来（或干脆什么都不显示）。
+    //
+    // 前端 `useTableMeta.ts` 的写法可作范式：
+    //   pickCell(r, 'COLUMN_NAME', 'column_name')
+    //   String(pickCell(r,'IS_NULLABLE',...)).toUpperCase() === 'YES'
+    // —— 大小写两种都兼容（MySQL/PG/SQLite 的驱动返回大小写不一致），
+    // 且 nullable 是 **'YES'/'NO' 字符串**而不是布尔。这里照做。
+    let columns = parse_table_columns(resp);
+    if !columns.is_empty() {
+        for (name, col_type, nullable, key, default) in &columns {
             println!(
                 "    {} {} {} {} {}",
                 name,
                 col_type,
-                if nullable { "NULL" } else { "NOT NULL" },
+                if *nullable { "NULL" } else { "NOT NULL" },
                 key,
                 if default.is_empty() {
                     "".to_string()
@@ -669,5 +717,93 @@ fn print_table_data(resp: &serde_json::Value, table: &str) {
         println!("  ({} 行)", arr.len());
     } else {
         println!("    {}", format_json_value(resp));
+    }
+}
+
+#[cfg(test)]
+mod table_structure_parse_tests {
+    //! `parse_table_columns` 必须能解析 core 真实返回的形状。
+    //!
+    //! ## 背景（2026-10-15）
+    //!
+    //! CLI 原先读 `resp["columns"]` + 小写短名
+    //! （`name`/`type`/`nullable`/`key`/`default`）。
+    //! 而 `get_table_structure`（core/src/db_ops.rs）返回的是
+    //!
+    //!     {success:true, rows:[<原始 information_schema 行>], indexes:[...]}
+    //!
+    //! —— 列在**顶层 `rows`**，字段名是 **SQL 列名**（大写）。
+    //! 两边**一个都对不上** → `stool db structure` 永远走不到正常分支。
+    //!
+    //! 前端 `useTableMeta.ts` 的 `pickCell(r,'COLUMN_NAME','column_name')`
+    //! + `IS_NULLABLE === 'YES'` 是既有范式，本函数照做。
+
+    use super::parse_table_columns;
+    use serde_json::json;
+
+    /// MySQL/PG 风格：全大写键 + `IS_NULLABLE` 是 'YES'/'NO' 字符串。
+    #[test]
+    fn parses_uppercase_information_schema_rows() {
+        let resp = json!({
+            "success": true,
+            "rows": [
+                {"COLUMN_NAME":"id","COLUMN_TYPE":"int","IS_NULLABLE":"NO",
+                 "COLUMN_KEY":"PRI","COLUMN_DEFAULT":null},
+                {"COLUMN_NAME":"note","COLUMN_TYPE":"varchar(50)","IS_NULLABLE":"YES",
+                 "COLUMN_KEY":"","COLUMN_DEFAULT":"hello"}
+            ]
+        });
+        let cols = parse_table_columns(&resp);
+        assert_eq!(cols.len(), 2, "顶层 rows 里的两列都要解析出来");
+
+        assert_eq!(cols[0].0, "id");
+        assert_eq!(cols[0].1, "int");
+        assert!(!cols[0].2, "IS_NULLABLE='NO' → 不可空");
+        assert_eq!(cols[0].3, "PRI");
+        assert_eq!(cols[0].4, "", "COLUMN_DEFAULT 为 null → 空串（不显示 DEFAULT）");
+
+        assert_eq!(cols[1].0, "note");
+        assert!(cols[1].2, "IS_NULLABLE='YES' → 可空");
+        assert_eq!(cols[1].4, "hello");
+    }
+
+    /// SQLite/小写风格必须同样能解析。
+    #[test]
+    fn parses_lowercase_rows() {
+        let resp = json!({
+            "rows": [
+                {"column_name":"name","column_type":"TEXT","is_nullable":"YES",
+                 "column_key":"","column_default":"x"}
+            ]
+        });
+        let cols = parse_table_columns(&resp);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].0, "name");
+        assert_eq!(cols[0].1, "TEXT");
+        assert!(cols[0].2);
+    }
+
+    /// `IS_NULLABLE` 已是布尔时也要正确（不同驱动形态不一）。
+    #[test]
+    fn accepts_boolean_nullable() {
+        let resp = json!({"rows":[{"COLUMN_NAME":"a","IS_NULLABLE":false}]});
+        let cols = parse_table_columns(&resp);
+        assert!(!cols[0].2, "布尔 false → 不可空");
+    }
+
+    /// 旧形状（`columns` 数组）仍兼容，避免把别的调用方改坏。
+    #[test]
+    fn still_accepts_legacy_columns_array() {
+        let resp = json!({"columns":[{"COLUMN_NAME":"z","IS_NULLABLE":"YES"}]});
+        assert_eq!(parse_table_columns(&resp).len(), 1);
+    }
+
+    /// 空/异常输入不得 panic。
+    #[test]
+    fn handles_empty_and_foreign_shapes() {
+        assert!(parse_table_columns(&json!({})).is_empty());
+        assert!(parse_table_columns(&json!({"rows":[]})).is_empty());
+        assert!(parse_table_columns(&json!("not an object")).is_empty());
+        assert!(parse_table_columns(&json!(null)).is_empty());
     }
 }
