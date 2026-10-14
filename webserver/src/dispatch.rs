@@ -939,6 +939,39 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // ===== AI 提供商配置（Web 补）=====
+        //
+        // 这三个是「设置 → AI 模型」的读写接口，也是 AI 助手的前置步骤
+        // （未配置提供商时助手不可用）。
+        // 实现全在 `CoreService`（`logic::ai_provider.rs`），
+        // Tauri 侧只是纯委托（`core.list_ai_providers().await` 一行），
+        // 但 Web 三个都没注册 —— 浏览器里连模型都配不了。
+        //
+        // 注意与 AI 助手本身区分：助手（`assistant_chat` 等）依赖
+        // `AppHandle` 做流式事件，属架构边界；**提供商配置不依赖**，
+        // 所以这里只补配置读写，不动助手。
+        "list_ai_providers" => state
+            .core
+            .list_ai_providers()
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "save_ai_provider" => {
+            let provider = arg_value(&args, "provider");
+            state
+                .core
+                .save_ai_provider(provider)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+        "delete_ai_provider" => {
+            let id = arg_str(&args, "id")?;
+            state
+                .core
+                .delete_ai_provider(&id)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+
         // ===== 部署预检：工具链探测（Web 补）=====
         //
         // `check_java` / `check_maven` / `check_node` 是 CI/CD 配置向导的
