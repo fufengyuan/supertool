@@ -407,3 +407,243 @@ pub async fn git_discard_changes(repo_path: &str, file: &str) -> Result<Value, S
     run_git(repo_path, &["checkout", "--", file]).await?;
     Ok(json!({"success": true}))
 }
+
+/// 列出分支，**同时支持本地仓库路径与远程 URL**。
+///
+/// ## 与 `git_branches` 的区别（不要混用）
+///
+/// - `git_branches(repo_path)` 用 `git branch -a --format=...`，
+///   **只在本地仓库内有效**，且返回 `upstream`/`ahead`/`behind` 等富信息。
+/// - 本函数额外支持 `http(s)://`、`git://`、`git@`、`ssh://` 形式的远程 URL，
+///   走 `git ls-remote --heads`（不需要先克隆）。返回 `name` / `isCurrent` / `isRemote`。
+///
+/// ## 为什么要下沉到 core
+///
+/// 该实现原先只在 `tauri/src/commands/git.rs`（`get_git_branches`），
+/// 而前端有 4 处调用它（`ProjectForm` / `useProjects` /
+/// `CicdConfigWizard` / `useCicdConfig`）—— 其中 CI/CD 配置向导
+/// 需要在**尚未克隆**的情况下按 URL 拉分支列表，Web 端因此完全不可用。
+/// 逻辑本身零 Tauri 耦合（纯 git 子进程），故移到 core 供三端共用
+/// （CLAUDE.md 第 19 条：规则/能力放到共同经过的汇聚点）。
+pub async fn git_branches_for_path(repo_path: &str) -> Result<Vec<Value>, String> {
+    let is_remote_url = repo_path.starts_with("http://")
+        || repo_path.starts_with("https://")
+        || repo_path.starts_with("git://")
+        || repo_path.starts_with("git@")
+        || repo_path.starts_with("ssh://");
+
+    let git_bin = super::find_git();
+
+    let output = if is_remote_url {
+        // 远程 URL：ls-remote 拉分支，无需本地目录
+        std::process::Command::new(&git_bin)
+            .args(["ls-remote", "--heads", repo_path])
+            .output()
+            .map_err(|e| format!("Failed to run git ls-remote: {}", e))?
+    } else {
+        let path = std::path::Path::new(repo_path);
+        if !path.exists() {
+            return Err(format!("仓库路径不存在: {}", repo_path));
+        }
+        std::process::Command::new(&git_bin)
+            .args(["branch", "-a"])
+            .current_dir(repo_path)
+            .output()
+            .map_err(|e| format!("Failed to run git branch: {}", e))?
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git branch failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let branches: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if is_remote_url {
+                // ls-remote 格式：<sha>\trefs/heads/<name>
+                let (_sha, ref_name) = trimmed.split_once('\t')?;
+                let name = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+                if name.is_empty() {
+                    return None;
+                }
+                return Some(json!({
+                    "name": name, "isCurrent": false, "isRemote": true
+                }));
+            }
+            // branch -a 格式："* main" / "  remotes/origin/dev"
+            //
+            // 过滤掉**符号引用**行，例如
+            //     remotes/github/HEAD -> github/main
+            // 它不是分支，却会出现在 `git branch -a` 里。
+            // 若原样返回，CI/CD 分支下拉会列出这个假分支，
+            // 用户选中后部署必然失败（git 不认这个"分支名"）。
+            // 这是移植时就存在的既存行为，非本次引入。
+            if trimmed.contains("->") {
+                return None;
+            }
+            let is_current = trimmed.starts_with('*');
+            let is_remote = trimmed.contains("remotes/");
+            let name = if is_current {
+                trimmed.trim_start_matches("* ").to_string()
+            } else {
+                trimmed.to_string()
+            };
+            Some(json!({
+                "name": name, "isCurrent": is_current, "isRemote": is_remote
+            }))
+        })
+        .collect();
+
+    Ok(branches)
+}
+
+#[cfg(test)]
+mod branches_for_path_tests {
+    //! `git_branches_for_path` 的解析契约。
+    //!
+    //! 回归背景（2026-10-14）：该实现原先只在 Tauri 层
+    //! （`commands/git.rs::get_git_branches`），前端 4 处调用它，
+    //! 其中 CI/CD 配置向导要在**尚未克隆**时按远程 URL 拉分支 ——
+    //! Web 端因此完全不可用。已下沉到 core 供三端共用。
+    //!
+    //! 本测试用**真实的临时 git 仓库**验证解析，而不是 mock 子进程：
+    //! 解析逻辑（`* main` / `remotes/origin/x` / `ls-remote` 的
+    //! `<sha>\trefs/heads/<name>`）正是容易写错的地方。
+
+    use super::git_branches_for_path;
+
+    /// 建一个带若干分支的临时仓库；返回 (目录, 分支名列表)。
+    fn make_repo() -> Option<(std::path::PathBuf, Vec<String>)> {
+        let dir = std::env::temp_dir().join(format!(
+            "gitbr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).ok()?;
+        let git = super::super::find_git();
+        let run = |args: &[&str]| {
+            std::process::Command::new(&git)
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .ok()
+        };
+        run(&["init", "-q"])?;
+        run(&["config", "user.email", "t@t.t"])?;
+        run(&["config", "user.name", "t"])?;
+        std::fs::write(dir.join("a.txt"), b"x").ok()?;
+        run(&["add", "."])?;
+        run(&["commit", "-qm", "init"])?;
+        let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+        let cur = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+        // 再造一个分支（分支名随默认名而变，不假设是 main）
+        run(&["branch", "feature-probe"])?;
+        Some((dir, vec![cur, "feature-probe".to_string()]))
+    }
+
+    #[tokio::test]
+    async fn lists_local_branches_with_current_flag() {
+        let Some((dir, expected)) = make_repo() else {
+            eprintln!("跳过：环境无 git");
+            return;
+        };
+        let branches = git_branches_for_path(&dir.to_string_lossy())
+            .await
+            .expect("本地仓库应能列出分支");
+
+        let names: Vec<String> = branches
+            .iter()
+            .map(|b| b["name"].as_str().unwrap_or("").to_string())
+            .collect();
+        for e in &expected {
+            assert!(names.contains(e), "应含分支 {}，实际 {:?}", e, names);
+        }
+        // 恰好一个 isCurrent
+        let current = branches
+            .iter()
+            .filter(|b| b["isCurrent"].as_bool().unwrap_or(false))
+            .count();
+        assert_eq!(current, 1, "应恰有一个当前分支，实际 {}", current);
+        // 返回形状必须含前端消费的字段
+        for f in ["name", "isCurrent", "isRemote"] {
+            assert!(branches[0].get(f).is_some(), "返回缺少字段 {}", f);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 符号引用行（`remotes/x/HEAD -> y`）必须被过滤。
+    ///
+    /// 它出现在 `git branch -a` 的输出里，但**不是分支**；
+    /// 若返回给前端，CI/CD 分支下拉会出现这个假分支，
+    /// 用户选中后部署必然失败。
+    /// 用真实的符号引用构造（写入 `.git/refs/remotes/probe/HEAD`），
+    /// 而非 mock 输出 —— 才能证明过滤的是 git 真实产出的那行。
+    #[tokio::test]
+    async fn symbolic_ref_lines_are_filtered() {
+        let Some((dir, _)) = make_repo() else {
+            eprintln!("跳过：环境无 git");
+            return;
+        };
+        // 先确认基线：装上符号引用后，git branch -a 必须产出 `-> ` 行
+        let head_dir = dir.join(".git/refs/remotes/probe");
+        std::fs::create_dir_all(&head_dir).unwrap();
+        std::fs::write(head_dir.join("HEAD"), b"ref: refs/heads/main").unwrap();
+        // 同一 remote 下**也要有一个真实分支**，否则下面"真实分支应保留"
+        // 的断言无意义（我第一版就漏了这步，第二版又写成了 ref: 形式 ——
+        // 那仍是符号引用，不是分支；远程分支引用必须存 **commit SHA**）。
+        let sha = std::process::Command::new(super::super::find_git())
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
+        std::fs::write(head_dir.join("main"), sha).unwrap();
+        let raw = std::process::Command::new(super::super::find_git())
+            .args(["branch", "-a"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let raw_text = String::from_utf8_lossy(&raw.stdout).to_string();
+        assert!(
+            raw_text.contains("->"),
+            "前提失效：构造的符号引用没有出现在 git branch -a 输出里（git 行为变了？）\n{}",
+            raw_text
+        );
+
+        // 关键：函数的返回里**不得**含 "->"
+        let branches = git_branches_for_path(&dir.to_string_lossy()).await.unwrap();
+        let names: Vec<&str> = branches
+            .iter()
+            .filter_map(|b| b["name"].as_str())
+            .collect();
+        for n in &names {
+            assert!(!n.contains("->"), "符号引用行不应作为分支返回: {}", n);
+        }
+        // 且 probe/main 应仍存在（同一 remote 的真实分支不被误删）
+        assert!(
+            names.iter().any(|n| n.contains("probe/main")),
+            "符号引用所在 remote 的真实分支应保留，实际 {:?}",
+            names
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 不存在的本地路径必须**明确报错**，而不是返回空列表。
+    /// （返回空列表会让前端以为"仓库没有分支"，掩盖真实问题。）
+    #[tokio::test]
+    async fn nonexistent_path_is_an_error() {
+        let r = git_branches_for_path("/definitely/not/a/repo/xyz").await;
+        assert!(r.is_err(), "不存在的路径应报错，而不是返回空列表");
+        assert!(
+            r.unwrap_err().contains("不存在"),
+            "错误信息应点明路径不存在"
+        );
+    }
+}

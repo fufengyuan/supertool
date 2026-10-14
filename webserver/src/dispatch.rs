@@ -805,6 +805,22 @@ async fn dispatch_command(
         }
 
         // ===== Git 仓库（db 闭包直调，移植自 tauri/commands/git_repo.rs）=====
+        //
+        // `get_git_branches`：列出分支，**支持本地路径与远程 URL**。
+        //
+        // 实现原先只在 `tauri/src/commands/git.rs`，前端 4 处调用它
+        // （`ProjectForm` / `useProjects` / `CicdConfigWizard` / `useCicdConfig`），
+        // 其中 CI/CD 配置向导要在**尚未克隆**时按 URL 拉分支 → Web 完全不可用。
+        // 逻辑零 Tauri 耦合，已下沉到
+        // `core::logic::git::git_basic::git_branches_for_path` 供三端共用。
+        // 注意与 core 既有的 `git_branches`（仅本地、带 ahead/behind）
+        // 不是同一个函数，别混用。
+        "get_git_branches" => {
+            let repo_path = arg_str(&args, "repoPath")?;
+            supertool_core::logic::git::git_branches_for_path(&repo_path)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
         "get_git_repos" => {
             state.core.db_read(|conn| supertool_core::db::git_repo::get_all(conn).map_err(|e| e.to_string()))?
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
