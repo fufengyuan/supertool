@@ -81,151 +81,32 @@ pub async fn get_git_commits(
 /// Scan specified directories for local git repositories
 #[tauri::command(rename_all = "camelCase")]
 pub fn scan_local_repos(directories: Option<Vec<String>>) -> Result<Vec<RepoScanResult>, String> {
-    let dirs = directories.unwrap_or_else(|| {
-        let home = dirs::home_dir().unwrap_or_default();
-        let mut d = Vec::new();
-        for sub in &[
-            "projects",
-            "workspace",
-            "code",
-            "repos",
-            "IdeaProjects",
-            "WebstormProjects",
-        ] {
-            let p = home.join(sub);
-            if p.exists() && p.is_dir() {
-                d.push(p.to_string_lossy().to_string());
-            }
-        }
-        if d.is_empty() {
-            d.push(home.to_string_lossy().to_string());
-        }
-        d
-    });
-    log::info!(
-        "[Tauri CMD] scan_local_repos() called with {} directories",
-        dirs.len()
-    );
-
-    let mut repos = Vec::new();
-
-    for scan_path_str in &dirs {
-        let scan_path = Path::new(scan_path_str);
-        if !scan_path.exists() || !scan_path.is_dir() {
-            log::warn!(
-                "[scan_local_repos] Path does not exist or not a directory: {}",
-                scan_path_str
-            );
-            continue;
-        }
-
-        // Read entries in the scan directory (depth 1)
-        if let Ok(entries) = std::fs::read_dir(scan_path) {
-            for entry in entries.flatten() {
-                let entry_path = entry.path();
-                if !entry_path.is_dir() {
-                    continue;
-                }
-
-                // Check if this directory has a .git subdirectory
-                if entry_path.join(".git").exists() {
-                    let name = entry_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let path = entry_path.to_string_lossy().to_string();
-                    repos.push(RepoScanResult { path, name });
-                }
-            }
-        }
-    }
-
-    // Deduplicate by path
-    repos.sort_by(|a, b| a.path.cmp(&b.path));
-    repos.dedup_by(|a, b| a.path == b.path);
-
-    log::info!("[scan_local_repos] Found {} repositories", repos.len());
-    Ok(repos)
+    log::info!("[Tauri CMD] scan_local_repos() called");
+    // 实现已下沉 core（三端共用）。⚠️ 不要在这里再写一份 std::fs 逻辑 ——
+    // 上一轮我下沉 read_file_content 时漏改 Tauri，造成同一事实两处定义。
+    let items = supertool_core::logic::git::scan_local_repos(directories)?;
+    Ok(items
+        .into_iter()
+        .map(|v| RepoScanResult {
+            path: v["path"].as_str().unwrap_or("").to_string(),
+            name: v["name"].as_str().unwrap_or("").to_string(),
+        })
+        .collect())
 }
 
 /// Validate that a path is a valid git repository and return status info
 #[tauri::command(rename_all = "camelCase")]
 pub fn validate_repo_path(path: String) -> Result<RepoValidationResult, String> {
     log::info!("[Tauri CMD] validate_repo_path() called");
-    let path_buf = Path::new(&path);
-
-    // Check directory exists
-    if !path_buf.exists() {
-        return Ok(RepoValidationResult {
-            valid: false,
-            branch: String::new(),
-            remote: String::new(),
-            error: Some("Path does not exist".to_string()),
-        });
-    }
-
-    if !path_buf.is_dir() {
-        return Ok(RepoValidationResult {
-            valid: false,
-            branch: String::new(),
-            remote: String::new(),
-            error: Some("Path is not a directory".to_string()),
-        });
-    }
-
-    // 判定是否 Git 仓库：禁止只看 path/.git 是否存在（部署根/模块目录可能是仓库子目录，
-    // 天然没有 .git）。用 git rev-parse 让 git 自己判定（对齐 AGENTS.md 约定）。
-    let _ = path_buf.join(".git");
-    let probe = Command::new(supertool_core::logic::git::find_git())
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(&path)
-        .output();
-    let inside = matches!(
-        &probe,
-        Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
-    );
-    if !inside {
-        return Ok(RepoValidationResult {
-            valid: false,
-            branch: String::new(),
-            remote: String::new(),
-            error: Some("Not a git repository (git rev-parse failed)".to_string()),
-        });
-    }
-
-    // Get current branch
-    let branch_output = Command::new(supertool_core::logic::git::find_git())
-        .args(["-C", &path, "branch", "--show-current"])
-        .output()
-        .map_err(|e| format!("Failed to get branch: {}", e))?;
-
-    let branch = if branch_output.status.success() {
-        String::from_utf8_lossy(&branch_output.stdout)
-            .trim()
-            .to_string()
-    } else {
-        "(detached HEAD)".to_string()
-    };
-
-    // Get default remote URL
-    let remote_output = Command::new(supertool_core::logic::git::find_git())
-        .args(["-C", &path, "remote", "get-url", "origin"])
-        .output()
-        .map_err(|e| format!("Failed to get remote: {}", e))?;
-
-    let remote = if remote_output.status.success() {
-        String::from_utf8_lossy(&remote_output.stdout)
-            .trim()
-            .to_string()
-    } else {
-        String::new()
-    };
-
+    // 实现已下沉 core（三端共用）。★ core 版保留了那条关键约定：
+    // 判定是否仓库**不能只看 path/.git**（部署根/模块目录可能是仓库子目录），
+    // 必须用 `git rev-parse --is-inside-work-tree`。
+    let v = supertool_core::logic::git::validate_repo_path(path)?;
     Ok(RepoValidationResult {
-        valid: true,
-        branch,
-        remote,
-        error: None,
+        valid: v["valid"].as_bool().unwrap_or(false),
+        branch: v["branch"].as_str().unwrap_or("").to_string(),
+        remote: v["remote"].as_str().unwrap_or("").to_string(),
+        error: v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()),
     })
 }
 

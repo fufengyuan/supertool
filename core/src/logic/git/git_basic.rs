@@ -1018,3 +1018,222 @@ mod read_file_tests {
         assert!(m.contains("文件不存在"), "缺失文件的错误应点明，实际 {}", m);
     }
 }
+
+/// 扫描若干父目录下**一层**内的 Git 仓库。
+///
+/// 原先只在 `tauri/src/commands/git.rs::scan_local_repos`，
+/// 零 Tauri 耦合（纯 `dirs::home_dir` + `std::fs`），
+/// 但 **Web 未注册** → 浏览器里 Git 仓库列表页无法自动发现仓库。
+///
+/// 保留原实现的三个要点，勿"顺手优化"掉：
+/// 1. 不传 `directories` 时，回退到 home 下若干常见开发目录
+///    （`projects`/`workspace`/`code`/`repos`/`IdeaProjects`/`WebstormProjects`），
+///    一个都没有时退回 home 本身；
+/// 2. 只扫**一层**（不递归，避免大目录扫爆）；
+/// 3. 结果按 `path` 排序 + 去重（多个父目录可能覆盖同一路径）。
+pub fn scan_local_repos(directories: Option<Vec<String>>) -> Result<Vec<Value>, String> {
+    let dirs = directories.unwrap_or_else(|| {
+        let home = dirs::home_dir().unwrap_or_default();
+        let mut d = Vec::new();
+        for sub in &[
+            "projects",
+            "workspace",
+            "code",
+            "repos",
+            "IdeaProjects",
+            "WebstormProjects",
+        ] {
+            let p = home.join(sub);
+            if p.exists() && p.is_dir() {
+                d.push(p.to_string_lossy().to_string());
+            }
+        }
+        if d.is_empty() {
+            d.push(home.to_string_lossy().to_string());
+        }
+        d
+    });
+
+    let mut repos: Vec<Value> = Vec::new();
+    for scan_path_str in &dirs {
+        let scan_path = std::path::Path::new(scan_path_str);
+        if !scan_path.exists() || !scan_path.is_dir() {
+            continue; // 不存在的父目录静默跳过（回退列表里可能含无权限项）
+        }
+        if let Ok(entries) = std::fs::read_dir(scan_path) {
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                if !ep.is_dir() {
+                    continue;
+                }
+                if ep.join(".git").exists() {
+                    repos.push(json!({
+                        "path": ep.to_string_lossy(),
+                        "name": ep.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                    }));
+                }
+            }
+        }
+    }
+
+    repos.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
+    repos.dedup_by(|a, b| a["path"] == b["path"]);
+    Ok(repos)
+}
+
+/// 校验一个路径是否为 Git 仓库，并返回分支 / remote。
+///
+/// ★ 关键约定（原注释保留）：**禁止只看 `path/.git` 是否存在** ——
+/// 部署根目录或模块目录可能是仓库的**子目录**，天然没有 `.git`。
+/// 必须用 `git rev-parse --is-inside-work-tree` 让 git 自己判定。
+pub fn validate_repo_path(path: String) -> Result<Value, String> {
+    let invalid = |err: &str| {
+        Ok(json!({ "valid": false, "branch": "", "remote": "", "error": err }))
+    };
+
+    let pb = std::path::Path::new(&path);
+    if !pb.exists() {
+        return invalid("Path does not exist");
+    }
+    if !pb.is_dir() {
+        return invalid("Path is not a directory");
+    }
+
+    let git = super::find_git();
+    let probe = std::process::Command::new(&git)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(&path)
+        .output();
+    let inside = matches!(
+        &probe,
+        Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+    );
+    if !inside {
+        return invalid("Not a git repository (git rev-parse failed)");
+    }
+
+    let branch_out = std::process::Command::new(&git)
+        .args(["-C", &path, "branch", "--show-current"])
+        .output()
+        .map_err(|e| format!("Failed to get branch: {}", e))?;
+    let branch = if branch_out.status.success() {
+        String::from_utf8_lossy(&branch_out.stdout).trim().to_string()
+    } else {
+        "(detached HEAD)".to_string()
+    };
+
+    // remote 缺失时**不报错**（本地仓库常无 origin），返回空串
+    let remote_out = std::process::Command::new(&git)
+        .args(["-C", &path, "remote", "get-url", "origin"])
+        .output();
+    let remote = match &remote_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    };
+
+    Ok(json!({ "valid": true, "branch": branch, "remote": remote, "error": Value::Null }))
+}
+
+#[cfg(test)]
+mod repo_scan_tests {
+    //! `scan_local_repos` / `validate_repo_path` 的契约。
+    //!
+    //! 回归背景（2026-10-14）：两者原先只在 Tauri 层，Web 未注册 ——
+    //! Git 仓库列表页既不能自动发现仓库、也不能校验添加的路径。
+
+    use super::{scan_local_repos, validate_repo_path};
+
+    fn git_init(dir: &std::path::Path) -> bool {
+        let git = super::super::find_git();
+        std::process::Command::new(&git)
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn finds_only_one_level_repos_and_dedups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path();
+        // 两个仓库（一层）+ 一个非仓库目录 + 一个嵌套仓库（二层，不应被发现）
+        for n in ["repoA", "repoB"] {
+            let d = parent.join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            git_init(&d);
+        }
+        let plain = parent.join("notarepo");
+        std::fs::create_dir_all(&plain).unwrap();
+        let nested = parent.join("repoA/inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        git_init(&nested);
+
+        let dirs = vec![parent.to_string_lossy().to_string()];
+        let found = scan_local_repos(Some(dirs.clone())).unwrap();
+        let names: Vec<&str> = found.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert!(names.contains(&"repoA") && names.contains(&"repoB"), "应发现两个仓库: {:?}", names);
+        assert!(!names.contains(&"notarepo"), "非仓库目录不该出现");
+        assert!(!names.contains(&"inner"), "只扫一层，嵌套仓库不该出现: {:?}", names);
+
+        // 传重复父目录 → 结果应按 path 去重
+        let dup = vec![dirs[0].clone(), dirs[0].clone()];
+        let again = scan_local_repos(Some(dup)).unwrap();
+        let paths: Vec<&str> = again.iter().filter_map(|r| r["path"].as_str()).collect();
+        let mut uniq = paths.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(paths.len(), uniq.len(), "结果应已去重: {:?}", paths);
+    }
+
+    /// `Some(vec![])` 按原语义是"什么都没扫"（返回空），
+    /// 只有 `None` 才走默认目录 —— Web 接线处负责把空数组映射为 `None`。
+    /// 本测试锁住 core 的这个语义，防止有人"顺手"改成空即默认，
+    /// 那会改变桌面端既有行为。
+    #[test]
+    fn empty_directories_means_scan_nothing() {
+        let found = scan_local_repos(Some(vec![])).unwrap();
+        assert!(found.is_empty(), "空列表应扫不到任何仓库，实际 {}", found.len());
+    }
+
+    #[test]
+    fn validates_only_real_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_init(&repo);
+
+        let v = validate_repo_path(repo.to_string_lossy().to_string()).unwrap();
+        assert_eq!(v["valid"], true, "真实仓库应 valid: {:?}", v);
+        assert!(v["branch"].is_string(), "应返回分支字段");
+
+        let plain = tmp.path().join("p");
+        std::fs::create_dir_all(&plain).unwrap();
+        let v2 = validate_repo_path(plain.to_string_lossy().to_string()).unwrap();
+        assert_eq!(v2["valid"], false, "非仓库目录应 invalid");
+
+        let v3 = validate_repo_path("/definitely/not/here".into()).unwrap();
+        assert_eq!(v3["valid"], false);
+        assert!(v3["error"].as_str().unwrap().contains("does not exist"));
+    }
+
+    /// ★ 关键约定：**仓库的子目录**也算仓库。
+    /// 原注释明确禁止"只看 path/.git"——部署根/模块目录常是仓库子目录，
+    /// 天然没有 `.git`。若改成 existence 检查，这条会失败。
+    #[test]
+    fn subdirectory_of_repo_is_also_valid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        let sub = repo.join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_init(&repo);
+        assert!(!sub.join(".git").exists(), "前提：子目录本身没有 .git");
+
+        let v = validate_repo_path(sub.to_string_lossy().to_string()).unwrap();
+        assert_eq!(
+            v["valid"], true,
+            "仓库的子目录也是有效仓库（原约定：用 git rev-parse，而非看 .git 存在）: {:?}",
+            v
+        );
+    }
+}

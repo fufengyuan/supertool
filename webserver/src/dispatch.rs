@@ -939,6 +939,34 @@ async fn dispatch_command(
             serde_json::to_value(supertool_core::logic::disk_cleaner::delete_items(paths))
                 .map_err(|e| e.to_string())
         }
+        // ===== Git 仓库发现 / 校验（Web 补）=====
+        //
+        // 实现本轮下沉 `core::logic::git::{scan_local_repos, validate_repo_path}`
+        // （原先只在 Tauri 层，零耦合）。Git 仓库列表页要靠它们
+        // 自动发现本机仓库、校验添加的路径 —— Web 因此两项都不可用。
+        //
+        // ★ `directories: []` 的特殊处理：
+        //   前端 `scanLocalGitRepos(directories?)` 在无参时传 **空数组**
+        //   （`directories ?? []`）。若原样转成 `Some(vec![])`，
+        //   按原实现会**什么都不扫、返回空列表**（而不是走默认目录），
+        //   用户看到的就是"扫描没找到任何仓库"这种误导性结果。
+        //   因此这里把空数组视为 `None`（走默认开发目录）。
+        //   core 函数本身**保持原语义不变**（`None`→默认、`Some([])`→空），
+        //   以免改动桌面端既有行为；映射只发生在 Web 接线处。
+        "scan_local_repos" => {
+            let dirs: Vec<String> = match args.get("directories") {
+                Some(v) if v.is_array() => serde_json::from_value(v.clone()).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let arg = if dirs.is_empty() { None } else { Some(dirs) };
+            supertool_core::logic::git::scan_local_repos(arg)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+        "validate_repo_path" => {
+            let path = arg_str(&args, "path")?;
+            supertool_core::logic::git::validate_repo_path(path)
+        }
+
         // ===== SFTP 下载目录 / 图片临时目录 / WireGuard 免密（Web 补）=====
         //
         // 逐个读过实现后确认语义在 Web 成立（都对**服务端主机**操作）：
