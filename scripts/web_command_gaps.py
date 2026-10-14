@@ -56,7 +56,7 @@ def method_to_command(api_src: str) -> dict:
         r"([\s\S]{0,400}?)\n\s{4}[A-Za-z][A-Za-z0-9_]*\s*:",
         api_src,
     ):
-        cm = re.search(r"""tauri(?:Call|Invoke)\s*(?:<[^>]*>)?\s*\(\s*['"]([a-z0-9_]+)['"]""", m.group(2))
+        cm = re.search(r"""(?:tauri|im)(?:Call|Invoke)\s*(?:<[^>]*>)?\s*\(\s*['"]([a-z0-9_]+)['"]""", m.group(2))
         if cm:
             out.setdefault(m.group(1), cm.group(1))
     # 单行式
@@ -109,7 +109,7 @@ def collect_gaps(verbose=False):
                     per_file[p.replace('src/', '')].add(c)
             # 风格①：直接命令名
             for mm in re.finditer(
-                r"""tauri(?:Call|Invoke)\s*(?:<[^>]*>)?\s*\(\s*['"]([a-z0-9_]+)['"]""", t
+                r"""(?:tauri|im)(?:Call|Invoke)\s*(?:<[^>]*>)?\s*\(\s*['"]([a-z0-9_]+)['"]""", t
             ):
                 if mm.group(1) not in web:
                     per_file[p.replace('src/', '')].add(mm.group(1))
