@@ -2,7 +2,7 @@
   <ToolPage
     icon="lock"
     name="哈希计算"
-    description="MD5 / SHA 系列 / SHA3 / RIPEMD160 / SM3，支持文本、批量与文件哈希"
+    description="MD5 / SHA 系列 / Keccak / RIPEMD160 / SM3，支持文本、批量与文件哈希"
     @back="$emit('back')"
   >
     <!-- 文本哈希 -->
@@ -141,7 +141,16 @@ function computeHashes() {
       SHA256: formatDigest(CryptoJS.SHA256(text)),
       SHA384: formatDigest(CryptoJS.SHA384(text)),
       SHA512: formatDigest(CryptoJS.SHA512(text)),
-      SHA3: formatDigest(CryptoJS.SHA3(text)),
+      // ⚠️ **不能标成 SHA3**：crypto-js 的 `SHA3` 实现的是**标准化前的原始 Keccak**
+      //   （FIPS 202 用 `0x06` 域分隔字节，Keccak 原版用 `0x01`），且默认输出长度
+      //   是 **512 位**。实测（2026-10-16，浏览器 + Python hashlib 交叉验证）：
+      //     工具输出 == Keccak-512("abc") 官方向量  18587dc2ea106b9a…
+      //     工具输出 != SHA3-512("abc") FIPS 向量    b751850b1a57168a…
+      //   于是用户拿 `openssl dgst -sha3-512` / Python `hashlib.sha3_512` 生成的
+      //   哈希**永远对不上**，会误判"数据被篡改"或签名无效。
+      //   哈希工具**给错算法比报错更危险**（它看起来能算），故标签必须诚实。
+      //   要真正的 FIPS SHA3 需换 js-sha3 之类的实现，crypto-js 无法配置出来。
+      Keccak512: formatDigest(CryptoJS.SHA3(text)),
       RIPEMD160: formatDigest(CryptoJS.RIPEMD160(text)),
       SM3: formatDigest(sm3(text)),
     }
