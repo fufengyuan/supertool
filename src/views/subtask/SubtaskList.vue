@@ -136,7 +136,14 @@ const deleteSubtask = async (subtask: any) => {
 
 const updateTodoCompletion = async () => {
   try {
-    const allCompleted = await api.updateTodoCompletionBasedOnSubtasks(props.todoId);
+    // ⚠️ `tauriCall` 返回的是**已解包的 `data`**，即对象 `{ allCompleted: boolean }`，
+    //   不是布尔本身。原实现把它直接当 `allCompleted` 用 —— 对象恒为 truthy，
+    //   于是**每次增删子任务都会把父待办标记为完成**（实测：加 2 个未完成子任务，
+    //   待办 completed 在 38ms 内被置 1）。
+    //   这不只是显示问题：completed 会进周报统计、并触发父待办的
+    //   `completedAt`/通知，属于**静默写坏数据**。
+    const res: any = await api.updateTodoCompletionBasedOnSubtasks(props.todoId);
+    const allCompleted = typeof res === 'boolean' ? res : (res?.allCompleted === true);
     emit('subtask-completed', { todoId: props.todoId, allCompleted });
   } catch (error) { handleError(error, { context: '更新任务完成状态', showToast: true }); }
 };
