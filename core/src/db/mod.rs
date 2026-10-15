@@ -831,6 +831,35 @@ pub fn init_db(conn: &Connection) -> Result<()> {
       // 补列，因此改建表语句**必须同时**加这条迁移，否则老库仍缺列。
       // 幂等：列已存在时 execute 报错被忽略。
       let _ = conn.execute("ALTER TABLE file_transfers ADD COLUMN localUserId TEXT", []);
+    // Migration: `note_groups.updatedAt`（CLAUDE.md 第 5 条的标准程序）。
+    //
+    // 老库的 `note_groups` 是 `id, name, icon, sortOrder, createdAt`
+    // （2026-10-16 在真实数据目录上确认），而现行
+    //   `logic/notes.rs` 的 `add_note_group` 写的是
+    //     INSERT INTO note_groups (id, name, createdAt, updatedAt) …
+    //   且 `update_note_group` 用 `SET name=?2, updatedAt=?3`。
+    // `CREATE TABLE IF NOT EXISTS` **不会**给已存在的表补列 →
+    // 老库上**新建/改名笔记分组必失败**，报
+    //   `table note_groups has no column named updatedAt`
+    // （实测：真库上有 4 个分组、11 条笔记，用户无法再建分组）。
+    //
+    // ⚠️ 这里原先**只有建表语句、没有任何迁移** ——
+    //   对比 `log_presets` / `mfa_secrets` 都有各自的 `updatedAt` 迁移，
+    //   `note_groups` 是漏掉的那一个。加列后 `SELECT *` 也会多出该列，
+    //   `get_all_note_groups` 的手工 `json!` 已按列名取值，不受影响。
+    //
+    // 幂等：列已存在时 execute 报错被忽略（`let _ =`）。
+    let _ = conn.execute(
+        "ALTER TABLE note_groups ADD COLUMN updatedAt TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // 回填：让存量分组有非空时间戳（否则 NOT NULL 语义下读到空串）。
+    // 用 createdAt 作为近似值；仅在 updatedAt 为空时写，幂等。
+    let _ = conn.execute(
+        "UPDATE note_groups SET updatedAt = createdAt \
+          WHERE COALESCE(updatedAt, '') = '' AND COALESCE(createdAt, '') != ''",
+        [],
+    );
     // Migration: add smtp_encryption column for databases created before v4.1
     let _ = conn.execute(
         "ALTER TABLE alert_email_config ADD COLUMN smtp_encryption TEXT NOT NULL DEFAULT 'starttls'",
