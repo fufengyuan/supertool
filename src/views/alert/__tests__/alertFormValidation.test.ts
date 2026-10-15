@@ -114,4 +114,46 @@ describe('告警表单必填校验', () => {
       '校验应早于 resourceSaving 置位',
     ).toBe(true)
   })
+
+  /**
+   * ★ 邮件配置：「保存」必须与「测试邮件」用**同一套**必填判断。
+   *
+   * 回归背景（同一轮实测发现）：同一个表单里，
+   * `testEmailConfig()` **有**校验，`saveEmailConfig()` **没有** ——
+   * 于是可以保存一份 `smtp_host` 为空的配置，之后所有告警邮件都发不出去，
+   * 界面还提示"已保存"。后端 `save_email_config` 也是纯
+   * `INSERT OR REPLACE`，不校验。
+   *
+   * 这里同时锁住「两处口径一致」——复用同一句文案，
+   * 避免将来只改一处导致再次漂移。
+   */
+  it('saveEmailConfig 与 testEmailConfig 用同一套必填校验', () => {
+    const save = bodyOf('saveEmailConfig')
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('//'))
+      .join('\n')
+    const test = bodyOf('testEmailConfig')
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('//'))
+      .join('\n')
+
+    const msg = '请先填写 SMTP 服务器、发送邮箱和接收邮箱'
+    expect(save.includes(msg), '「保存」缺少邮件配置必填校验（可存出空 SMTP 配置）').toBe(true)
+    expect(test.includes(msg), '「测试邮件」的既有校验不应被改动').toBe(true)
+
+    // 两个函数都应检查这三个字段（同一口径）
+    for (const field of ['smtp_host', 'from_email', 'to_email']) {
+      expect(save.includes(field), `saveEmailConfig 应检查 ${field}`).toBe(true)
+    }
+
+    // 校验必须早于写入与 emailSaving 置位
+    expect(
+      save.indexOf(msg) < save.indexOf('saveEmailConfig(') + save.indexOf('await api.'),
+      '校验应早于发请求',
+    ).toBe(true)
+    expect(
+      save.indexOf(msg) < save.indexOf('emailSaving.value = true'),
+      '校验应早于 emailSaving 置位（否则失败时按钮卡在"保存中"）',
+    ).toBe(true)
+  })
 })

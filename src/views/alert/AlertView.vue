@@ -841,6 +841,18 @@ async function testEmailConfig() {
 }
 
 async function saveEmailConfig() {
+  // ⚠️ 与 `testEmail` 不一致（2026-10-16 实测发现）：
+  //   同一个表单，「测试邮件」**有**校验（见上方 `testEmail` 里那句
+  //   `if (!smtp_host || !from_email || !to_email)`），而「保存」**没有**。
+  //   于是可以保存一份 smtp_host 为空的配置，之后所有告警邮件都发不出去，
+  //   而界面上看不出问题（保存还提示成功）。
+  //   后端 `save_email_config` 同样是纯 `INSERT OR REPLACE`，不校验。
+  //   这里复用 `testEmail` 的同款判断与文案，避免两处口径漂移。
+  if (!emailConfig.smtp_host || !emailConfig.from_email || !emailConfig.to_email) {
+    toast.error('请先填写 SMTP 服务器、发送邮箱和接收邮箱')
+    return
+  }
+
   emailSaving.value = true
   try {
     await api.saveEmailConfig({
