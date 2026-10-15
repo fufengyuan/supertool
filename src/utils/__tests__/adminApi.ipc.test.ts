@@ -15,7 +15,7 @@
  * - 失败：透出后端中文 error 文案
  * - 命令名与参数形状不得漂移
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 
 /** core/src/commands_account.rs 的真实返回体形状 */
 const USERS = [
@@ -23,10 +23,28 @@ const USERS = [
   { id: 'id-desktop', username: 'desktop', role: 'user', created_at: '2026-09-14T06:10:05Z' },
 ]
 
+/**
+ * 显式超时：每条用例都要 `loadAdminApi()`（`vi.resetModules()` + 动态
+ * `import('../tauri-api')`），而 tauri-api 是超大模块（约 3600 行）。
+ * 首次加载实测 >1.4s；并行跑满 36 个测试文件、机器负载高时**破 vitest
+ * 默认 5s** → 随机变红（`Test timed out in 5000ms`，报错位置飘忽）。
+ *
+ * 这是本仓库第二例同类脆弱（前一个 `sessionProbeRole.test.ts`）。
+ * 修法沿用同一套：`beforeAll` 预热动态 import + 每条用例显式超时。
+ */
+const IPC_TEST_TIMEOUT = 20_000
+
 type Call = { cmd: string; args: Record<string, unknown> }
 let calls: Call[] = []
 /** 命令 → 返回体（模拟 Tauri IPC 的 invoke 返回值） */
 let handlers: Record<string, (args: Record<string, unknown>) => unknown> = {}
+
+beforeAll(async () => {
+  // 预热：先让 tauri-api 的模块图完成 transform/加载，
+  // 把首次加载代价挪出「单条用例」的超时窗口。
+  // （用例内仍会 `vi.resetModules()` 重新加载 —— 契约需要干净模块。）
+  await import('../tauri-api')
+}, IPC_TEST_TIMEOUT)
 
 beforeEach(async () => {
   calls = []
@@ -65,14 +83,14 @@ describe('adminApi（桌面端 IPC）', () => {
     expect(calls.map(c => c.cmd)).toContain('account_list_users')
     expect(res.users).toHaveLength(2)
     expect(res.users[0].username).toBe('admin')
-  })
+  }, IPC_TEST_TIMEOUT)
 
   it('listUsers：失败时透出后端 error 文案', async () => {
     handlers['account_list_users'] = () => ({ success: false, error: '数据库不可用' })
     const adminApi = await loadAdminApi()
 
     await expect(adminApi.listUsers()).rejects.toThrow('数据库不可用')
-  })
+  }, IPC_TEST_TIMEOUT)
 
   it('createUser：传 username/password/role，role 缺省为 null', async () => {
     handlers['account_create_user'] = () => ({
@@ -84,7 +102,7 @@ describe('adminApi（桌面端 IPC）', () => {
     await adminApi.createUser('zhangsan', 'secret123')
     const call = calls.find(c => c.cmd === 'account_create_user')!
     expect(call.args).toMatchObject({ username: 'zhangsan', password: 'secret123', role: null })
-  })
+  }, IPC_TEST_TIMEOUT)
 
   it('createUser：指定角色时原样透传', async () => {
     handlers['account_create_user'] = () => ({
@@ -96,7 +114,7 @@ describe('adminApi（桌面端 IPC）', () => {
     await adminApi.createUser('boss', 'secret123', 'admin')
     const call = calls.find(c => c.cmd === 'account_create_user')!
     expect(call.args.role).toBe('admin')
-  })
+  }, IPC_TEST_TIMEOUT)
 
   it('updateUser：改密/改角色缺省为 null（后端按 null 判定「不改」）', async () => {
     handlers['account_update_user'] = () => ({
@@ -108,7 +126,7 @@ describe('adminApi（桌面端 IPC）', () => {
     await adminApi.updateUser('u1', { role: 'admin' })
     const call = calls.find(c => c.cmd === 'account_update_user')!
     expect(call.args).toMatchObject({ id: 'u1', password: null, role: 'admin' })
-  })
+  }, IPC_TEST_TIMEOUT)
 
   it('deleteUser：传 id，失败时透出 error（如「不能删内置 desktop」）', async () => {
     handlers['account_delete_user'] = () => ({
@@ -121,7 +139,7 @@ describe('adminApi（桌面端 IPC）', () => {
     expect(calls.find(c => c.cmd === 'account_delete_user')!.args).toMatchObject({
       id: 'id-desktop',
     })
-  })
+  }, IPC_TEST_TIMEOUT)
 
   it('全程不依赖任何 token（IPC 结构性免 JWT）', async () => {
     handlers['account_list_users'] = () => ({ success: true, data: { users: USERS } })
@@ -132,5 +150,5 @@ describe('adminApi（桌面端 IPC）', () => {
 
     const res = await adminApi.listUsers()
     expect(res.users).toHaveLength(2)
-  })
+  }, IPC_TEST_TIMEOUT)
 })

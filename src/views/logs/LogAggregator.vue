@@ -258,7 +258,10 @@
           </div>
 
           <div v-if="queryMode === 'search' && searchKeyword.trim() && !isSearching && displayLines.length === 0 && hasSearched" class="flex items-center justify-center h-full text-base-content/60">
-            <p>未找到匹配结果</p>
+            <!-- ★ 失败与"无匹配"必须区分：前者不能说"未找到匹配结果"，
+                 否则 toast 消失后页面长期误导（详见 searchFailed 定义处注释）。 -->
+            <p v-if="searchFailed">搜索未成功（服务器不可达或执行失败），结果不可用 —— 请查看错误提示</p>
+            <p v-else>未找到匹配结果</p>
           </div>
 
           <!-- 手动加载更多历史日志按钮（仅 stream 模式） -->
@@ -797,6 +800,16 @@ const searchKeyword = ref('')
 const searchContextLines = ref(10)
 const isSearching = ref(false)
 const hasSearched = ref(false)
+/**
+ * 本次搜索是否**因错误而失败**（区别于"搜索成功但没匹配到"）。
+ *
+ * 为什么必须区分（2026-10-15 浏览器实测）：服务器连不上时后端返回
+ * `{success:false, error:"日志搜索失败：1 台服务器全部连接或执行失败…Connection refused"}`。
+ * 该错误经 toast **正确弹出**，但主区域**同时**显示「未找到匹配结果」；
+ * toast 几秒后消失，那句话却长期留在页面上，用户极易读成
+ * "日志里没有 ERROR"，把"根本没搜成"误当成"搜过了没有"。
+ */
+const searchFailed = ref(false)
 // 历史日志搜索范围：'current' 当前日志 | 'days' 最近N天 | 'date' 指定日期
 // 多服务器日志轮转数量可能不同（有的一天多份、有的只有一份），后端按文件名
 // 日期后缀通配符匹配（app.log.2026-08-06 / app.log-20260806），天然覆盖各服务器
@@ -2460,6 +2473,7 @@ async function doSearch() {
 
   isSearching.value = true
   hasSearched.value = true
+  searchFailed.value = false
   logLines.value = []
   streamLineHeights.value = []
   // 同步清空导航状态：搜索失败/重新搜索时避免残留旧匹配索引（跳转会指向失效行）
@@ -2523,9 +2537,11 @@ async function doSearch() {
       // 搜索完成后更新匹配索引
       nextTick(() => updateMatchIndices())
     } else {
+      searchFailed.value = true
       toast.error(result?.error || '搜索失败')
     }
   } catch (e: any) {
+    searchFailed.value = true
     console.error('Search failed:', e)
     toast.error('搜索失败: ' + e.message)
   } finally {

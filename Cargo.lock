@@ -831,9 +831,9 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "combine"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "futures-core",
@@ -5294,7 +5294,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "stool"
-version = "7.73.32"
+version = "7.73.33"
 dependencies = [
  "anyhow",
  "axum",
@@ -5369,7 +5369,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supertool"
-version = "7.73.32"
+version = "7.73.33"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5431,7 +5431,7 @@ dependencies = [
 
 [[package]]
 name = "supertool-core"
-version = "7.73.32"
+version = "7.73.33"
 dependencies = [
  "aes-gcm",
  "anyhow",
