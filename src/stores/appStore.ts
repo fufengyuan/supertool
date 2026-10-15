@@ -1,4 +1,3 @@
-import { getTauriAPI } from '../utils/tauri-api'
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { useErrorHandler } from '../composables/useErrorHandler';
@@ -24,7 +23,6 @@ export const useAppStore = defineStore('app', () => {
   const { handleError } = useErrorHandler();
 
   // ============ 状态 ============
-  const isDark = ref(false);
   const viewMode = ref<ViewMode>('todo');
   const showLan = ref(false);
   const sidebarCollapsed = ref(false);
@@ -97,28 +95,22 @@ function getLocale(): string {
 const locale = ref(getLocale());
 
   // ============ 操作 ============
+  //
+  // ⚠️ 这里原有一组**旧的深色/浅色主题**代码（initTheme / toggleTheme /
+  //    isDark / setDark），由 `getSetting('theme')` 读 `'dark' | 'light'`，
+  //    并写 `document.documentElement.setAttribute('data-theme', 'dark'|'light')`。
+  //
+  //    它们已被 `utils/theme.ts` 的 `useTheme()` + `settingsStore`（存
+  //    `settings.json`，取值 `cupcake` / `sunset`）**完全取代**，
+  //    且**全项目没有任何调用点**（2026-10-16 扫出）—— 属死代码，已删除。
+  //
+  //    删除的直接理由：`setDark` 写的是 `data-theme='dark'`，
+  //    而当前主题体系里**根本没有 `dark` 这个主题名**（是 `sunset`）。
+  //    任何一个将来误调 `toggleTheme()` 的人，都会把主题设成一个
+  //    不存在的值 → **主题静默失效**（页面回落到默认样式，不报错）。
+  //    留着比删掉危险。
 
-  const initTheme = async (): Promise<void> => {
-    try {
-      if (getTauriAPI()) {
-        const savedTheme = await getTauriAPI().getSetting('theme');
-        if (savedTheme === 'dark') {
-          setDark(true);
-          return;
-        } else if (savedTheme === 'light') {
-          setDark(false);
-          return;
-        }
-      }
-      // 降级到 localStorage
-      const localTheme = localStorage.getItem('theme');
-      if (localTheme === 'dark') {
-        setDark(true);
-      }
-    } catch (err) {
-      handleError(err, { context: 'initTheme', showToast: false });
-    }
-  };
+
 
   /**
    * 初始化时从 Tauri API/localStorage 恢复上次的应用状态
@@ -210,26 +202,9 @@ const locale = ref(getLocale());
     }
   };
 
-  const toggleTheme = async (): Promise<void> => {
-    const newDark = !isDark.value;
-    setDark(newDark);
-    try {
-      if (getTauriAPI()) {
-        await getTauriAPI().setSetting('theme', newDark ? 'dark' : 'light');
-      }
-    } catch (err) {
-      handleError(err, { context: 'toggleTheme', showToast: false });
-    }
-  };
 
-  const setDark = (dark: boolean): void => {
-    isDark.value = dark;
-    if (dark) {
-      document.documentElement.setAttribute('data-theme', 'dark');
-    } else {
-      document.documentElement.setAttribute('data-theme', 'light');
-    }
-  };
+
+
 
   const setViewMode = async (mode: ViewMode): Promise<void> => {
     viewMode.value = mode;
@@ -275,18 +250,14 @@ const locale = ref(getLocale());
 
   return {
     // 状态
-    isDark,
     viewMode,
     showLan,
     sidebarCollapsed,
     locale,
     navClickCounts,
     // 操作
-    initTheme,
     restoreState,
     saveState,
-    toggleTheme,
-    setDark,
     setViewMode,
     toggleLan,
     setLan,
