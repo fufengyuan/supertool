@@ -136,6 +136,8 @@ const highlightCode = ref<HTMLElement | null>(null)
 const lastExecutionTime = ref<number | null>(null)
 const lastRowCount = ref<number | null>(null)
 const executedSql = ref('')
+/** 本次正在执行的语句；执行结束后由 recordExecution 写入 executedSql */
+let pendingSql = ''
 
 const highlightedHtml = ref('')
 
@@ -207,7 +209,14 @@ function handleExecute() {
   }
 
   if (!queryText) {return}
-  executedSql.value = queryText
+  // ⚠️ 这里**不能**写 `executedSql`：状态栏的「已执行: …」必须代表
+  //   **真的执行完了**。原实现一赋值就显示"已执行"，于是
+  //   · 用户点「执行」→ 破坏性语句的确认框里点「取消」→ 仍显示「已执行: DROP TABLE …」
+  //   · 语法错误 / 无权限 / 后端报错 → 同样显示「已执行」
+  //   实测（2026-10-15）：我取消了一条 DROP，界面却报"已执行"，
+  //   直连 SQLite 才确认表还在 —— 该文案会让人误判数据已被破坏。
+  //   改由 `recordExecution(time, rowCount, sql, ok)` 在执行结束后写入。
+  pendingSql = queryText
   emit('execute', queryText)
 }
 
@@ -282,9 +291,15 @@ onMounted(() => {
 
 // Expose methods for parent component to record execution stats
 defineExpose({
-  recordExecution: (time: number, rowCount: number) => {
+  /**
+   * @param ok 本次执行是否成功。**失败时不得显示「已执行」**，
+   *           否则一次语法错误也会被状态栏描述成已跑完。
+   */
+  recordExecution: (time: number, rowCount: number, ok = true) => {
     lastExecutionTime.value = time
-    lastRowCount.value = rowCount
+    lastRowCount.value = ok ? rowCount : null
+    // 只记成功执行过的语句（失败时清空，避免沿用上一条造成"刚刚执行过"的错觉）
+    executedSql.value = ok ? pendingSql : ''
   }
 })
 </script>

@@ -912,7 +912,8 @@ async function doExecute(sqlText: string, confirmed = false) {
       error.value = String(errMsg)
       resultRows.value = []
       resultTotal.value = 0
-      sqlEditorRef.value?.recordExecution(execTime, 0)
+      // ok=false：本次是**失败**的执行，状态栏不得显示「已执行: …」
+      sqlEditorRef.value?.recordExecution(execTime, 0, false)
       db.addQueryRecord({
         sql: sqlText,
         connectionId: db.activeConnection.value.id,
