@@ -57,18 +57,22 @@
     </div>
 
     <template #footer>
-      <button class="btn btn-ghost btn-sm" @click="close">跳过</button>
-      <button class="btn btn-primary btn-sm" @click="close">知道了，开始使用</button>
+      <button class="btn btn-ghost btn-sm" @click="close">{{ t('common.skip') }}</button>
+      <button class="btn btn-primary btn-sm" @click="close">{{ t('common.gotIt') }}</button>
     </template>
   </Modal>
 </template>
 
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import Modal from '@/components/ui/Modal.vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { useFeatureIntro } from '@/composables/useFeatureIntro'
 import type { FeaturePrereq } from '@/features/featureIntro'
+
+// 功能引导弹窗是全局外壳的一部分（首次进入各模块都会弹）
+const { t } = useI18n()
 
 defineProps<{
   /** 当前要展示的引导；null 表示无可展示内容 */

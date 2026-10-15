@@ -15,7 +15,7 @@
         </div>
       </div>
       <form method="dialog" class="modal-backdrop">
-        <button @click="close">关闭</button>
+        <button @click="close">{{ t('common.close') }}</button>
       </form>
     </dialog>
   </Teleport>
@@ -23,7 +23,13 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+
+// Modal 是**全局外壳**（每个弹窗都经它），文案必须走 i18n：
+// `common.close` 键早已存在，但这里写死了中文 —— 切 English 后
+// 每个弹窗的关闭按钮都还是中文（2026-10-15 排查 i18n 覆盖率时发现）。
+const { t } = useI18n()
 
 const props = defineProps({
   modelValue: {

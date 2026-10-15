@@ -143,8 +143,11 @@ export default {
     failed: '失败',
     close: '关闭',
     submit: '提交',
+    skip: '跳过',
+    gotIt: '知道了',
     reset: '重置',
     search: '搜索',
+    pageFind: '页面内查找...',
     filter: '筛选',
   },
 

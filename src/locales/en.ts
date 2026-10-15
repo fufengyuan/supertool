@@ -144,8 +144,11 @@ export default {
     failed: 'Failed',
     close: 'Close',
     submit: 'Submit',
+    skip: 'Skip',
+    gotIt: 'Got it',
     reset: 'Reset',
     search: 'Search',
+    pageFind: 'Find on page...',
     filter: 'Filter',
   },
 

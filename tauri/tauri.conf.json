@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SuperTool",
-  "version": "7.73.38",
+  "version": "7.73.39",
   "identifier": "com.fufengyuan.supertool.tauri",
   "build": {
     "beforeDevCommand": "pnpm run dev",

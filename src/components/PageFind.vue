@@ -5,7 +5,7 @@
       ref="inputRef"
       v-model="query"
       type="text"
-      placeholder="页面内查找..."
+      :placeholder="t('common.pageFind')"
       class="input input-sm input-bordered w-48"
       @keydown.enter="findNext"
       @keydown.escape="close"
@@ -26,7 +26,11 @@
 
 <script setup lang="ts">
 import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+
+// 页面内查找（Ctrl+F）是全局入口，placeholder 必须跟随语言
+const { t } = useI18n()
 
 const visible = ref(false)
 const query = ref('')
