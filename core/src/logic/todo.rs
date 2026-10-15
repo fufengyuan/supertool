@@ -400,8 +400,14 @@ impl super::CoreService {
         self.with_db(|db| {
             db.conn_mut()
                 .execute(
-                    "INSERT INTO subtasks (id, todoId, text, description, completed, createdAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![id, todo_id, text, description, completed as i64, now],
+                    // ⚠️ 必须显式写 `updatedAt`：老库（真实数据目录实测）的
+                    //   `subtasks.updatedAt` 是 **NOT NULL 且无默认值**，
+                    //   不写它 INSERT 会报
+                    //     `NOT NULL constraint failed: subtasks.updatedAt`
+                    //   （即便已迁移补上 `description` 也过不去）。
+                    //   现行 DDL 给该列带了 `DEFAULT ''`，所以两边都兼容。
+                    "INSERT INTO subtasks (id, todoId, text, description, completed, createdAt, updatedAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, todo_id, text, description, completed as i64, now, now],
                 )
                 .map_err(|e| e.to_string())
         })

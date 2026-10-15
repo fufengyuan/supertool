@@ -177,7 +177,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             text TEXT NOT NULL DEFAULT '',
             description TEXT NOT NULL DEFAULT '',
             completed INTEGER NOT NULL DEFAULT 0,
-            createdAt TEXT NOT NULL
+            createdAt TEXT NOT NULL,
+            updatedAt TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS settings (
@@ -857,6 +858,51 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     // 用 createdAt 作为近似值；仅在 updatedAt 为空时写，幂等。
     let _ = conn.execute(
         "UPDATE note_groups SET updatedAt = createdAt \
+          WHERE COALESCE(updatedAt, '') = '' AND COALESCE(createdAt, '') != ''",
+        [],
+    );
+    // Migration: `subtasks.description`（CLAUDE.md 第 5 条的标准程序）。
+    //
+    // 老库的 `subtasks` 是 `id, todoId, text, completed, orderNum, createdAt, updatedAt`
+    // （2026-10-16 在真实数据目录上确认），而现行 `logic/todo.rs` 写的是
+    //     INSERT INTO subtasks (id, todoId, text, description, completed, createdAt)
+    //     UPDATE subtasks SET text=?2, description=?3, completed=?4 …
+    // `CREATE TABLE IF NOT EXISTS` **不会**给已存在的表补列 →
+    // 老库上**新增/编辑子任务必失败**，报
+    //     `table subtasks has no column named description`。
+    //
+    // 与 `note_groups.updatedAt` 属同一批漏迁移（同一次 `sql_schema_check.py`
+    // 扫描报出）：`note_groups` / `subtasks` 都是"建表语句有、迁移没有"。
+    //
+    // 幂等：列已存在时 execute 报错被忽略（`let _ =`）。
+    let _ = conn.execute(
+        "ALTER TABLE subtasks ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // ⚠️ **仅有上面那条是不够的** —— 真库的 `subtasks` 是这样的：
+    //   CREATE TABLE subtasks (…, createdAt TEXT NOT NULL,
+    //                          updatedAt TEXT NOT NULL, …)
+    //   即 `updatedAt` **NOT NULL 且没有默认值**，
+    //   而 `add_subtask` 的 INSERT 原本只写 6 列、不含 `updatedAt`
+    //   → 补了 description 之后仍然报
+    //       `NOT NULL constraint failed: subtasks.updatedAt`
+    //   （我的迁移测试就是这么抓出来的 —— 见
+    //    `core/tests/subtask_legacy_migration.rs`）。
+    //
+    // 两类库的差异必须收敛到一处（CLAUDE.md 第 19 条）：
+    //   · 老库：有 `updatedAt NOT NULL`（无默认）、缺 `description`
+    //   · 现行 DDL：两列都有、都带默认
+    // 做法：① 现行 DDL 补上 `updatedAt TEXT NOT NULL DEFAULT ''`；
+    //       ② 这里给缺列的老库补 `updatedAt`（带默认，可安全 ALTER）；
+    //       ③ `add_subtask` **显式写 `updatedAt`** ——
+    //          这样"有该列"与"无该列"两种历史形态都能插入成功。
+    let _ = conn.execute(
+        "ALTER TABLE subtasks ADD COLUMN updatedAt TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // 回填：让老库里 `updatedAt` 为空（新补列）的行有非空时间戳。
+    let _ = conn.execute(
+        "UPDATE subtasks SET updatedAt = createdAt \
           WHERE COALESCE(updatedAt, '') = '' AND COALESCE(createdAt, '') != ''",
         [],
     );
