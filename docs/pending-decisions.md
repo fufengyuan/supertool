@@ -38,24 +38,47 @@
 
 ## 2. 接口调试器（ApiDebugger）
 
-**现状**：
+**现状**（2026-10-16 在浏览器里**实跑**过，证据见下）：
 - 后端 Web dispatch：**注册命令 0 个**
-- 前端：`ApiDebugger.vue` **805 行**（`DevTools.vue` 里已注册为工具）
-- **桌面端同样不可用**（不是只有 Web 缺）
-- 已发现的具体 bug：`loadRequests` 用 `(result.success && result.rows)`
-  判断，而它经 `tauriCall` 拿到的是**已解包**的数据 → 条件**恒为 false** →
-  历史请求列表永远为空
+- 前端 `ApiDebugger.vue` **805 行**，`DevTools.vue` 挂载 + `DevToolRegistry` 注册了
+  入口（`{ id: 'apidebugger', name: '接口调试' … }`），**桌面端同样不可用**
+- 前端共调 **5 个命令，全部零后端**：
 
-**选项 A：实现**（约 5 个命令：历史请求的保存/读取/删除等）
-- 成本：core 建表 + Web 注册 + 前端修 bug
-- 收益：805 行 UI 可用（发 HTTP 请求部分**本就是纯前端**，只缺历史持久化）
+  | 命令 | 用途 |
+  | :--- | :--- |
+  | `api_http_request` | **发送请求本身** |
+  | `api_requests_get_all` | 历史列表 |
+  | `api_requests_add` / `_update` / `_delete` | 历史增删改 |
+
+**⚠️ 更正我早前的一处判断**：本文件初版写"发 HTTP 请求部分**本就是纯前端**，
+只缺历史持久化" —— **那是错的**。实测（浏览器里填 `https://httpbin.org/get`
+点发送）：
+
+    响应结果  0 Error  0ms  0 B
+    Body:  Web 端暂未实现命令: api_http_request
+
+即**连最基本的"发送"都无法工作**，而 `api_http_request` 在
+**tauri / core / webserver 三层都没有实现** —— 浏览器受 CORS 限制也能理解，
+但桌面端同样调不通，说明这是**整体未实现**而非"仅 Web 缺注册"。
+
+**另一个观感问题**：错误确实透传到了 Body 区，但顶部状态栏仍显示
+`0 Error 0ms 0 B`（0 毫秒、0 字节），用户容易误读成"请求成功但没有内容"。
+
+**选项 A：实现**（6 个命令：`api_http_request` + 5 个历史 CRUD）
+- 成本：core 加一个 `reqwest` 转发（`commands_fetch.rs` 已有可复用范式）
+  + `api_requests` 建表（**表已存在**，还差 `statusCode`/`responseTime` 两列的迁移）
+  + Web 注册 6 个命令 + 前端修 `loadRequests` 的类型 bug
+- 收益：805 行 UI 真正可用
+- 注意：这是**任意外发 HTTP 请求**的能力，桌面端早已具备（`fetch_page_content`），
+  但若在 Web 端开放需评估 SSRF（项目里 `is_blocked_host` 已有现成护栏可复用）
 
 **选项 B：移除入口**
-- 成本：从 `DevTools.vue` 摘掉注册（组件可留）
-- 收益：用户不会点进去遇到"历史永远为空"
+- 成本：从 `DevToolRegistry` 摘掉那条注册（1 行）+ 删 `toolComponents` 挂载
+- 收益：用户不会点进去看一个"仿 Postman"却发不出请求的界面
 
-**我的倾向**：**A（实现）成本低** —— 只需 5 个命令且都是简单 CRUD；
-这个工具不涉及敏感数据与审批，比看板简单得多。
+**我的倾向**：**A（实现）** —— 5 个历史 CRUD 是简单透传，
+`api_http_request` 有现成范式与 SSRF 护栏；比看板（16 命令 + 数据隔离）轻得多。
+若暂时不做，则建议选 B 而不是留着（现状**一定会让用户困惑**）。
 
 ---
 
