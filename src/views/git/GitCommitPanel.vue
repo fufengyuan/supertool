@@ -144,7 +144,19 @@
       </div>
     </div>
 
-    <div v-else-if="!loading" class="empty-files">
+    <!--
+      ⚠️ 空态必须**同时**满足「不在加载」与「确实没有变更」。
+      （2026-10-16 浏览器实测）原条件只有 `v-else-if="!loading"` ——
+      它跟着上面 `v-if="previewDiff"` 的链，于是**只要没有 diff 预览**就成立，
+      完全无视 `statusData` 里到底有没有文件。表现是同一屏内自相矛盾：
+
+          变更 2   M index.js / U newfile.txt     ← 上面列得好好的
+          没有文件变更                             ← 下面同时显示这句
+
+      用户看到「有 2 个变更」和「没有文件变更」并列，不知道该信哪个。
+      加上 `totalChanges === 0` 后，空态只在真的没变更时出现。
+    -->
+    <div v-else-if="!loading && totalChanges === 0" class="empty-files">
       <SvgIcon name="checkCircle" size="36" :strokeWidth="1.5" />
       <p>没有文件变更</p>
     </div>
