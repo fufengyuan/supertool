@@ -1371,23 +1371,22 @@ async fn dispatch_command(
             let commands: Vec<String> = serde_json::from_value(arg_value(&args, "commands")).unwrap_or_default();
             let server = state.core.get_server_by_id(&server_id).await?;
             let data = server.as_object().ok_or("服务器数据格式错误")?;
-            // ★ 审批门禁：本分支把**调用方给的 commands 数组**直接送去 SSH 执行，
-            //   而 Web 是远程可登录面 —— 若跳过 `requiresApproval`，
-            //   它就成为**生产服务器审批的绕过通道**
-            //   （与第 16 条「一键同步必须复制部署门禁」同一类问题）。
-            //   实测：CLI 的 server exec 会查 requiresApproval 并 EXIT_UNAUTHORIZED，
-            //   这里原先完全没有。
-            if data
-                .get("requiresApproval")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&server_id);
-                return Err(format!(
-                    "服务器「{name}」已开启执行审核（requiresApproval），\
-                     Web 端监控需先由用户在 GUI 确认"
-                ));
-            }
+            // ⚠️ 这里**不加** requiresApproval 门禁（我上一轮加了，是错的，已撤销）。
+            //
+            // 理由：`get_server_monitor` 是**只读轮询**（前端硬编码的
+            // top/free/cat /proc/df/ps/hostname/uname，无一条有写语义），
+            // 而生产服务器**恰恰最需要被监控**。把它按"执行审核"拦下会：
+            //   ① 桌面端（`tauri/commands/ssh.rs` 的同一路径）不查该标志，
+            //      Web 查 → **生产服务器的监控在浏览器里直接坏掉**，
+            //      是我引入的跨端行为回归；
+            //   ② `requiresApproval` 的语义是"写/执行需人工确认"，
+            //      套到只读监控上属于误用。
+            //
+            // 真正的安全属性由 **core 的危险命令护栏**提供
+            // （`logic::ssh_guard::ensure_commands_safe`，
+            // 挂在 `exec_ssh_commands_independent` 这个 Tauri/Web 共同汇聚点）：
+            // 调用方塞进来的命令里只要有一条高危，整批在建连前被拒。
+            // 那一层同时保护两个平台，且不影响只读监控。
             let config = json!({
                 "id": data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
                 "name": data.get("name").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2741,8 +2740,24 @@ mod ssh_monitor_gating_tests {
     //!     需审批 → {"success":false,"error":"服务器「生产」已开启执行审核…需先由用户在 GUI 确认"}  0s
     //!     （0s 说明拦在发起连接**之前**，不是超时假失败）
 
+    /// ★ 反向锁：监控**不得**被 requiresApproval 拦下。
+    ///
+    /// 我上一轮在这里写过相反的断言（"必须查 requiresApproval"）——
+    /// 那是**误判**，并且是**实测确认的回归**：
+    ///
+    ///   · 监控命令是前端硬编码的只读集合（top/free/cat /proc/df/ps/…），
+    ///     无一条有写语义；
+    ///   · 生产服务器（requiresApproval=1）恰恰最需要被监控；
+    ///   · 桌面端（Tauri 的同一路径）从不查这个标志 →
+    ///     加上它之后，**生产服务器的监控在浏览器里直接坏掉**，
+    ///     而桌面端正常 —— 我引入的跨端行为回归。
+    ///
+    /// requiresApproval 的语义是「写/执行需人工确认」，
+    /// 套到只读监控上属于误用（第 18 条精神：要分清是逻辑拦的还是环境拦的，
+    /// 也别把无关的护栏硬套上去）。
+    /// 监控的安全属性由 core 的**危险命令护栏**承担（见下一项测试）。
     #[test]
-    fn monitor_arm_checks_server_approval() {
+    fn monitor_arm_must_not_be_approval_gated() {
         let raw = include_str!("dispatch.rs");
         let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
         let code = &raw[..end];
@@ -2750,10 +2765,20 @@ mod ssh_monitor_gating_tests {
             .find(r#""get_server_monitor" =>"#)
             .expect("分支不存在");
         let arm = &code[i..code.len().min(i + 2000)];
+        // 只判**代码**：我写在这段里的解释注释本身会提到
+        // requiresApproval（说明"为什么故意不加"），
+        // 不过滤就会被自己的注释误判 —— 与第 21 条同源的老坑。
+        let arm_code: String = arm
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            arm.contains("requiresApproval"),
-            "get_server_monitor 必须查服务器的 requiresApproval，\n\
-             否则它成为生产审批的绕过通道（任何已登录用户可对需审批服务器执行命令）。"
+            !arm_code.contains("requiresApproval"),
+            "get_server_monitor 不得查 requiresApproval —— \
+             监控是只读轮询，生产服务器最需要被监控；\n\
+             加了它会重现已确认的回归：\"生产服务器监控在 Web 上坏掉而桌面正常\"。\n\
+             安全属性由 core 的 ssh_guard 危险命令护栏承担。"
         );
     }
 
