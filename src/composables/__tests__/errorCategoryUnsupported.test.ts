@@ -31,7 +31,6 @@
 
 import { describe, it, expect } from 'vitest'
 import { classifyError, getUserMessage } from '../useErrorHandler'
-
 /** 与 `webserver/src/dispatch.rs` 里 NOT_FOUND 的返回文案保持一致。 */
 const REAL_UNIMPL_MESSAGES = [
   'Web 端暂未实现命令: notification_test',
@@ -72,6 +71,65 @@ describe('错误分类器：环境不支持', () => {
     }) as Record<string, string>
     const joined = Object.values(samples).join('\n')
     expect(joined, '未读到后端 dispatch 源码').toContain('暂未实现命令')
+  })
+})
+
+/**
+ * `context` 是**内部函数名**，不得拼进普通用户可见文案。
+ *
+ * ## 回归背景（2026-10-15 浏览器实测）
+ *
+ * Nginx「预检测试」在目标机不可达时弹出：
+ *
+ *     [testNginxConfigContent] 网络连接失败，请检查网络设置后重试
+ *
+ * 两个问题：
+ *  ① `testNginxConfigContent` 是**前端内部函数名**，泄露给用户毫无意义；
+ *  ② **归因误导** —— 实际是 SSH 连不上**目标服务器**，
+ *     文案却让用户去检查**自己的**网络设置。
+ *
+ * 根因：`getToastMessage` 无条件 `[${context}] ${userMsg}`，
+ * 而全站有 169 处 `handleError(..., { context: '...' })`。
+ *
+ * 修法按分类区分：`unsupported` 保留 context（它的中文文案是通用的
+ * "该功能需要在桌面客户端中使用"，不拼 context 用户不知道是哪个功能 ——
+ * 这正是原注释写明用途），其它分类不再拼内部函数名。
+ */
+describe('内部函数名不得泄露到用户文案', () => {
+  const HANDLER = import.meta.glob('/src/composables/useErrorHandler.ts', {
+    query: '?raw', import: 'default', eager: true,
+  }) as Record<string, string>
+
+  it('源码里 context 只在 unsupported 分支拼接', () => {
+    const hit = Object.entries(HANDLER).find(([k]) => k.endsWith('useErrorHandler.ts'))
+    expect(hit, '未扫到 useErrorHandler.ts').toBeTruthy()
+    const src = hit![1]
+    const fn = src.match(/function getToastMessage[\s\S]*?\n\}/)
+    expect(fn, '未找到 getToastMessage').toBeTruthy()
+    const body = fn![0]
+    // 只允许出现一次模板拼接，且必须受 category === 'unsupported' 保护
+    expect(
+      /category === 'unsupported'/.test(body),
+      '必须按分类区分：unsupported 保留 context，其它分类不拼内部函数名',
+    ).toBe(true)
+    expect(
+      body.indexOf("category === 'unsupported'") < body.indexOf('`[${context}]'),
+      '分类判断必须**在**拼接之前（否则等于没判断）',
+    ).toBe(true)
+  })
+
+  it('调用点仍应传 context（供 unsupported 消歧用，不要删）', () => {
+    const FILES = import.meta.glob('/src/**/*.{ts,vue}', {
+      query: '?raw', import: 'default', eager: true,
+    }) as Record<string, string>
+    let withContext = 0
+    for (const src of Object.values(FILES)) {
+      withContext += (src.match(/context:\s*'/g) || []).length
+    }
+    expect(
+      withContext,
+      '带 context 的 handleError 调用应保持相当数量（删掉会让 unsupported 的提示无法消歧）',
+    ).toBeGreaterThan(100)
   })
 })
 

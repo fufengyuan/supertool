@@ -94,7 +94,24 @@ function getUserMessage(err: unknown, category: ErrorCategory): string {
  */
 function getToastMessage(err: unknown, category: ErrorCategory, context: string): string {
   const userMsg = getUserMessage(err, category);
-  return context ? `[${context}] ${userMsg}` : userMsg;
+  if (!context) {return userMsg;}
+  // ⚠️ `context` 是**内部函数名**（`testNginxConfigContent`、`broadcastTaskUpdate` …），
+  //   只在少数情况下才该让用户看到。
+  //
+  // 2026-10-15 浏览器实测：Nginx「预检测试」在目标机不可达时弹出
+  //   `[testNginxConfigContent] 网络连接失败，请检查网络设置后重试`
+  // —— 内部函数名泄露；且归因误导（实际是 **SSH 连不上目标机**，
+  // 却提示用户去检查自己的网络设置）。
+  //
+  // 但也不能一刀切删掉：`unsupported` 的中文文案是通用的
+  // （"该功能需要在桌面客户端中使用"），**不拼 context 用户不知道是哪个功能**
+  // —— 原注释已写明这个用途。故按分类区分：
+  //   · unsupported → 保留（消歧必要，且文案本身不含内部名）
+  //   · 其它 → 不拼内部函数名（网络/数据库/校验/原文文案已足够具体）
+  if (category === 'unsupported') {
+    return `[${context}] ${userMsg}`;
+  }
+  return userMsg;
 }
 
 /**
