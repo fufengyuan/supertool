@@ -248,6 +248,25 @@ function onAddParam() {
 
 // 更新参数（新增项首次保存走 add，已有项走 update）
 async function onUpdateParam(param: any) {
+  // ⚠️ 必填校验（2026-10-16 浏览器实测发现缺失）。
+  //
+  // 本行的保存由 `@change` 触发（用户改完失焦即写库）。实测：
+  // 把参数名清空后失焦，`name: ''` 被**静默写入库**。
+  //
+  // 危害不止"看起来怪"：`nginx_generator.rs` 直接
+  // `out.push_str(&format!("  {}{}\n", p.name, p.value))` 输出参数 ——
+  // 名称为空时会生成 `  65;` 这种**非法 nginx 配置行**，
+  // 让目标机 `nginx -t` 直接失败。
+  //
+  // 与其它 nginx 子页（黑白名单/密码/参数）"跳过空行"的做法保持一致：
+  // 名称为空 → 不落库，恢复一个默认名并提示（行还在，用户可继续编辑）。
+  const name = (param.name ?? '').trim()
+  if (!name) {
+    toast.error('参数名不能为空（已恢复为 new_param）')
+    param.name = 'new_param'
+    return
+  }
+
   param.updatedAt = new Date().toISOString()
   try {
     if (param._isNew) {

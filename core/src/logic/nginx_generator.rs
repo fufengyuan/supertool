@@ -256,6 +256,20 @@ fn append_http_block(conn: &Connection, preset_id: &str, out: &mut String) -> Re
 
     // Output HTTP-level params (skip include/default_type if we just added defaults)
     for p in &params {
+        // ⚠️ 参数名为空时**必须跳过**（2026-10-16 浏览器实测 + 生成器审查）。
+        //
+        // HttpPage 的保存由 `@change` 触发，原实现不校验，
+        // 把参数名清空失焦就会把 `name: ''` 静默写入库
+        // （实测在库里撞到一条 `name=''`）。
+        // 而下面几处是**直接拼名字**输出的：
+        //     out.push_str(&format!("  {}{};\n", p.name, p.value))
+        // 名称为空会生成 `  65;` 这种非法行 —— 目标机 `nginx -t` 直接失败。
+        //
+        // 前端已加校验，但**存量库里可能仍有空名行**，故此处兜底：
+        // 护栏放在输出汇聚点，不依赖调用方。
+        if p.name.trim().is_empty() {
+            continue;
+        }
         if p.enabled {
             // Skip include/default_type if we already added them as defaults
             if (!has_include && p.name == "include")
@@ -448,6 +462,20 @@ fn append_http_block_decomposed(
 
     // Output HTTP-level params (skip include/default_type if we just added defaults)
     for p in &params {
+        // ⚠️ 参数名为空时**必须跳过**（2026-10-16 浏览器实测 + 生成器审查）。
+        //
+        // HttpPage 的保存由 `@change` 触发，原实现不校验，
+        // 把参数名清空失焦就会把 `name: ''` 静默写入库
+        // （实测在库里撞到一条 `name=''`）。
+        // 而下面几处是**直接拼名字**输出的：
+        //     out.push_str(&format!("  {}{};\n", p.name, p.value))
+        // 名称为空会生成 `  65;` 这种非法行 —— 目标机 `nginx -t` 直接失败。
+        //
+        // 前端已加校验，但**存量库里可能仍有空名行**，故此处兜底：
+        // 护栏放在输出汇聚点，不依赖调用方。
+        if p.name.trim().is_empty() {
+            continue;
+        }
         if p.enabled {
             // Skip include/default_type if we already added them as defaults
             if (!has_include && p.name == "include")
@@ -3702,6 +3730,68 @@ mod tests {
         assert!(
             !result.contains("listen 3306"),
             "TCP proxy servers should NOT appear in http block output"
+        );
+    }
+
+    /// 参数名为空时**绝不能**被拼进配置。
+    ///
+    /// 背景（2026-10-16 浏览器实测）：`HttpPage.vue` 的保存由 `@change` 触发，
+    /// 原实现不校验 —— 把参数名清空后失焦，`name: ''` 会被**静默写入库**
+    /// （实测撞到一条 `('hp-e2','pre-e2','', 65, 1)`）。
+    ///
+    /// 生成器是直接拼名字的：
+    ///
+    /// ```text
+    /// out.push_str(&format!("  {}{};\n", p.name, p.value))
+    /// ```
+    ///
+    /// 名称为空时输出 `  65;` —— **非法 nginx 指令**，目标机 `nginx -t` 直接失败。
+    /// 前端已加校验，但存量库里可能仍有空名行，故生成端必须自己兜住。
+    #[test]
+    fn blank_http_param_name_is_not_emitted() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_http_param(
+            &conn,
+            &NginxHttpParam {
+                id: "hp-blank".into(),
+                preset_id: preset_id.clone(),
+                name: "".into(),
+                value: "65".into(),
+                enabled: true,
+                sort: 1,
+                created_at: now.into(),
+            },
+        )
+        .unwrap();
+        crate::db::nginx::add_nginx_http_param(
+            &conn,
+            &NginxHttpParam {
+                id: "hp-good".into(),
+                preset_id: preset_id.clone(),
+                name: "keepalive_timeout".into(),
+                value: " 65".into(),
+                enabled: true,
+                sort: 2,
+                created_at: now.into(),
+            },
+        )
+        .unwrap();
+
+        let result = generate_nginx_config(&conn, &preset_id).unwrap();
+        // 打印便于诊断（--nocapture 时可见）
+        println!("HTTP_BLOCK_SNIPPET_START\n{result}\nHTTP_BLOCK_SNIPPET_END");
+        assert!(
+            result.contains("keepalive_timeout"),
+            "正常参数应仍被输出（否则本测试可能是空输出假通过）\n实际:\n{result}"
+        );
+        assert!(
+            // ⚠️ 断言的是 `"\n  65;"`：空名称时 format!("  {}{};\n", "", " 65")
+            //   产出 `"    65;\n"`（2 空格缩进 + value 自带的 1 空格）。
+            //   我第一版写成 `"  65;"`（少一个空格）→ 断言**永不触发**，
+            //   撤掉护栏也照样通过（探针实测确认）。
+            !result.contains("\n   65;"),
+            "空名称参数绝不能被拼成 `  65;` 这种非法指令。\n实际:\n{result}"
         );
     }
 }
