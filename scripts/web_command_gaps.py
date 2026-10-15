@@ -69,15 +69,29 @@ def method_to_command(api_src: str) -> dict:
 
 
 def registered_commands() -> set:
-    out = set()
-    for f in DISPATCH_FILES:
-        if not os.path.exists(f):
-            continue
-        src = open(f, encoding='utf-8', errors='ignore').read()
-        # match arm 形态：        "cmd" =>   /   | "cmd"
-        out |= set(re.findall(r'^\s{4,}"([a-z0-9_]+)"\s*=>', src, re.M))
-        out |= set(re.findall(r'\|\s*"([a-z0-9_]+)"', src))
-    return out
+    """复用 `web_commands_lock.py` 的口径（**单一事实源**，CLAUDE.md 第 19 条）。
+
+    ## 为什么必须复用而不是自己再写一份正则
+
+    我原先在这里抄了两个更宽的正则，产生两类漂移：
+
+    1. `| "..."` 没有要求后接 `=>` → 把
+       `unwrap_or_else(|_| "null".to_string())` 的闭包误配成 match arm，
+       "注册数"虚增 1（显示 474，锁是 472）；
+    2. **不剥注释、不截断测试模块** —— 而锁脚本明确注释过
+       "说明文字里会引用命令名作为反例"。宽口径会把注释里提到的命令
+       也算"已注册"，于是**缺口被漏报**（这比虚增数字危险得多）。
+
+    锁脚本还有第三重意义：它是**测试锁定的快照**基线，两边口径一旦
+    分叉，"缺口数 42"和"注册数 472"就互相对不上号，谁也不敢信。
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'web_commands_lock', os.path.join(os.path.dirname(__file__), 'web_commands_lock.py')
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.registered()
 
 
 def collect_gaps(verbose=False):

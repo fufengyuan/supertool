@@ -2628,6 +2628,71 @@ mod handwritten_invariants_tests {
 }
 
 #[cfg(test)]
+mod registry_parse_hygiene_tests {
+    //! 注册表解析器**不得把非命令的字面量当成命令**。
+    //!
+    //! ## 背景（2026-10-15）
+    //!
+    //! `scripts/web_command_gaps.py` 曾自己抄了一份更宽的正则，
+    //! 与 `web_commands_lock.py` 的口径分叉，虚增 2 个"命令"：
+    //!
+    //!     "null"  ← `unwrap_or_else(|_| "null".to_string())` 的闭包
+    //!               （`| "..."` 没要求后接 `=>`，被误配成 match arm）
+    //!     "cmd"   ← **本模块的 doc comment** 里作为示例引用的 `| "cmd"`
+    //!               （宽口径不剥注释、不截断测试模块）
+    //!
+    //! **后者比虚增数字危险**：宽口径会把注释里提到的命令也算"已注册"，
+    //! 于是**真实缺口被漏报**。锁脚本自己的注释早就写明
+    //! "说明文字里会引用命令名作为反例"，但那份宽正则没照做。
+    //!
+    //! 现在缺口脚本改为复用本模块的口径（单一事实源），
+    //! 这里再从**产物**侧锁一遍：锁文件里不得出现这些非命令项。
+
+    use std::collections::HashSet;
+
+    fn snapshot() -> HashSet<String> {
+        include_str!("../web_commands.lock")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn non_command_literals_are_not_in_the_registry() {
+        let s = snapshot();
+        for bogus in ["null", "cmd", "true", "false", "payload"] {
+            assert!(
+                !s.contains(bogus),
+                "`{bogus}` 不是命令，却出现在注册表快照里 —— \
+                 解析器把非 match-arm 的字面量（闭包/注释/测试代码）误配成了命令。\n\
+                 后果：前端真调用同名命令时会被判为「已注册」→ **缺口漏报**。"
+            );
+        }
+    }
+
+    /// 反向保护：真实命令必须仍在（防止"为了消掉误报"把解析收得过窄）。
+    #[test]
+    fn real_commands_are_still_captured() {
+        let s = snapshot();
+        // 三种 arm 形态都覆盖：普通 `"x" =>`、`| "x" |` 合并分支、
+        // 以及 generated/verbatim 两个文件里的产物
+        for real in ["get_all_todos", "get_all_servers"] {
+            assert!(
+                s.contains(real),
+                "`{real}` 是真实注册命令，解析器收紧后必须仍能抓到（否则是另一种漏报）"
+            );
+        }
+        assert!(
+            s.len() > 400,
+            "注册表规模异常（{} 条）—— 解析器可能被收得过窄",
+            s.len()
+        );
+    }
+}
+
+#[cfg(test)]
 mod web_commands_lock_tests {
     //! Web 注册表快照比对 —— **任何命令凭空消失都会变红**。
     //!
