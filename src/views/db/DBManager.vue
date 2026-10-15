@@ -833,7 +833,29 @@ async function handleExecute(sqlText: string) {
   doExecute(sqlText)
 }
 
-async function doExecute(sqlText: string) {
+/**
+ * 是否为**破坏性** SQL（决定是否二次确认）。
+ *
+ * 不做成"所有写语句都确认"的理由：带 WHERE 的 INSERT/UPDATE 是日常操作，
+ * 每次都弹窗会把功能变烦，用户最终无脑点确认 —— 那样反而更危险。
+ */
+function isDestructiveSql(sql: string): boolean {
+  // ★ 必须先剥掉注释，否则 `-- x\nDROP TABLE users` 会因为"不以 DROP 开头"
+  //   而绕过判定（我第一版就是按 `^DROP` 判的，靠测试抓出来）。
+  const stripped = sql
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')   /* 块注释 */
+    .replace(/--[^\n]*/g, ' ')             /* 行注释 */
+  const s = stripped.trim().toUpperCase().replace(/\s+/g, ' ')
+  if (/^(DROP|TRUNCATE)\b/.test(s)) {return true}
+  // 无 WHERE 的 DELETE = 清空整表；无 WHERE 的 UPDATE = 整表覆写
+  if (/^DELETE\b/.test(s) && !/\bWHERE\b/.test(s)) {return true}
+  if (/^UPDATE\b/.test(s) && !/\bWHERE\b/.test(s)) {return true}
+  // 改结构 / 改权限
+  if (/^(ALTER|GRANT|REVOKE)\b/.test(s)) {return true}
+  return false
+}
+
+async function doExecute(sqlText: string, confirmed = false) {
   if (!db.activeConnection.value) {return}
   executing.value = true
   error.value = null
@@ -854,6 +876,28 @@ async function doExecute(sqlText: string) {
       error.value = `当前账号不是管理员，无法执行写语句（${ADMIN_ONLY_HINT}）。只读语句（SELECT/SHOW/EXPLAIN 等）不受影响。`
       resultRows.value = []
       resultTotal.value = 0
+      return
+    }
+    // ★ 破坏性写语句必须二次确认。
+    //
+    // 2026-10-15 浏览器实测：在「查询」编辑器里输入 `DROP TABLE users` 点「执行」，
+    // **表被真的删掉了**（随后查询报 `no such table: users`）。
+    // 链路本身"是对的"：前端按前缀分流 → 非只读走 `dbExecuteWrite` 写通道
+    // → 该命令后端 admin-only，而我是 admin 所以放行。
+    // 问题在**界面没有任何"这是写操作"的提示** —— 用户以为在"查询"里试 SQL，
+    // 结果不可逆地改了库。只读通道的白名单拦不住它，因为根本没走那条路。
+    //
+    // 只对**破坏性**动词拦截（DROP/TRUNCATE/无 WHERE 的 DELETE·UPDATE/ALTER…），
+    // 带 WHERE 的普通 INSERT/UPDATE 不打扰 —— 否则用户会无脑点确认，反而更危险。
+    if (!confirmed && !isReadOnly && isDestructiveSql(plainSql)) {
+      // ★ 必须带 `confirmed` 凭证：确认后回调会**重新进入本函数**，
+      //   若不再判断一次就会**无限弹窗**。第一版我就漏了这个参数。
+      showConfirm(
+        '确认执行破坏性语句',
+        `${plainSql.trim().slice(0, 200)}\n\n该操作可能不可逆（删表 / 清空数据 / 改结构）。`,
+        () => { void doExecute(sqlText, true) },
+        true,
+      )
       return
     }
     const queryResult = isReadOnly
