@@ -6,6 +6,14 @@ pub fn print_guide() {
     println!("  📦 JSON 结构化输出：全局 --json 或各命令 -j（envelope: {{\"ok\":true,\"data\":...}}）");
     println!("  🤖 AI 接入：stool mcp serve 启动 MCP server（Claude Code/Cursor 直接调用）");
     println!("  📜 操作审计：写操作自动落库（参数脱敏），stool audit list 可查\n");
+    // ★ 退出码是给脚本/AI 的**机器可读失败信号**，此前 guide 完全没提。
+    //   AI 只能靠解析 stderr 文本来判断失败类型 —— 而文案会变、
+    //   且不同错误的重试价值完全不同。这里把契约写明。
+    println!("  ⚙️  退出码（供脚本/CI 判断，JSON 模式下 error.code 同值）：");
+    println!("     0 成功   1 业务错误   2 参数错误   3 需 GUI 审批   4 连接失败(可重试)   5 高危命令拦截");
+    println!("     · 4 与 1 的区别很关键：**连接层失败重试可能就好**，业务错误重试也没用；");
+    println!("     · 3 表示该操作被审批门禁拦下，需要用户到 GUI 确认后重试；");
+    println!("     · 5 是危险命令黑名单拦截，不要重试，改由用户确认执行。\n");
     println!("  任务管理:");
     println!("    stool todo add '任务' [-p high] [-d 2025-01-31] [-t 标签]");
     println!("    stool todo list [-j] [-l 10]       stool todo search '关键词' [-j]");
