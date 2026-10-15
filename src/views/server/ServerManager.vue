@@ -582,14 +582,44 @@ async function testConnection() {
 }
 
 async function saveServer() {
+  // ⚠️ 必填校验（2026-10-16 浏览器实测发现缺失）。
+  //
+  // 表单里「服务器名称 *」标了星号、「主机地址」「用户名」是连接的必要条件，
+  // 但**保存按钮不校验、也不禁用** —— 实测把表单整个留空点保存：
+  //   弹窗关闭 → 列表多出一条 `未连接 :22`（名称与主机都是空）
+  //   库中: { name: '', host: '', port: 22, username: '' }
+  // 用户得到一条**永远连不上、也无法辨认**的服务器记录。
+  // `ServerForm.vue` 只是 `$emit('save')`，后端 `add_server` 也不校验，
+  // 所以这里必须拦。
+  const name = (serverForm.value.name ?? '').trim()
+  const host = (serverForm.value.host ?? '').trim()
+  const username = (serverForm.value.username ?? '').trim()
+  if (!name) {
+    toast.error('请填写服务器名称')
+    return
+  }
+  if (!host) {
+    toast.error('请填写主机地址')
+    return
+  }
+  if (!username) {
+    toast.error('请填写用户名')
+    return
+  }
+  const port = Number(serverForm.value.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    toast.error('端口需为 1–65535 的整数')
+    return
+  }
+
   const now = new Date().toISOString();
   // 白名单字段（去掉 tagsInput 等表单专用字段，满足 Partial<Server> 类型）
   const server: Partial<Server> = {
     id: serverForm.value.id || Date.now().toString(),
-    name: serverForm.value.name,
-    host: serverForm.value.host,
-    port: serverForm.value.port,
-    username: serverForm.value.username,
+    name,
+    host,
+    port,
+    username,
     sshKeyPath: serverForm.value.sshKeyPath,
     // 认证方式：让后端据此把另一项清成 NULL，避免残留空串
     authType: serverForm.value.authType,
