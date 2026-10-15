@@ -1371,6 +1371,23 @@ async fn dispatch_command(
             let commands: Vec<String> = serde_json::from_value(arg_value(&args, "commands")).unwrap_or_default();
             let server = state.core.get_server_by_id(&server_id).await?;
             let data = server.as_object().ok_or("服务器数据格式错误")?;
+            // ★ 审批门禁：本分支把**调用方给的 commands 数组**直接送去 SSH 执行，
+            //   而 Web 是远程可登录面 —— 若跳过 `requiresApproval`，
+            //   它就成为**生产服务器审批的绕过通道**
+            //   （与第 16 条「一键同步必须复制部署门禁」同一类问题）。
+            //   实测：CLI 的 server exec 会查 requiresApproval 并 EXIT_UNAUTHORIZED，
+            //   这里原先完全没有。
+            if data
+                .get("requiresApproval")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&server_id);
+                return Err(format!(
+                    "服务器「{name}」已开启执行审核（requiresApproval），\
+                     Web 端监控需先由用户在 GUI 确认"
+                ));
+            }
             let config = json!({
                 "id": data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
                 "name": data.get("name").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2008,6 +2025,16 @@ mod destructive_path_guard_tests {
     #[test]
     fn rm_rf_in_web_dispatch_must_be_guarded() {
         let src = include_str!("dispatch.rs");
+        // ★ 必须**切掉测试模块**再扫。
+        //
+        // 上面的注释一直写着"排除注释与测试自身"，但实现只排除了注释行 ——
+        // 测试自身的源码文本（`include_str!` 把它也读进来了）会被当成
+        // 生产代码里的 `rm -rf` 拼接。2026-10-15 我在另一个测试里写了
+        //   `!cli.contains("\"rm -rf\"")`
+        // 这行断言，本测试立刻误报"未加护栏的 rm -rf 拼接"。
+        // 现在真的按注释说的做：只扫生产部分。
+        let prod_end = src.find("#[cfg(test)]").unwrap_or(src.len());
+        let src = &src[..prod_end];
 
         // 找出每一处 `rm -rf` 拼接
         let mut checked = 0usize;
@@ -2688,6 +2715,77 @@ mod registry_parse_hygiene_tests {
             s.len() > 400,
             "注册表规模异常（{} 条）—— 解析器可能被收得过窄",
             s.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ssh_monitor_gating_tests {
+    //! `get_server_monitor` 必须同时受**危险命令护栏**与**审批门禁**约束。
+    //!
+    //! ## 背景（2026-10-15 实测）
+    //!
+    //! 该分支把**调用方给的 commands 数组**直接送去 SSH 执行。
+    //! `is_dangerous_command` 原先只在 `cli/src/utils.rs` 里，于是：
+    //!
+    //!     CLI  stool server exec 'rm -rf …'  → 拦截，提示"请在 GUI 手动操作"
+    //!     Web  get_server_monitor            → **完全不拦**，直接发起 SSH
+    //!
+    //! "GUI 是人工确认路径"这个前提在 Web 上不成立 —— Web 是**远程可登录面**。
+    //! 同理它原先也**不看** `requiresApproval`，成为生产服务器审批的
+    //! **绕过通道**（第 16 条的同类：一键同步曾漏抄部署门禁）。
+    //!
+    //! 实测（隔离实例 + 建两台服务器）修复后：
+    //!
+    //!     rm -rf → {"success":false,"error":"检测到高危命令，已拒绝执行整批（共 1 条）：…"}  0s
+    //!     需审批 → {"success":false,"error":"服务器「生产」已开启执行审核…需先由用户在 GUI 确认"}  0s
+    //!     （0s 说明拦在发起连接**之前**，不是超时假失败）
+
+    #[test]
+    fn monitor_arm_checks_server_approval() {
+        let raw = include_str!("dispatch.rs");
+        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+        let code = &raw[..end];
+        let i = code
+            .find(r#""get_server_monitor" =>"#)
+            .expect("分支不存在");
+        let arm = &code[i..code.len().min(i + 2000)];
+        assert!(
+            arm.contains("requiresApproval"),
+            "get_server_monitor 必须查服务器的 requiresApproval，\n\
+             否则它成为生产审批的绕过通道（任何已登录用户可对需审批服务器执行命令）。"
+        );
+    }
+
+    /// 危险命令判据必须是**单一实现**：core 那份，CLI 只委托。
+    #[test]
+    fn danger_rule_has_a_single_implementation() {
+        let cli = include_str!("../../cli/src/utils.rs");
+        assert!(
+            cli.contains("ssh_guard::is_dangerous_command"),
+            "CLI 的 is_dangerous_command 必须委托 core（第 19 条：\n\
+             同一规则出现两份实现，即应合并到汇聚点 —— 本缺陷正是\n\
+             \"CLI 拦、Web 不拦\"两份实现分叉的直接后果）。"
+        );
+        // 黑名单字面量不应在 CLI 里再留一份
+        assert!(
+            !cli.contains("\"rm -rf\""),
+            "CLI 里不应再保留危险命令黑名单副本（会漂移）。"
+        );
+    }
+
+    /// core 批量执行入口必须挂护栏（否则 Web 侧拦了也没用）。
+    #[test]
+    fn core_batch_exec_is_guarded() {
+        let ssh_ops = include_str!("../../core/src/logic/ssh_ops.rs");
+        let i = ssh_ops
+            .find("pub async fn exec_ssh_commands_independent")
+            .expect("函数不存在");
+        let head = &ssh_ops[i..ssh_ops.len().min(i + 900)];
+        assert!(
+            head.contains("ensure_commands_safe"),
+            "exec_ssh_commands_independent 必须在建连前调用 ensure_commands_safe\n\
+             （两个调用方 Tauri 监控与 Web 监控共用此汇聚点）。"
         );
     }
 }

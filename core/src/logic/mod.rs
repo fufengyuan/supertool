@@ -37,6 +37,7 @@ pub mod notes;
 pub mod project;
 pub mod server;
 pub mod settings;
+pub mod ssh_guard;
 pub mod ssh_ops;
 pub mod todo;
 pub mod weekly;

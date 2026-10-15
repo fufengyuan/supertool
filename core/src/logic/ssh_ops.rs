@@ -162,6 +162,12 @@ impl super::CoreService {
         params: Value,
         commands: Vec<String>,
     ) -> Result<Value, String> {
+        // ★ 安全护栏（三端共用的唯一实现，见 logic/ssh_guard.rs 的模块注释）。
+        //   该函数的调用方是「服务器监控」（Tauri 与 Web），commands 来自**调用方**；
+        //   Web 是远程可登录面，GUI 的"人工确认"前提不成立 —— 实测 Web 上
+        //   `rm -rf …` 不会被拦。在此（多路径汇聚点）拦一次，两个调用方都受保护。
+        //   整批拒绝而非跳过：部分结果会让监控页把缺项显示成空值。
+        crate::logic::ssh_guard::ensure_commands_safe(&commands)?;
         let config = ssh::SshServerConfig {
             id: params["id"].as_str().unwrap_or("").to_string(),
             name: params["name"].as_str().unwrap_or("").to_string(),

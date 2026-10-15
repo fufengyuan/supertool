@@ -2,62 +2,11 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace("'", "'\\''"))
 }
 
-/// 检测高危命令（CLI 层防护，防止 AI 误操作生产服务器）
+/// 检测高危命令 —— **实现已下沉 core**（`logic::ssh_guard`），
+/// 这里只是薄委托：CLI / MCP / Web / Tauri 必须用**同一份判据**，
+/// 否则又会出现"CLI 拦、Web 不拦"的分叉（2026-10-15 实测发现）。
 pub fn is_dangerous_command(cmd: &str) -> bool {
-    let patterns = [
-        // 文件系统破坏
-        "rm -rf",
-        "rm -fr",
-        "rm -r /",
-        "rm -f /",
-        "dd if=",
-        "mkfs",
-        "fdisk",
-        "parted",
-        // 系统级破坏
-        "kill -9",
-        "killall",
-        "pkill -9",
-        "shutdown",
-        "reboot",
-        "poweroff",
-        "halt",
-        // 网络危险
-        "iptables -F",
-        "iptables --flush",
-        "ufw disable",
-        "firewall-cmd --stop",
-        // 数据擦除
-        "shred",
-        "wipe",
-        "blkdiscard",
-        // 权限篡改
-        "chmod 777 /",
-        "chown -R /",
-        // 覆盖写
-        "> /etc/",
-        "> /var/",
-        "> /boot/",
-        // 管道到 bash（远程执行）
-        "curl ",
-        "wget ",
-    ];
-    let lower = cmd.to_lowercase();
-    for p in &patterns {
-        if lower.contains(p) {
-            // 特殊放行：curl/wget 仅用于健康检查/下载时放行（不含管道到 shell）
-            if (*p == "curl " || *p == "wget ")
-                && !lower.contains("| sh")
-                && !lower.contains("| bash")
-                && !lower.contains("|| sh")
-                && !lower.contains("|| bash")
-            {
-                continue;
-            }
-            return true;
-        }
-    }
-    false
+    supertool_core::logic::ssh_guard::is_dangerous_command(cmd)
 }
 
 pub fn format_size(bytes: u64) -> String {
