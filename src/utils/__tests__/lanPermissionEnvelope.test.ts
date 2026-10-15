@@ -138,3 +138,130 @@ describe('lan_check_network_permission 双层信封', () => {
     }
   })
 })
+
+
+/**
+ * `lan_send_message` 的双层信封 —— **发送失败被当成成功**。
+ *
+ * ## 回归背景（2026-10-16 浏览器实测）
+ *
+ * 对不存在的 peer 发消息，真实返回：
+ *
+ *     {success:true, data:{success:false, error:"Peer not found"}}
+ *
+ * （outer 是 dispatch 信封，**真正的成败在内层**。）
+ *
+ * `lanSendMessage` 原实现：
+ *
+ *     return { success: !!res.success, sent: res.data?.sent, error: res.error }
+ *
+ * 三个全错：outer.success 恒 true；`res.data.sent` 恒 undefined（sent 在
+ * `data.data` 里）；`res.error` 恒 undefined（真错在内层）。
+ *
+ * 消费方 `ChatPanel.vue` 的逻辑是 `result.success ? 加入UI : 报错` ——
+ * 于是**发送失败的消息被照常加进 UI**，用户以为已送达，
+ * 对方永远收不到，且没有任何错误提示。
+ *
+ * （顺带核实：ChatPanel 读的 `queued`/`messageId`/`incompatibleVersion`
+ *  在 core 的发送响应里**根本不存在** —— `messageId` 只出现在
+ *  接收事件 `lan-message-received` 里。那些分支是死代码。）
+ */
+describe('lan_send_message 双层信封', () => {
+  it('源码里 lanSendMessage 用了共享解包，且 success 综合内外两层', () => {
+    expect(src, '读不到 tauri-api.ts').toBeTruthy()
+    const s2 = src!
+    const i2 = s2.indexOf('lanSendMessage: async')
+    expect(i2, '未找到 lanSendMessage').toBeGreaterThan(-1)
+    const rest = s2.slice(i2 + 1)
+    const nxt = rest.search(/\n    [A-Za-z_][A-Za-z0-9_]*: (?:async )?/)
+    const body = s2.slice(i2, nxt < 0 ? s2.length : i2 + 1 + nxt)
+    const code = body.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
+    expect(
+      code.includes('unwrapLanPayload'),
+      'lanSendMessage 必须用共享解包 —— 原实现把 outer.success 当真实成败，' +
+        '发送失败（Peer not found）也返回 success:true。',
+    ).toBe(true)
+    expect(
+      code.includes("?.sent === true") || /sent === true/.test(code),
+      'sent 必须从解包后的内层读取并严格 === true（不能沿用 undefined）',
+    ).toBe(true)
+    expect(
+      code.includes('data as any)?.error') || code.includes('(data as any)?.error'),
+      '内层 error 必须透传 —— 否则发送失败无任何提示',
+    ).toBe(true)
+  })
+
+  /** 复刻修复后的语义 */
+  const interpret = (res: any) => {
+    const outer = res?.data
+    const data = (outer && typeof outer === 'object' && outer.data && typeof outer.data === 'object')
+      ? outer.data
+      : outer
+    const ok = !!res?.success && data?.success !== false && data?.sent === true
+    return { success: ok, sent: ok, error: ok ? undefined : (data?.error || res?.error || '消息发送失败') }
+  }
+
+  it('失败（Peer not found）不再被当成成功', () => {
+    const r = interpret({ success: true, data: { success: false, error: 'Peer not found' } })
+    expect(r.success, '发送失败不得报成功').toBe(false)
+    expect(r.error).toBe('Peer not found')
+  })
+
+  it('成功路径 sent=true', () => {
+    const r = interpret({ success: true, data: { success: true, data: { sent: true } } })
+    expect(r.success).toBe(true)
+    expect(r.sent).toBe(true)
+    expect(r.error).toBeUndefined()
+  })
+})
+
+
+/**
+ * 其余 `lan_*` 消费方也必须在**解包后**读取载荷。
+ *
+ * ## 回归背景（2026-10-16）
+ *
+ * 修完 `lan_send_message` 后做了**系统扫描**：找出所有"调用了已知双层命令、
+ * 却只看 outer 层"的前端函数，共 15 个。其中消费方**真的接收返回值**的有 3 个：
+ *
+ *     lanUploadAvatar      return res.data           → 调用方读 .path 得 undefined
+ *     lanGetAvatarPath     return res.data           → .path 与 .isEmoji 都是 undefined
+ *     lanScreenshot        res.data ?? {}            → 同上
+ *
+ * 实测 `lan_get_avatar_path`：
+ *
+ *     {"success":true,"data":{"success":true,"data":{"isEmoji":true,"path":"/tmp/some.png"}}}
+ *     消费方读 res.data.path  → undefined
+ *     消费方读 res.data.isEmoji → undefined
+ *
+ * 注意 `lanGetAvatarPath` 原实现有兜底 `return { isEmoji: true, path: avatar }`，
+ * 但兜底条件是 `!(res.success && res.data)` —— 内层信封**非空**，
+ * 所以兜底**不触发**，连"降级显示原值"都做不到。
+ */
+describe('其余 lan_* 消费方的解包', () => {
+  const bodyOf = (name: string) => {
+    const s2 = src!
+    const i2 = s2.indexOf(`${name}: async`)
+    expect(i2, `未找到 ${name}`).toBeGreaterThan(-1)
+    const rest = s2.slice(i2 + 1)
+    const nxt = rest.search(/\n    [A-Za-z_][A-Za-z0-9_]*: (?:async )?/)
+    const body = s2.slice(i2, nxt < 0 ? s2.length : i2 + 1 + nxt)
+    // 剥注释，避免命中解释性注释（本会话第 6 次同类）
+    return body.split('\n').filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*')).join('\n')
+  }
+
+  for (const name of ['lanUploadAvatar', 'lanGetAvatarPath', 'lanScreenshot']) {
+    it(`${name} 必须用共享解包读取载荷`, () => {
+      const code = bodyOf(name)
+      expect(
+        code.includes('unwrapLanPayload'),
+        `${name} 必须解包双层信封 —— 否则返回的是内层信封，` +
+          '调用方读 .path/.isEmoji 等字段恒为 undefined。',
+      ).toBe(true)
+      expect(
+        /return res\.data\b/.test(code),
+        `${name} 不得直接 return res.data（那是内层信封）`,
+      ).toBe(false)
+    })
+  }
+})

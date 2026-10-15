@@ -1200,13 +1200,21 @@ export function useLanAPI() {
       return !!res.success && res.data ? (res.data.remarks ?? {}) : {}
     },
     lanUploadAvatar: async (filePath: string): Promise<{ path: string; fullPath: string }> => {
-      const res = await tauriInvoke<{ path: string; fullPath: string }>('lan_upload_avatar', { filePath })
-      if (res.success && res.data) {return res.data}
-      throw new Error(res.error || '上传失败')
+      const res = await tauriInvoke<any>('lan_upload_avatar', { filePath })
+      // ★ 双层信封（core 返回 `{success,data:{path,fullPath}}`，Web 再包一层）：
+      //   原实现 `return res.data` 会把**内层信封**当结果给调用方，
+      //   调用方读 `.path` 得 undefined。错误同理取不到（真错在内层）。
+      const data = unwrapLanPayload(res.data)
+      if (res.success && data && (data as any).success !== false) {return data as any}
+      throw new Error((data as any)?.error || res.error || '上传失败')
     },
     lanGetAvatarPath: async (avatar: string): Promise<{ isEmoji: boolean; path: string }> => {
-      const res = await tauriInvoke<{ isEmoji: boolean; path: string }>('lan_get_avatar_path', { avatar })
-      if (res.success && res.data) {return res.data}
+      const res = await tauriInvoke<any>('lan_get_avatar_path', { avatar })
+      // ★ 双层信封：实测 `{success,data:{success,data:{isEmoji,path}}}`。
+      //   原实现返回内层信封 → 调用方读 `.path` 与 `.isEmoji` **都是 undefined**，
+      //   且兜底分支（res.data 为空时才走）不触发，所以连兜底都救不了。
+      const data = unwrapLanPayload(res.data)
+      if (res.success && data && (data as any).success !== false) {return data as any}
       return { isEmoji: true, path: avatar }
     },
     lanShowOpenDialogForDirs: async (): Promise<{ filePaths: string[]; canceled: boolean }> => {
@@ -1254,7 +1262,23 @@ export function useLanAPI() {
     },
     lanSendMessage: async (peerId: string, content: string): Promise<any> => {
       const res = await tauriInvoke<any>('lan_send_message', { peerId, content })
-      return { success: !!res.success, sent: res.success ? res.data?.sent : false, error: res.error }
+      // ★ 双层信封：**真正的成败在内层**。
+      //   实测（2026-10-16）：对不存在的 peer，outer 是
+      //   `{success:true, data:{success:false, error:"Peer not found"}}` ——
+      //   原实现读 outer.success → **恒 true**，且 `res.data?.sent` 恒 undefined；
+      //   `res.error` 也是 undefined（真正的错误在内层）。
+      //   于是 ChatPanel 把**发送失败**的消息照常加进 UI，
+      //   用户以为已送达，对方永远收不到（且无任何提示）。
+      //   同时 ChatPanel 读取的 `queued`/`messageId`/`incompatibleVersion`
+      //   在 core 的发送响应里**根本不存在**（messageId 只在接收事件里）——
+      //   那些分支是死的；这里把内层 error 透传后，失败至少能被感知。
+      const data = unwrapLanPayload(res.data)
+      const ok = !!res.success && (data as any)?.success !== false && (data as any)?.sent === true
+      return {
+        success: ok,
+        sent: ok,
+        error: ok ? undefined : ((data as any)?.error || res.error || '消息发送失败'),
+      }
     },
     lanSendFile: async (peerId: string, filePath: string, fileName: string, resumeOffset = 0, fileId?: string): Promise<any> => {
       const res = await tauriInvoke<any>('lan_send_file', { peerId, filePath, fileName, resumeOffset, fileId })
@@ -1307,7 +1331,8 @@ export function useLanAPI() {
     },
     lanScreenshot: async (): Promise<any> => {
       const res = await tauriInvoke<any>('lan_screenshot')
-      return res.success ? (res.data ?? {}) : {}
+      // ★ 双层信封（同上）—— 消费方要的是截图载荷，不是内层信封
+      return res.success ? (unwrapLanPayload(res.data) ?? {}) : {}
     },
     lanSaveTempFile: async (base64Data: string, fileName: string): Promise<any> => {
       const res = await tauriInvoke<any>('lan_save_temp_file', { base64Data, fileName })
