@@ -38,6 +38,15 @@ const FILES = import.meta.glob('../SettingsView.vue', {
 const src = Object.values(FILES)[0]
 
 /** 取 `loadAppInfo` 函数体 */
+/** 剥掉行注释与块注释（断言只能看代码，不能看注释）。 */
+function stripComments(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n')
+}
+
 function body(): string {
   const s = src!
   const i = s.indexOf('async function loadAppInfo')
@@ -55,7 +64,7 @@ describe('设置·关于：版本与数据目录必须独立降级', () => {
 
   /** ★ 形状：不在同一个 try 里 */
   it('getAppVersion 与 appConfigDir 不在同一个 try 块', () => {
-    const b = body()
+    const b = stripComments(body())
     // 逐个 try 块切开，看两个调用是否落在同一块
     const blocks = b.split(/\btry\s*\{/).slice(1)
     const inSame = blocks.some(

@@ -194,11 +194,24 @@ const formatDate = (d: string) => d ? new Date(d).toLocaleDateString('zh-CN', { 
 
 const loadProjectData = async () => {
   if (!project.value) {return}
+  // ⚠️ 统计与任务列表是**两个互相独立的接口**（2026-10-16 实测确认：
+  //   `get_project_stats` 与 `get_project_todos` 各自都能单独成功）。
+  //
+  //   原实现把它们放进同一个 try —— 「统计」失败时「任务列表」**根本不会执行**，
+  //   页面显示空白任务列表，而任务数据本可以正常取到。
+  //   用户看到的是"这个项目没有任务"，实际上只是统计接口出错了。
+  //
+  //   与刚才修的「设置·关于」同型（版本/数据目录共用 try）。
+  //   拆成各自独立 try，让"读不到"精确对应到"哪一项读不到"。
   try {
     projectStats.value = await projectsApi.getProjectStats(project.value.id)
+  } catch (error) {
+    handleError(error, { context: 'loadProjectStats' })
+  }
+  try {
     projectTasks.value = await projectsApi.getProjectTodos(project.value.id)
   } catch (error) {
-    handleError(error, { context: 'loadProjectData' })
+    handleError(error, { context: 'loadProjectTodos' })
   }
 }
 

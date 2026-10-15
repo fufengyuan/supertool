@@ -125,40 +125,61 @@ const locale = ref(getLocale());
    * 包括：viewMode, filter, tagFilter, priorityFilter, sortBy, sidebarCollapsed, locale
    */
   const restoreState = async (): Promise<void> => {
-    try {
-      // 恢复 viewMode
-      const savedViewMode = await getSetting(STATE_KEYS.viewMode);
-      if (savedViewMode) {
-        viewMode.value = savedViewMode as ViewMode;
+    // ⚠️ 这些设置**彼此完全独立**，原先却是「7 个串行 await + 同一个 try」：
+    //
+    //   1. **一损俱损**：任意一个 `getSetting` 抛错，后面全部不执行。
+    //      例如 `app_viewMode` 读失败 → 侧栏折叠、语言、过滤/排序状态
+    //      **一个都恢复不了**，用户以为"设置没保存住"，实际是首项读取失败。
+    //   2. **7 次串行往返**：彼此无依赖却排队等待，冷启动白等 6 个 RTT。
+    //
+    // 改用 `Promise.allSettled` 一次并发取回，再**逐项**只在自己的结果
+    // fulfilled 时应用 —— 既消除耦合降级，也把 7 个 RTT 压成 1 批。
+    const keys = {
+      viewMode: STATE_KEYS.viewMode,
+      sidebarCollapsed: STATE_KEYS.sidebarCollapsed,
+      locale: 'locale',
+      filter: STATE_KEYS.filter,
+      tagFilter: STATE_KEYS.tagFilter,
+      priorityFilter: STATE_KEYS.priorityFilter,
+      sortBy: STATE_KEYS.sortBy,
+    } as const;
+    const names = Object.keys(keys) as (keyof typeof keys)[];
+    const settled = await Promise.allSettled(names.map((n) => getSetting(keys[n])));
+    // 取单项：读取失败与"没保存过"同等处理（都返回 null），
+    // 但失败要能被记录 —— 原先被同一个 catch 吞掉，且连带跳过后续所有项。
+    const val = (n: keyof typeof keys): string | null => {
+      const r = settled[names.indexOf(n)];
+      if (r.status !== 'fulfilled') {
+        handleError(r.reason, { context: `restoreState:${n}`, showToast: false });
+        return null;
       }
+      return (r.value ?? null) as string | null;
+    };
 
-      // 恢复 sidebarCollapsed
-      const savedSidebar = await getSetting(STATE_KEYS.sidebarCollapsed);
-      if (savedSidebar !== null) {
-        sidebarCollapsed.value = savedSidebar === 'true';
-      }
-
-      // 恢复 locale
-      const savedLocale = await getSetting('locale');
-      if (savedLocale) {
-        setLocale(savedLocale);
-      }
-
-      // 恢复 todoStore 的过滤/排序状态（通过 getTauriAPI() 或 localStorage）
-      const filterVal = await getSetting(STATE_KEYS.filter);
-      const tagFilterVal = await getSetting(STATE_KEYS.tagFilter);
-      const priorityFilterVal = await getSetting(STATE_KEYS.priorityFilter);
-      const sortByVal = await getSetting(STATE_KEYS.sortBy);
-
-      // 通过自定义事件传递给 TodoList（因为 todoStore 还没加载完时可能无法直接访问）
-      // 或者使用 localStorage 作为桥接
-      if (filterVal) {localStorage.setItem('restore_filter', filterVal);}
-      if (tagFilterVal) {localStorage.setItem('restore_tagFilter', tagFilterVal);}
-      if (priorityFilterVal) {localStorage.setItem('restore_priorityFilter', priorityFilterVal);}
-      if (sortByVal) {localStorage.setItem('restore_sortBy', sortByVal);}
-    } catch (err) {
-      handleError(err, { context: 'restoreState', showToast: false });
+    const savedViewMode = val('viewMode');
+    if (savedViewMode) {
+      viewMode.value = savedViewMode as ViewMode;
     }
+
+    const savedSidebar = val('sidebarCollapsed');
+    if (savedSidebar !== null) {
+      sidebarCollapsed.value = savedSidebar === 'true';
+    }
+
+    const savedLocale = val('locale');
+    if (savedLocale) {
+      setLocale(savedLocale);
+    }
+
+    // 通过 localStorage 桥接给 TodoList（todoStore 此时可能尚未加载完）
+    const filterVal = val('filter');
+    const tagFilterVal = val('tagFilter');
+    const priorityFilterVal = val('priorityFilter');
+    const sortByVal = val('sortBy');
+    if (filterVal) {localStorage.setItem('restore_filter', filterVal);}
+    if (tagFilterVal) {localStorage.setItem('restore_tagFilter', tagFilterVal);}
+    if (priorityFilterVal) {localStorage.setItem('restore_priorityFilter', priorityFilterVal);}
+    if (sortByVal) {localStorage.setItem('restore_sortBy', sortByVal);}
   };
 
   /**
