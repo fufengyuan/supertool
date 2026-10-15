@@ -224,28 +224,40 @@ const supplierOptions = computed(() => distinctValues(r => r.supplier))
 const entityOptions = computed(() => distinctValues(r => r.entity))
 const projectOptions = computed(() => distinctValues(r => r.project))
 
-const formCategories = computed(() => {
-  if (categories.value.length === 0) {
-    // Fallback enterprise categories
-    return getEnterpriseCategories().filter(c => c.type === form.value.type)
-  }
-  return categories.value.filter(c => c.type === form.value.type)
-})
+// ★ 「有效分类」的**唯一**来源（CLAUDE.md 第 19 条）。
+//
+// 后端没有分类时回退到内置企业分类 —— 这个回退原先被**手写了 4 遍**
+// （formCategories / filteredCategories / incomeCategories / expenseCategories），
+// 而**第 5 处（下面 loadRecords 里的类型↔分类一致性检查）漏了它**，
+// 于是产生一个可达的缺陷：
+//
+//   1. 后端返回 0 个分类 → 表单用的是内置分类（如「服务器费用」，属支出）
+//   2. 用户先用它记了一笔，再把类型切到「收入」
+//   3. 一致性检查 `categories.value.find(...)` 查的是**空的** `categories.value`
+//      → `cat` 为 undefined → 不复位 categoryFilter
+//   4. 查询带上 `type=income AND category=服务器费用`
+//      —— 实测恒返回 `{records:[], total:0}`，且**没有任何提示**
+//
+// 收拢成一个 computed 后，新增用法不会再漏。
+const effectiveCategories = computed(() =>
+  categories.value.length ? categories.value : getEnterpriseCategories(),
+)
+
+const formCategories = computed(() =>
+  effectiveCategories.value.filter(c => c.type === form.value.type),
+)
 
 const filteredCategories = computed(() => {
-  if (typeFilter.value === 'all') {return categories.value.length ? categories.value : getEnterpriseCategories()}
-  const all = categories.value.length ? categories.value : getEnterpriseCategories()
-  return all.filter(c => c.type === typeFilter.value)
+  if (typeFilter.value === 'all') {return effectiveCategories.value}
+  return effectiveCategories.value.filter(c => c.type === typeFilter.value)
 })
 
 const incomeCategories = computed(() => {
-  const all = categories.value.length ? categories.value : getEnterpriseCategories()
-  return all.filter(c => c.type === 'income')
+  return effectiveCategories.value.filter(c => c.type === 'income')
 })
 
 const expenseCategories = computed(() => {
-  const all = categories.value.length ? categories.value : getEnterpriseCategories()
-  return all.filter(c => c.type === 'expense')
+  return effectiveCategories.value.filter(c => c.type === 'expense')
 })
 
 const topCategories = computed(() => {
@@ -362,7 +374,9 @@ async function loadData() {
     }
     if (typeFilter.value !== 'all') {
       params.type = typeFilter.value
-      const cat = categories.value.find(c => c.name === categoryFilter.value)
+      // 用 effectiveCategories（含内置回退）—— 原先直接查 categories.value，
+      // 后端无分类时 cat 恒 undefined → 不复位 → 产生恒 0 结果的无效查询
+      const cat = effectiveCategories.value.find(c => c.name === categoryFilter.value)
       if (cat && cat.type !== typeFilter.value) {categoryFilter.value = 'all'}
     }
     if (categoryFilter.value !== 'all') {params.category = categoryFilter.value}
