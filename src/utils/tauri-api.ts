@@ -1295,7 +1295,18 @@ export function useLanAPI() {
       if (!res.success) {
         return { success: false, error: res.error }
       }
-      const data = res.data
+      // ★ 该命令返回**双层信封**：`{success, data:{success, data:{granted}}}`
+      //   （实测 2026-10-16：`{"success":true,"data":{"success":true,"data":{"granted":true}}}`）。
+      //   原实现只解一层，`res.data.granted` 恒为 undefined →
+      //   **权限正常时也判为失败** → 界面显示"网络权限检测异常" +
+      //   后端英文原文 `UDP broadcast test failed`，而同一面板里
+      //   局域网用户列表**明明工作正常**（能发现 2 台设备）。
+      //   这与本会话修过的 sftp_get_downloads_dir / find_log_matches /
+      //   lan_get_peer_remarks 属同一类缺陷，故这里同时兼容单层与双层。
+      const outer = res.data
+      const data = (outer && typeof outer === 'object' && outer.data && typeof outer.data === 'object')
+        ? outer.data
+        : outer
       const granted = data?.granted === true
       return { success: granted, error: granted ? undefined : (data?.error ?? 'UDP broadcast test failed'), kind: data?.kind }
     },
