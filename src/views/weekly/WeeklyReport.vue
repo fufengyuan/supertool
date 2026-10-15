@@ -271,6 +271,22 @@ const onCustomDateChange = ({ start, end }: { start: string; end: string }) => {
   if (selectedRange.value === 'custom' && start && end) {generateReport()}
 }
 
+/**
+ * 生成**文件名安全**的日期串（`2026-10-12`）。
+ *
+ * ⚠️ 不能拿 `formatDate()` 的结果当文件名：那个函数把 `-` 换成 `/`
+ * 是为了**界面显示**（`2026/10/12`），而 `/` 在文件名里是**路径分隔符**。
+ * 浏览器实测（2026-10-15）：Word/Markdown 导出的下载名是
+ * `weekly_report_2026/10/12_2026/10/18.doc` —— 含两个 `/`，
+ * 浏览器会把 `weekly_report_2026` 当目录、后面的当文件名，
+ * 实际落盘名与预期不符（部分平台直接失败）。
+ */
+// 先走 `formatDate` 拿**本地**日期（与界面显示完全一致），再把 `/` 换成 `-`。
+// ⚠️ 不要用 `String(v).slice(0, 10)`：`weekStart` 存的是 UTC ISO
+//   （`2026-10-11T16:00:00.000Z`），截前 10 位会得到 **UTC 日期 10-11**，
+//   而界面显示的是**本地日期 10-12** —— 文件名与用户看到的对不上。
+const fileDate = (v: any) => formatDate(v).replace(/\//g, '-')
+
 const exportMarkdown = () => {
   if (!reportData.value) {return}
   let markdown = `# 周报\n\n`
@@ -294,7 +310,7 @@ const exportMarkdown = () => {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `weekly_report_${formatDate(data.startDate)}_${formatDate(data.endDate)}.md`
+  a.download = `weekly_report_${fileDate(data.startDate)}_${fileDate(data.endDate)}.md`
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
@@ -327,7 +343,7 @@ const exportWord = () => {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `weekly_report_${formatDate(data.startDate)}_${formatDate(data.endDate)}.doc`
+  a.download = `weekly_report_${fileDate(data.startDate)}_${fileDate(data.endDate)}.doc`
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
