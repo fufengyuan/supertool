@@ -25,7 +25,7 @@
         <nav class="flex-1 overflow-y-auto flex flex-col items-stretch p-2">
           <!-- 业务 -->
           <div class="py-1.5 mt-1 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">业务</span>
+            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.business }}</span>
           </div>
           <router-link v-for="item in navGroups.business" :key="item.path"
             :to="item.path"
@@ -42,7 +42,7 @@
 
           <!-- 运维 -->
           <div class="py-1.5 mt-2 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">运维</span>
+            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.ops }}</span>
           </div>
           <router-link v-for="item in navGroups.ops" :key="item.path"
             :to="item.path"
@@ -60,7 +60,7 @@
           <!-- Agent -->
           <!-- 开发 -->
           <div class="py-1.5 mt-2 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">开发</span>
+            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.dev }}</span>
           </div>
           <router-link v-for="item in navGroups.dev" :key="item.path"
             :to="item.path"
@@ -77,7 +77,7 @@
 
           <!-- 安全 -->
           <div class="py-1.5 mt-2 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">安全</span>
+            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.security }}</span>
           </div>
           <router-link v-for="item in navGroups.security" :key="item.path"
             :to="item.path"
@@ -211,6 +211,7 @@ import { useTabStore } from '@/stores/tabStore'
 import { useSettingsStore } from '@/utils/settings'
 import { useTheme } from '@/utils/theme'
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
+import { useI18n } from 'vue-i18n'
 import LanUsers from '@/views/lan/LanUsers.vue'
 import ChatPanel from '@/views/lan/ChatPanel.vue'
 
@@ -326,15 +327,16 @@ const settingsStore = useSettingsStore()
 // ===== 移动端适配 =====
 // 底部滚动 Tab 与桌面侧栏共用同一份 navGroups（拍平），菜单集合/顺序/命名零差异。
 const flatNavItems = computed(() =>
-  (Object.values(navGroups) as Array<Array<{ path: string; label: string; viewId: string }>>).flat()
+  (Object.values(navGroups.value) as Array<Array<{ path: string; label: string; viewId: string }>>).flat()
 )
 
-const groupLabels: Record<string, string> = {
-  business: '业务',
-  ops: '运维',
-  dev: '开发',
-  security: '安全',
-}
+// 同样走 i18n（`en.ts` 里已有 nav.business / nav.ops / nav.devToolsGroup / nav.security）
+const groupLabels = computed<Record<string, string>>(() => ({
+  business: t('nav.business'),
+  ops: t('nav.ops'),
+  dev: t('nav.devToolsGroup'),
+  security: t('nav.security'),
+}))
 
 function onMobileNavClick(viewId: string, path: string) {
   router.push(path)
@@ -342,33 +344,39 @@ function onMobileNavClick(viewId: string, path: string) {
 }
 const { toggleTheme: toggleThemeSetting, applyTheme } = useTheme()
 // 统一主题系统：settingsStore.theme 为 cupcake/sunset（深色主题即 sunset）
+// 侧栏文案必须走 i18n —— 硬编码中文会让切到 English 后导航仍是中文
+// （2026-10-15 浏览器实测：正文已英文化，侧栏/分组标题仍为中文）。
+const { t } = useI18n()
+
 const isDark = computed(() => settingsStore.theme === 'sunset')
 const chatPeer = ref<{ id: string; name: string; avatar?: string; version?: string } | null>(null)
 const lanStarted = ref(false)
 
-const navGroups = {
+// label 用 **computed** 才能跟随语言切换实时更新；
+// 写成静态字符串的话切换语言后要刷新页面才变。
+const navGroups = computed(() => ({
   business: [
-    { path: '/', icon: '📊', label: '综合看板', viewId: 'dashboard' },
-    { path: '/todo', icon: '📝', label: '任务', viewId: 'todo' },
-    { path: '/messages', icon: '💬', label: '消息', viewId: 'im' },
+    { path: '/', icon: '📊', label: t('nav.dashboard'), viewId: 'dashboard' },
+    { path: '/todo', icon: '📝', label: t('nav.tasks'), viewId: 'todo' },
+    { path: '/messages', icon: '💬', label: t('nav.messages'), viewId: 'im' },
   ],
   ops: [
-    { path: '/servers', icon: '🖥️', label: '服务器', viewId: 'servers' },
-    { path: '/cicd', icon: '🚀', label: 'CI/CD', viewId: 'cicd' },
-    { path: '/logs', icon: '📋', label: '日志聚合', viewId: 'log-aggregator' },
-    { path: '/nginx', icon: '🌐', label: 'Nginx', viewId: 'nginx' },
+    { path: '/servers', icon: '🖥️', label: t('nav.servers'), viewId: 'servers' },
+    { path: '/cicd', icon: '🚀', label: t('nav.cicd'), viewId: 'cicd' },
+    { path: '/logs', icon: '📋', label: t('nav.logs'), viewId: 'log-aggregator' },
+    { path: '/nginx', icon: '🌐', label: t('nav.nginx'), viewId: 'nginx' },
   ],
   dev: [
-    { path: '/database', icon: '🗄️', label: '数据库', viewId: 'database' },
-    { path: '/devtools', icon: '🛠️', label: '开发工具', viewId: 'devtools' },
-    { path: '/notes', icon: '📓', label: '笔记', viewId: 'notes' },
-    { path: '/git', icon: '🔀', label: 'Git 仓库', viewId: 'git' },
+    { path: '/database', icon: '🗄️', label: t('nav.database'), viewId: 'database' },
+    { path: '/devtools', icon: '🛠️', label: t('nav.devTools'), viewId: 'devtools' },
+    { path: '/notes', icon: '📓', label: t('nav.notes'), viewId: 'notes' },
+    { path: '/git', icon: '🔀', label: t('nav.git'), viewId: 'git' },
   ],
   security: [
     { path: '/mfa', icon: '🔐', label: 'MFA', viewId: 'mfa' },
     { path: '/vpn', icon: '🌐', label: 'VPN', viewId: 'vpn' },
   ],
-}
+}))
 
 function onNavClick(viewId: string, path: string) {
   appStore.recordNavClick(viewId)

@@ -23,6 +23,13 @@ export default {
     ops: '运维',
     devToolsGroup: '开发',
     security: '安全',
+    dashboard: '综合看板',
+    messages: '消息',
+    logs: '日志聚合',
+    nginx: 'Nginx',
+    devTools: '开发工具',
+    notes: '笔记',
+    git: 'Git 仓库',
     settings: '设置',
   },
 

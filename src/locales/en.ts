@@ -23,6 +23,14 @@ export default {
     ops: 'Operations',
     devToolsGroup: 'Dev',
     security: 'Security',
+    // 侧栏项（2026-10-15 补齐：MainLayout 原先硬编码中文，切 English 后导航不变）
+    dashboard: 'Dashboard',
+    messages: 'Messages',
+    logs: 'Logs',
+    nginx: 'Nginx',
+    devTools: 'Dev Tools',
+    notes: 'Notes',
+    git: 'Git Repos',
     settings: 'Settings',
   },
 
