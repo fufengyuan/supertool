@@ -284,10 +284,23 @@ async function refresh() {
       return parts.length >= 11 ? { pid: parts[1], cpu: parts[2], mem: parts[3], cmd: parts[10] } : null
     }).filter(Boolean) as ProcessInfo[]
 
-    loading.value = false
     error.value = ''
   } catch {
     error.value = '获取数据失败'
+  } finally {
+    // ★ `loading` 必须在 **finally** 里清，不能只在 try 尾部清。
+    //
+    // 浏览器实测（2026-10-15）：SSH 连不上时 `getServerMonitor` 会 throw
+    // （Web 端 tauriCall 失败即抛），原实现只在 try 末尾置 `loading = false`，
+    // catch 分支**漏了** → loading 恒为 true；而模板是
+    //
+    //     <div v-if="loading">加载中...</div>
+    //     <div v-else-if="error">{{ error }}</div>
+    //
+    // 于是 **v-if 抢先命中，v-else-if 的错误永远渲染不出来** ——
+    // 用户看到无限转圈的"加载中..."，真实原因（TCP 连接被拒）被完全吞掉。
+    // 这类缺陷 API 测不出来：后端返回是正确的错误，坏在前端状态机。
+    loading.value = false
   }
 }
 
