@@ -37,6 +37,37 @@ wrapperNameFor 对 4 个"无调用方"条目都能解析出方法名 → 不会�
 测试 8 项全通过
 ```
 
+（准确说白名单有 **32** 条 = 上述 28 条 + 4 条
+`assign_task` / `screenshot` / `broadcast_task_update` /
+`broadcast_task_comment`；后 4 条见下文的"工具弱点"。）
+
+### ⚠️ 盘点工具本身的一个弱点（本轮实测发现）
+
+`frontendCommandCoverage.test.ts` 的 `pipe_cmd` 回退检查是
+**对全部 Rust 源码做 `\b命令名\b` 正则** —— 只要**任何**同名函数存在
+就算"已实现"：
+
+```ts
+function pipe_cmd(cmd, rust, allowed) {
+  if (cmd in allowed) return true
+  return new RegExp(`\\b${cmd}\\b`).test(rust)   // ← 只看"名字存在"
+}
+```
+
+后果：上面那 4 条在 `core/src/lan.rs` 里**有同名方法**（LAN 协议层的
+`pub fn assign_task` / `pub fn screenshot` …），但
+
+- 没有对应的 `#[tauri::command]` 包装、也没进 `generate_handler!`
+- 也没注册 Web dispatch
+
+**所以前端调它们，桌面端与 Web 端都会失败**，而测试因正则命中名字而放行。
+
+**为什么本轮不修**：收紧它（例如要求同时出现 `#[tauri::command]`）会把一批
+"core 有实现、但没接线到某个入口"的命令从"放行"变成"缺口"，
+需要逐条重新定性 —— 那是独立任务，且改动会让既有基线大面积翻红。
+当前白名单已逐条写明理由，测试的其余检查（参数三方一致性等）仍然有效。
+但**新增命令时不要依赖这个回退**：它对"是否真的可调用"的判断是弱的。
+
 ---
 
 ## 1. 看板（Kanban）
