@@ -205,7 +205,8 @@ impl CoreService {
         self.with_db(|db| {
             let conn = db.conn();
             let mut sql = String::from(
-                "SELECT id, actor_type, actor_name, command, args_json, target, result, duration_ms, created_at
+                "SELECT id, actor_type, actor_name, command, args_json, target, result, duration_ms, created_at,
+                        source_ip, source_kind
                  FROM audit_logs WHERE 1=1",
             );
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -240,9 +241,21 @@ impl CoreService {
                         result: row.get(6)?,
                         duration_ms: row.get(7)?,
                         created_at: row.get(8)?,
-                        // 原 list_audit 不查这两列（CLI 不需要），填默认值保持结构完整
-                        source_ip: String::new(),
-                        source_kind: String::new(),
+                        // ⚠️ 这两列**必须真读**（2026-10-16 浏览器实测修复）。
+                        //
+                        // 原先注释写「原 list_audit 不查这两列（CLI 不需要），
+                        // 填默认值保持结构完整」—— 但本函数**同时被 Web 的
+                        // `audit_list` 复用**，而前端 `AuditView.vue` 明确读
+                        // `sourceKind`：用它做「来源」筛选、渲染来源徽标、
+                        // tunnel 时显示来源 IP。
+                        //
+                        // 结果：SELECT 不含这两列 → 结构体填空串 → 下面 `json!`
+                        // 又**根本没输出**这两个字段 → 前端 `e.sourceKind`
+                        // 恒 undefined → **来源筛选永远筛空**
+                        // （实测：库中 56 条全是 source_kind='local'，
+                        // 切「本机」却显示 0 条），来源徽标也永不显示。
+                        source_ip: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        source_kind: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     })
                 })
                 .map_err(|e| format!("审计查询失败: {}", e))?;
@@ -259,6 +272,10 @@ impl CoreService {
                     "result": row.result,
                     "durationMs": row.duration_ms,
                     "createdAt": row.created_at,
+                    // 与上面 `list_with_sources` 分支保持同款 camelCase 键
+                    // （前端读的就是这两个）
+                    "sourceIp": row.source_ip,
+                    "sourceKind": row.source_kind,
                 }));
             }
             Ok(Value::Array(entries))
