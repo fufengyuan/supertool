@@ -1,6 +1,6 @@
 [package]
 name = "supertool-core"
-version = "7.73.30"
+version = "7.73.31"
 edition = "2024"
 
 [dependencies]

@@ -214,6 +214,9 @@ import GitManager from './GitManager.vue';
 import { useToast } from '../../composables/useToast'
 import { useErrorHandler } from '../../composables/useErrorHandler'
 import { getTauriAPI } from '../../utils/tauri-api'
+// CI/CD 页与本页共用 `useSharedCicdData` 的模块级缓存；页面是常驻 tab、
+// 不会重新挂载，所以写数据的一方必须显式失效，否则对方永远看不到变更。
+import { invalidateSharedCicdData } from '../../composables/useSharedCicdData'
 import type { GitRepo } from '../../types'
 import { confirmDialog } from '@/utils/confirmDialog'
 
@@ -440,6 +443,7 @@ const saveRepo = async () => {
     }
 
     resetModal();
+    invalidateSharedCicdData();
     await loadRepos();
   } catch (error) {
     handleError(error, { context: 'saveGitRepo' });
@@ -461,6 +465,7 @@ const deleteRepo = async (repo: GitRepo) => {
     }
     await api.deleteGitRepo(repo.id);
     toast.success(`已删除仓库「${repo.name}」`);
+    invalidateSharedCicdData();
     await loadRepos();
   } catch (error) {
     handleError(error, { context: 'deleteGitRepo' });
@@ -542,6 +547,7 @@ const addScannedRepo = async (repo: RepoScanResult) => {
     branch: undefined,
   });
   toast.success(`已添加仓库「${repo.name}」`);
+  invalidateSharedCicdData();
   await loadRepos();
 };
 

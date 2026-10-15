@@ -1158,7 +1158,14 @@ export function useCicdConfig() {
 
   onMounted(async () => {
     // 第一步：加载核心数据（配置列表、服务器、仓库等）- 这是轻量级DB查询，很快
-    shared.load().then(() => {
+    //
+    // ⚠️ 传入 `refresh=true` 而不是依赖缓存（2026-10-15 浏览器实测）：
+    //   页面是**常驻 tab**，组件只在首次真正挂载一次；此后每次切回 CI/CD
+    //   都不会重新走 onMounted。若沿用缓存，用户"去 Git 页加了仓库再回来"
+    //   时仓库下拉仍是空的（原缺陷，必须整页刷新才恢复）。
+    //   这里主动刷新一次；Git 页在写入后也会 `invalidateSharedCicdData()`
+    //   （双保险：一个负责"离开时改过"，一个负责"回来时确认"）。
+    shared.load(true).then(() => {
       // CICD 独有分组数据
       getTauriAPI().getCicdGroups?.().then(groupsResult => {
         groups.value = (groupsResult as string[]) || [];
