@@ -574,12 +574,38 @@ function closeServiceModal() {
 }
 
 async function saveService() {
+  // ⚠️ 必填校验（2026-10-16 浏览器实测发现缺失）。
+  //
+  // 原实现直接把表单发出去，而 `serviceForm.name` 输入框**没有校验**、
+  // 后端 `add_alert_service` 也只做 INSERT（无校验）—— 实测后果：
+  // 保存出一条**名称为空**的服务，列表行只剩
+  // `127.0.0.1:1510 60s 5s 3次 未检测`（名称列全空白），
+  // 用户无法辨认这条服务是什么，只能靠主机/端口猜。
+  //
+  // host 为空同样没意义（探测目标都没了），一并拦。
+  // 必须在**前端**拦：后端是纯透传，不校验就落库。
+  const name = (serviceForm.name ?? '').trim()
+  const host = (serviceForm.host ?? '').trim()
+  if (!name) {
+    toast.error('请填写服务名称')
+    return
+  }
+  if (!host) {
+    toast.error('请填写探测目标（IP 或域名）')
+    return
+  }
+  const port = Number(serviceForm.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    toast.error('端口需为 1–65535 的整数')
+    return
+  }
+
   serviceSaving.value = true
   try {
     const data = {
-      name: serviceForm.name,
-      host: serviceForm.host,
-      port: serviceForm.port,
+      name,
+      host,
+      port,
       checkInterval: serviceForm.check_interval,
       timeoutSeconds: serviceForm.timeout,
       maxRetries: serviceForm.retry_threshold,
@@ -732,10 +758,18 @@ function closeResourceModal() {
 }
 
 async function saveResource() {
+  // 与 `saveService` 同款：名称必填（后端同样是纯透传、不校验）。
+  // 空名称的资源在「资源到期」列表里同样无法辨认。
+  const resName = (resourceForm.name ?? '').trim()
+  if (!resName) {
+    toast.error('请填写资源名称')
+    return
+  }
+
   resourceSaving.value = true
   try {
     const data = {
-      name: resourceForm.name,
+      name: resName,
       category: getCategory(resourceForm),
       remark: resourceForm.remark || null,
       // 日期按本地时区午夜解析再转 UTC（原硬编码 +08:00 对非东八区用户剩余天数算错）
