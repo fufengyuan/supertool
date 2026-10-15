@@ -61,6 +61,22 @@ Web 端（`webserver/src/dispatch*.rs`）注册 **413 个命令**；
     python3 scripts/web_command_gaps.py           # 剩余缺口与归属
     HOME=/tmp/x stool guide                       # 或直接看 CLI 侧
 
+### 一·补 2（2026-10-15 权限审计 —— 结论：整体健康，一处已修）
+
+对"命令可达但缺访问控制"做了系统审计（`webserver/src/security.rs::requires_admin`，
+现覆盖 **35** 个命令）。**逐个核过的高风险面**：
+
+| 面 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| DB 写路径 | ✅ 闭合 | `db_connect` / `db_execute_write` / `db_delete_table_row` / `db_execute_structure_sync` / `db_execute_data_sync` / `db_redis_exec` / `db_backup_*` 全部 admin-only。**这是关键**：`CONNECTION_POOL` 是进程级全局、按 id 取连接不校验建立者，若不门禁 `db_connect`，管理员连过一次后任何用户都能凭 id 执行任意 SQL |
+| Git 写远程 | ✅ 闭合 | `git_push` / `git_force_push` / `git_push_tags` / `git_delete_remote_branch` / `git_raw_command` / `git_sync_*`；只读的 `git_pull` / `git_fetch` / `git_merge`（仅本地）刻意不拦 |
+| 服务器执行 | ✅ 闭合 | `exec_ssh_commands_independent` 挂 `ssh_guard::ensure_commands_safe`（core 汇聚点，Tauri/Web 共用）；危险命令整批拒绝 |
+| 宿主文件删除 | ✅ 已修 | `delete_items` 已 admin-only（本轮修，见提交 `58100efd`）。**注意**：只读的 `scan_*`/`get_disk_info`/`get_cache_paths`，以及作用在**用户自己远程机**上的 `delete_sftp_file`/`clean_nginx_www_dir`（已有路径护栏）刻意不拦 |
+| AI 模型配置 | ✅ 无泄露 | `list_ai_providers` 经 `to_public()` 只输出 `apiKeyMasked`（**掩码**），不返回明文 —— 曾疑为泄露点，核实为良性 |
+| 全局配置写入 | ⚪ 一致放行 | `save_basic_settings` / `set_setting` / `save_email_config` / `save_ai_provider` / `set_db_connections` / `save_cicd_config` **一视同仁地不门禁**。这是既有的统一设计（登录用户可改全局配置），非 AI 专属问题；改配置后要执行仍需过对应写路径的门禁（如 `set_db_connections` 之后仍需 `db_connect`，而它 admin-only）→ 不构成提权 |
+
+**没发现新的权限缺陷。** 结论：该面可以不再重复扫。
+
 ## 二、影响：三种严重度，不要再混为一谈
 
 实测（隔离库 + 真实浏览器）：
