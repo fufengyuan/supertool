@@ -89,40 +89,52 @@ describe('lan_check_network_permission 双层信封', () => {
     expect(r.error).toBe('UDP broadcast test failed')
   })
 
-  it('源码里确实做了双层兼容（且不是死代码）', () => {
+  it('源码里有共享的双层解包函数，且被本案三个命令使用', () => {
     expect(src, '读不到 tauri-api.ts').toBeTruthy()
     const s2 = src!
-    // ⚠️ 必须从**实现**处开始截，不能从类型声明处
-    //   （`tauri-api.ts` 里 `lanCheckNetworkPermission` 先出现在 interface 里，
-    //    从那里 slice 拿不到函数体 —— 我第一版就这么写，断言恒失败）。
-    const i = s2.indexOf('lanCheckNetworkPermission: async')
-    expect(i, '未找到 lanCheckNetworkPermission 的实现').toBeGreaterThan(-1)
-    const body = s2.slice(i, i + 2200)
+    // ① 共享函数存在（抽出来后为模块顶层 function）
+    const fnIdx = s2.indexOf('function unwrapLanPayload')
+    expect(fnIdx, '应有共享的 unwrapLanPayload（唯一实现，第 19 条）').toBeGreaterThan(-1)
+    const fnBody = s2.slice(fnIdx, fnIdx + 600)
+    expect(
+      /\.data\b/.test(fnBody) && /return/.test(fnBody),
+      'unwrapLanPayload 必须真的做"再下钻一层"的判断',
+    ).toBe(true)
 
-    // ① 必须出现"再取一层 .data"的写法
-    expect(
-      /const\s+outer\s*=\s*res\.data/.test(body),
-      '应先取 res.data 存为 outer，再判断是否还要下钻一层',
-    ).toBe(true)
-    // ② 这个中间变量必须真的被用于取值（防"写了但没用"）
-    expect(
-      /outer\.data/.test(body),
-      'outer.data 必须被实际使用 —— 否则等于没做兼容',
-    ).toBe(true)
-    // ③ granted 必须从**下钻后**的 data 读取，而不是直接 res.data.granted
+    // ② 本案命令必须调用它，而不是各自内联一遍
     //
-    // ⚠️ 先剥注释再判：我在源码里写了「原实现只解一层，res.data.granted 恒为
-    //   undefined」这句**解释性注释**，其中就含 `res.data.granted` ——
-    //   不剥注释会让断言命中自己的注释而恒失败（本会话第 6 次同类）。
-    const codeOnly = body
-      .split('\n')
-      .filter((l) => !l.trim().startsWith('//'))
-      .join('\n')
-    expect(
-      /res\.data\.granted/.test(codeOnly),
-      '不得直接读 res.data.granted —— 那是双层信封的**外层**，' +
-        'granted 恒为 undefined，权限正常也判失败。',
-    ).toBe(false)
-    expect(codeOnly.includes('outer.data'), 'outer.data 必须出现在代码里').toBe(true)
+    // ⚠️ 必须按**函数边界**截取，不能用固定长度窗口：
+    //   第一版用 `i2 + 1200`，而 `lanGetAllUnreadCounts` 体长仅 809 字符 —
+    //   窗口跨到了下一个函数（那里也有 unwrapLanPayload），
+    //   于是"还原成直接取 res.data"的探针**仍被判通过**（假阴性）。
+    const bodyOf = (name: string) => {
+      const i2 = s2.indexOf(`${name}: async`)
+      expect(i2, `未找到 ${name} 的实现`).toBeGreaterThan(-1)
+      // 下一个同级方法（4 空格缩进 + `名字: async`）即边界
+      const rest = s2.slice(i2 + 1)
+      const nxt = rest.search(/\n    [A-Za-z_][A-Za-z0-9_]*: (?:async )?/)
+      return s2.slice(i2, nxt < 0 ? s2.length : i2 + 1 + nxt)
+    }
+    /** 去掉行注释与块注释正文，避免断言命中**解释性注释**（本会话第 6 次同类） */
+    const stripComments = (t: string) =>
+      t.split('\n')
+        .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*') && !l.trim().startsWith('/*'))
+        .join('\n')
+
+    for (const name of ['lanGetAllUnreadCounts', 'lanGetUnreadCount', 'lanCheckNetworkPermission', 'lanGetPermissionStatus']) {
+      const body = bodyOf(name)
+      // ⚠️ 必须剥注释后判：探针实测发现，把实现还原成 `res.data` 后，
+      //   函数体里**注释**仍含 `unwrapLanPayload` 一词 → 断言假通过。
+      const code = stripComments(body)
+      expect(
+        code.includes('unwrapLanPayload'),
+        `${name} 必须用共享的 unwrapLanPayload —— ` +
+          '只解一层会把内层信封当载荷（实测：权限正常也报"检测异常"、' +
+          '未读计数把 "success"/"data" 当 peerId）。',
+      ).toBe(true)
+      // ③ 不得再直接读 res.data.granted / 直接把 res.data 当载荷
+      const codeOnly = code
+      expect(/res\.data\.granted/.test(codeOnly), `${name} 不得直接读 res.data.granted`).toBe(false)
+    }
   })
 })

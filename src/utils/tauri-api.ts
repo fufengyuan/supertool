@@ -1112,6 +1112,32 @@ export function useDatabaseAPI() {
 
 // ============ LAN 协作 ============
 
+/**
+ * LAN 系命令的**双层信封**兼容解包（**唯一实现**，CLAUDE.md 第 19 条）。
+ *
+ * 多个 `lan_*` 命令的 core 实现自己返回 `{success, data:载荷}`，
+ * 而 Web dispatch 又包一层，于是 `tauriInvoke` 拿到
+ *
+ *     { success, data: { success, data: <载荷> } }
+ *
+ * 只解一层会把**内层信封**当载荷用。实测后果（2026-10-16）：
+ *   · `lan_get_all_unread_counts` → keys "success"/"data" 被当成 peerId，
+ *     会话列表冒出两个假用户；
+ *   · `lan_get_unread_count` → 返回对象而非其声明的 number；
+ *   · `lan_check_network_permission` → 权限正常也判失败（误报"检测异常"）。
+ *
+ * 同时兼容**单层**（如 `lan_get_peer_remarks` 的 `{data:{remarks}}`），
+ * 调用方无需知道具体命令属于哪一种。
+ * 规则：传入 `res.data`；若它自身是"带对象型 data 字段的对象"则下钻一层。
+ */
+function unwrapLanPayload(outer: any): any {
+  if (outer && typeof outer === 'object' && !Array.isArray(outer)
+    && (outer as any).data && typeof (outer as any).data === 'object') {
+    return (outer as any).data
+  }
+  return outer
+}
+
 export function useLanAPI() {
   return {
     lanSetStatus: async (status: string): Promise<void> => {
@@ -1132,7 +1158,10 @@ export function useLanAPI() {
       const res = await tauriInvoke<any>('lan_get_all_unread_counts', { userId })
       if (res.success && res.data) {
         // Backend returns Record<peerId, { name, count }>; flatten to Record<peerId, number>
-        const data = res.data as Record<string, { name?: string; count: number }>
+        // ★ 双层信封，必须用 unwrapLanPayload —— 否则 `res.data` 是内层信封
+        //   `{success, data:{}}`，展开后 **keys 是 "success"/"data"**，
+        //   会被当作 peerId 写进 unreadCounts / peerNameMap（假用户）。
+        const data = unwrapLanPayload(res.data) as Record<string, { name?: string; count: number }>
         const result: Record<string, number> = {}
         for (const [peerId, info] of Object.entries(data)) {
           result[peerId] = info?.count ?? 0
@@ -1202,8 +1231,12 @@ export function useLanAPI() {
       return res.success ? (res.data ?? []) : []
     },
     lanGetUnreadCount: async (peerId: string): Promise<number> => {
-      const res = await tauriInvoke<number>('lan_get_unread_count', { peerId })
-      return res.success ? (res.data ?? 0) : 0
+      const res = await tauriInvoke<any>('lan_get_unread_count', { peerId })
+      if (!res.success) {return 0}
+      // ★ 双层信封，且载荷是 `{count}` —— 原实现把内层**信封对象**
+      //   当 number 返回（声明也是 number），调用方拿到的是对象。
+      const c = (unwrapLanPayload(res.data) as any)?.count
+      return typeof c === 'number' ? c : 0
     },
     lanMarkMessagesRead: async (peerId: string): Promise<void> => {
       await tauriInvoke('lan_mark_messages_read', { peerId })
@@ -1303,16 +1336,14 @@ export function useLanAPI() {
       //   局域网用户列表**明明工作正常**（能发现 2 台设备）。
       //   这与本会话修过的 sftp_get_downloads_dir / find_log_matches /
       //   lan_get_peer_remarks 属同一类缺陷，故这里同时兼容单层与双层。
-      const outer = res.data
-      const data = (outer && typeof outer === 'object' && outer.data && typeof outer.data === 'object')
-        ? outer.data
-        : outer
+      const data = unwrapLanPayload(res.data)
       const granted = data?.granted === true
       return { success: granted, error: granted ? undefined : (data?.error ?? 'UDP broadcast test failed'), kind: data?.kind }
     },
     lanGetPermissionStatus: async (): Promise<any> => {
       const res = await tauriInvoke<any>('lan_get_permission_status')
-      return res.success ? (res.data ?? {}) : {}
+      // ★ 双层信封：消费方要的是 `{status, detail}` 载荷，不是内层信封
+      return res.success ? (unwrapLanPayload(res.data) ?? {}) : {}
     },
     // ── LAN 事件监听 ──
     onLanMessage: async (handler: (payload: any) => void): Promise<UnlistenFn> => {
