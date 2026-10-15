@@ -171,6 +171,18 @@ export interface ErrorHandlerOptions {
 
 export type ErrorCategory =
   | 'network'
+  /**
+   * **目标远程主机**不可达或拒绝连接 —— 与 `network`（用户自己的网络）区分开。
+   *
+   * 为什么必须分开（2026-10-15 浏览器实测）：SSH/SFTP/日志搜索失败时后端返回
+   * `TCP 连接失败: Connection refused (os error 61)`，其中的 `connection`
+   * 命中了 `network` 的判据 → 文案变成「网络连接失败，**请检查网络设置**后重试」。
+   * 而真实原因是**目标服务器**没开 SSH / 端口不通 / VPN 没连上，
+   * 用户去查自己的网络只会白费功夫。
+   *
+   * 影响面很广：所有经 SSH 的功能（服务器监控/终端/SFTP/日志/Nginx/CI-CD）同此。
+   */
+  | 'remote'
   | 'database'
   | 'validation'
   /**

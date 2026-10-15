@@ -215,3 +215,71 @@ describe('tauriInvoke 信封契约', () => {
     expect(hit![1].length).toBeGreaterThan(10000)
   })
 })
+
+
+/**
+ * 「**目标主机**不可达」必须与「**本机**网络异常」分开归因。
+ *
+ * ## 回归背景（2026-10-15 浏览器实测，Nginx 预检测试）
+ *
+ * 目标机没开 SSH 时，后端返回
+ * `TCP 连接失败: Connection refused (os error 61)` —— 其中的 `connection`
+ * 命中了 `network` 判据 → 文案变成「网络连接失败，**请检查网络设置**后重试」。
+ * 用户去查自己的网络只会白费功夫（真实原因是目标机 / 端口 / VPN）。
+ *
+ * 影响面很广：所有经 SSH 的功能（监控 / 终端 / SFTP / 日志 / Nginx / CI-CD）
+ * 都会把「目标机不可达」说成「你的网络有问题」。
+ *
+ * 修法：新增 `remote` 分类，判据**排在 network 之前**
+ * （否则又被 `connection` 抢先命中 —— 顺序即语义）。
+ */
+describe('目标主机不可达 vs 本机网络异常', () => {
+  /** 真实后端文案（与 core 的 ssh 错误一致），不是编的样例。 */
+  const REMOTE_MESSAGES = [
+    'TCP 连接失败: Connection refused (os error 61)',
+    '日志搜索失败：1 台服务器全部连接或执行失败，本次未取得任何日志。…Connection refused (os error 61)',
+    'ssh: connect to host 1.2.3.4 port 22: Connection refused',
+    'Connection refused (os error 61)',
+    '连接超时',
+    'No route to host',
+  ]
+
+  it('归为 remote（而不是 network）', () => {
+    for (const msg of REMOTE_MESSAGES) {
+      expect(classifyError(msg), `消息: ${msg}`).toBe('remote')
+    }
+  })
+
+  it('remote 的文案指向目标服务器，不提"你的网络"', () => {
+    const msg = getUserMessage('x', 'remote')
+    expect(msg).toContain('目标服务器')
+    expect(msg, '不能把用户引向自己的网络设置').not.toContain('网络设置')
+  })
+
+  /** ★ 反向：本机网络异常**不得**被误归为 remote，否则文案又反过来误导。 */
+  it('本机网络类不误伤（仍是 network）', () => {
+    for (const msg of ['fetch failed', 'net::ERR_INTERNET_DISCONNECTED', 'Failed to fetch']) {
+      expect(classifyError(msg), `消息: ${msg}`).toBe('network')
+    }
+    expect(getUserMessage('x', 'network')).toContain('网络设置')
+  })
+
+  it('源码里 remote 判据必须排在 network 之前', () => {
+    // 本地取源码：`HANDLER` 是另一个 describe 块里的局部常量，跨块引用会 ReferenceError
+    const LOCAL = import.meta.glob('/src/composables/useErrorHandler.ts', {
+      query: '?raw', import: 'default', eager: true,
+    }) as Record<string, string>
+    const hit = Object.entries(LOCAL).find(([k]) => k.endsWith('useErrorHandler.ts'))
+    expect(hit, '未扫到 useErrorHandler.ts').toBeTruthy()
+    const src = hit![1]
+    const remoteIdx = src.indexOf("return 'remote'")
+    const networkIdx = src.indexOf("return 'network'")
+    expect(remoteIdx, '未找到 remote 分类').toBeGreaterThan(-1)
+    expect(networkIdx, '未找到 network 分类').toBeGreaterThan(-1)
+    expect(
+      remoteIdx < networkIdx,
+      'remote 判据必须排在 network 之前 —— 否则 `Connection refused` 里的 ' +
+        '`connection` 会先命中 network，归因又回到"你的网络"',
+    ).toBe(true)
+  })
+})
