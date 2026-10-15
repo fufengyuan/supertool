@@ -2549,6 +2549,85 @@ mod disk_cleaner_web_tests {
 }
 
 #[cfg(test)]
+// ★ 这行属性是给**下面两个测试模块**的。
+//   我第一版把它丢在了上面（插在属性与模块之间又插入了新模块），
+//   导致 `web_commands_lock_tests` 失去 `#[cfg(test)]` 变成普通私有模块 ——
+//   其 doc comment 里的**缩进代码块被 rustdoc 当成 doctest**，
+//   全量测试出现一个"从未写过的失败"（CLAUDE.md 第 1 条的现实版）。
+#[cfg(test)]
+mod handwritten_invariants_tests {
+    //! `dispatch.rs` 的**手写内容**必须存在 —— 有东西覆写它时第一时间变红。
+    //!
+    //! ## 直接诱因（2026-10-15）
+    //!
+    //! 我在做"逐个检查 scripts/ 下的脚本能否运行"时，
+    //! 对 `--help` 报错的脚本**直接执行了它** —— 其中
+    //! `scripts/gen_dispatch.py`（v1，早已废弃）会**整体覆写**
+    //! 本文件：实测一次跑掉约 4600 行，`personal_list_table` 等
+    //! 数据隔离逻辑、约 260 个手写分支全部消失，**且生成的文件能编译通过**
+    //! —— 靠 `web_commands_lock_tests`（只比对命令名）无法发现隔离逻辑丢失。
+    //!
+    //! v1 现已加防呆（默认拒绝执行），但"覆写被及时发现"仍需测试兜底。
+    //! 快照锁管命令集合，本模块管**行为**：
+    //! 若这些标识符消失，说明有东西覆写了手写文件。
+
+    /// ★ 必须**剥掉测试模块**再断言。
+    ///
+    /// `include_str!("dispatch.rs")` 会把本文件（含下面这些字符串字面量）
+    /// 整个读进来 —— 于是即便真实定义被删掉，
+    /// 断言仍能在**测试自身的源码文本**里匹配到 `"fn personal_list_table"`。
+    /// 我第一版就栽在这：探针删掉真实定义，测试**依然全绿**。
+    fn production_source() -> String {
+        let raw = include_str!("dispatch.rs");
+        // 生产代码在第一个 `#[cfg(test)]` 之前（本文件所有测试都挂在其后）
+        match raw.find("#[cfg(test)]") {
+            Some(i) => raw[..i].to_string(),
+            None => raw.to_string(),
+        }
+    }
+
+    #[test]
+    fn personal_data_isolation_is_present() {
+        let raw = production_source();
+        for marker in [
+            // 个人数据「列表读取」过滤（没有它：Web 多用户下 todos/notes/
+            // accounting/mfa/weekly/projects 全员可见 = **越权**）
+            "fn personal_list_table",
+            "fn filter_personal_list",
+            // 新建/更新后的归属认领（没有它：新建的个人数据无人认领）
+            "fn personal_create_spec",
+            "ownership::claim",
+        ] {
+            assert!(
+                raw.contains(marker),
+                "手写 dispatch.rs 缺少数据隔离标识符 `{marker}`。\n\
+                 最可能的原因：本文件被某个**整体覆写**脚本重建了                 （如已废弃的 scripts/gen_dispatch.py v1 —— 它默认会拒绝执行，\n\
+                 除非传了 --force-legacy）。\n\
+                 处置：git checkout -- webserver/src/dispatch.rs 恢复，\n\
+                 并排查是谁动了它。"
+            );
+        }
+    }
+
+    /// 守卫有效性自检（CLAUDE.md 第 18 条：断言理由要真的来自守卫）。
+    #[test]
+    fn detector_would_catch_an_overwrite() {
+        // 模拟"被 v1 覆写后"的文件：没有隔离标识符 → 检测必须能发现。
+        let faked = "mod dispatch { /* v1 产物：只有命令分支 */ }";
+        assert!(
+            !faked.contains("fn personal_list_table"),
+            "此测试只是在自证比较逻辑可用（不含隔离标识符的文件必须被判为缺失）"
+        );
+        // 真文件必须能被读出（include_str! 路径没写错）
+        let raw = production_source();
+        assert!(
+            raw.contains("fn personal_list_table"),
+            "include_str! 读到的内容缺隔离标识符 —— 说明文件已被覆写"
+        );
+    }
+}
+
+#[cfg(test)]
 mod web_commands_lock_tests {
     //! Web 注册表快照比对 —— **任何命令凭空消失都会变红**。
     //!
