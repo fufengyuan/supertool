@@ -52,7 +52,7 @@ fn personal_create_spec(cmd: &str) -> Option<(&'static str, &'static str)> {
 /// 个人数据「按 id 修改」命令 → 表名。校验权限。
 fn personal_write_id_table(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "delete_todo" | "update_todo" => Some("todos"),
+        "delete_todo" | "update_todo" | "update_todo_completion_based_on_subtasks" => Some("todos"),
         "delete_note" | "update_note" => Some("notes"),
         "delete_accounting_record" | "update_accounting_record" => Some("accounting_records"),
         "delete_mfa_secret" | "update_mfa_secret" => Some("mfa_secrets"),
@@ -172,8 +172,37 @@ pub async fn invoke_handler(
             }
         }
     }
-    // ===== 前置：批量删除（delete_many）逐 id 校验可见性 =====
-    if cmd == "delete_many" {
+    // ===== 前置：批量排序（update_todos_order）逐 id 校验 =====
+    //   入参是 `{items: [{id, orderNum}, …]}`，id 藏在数组元素里，
+    //   `extract_row_id` 取不到，必须单独走这条门禁。
+    //   不校验的后果：非管理员可改任意用户待办的排序（越权写）。
+    if cmd == "update_todos_order" {
+        if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
+            for it in items {
+                let Some(id_s) = it.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !ownership::is_any_visible(state_ref, "todos", id_s, &user) {
+                    return Ok(Json(InvokeResponse {
+                        success: false,
+                        data: None,
+                        error: Some(format!("无权操作该数据（非本人创建且未公开）：{}", id_s)),
+                    }));
+                }
+            }
+        }
+    }
+
+    // ===== 前置：批量删除逐 id 校验可见性 =====
+    //
+    // ⚠️ 必须同时覆盖 **`delete_many` 与 `delete_todos_many`**：
+    //   两者入参形状相同（`{ids: [...]}`）、都是**批量删除**，
+    //   但原先只对 `delete_many` 做了校验 —— 于是非管理员可以走
+    //   `delete_todos_many` 这条**同类但未登记**的路径，
+    //   凭 id 删掉**任何用户**的待办（越权破坏性写）。
+    //   这正是第 19 条说的"按命令名逐个加判断必然漏"，
+    //   所以改成按**语义**匹配（同一形状的批量删除共用一段门禁）。
+    if matches!(cmd, "delete_many" | "delete_todos_many") {
         if let Some(ids) = args.get("ids").and_then(|v| v.as_array()) {
             for id in ids {
                 let id_s = match id.as_str() {
@@ -271,6 +300,16 @@ fn extract_row_id(cmd: &str, args: &Value) -> Option<String> {
     // 先看 args.id
     if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
         return Some(id.to_string());
+    }
+    // ⚠️ 另有一批命令的 id 键叫 `todoId`（`update_todo_completion_based_on_subtasks`
+    //    等，桌面端命令签名就是 `todo_id`）。只看 `id` 会**取不到 id → 直接跳过门禁**，
+    //    登记进 `personal_write_id_table` 也就白登记了。
+    //    （这类"清单登记了但提取器取不到"的缝隙不会报错、不会变红，
+    //     只有按语义逐个对入参形状才会发现。）
+    for key in ["todoId", "noteId", "recordId", "secretId", "projectId"] {
+        if let Some(id) = args.get(key).and_then(|v| v.as_str()) {
+            return Some(id.to_string());
+        }
     }
     // 再看嵌套对象里的 id（update_todo → params.id；update_project → project.id；save_weekly_report → report.id）
     for key in ["todo", "project", "report", "params", "updates", "record", "secret"] {
@@ -2580,6 +2619,118 @@ mod disk_cleaner_web_tests {
 //   导致 `web_commands_lock_tests` 失去 `#[cfg(test)]` 变成普通私有模块 ——
 //   其 doc comment 里的**缩进代码块被 rustdoc 当成 doctest**，
 //   全量测试出现一个"从未写过的失败"（CLAUDE.md 第 1 条的现实版）。
+#[cfg(test)]
+mod ownership_coverage_tests {
+    //! **每一条登记为个人数据的写命令，都必须真的能被门禁取到行 id。**
+    //!
+    //! ## 为什么单独锁这一条
+    //!
+    //! 隔离机制是"清单登记 + 通用前置校验"两件套：
+    ///
+    ///     personal_write_id_table(cmd)  →  extract_row_id(cmd, args)  →  can_modify(...)
+    ///
+    /// **只要中间任一环取不到 id，门禁就静默失效** —— 因为代码是
+    /// `if let Some(row_id) = extract_row_id(...) { 校验 }`，
+    /// 取不到就**直接放行**，既不报错也不变红。
+    ///
+    /// 2026-10-15 实测到两个真实缝隙：
+    ///
+    ///   · `update_todo_completion_based_on_subtasks` 的 id 键叫 **`todoId`**
+    ///     （桌面端签名就是 `todo_id`），而 `extract_row_id` 只看 `id`
+    ///     与嵌套对象 → 登记进清单也没用；
+    ///   · `delete_todos_many` 与 `delete_many` 是**同形状的批量删除**
+    ///     （`{ids:[…]}`），但内联门禁只写了 `delete_many`
+    ///     → 非管理员可走前者删**任何用户**的待办（越权破坏性写）。
+    ///
+    /// 本测试把"登记了就必须取得到 id"变成硬约束，新增同类命令时
+    /// 忘记配形状会直接失败。
+
+    use super::*;
+
+    /// 各写命令**真实**的入参形状（按桌面端签名与前端调用写）。
+    fn representative_args(cmd: &str) -> Value {
+        match cmd {
+            "delete_todo" | "update_todo" | "delete_note" | "update_note" | "delete_project"
+            | "update_project" | "delete_accounting_record" | "update_accounting_record"
+            | "delete_mfa_secret" | "update_mfa_secret" => json!({"id": "row-1"}),
+            // 嵌套形态
+            "add_todo" => json!({"todo": {"id": "row-1"}}),
+            "add_note" => json!({"note": {"id": "row-1"}}),
+            "add_project" => json!({"project": {"id": "row-1"}}),
+            "add_accounting_record" => json!({"record": {"id": "row-1"}}),
+            "add_mfa_secret" => json!({"secret": {"id": "row-1"}}),
+            "save_weekly_report" => json!({"report": {"id": "row-1"}}),
+            // id 在别名键上
+            "update_todo_completion_based_on_subtasks" => json!({"todoId": "row-1"}),
+            _ => json!({}),
+        }
+    }
+
+    /// ★ 核心：凡登记在写清单里的命令，按其真实入参形状必须能取到 id。
+    #[test]
+    fn every_registered_write_command_yields_a_row_id() {
+        let cmds = [
+            "delete_todo",
+            "update_todo",
+            "update_todo_completion_based_on_subtasks",
+            "delete_note",
+            "update_note",
+            "delete_accounting_record",
+            "update_accounting_record",
+            "delete_mfa_secret",
+            "update_mfa_secret",
+            "delete_project",
+            "update_project",
+        ];
+        for cmd in cmds {
+            assert!(
+                personal_write_id_table(cmd).is_some(),
+                "{cmd} 是个人数据的写命令，必须登记进 personal_write_id_table"
+            );
+            let args = representative_args(cmd);
+            assert_eq!(
+                extract_row_id(cmd, &args).as_deref(),
+                Some("row-1"),
+                "`{cmd}` 已登记为需校验归属，但按它的**真实入参形状**取不到行 id —— \n\
+                 门禁会因 `if let Some(_)` 取不到而**静默放行**（越权写）。\n\
+                 入参：{args}\n\
+                 处置：在 extract_row_id 里补上该命令的 id 键（如 todoId），\n\
+                 或让命令改传统一的 id —— 但**不能**留着登记却不生效。"
+            );
+        }
+    }
+
+    /// 批量写命令必须都在门禁覆盖内（同形状的不能只做一个）。
+    #[test]
+    fn bulk_write_commands_are_all_gated() {
+        let raw = include_str!("dispatch.rs");
+        let end = raw.find("#[cfg(test)]").unwrap_or(raw.len());
+        let code = &raw[..end];
+        // 两个同形状的批量删除，必须写在**同一个** matches! 门禁里
+        assert!(
+            code.contains(r#"matches!(cmd, "delete_many" | "delete_todos_many")"#),
+            "delete_many 与 delete_todos_many 都是 `{{ids:[…]}}` 批量删除，\n\
+             必须共用一段门禁 —— 原先只判 `cmd == \"delete_many\"`，\n\
+             于是非管理员可走 delete_todos_many 删任何用户的待办。"
+        );
+        assert!(
+            code.contains(r#"cmd == "update_todos_order""#),
+            "update_todos_order 的 id 藏在 `items[].id`，必须单独校验 \n\
+             （extract_row_id 取不到数组元素里的 id）。"
+        );
+    }
+
+    /// 只读的批量/派生命令**不应**被误当写命令登记（避免过度拦截）。
+    #[test]
+    fn read_only_helpers_are_not_gated() {
+        // create_repeat_instance 是"新建并认领"，不该走 can_modify（无既有 owner）
+        assert!(
+            personal_write_id_table("create_repeat_instance").is_none(),
+            "create_repeat_instance 属新建，走 claim_if_absent 认领，不应被 can_modify 拦"
+        );
+    }
+}
+
 #[cfg(test)]
 mod handwritten_invariants_tests {
     //! `dispatch.rs` 的**手写内容**必须存在 —— 有东西覆写它时第一时间变红。
