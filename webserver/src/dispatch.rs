@@ -36,6 +36,35 @@ fn personal_list_table(cmd: &str) -> Option<&'static str> {
     }
 }
 
+/// 个人数据「按 id 读取」命令 → (表名, 入参里放 id 的键)。
+///
+/// ★ 为什么需要这一张表（2026-10-15 实测发现的 IDOR）
+///
+/// 列表侧 `filter_personal_list` 做了过滤，但**按 id 直取**是另一条路：
+/// 原先完全没有任何可见性校验，于是非管理员可以直接发
+///
+/// ```text
+/// POST /api/invoke   {"cmd":"get_weekly_report","args":{"id":1}}
+/// ```
+///
+/// 读到**别人**的周报。更要紧的是 `weekly_reports.id` 是
+/// `INTEGER PRIMARY KEY AUTOINCREMENT`（**自增、可枚举**）——
+/// 把 id 从 1 递增扫一遍就能拉走全部用户的周报内容。
+///
+/// 同类未校验的还有 `get_project_todos`（按 projectId 拿他人项目的待办）、
+/// `get_subtasks_for_todo`（按 todoId 拿他人待办的子任务文本）。
+///
+/// 与写侧不同点：id 可能是**数字**（周报）也可能是字符串，
+/// 所以这里自己取键并统一转成字符串比对。
+fn personal_read_id_spec(cmd: &str) -> Option<(&'static str, &'static str)> {
+    match cmd {
+        "get_weekly_report" => Some(("weekly_reports", "id")),
+        "get_project_todos" => Some(("projects", "projectId")),
+        "get_subtasks_for_todo" => Some(("todos", "todoId")),
+        _ => None,
+    }
+}
+
 /// 个人数据「新建」命令 → (表名, 从入参取 id 的字段路径)。成功后认领归属。
 fn personal_create_spec(cmd: &str) -> Option<(&'static str, &'static str)> {
     match cmd {
@@ -75,9 +104,23 @@ fn filter_personal_list(
     if let Value::Array(arr) = data {
         Value::Array(
             arr.into_iter()
-                .filter(|item| match item.get("id").and_then(|i| i.as_str()) {
-                    Some(id) => visible.contains(id),
-                    None => false,
+                .filter(|item| {
+                    // ★ 必须同时接受**字符串与数字** id，并与 `web_ownership.row_id`
+                    //   （TEXT）统一成字符串后比对。
+                    //
+                    // 原实现只 `as_str()`：`weekly_reports.id` 是
+                    // `INTEGER PRIMARY KEY AUTOINCREMENT`（数字），
+                    // 于是 `as_str()` 恒为 None → 被 filter 掉 →
+                    // **普通用户在列表里看不到自己刚建的周报**
+                    // （实测：bob 建了 id=2 的周报，by-id 读得到，列表返回 0 条）。
+                    //
+                    // 这与 `personal_read_id_spec` 那侧的数字处理必须一致 ——
+                    // 同一套 id 语义在两处各写一遍就会漂移（CLAUDE.md 第 19 条）。
+                    match item.get("id") {
+                        Some(Value::String(s)) => visible.contains(s),
+                        Some(Value::Number(n)) => visible.contains(&n.to_string()),
+                        _ => false,
+                    }
                 })
                 .collect(),
         )
@@ -160,6 +203,29 @@ pub async fn invoke_handler(
         }));
     }
 
+    // ===== 前置：个人数据「按 id 读取」校验可见性（IDOR 防线）=====
+    //
+    // 见 `personal_read_id_spec` 的注释：列表有过滤，但**按 id 直取**
+    // 原先完全不校验，而 `weekly_reports.id` 还是自增整数（可枚举）。
+    //
+    // 文案用"不存在或无权访问"而不是"无权"：后者会把
+    // "这个 id 存在"泄露给探测者（存在性 oracle）。
+    if let Some((table, id_key)) = personal_read_id_spec(cmd) {
+        let row_id = args.get(id_key).and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        if let Some(id_s) = row_id {
+            if !ownership::is_any_visible(state_ref, table, &id_s, &user) {
+                return Ok(Json(InvokeResponse {
+                    success: false,
+                    data: None,
+                    error: Some(format!("数据不存在或无权访问：{table}/{id_s}")),
+                }));
+            }
+        }
+    }
     // ===== 前置：个人数据「按 id 修改」校验权限 =====
     if let Some(table) = personal_write_id_table(cmd) {
         if let Some(row_id) = extract_row_id(cmd, &args) {
@@ -2619,6 +2685,184 @@ mod disk_cleaner_web_tests {
 //   导致 `web_commands_lock_tests` 失去 `#[cfg(test)]` 变成普通私有模块 ——
 //   其 doc comment 里的**缩进代码块被 rustdoc 当成 doctest**，
 //   全量测试出现一个"从未写过的失败"（CLAUDE.md 第 1 条的现实版）。
+#[cfg(test)]
+mod numeric_row_id_filtering_tests {
+    //! `filter_personal_list` 必须能处理**数字 id**（不能只 `as_str()`）。
+    //!
+    //! ## 缺陷（2026-10-15 实测）
+    //!
+    //! 原实现：
+    //!
+    //!     item.get("id").and_then(|i| i.as_str())   // ← 只认字符串
+    //!
+    //! 而 `weekly_reports.id` 是 `INTEGER PRIMARY KEY AUTOINCREMENT`
+    //! （**数字**）→ `as_str()` 恒为 None → 被 filter 掉 →
+    //! **普通用户在列表里看不到自己刚建的周报**
+    //! （实测：bob 建了 id=2 的周报，by-id 读得到，列表返回 0 条）。
+    //!
+    //! 更隐蔽的是"看起来数据不对"而非报错：用户会以为保存失败或数据丢了。
+    //!
+    //! 修法与 `personal_read_id_spec` 那侧保持一致：字符串与数字都接受，
+    //! 统一转成字符串与 `web_ownership.row_id`（TEXT）比对。
+    //! 两处各写一遍就会漂移 —— 这正是第 19 条的例子。
+
+    use super::*;
+
+    /// 复刻 filter 里的 id 判定（与生产代码同一规则）。
+    fn id_matches(item: &Value, visible: &std::collections::HashSet<String>) -> bool {
+        match item.get("id") {
+            Some(Value::String(s)) => visible.contains(s),
+            Some(Value::Number(n)) => visible.contains(&n.to_string()),
+            _ => false,
+        }
+    }
+
+    fn vis(ids: &[&str]) -> std::collections::HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn numeric_ids_are_matched() {
+        let v = vis(&["1", "2"]);
+        assert!(
+            id_matches(&json!({"id": 2}), &v),
+            "数字 id（weekly_reports 是 AUTOINCREMENT 整数）必须能匹配 —— \n\
+             只 `as_str()` 会让普通用户在列表里看不到自己的周报"
+        );
+        assert!(id_matches(&json!({"id": 1}), &v));
+    }
+
+    #[test]
+    fn string_ids_still_match() {
+        let v = vis(&["note-1", "todo-9"]);
+        assert!(id_matches(&json!({"id": "note-1"}), &v), "字符串 id 行为不变");
+        assert!(!id_matches(&json!({"id": "other"}), &v));
+    }
+
+    #[test]
+    fn unowned_rows_are_excluded() {
+        let v = vis(&["1"]);
+        assert!(!id_matches(&json!({"id": 999}), &v), "非本人且未公开的行必须被过滤");
+        assert!(!id_matches(&json!({}), &v), "缺 id 的行不得放行");
+        assert!(!id_matches(&json!({"id": null}), &v));
+    }
+
+    /// ★ 反向：字符串化的数字也要能匹配（`web_ownership.row_id` 一律 TEXT）。
+    #[test]
+    fn id_types_are_normalized_to_string() {
+        let v = vis(&["42"]);
+        assert!(
+            id_matches(&json!({"id": 42}), &v) && id_matches(&json!({"id": "42"}), &v),
+            "数字 42 与字符串 \"42\" 都必须匹配 row_id=\"42\" —— \n\
+             两侧类型语义必须一致，否则同一行在列表可见、by-id 却读不到（或相反）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod by_id_read_isolation_tests {
+    //! 按 id 直取个人数据的命令，**每一个都必须登记进可见性门禁**。
+    //!
+    //! ## 缺陷（2026-10-15 实测）
+    //!
+    //! `filter_personal_list` 只过滤**列表**；按 id 直取是另一条路，原先无校验：
+    //!
+    //!     POST /api/invoke {cmd:"get_weekly_report", args:{id: 1}}
+    //!
+    //! 即可读到**别人**的周报。严重性在于
+    //! `weekly_reports.id` 是 `INTEGER PRIMARY KEY AUTOINCREMENT`
+    //! （自增、**可枚举**）—— 从 1 递增扫一遍能拉走全部用户的周报内容。
+    //!
+    //! 同批还发现两个未校验：`get_project_todos`（按 projectId 取他人项目的
+    //! 待办）、`get_subtasks_for_todo`（按 todoId 取他人待办的子任务文本）。
+    //!
+    //! 本测试锁的是**可扩展性**：将来给某张个人数据表新增一个
+    //! `get_xxx_by_id` 而忘记登记，就会在这里失败。
+
+    use super::*;
+
+    /// 核心回归：三个按 id 直取命令都要登记，且表名要与个人数据清单一致。
+    #[test]
+    fn by_id_reads_are_registered() {
+        let personal_tables = {
+            let mut v: Vec<&str> = Vec::new();
+            for cmd in [
+                "get_all_todos",
+                "get_todos",
+                "get_all_notes",
+                "get_accounting_records",
+                "get_all_mfa_secrets",
+                "get_weekly_reports",
+                "get_projects",
+            ] {
+                if let Some(t) = personal_list_table(cmd) {
+                    v.push(t);
+                }
+            }
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert!(
+            personal_tables.len() >= 6,
+            "个人数据表清单异常（只认出 {} 张）—— 测试前提失效",
+            personal_tables.len()
+        );
+
+        for (cmd, table, key) in [
+            ("get_weekly_report", "weekly_reports", "id"),
+            ("get_project_todos", "projects", "projectId"),
+            ("get_subtasks_for_todo", "todos", "todoId"),
+        ] {
+            let got = personal_read_id_spec(cmd);
+            assert_eq!(
+                got,
+                Some((table, key)),
+                "{cmd} 是按 id 直取个人数据 `{table}` 的命令，必须登记进 \
+                 personal_read_id_spec —— 否则非管理员可凭 id（周报还是自增整数，\
+                 可枚举）读到他人内容"
+            );
+            assert!(
+                personal_tables.contains(&table),
+                "`{table}` 出现在个人数据清单里，却与读侧登记不一致"
+            );
+        }
+    }
+
+    /// ★ 数字 id 也要能进门禁（周报 id 是整数，取不到就等于不校验）。
+    #[test]
+    fn numeric_row_id_is_extracted_from_args() {
+        // 复刻门禁里那段取值逻辑：字符串与数字都要能转成比对用的 id
+        let extract = |v: &Value| -> Option<String> {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        };
+        assert_eq!(extract(&json!("abc-1")).as_deref(), Some("abc-1"));
+        assert_eq!(
+            extract(&json!(7)).as_deref(),
+            Some("7"),
+            "自增整数 id 必须转成字符串参与可见性比对，\n\
+             否则 `web_ownership.row_id`（TEXT）永远匹配不上 → 门禁形同虚设"
+        );
+        assert_eq!(extract(&json!(null)), None);
+    }
+
+    /// 写侧登记与读侧登记不得互相冒充（两张表用途不同）。
+    #[test]
+    fn read_spec_and_write_spec_are_separate() {
+        assert!(
+            personal_read_id_spec("delete_todo").is_none(),
+            "delete_todo 是写命令，应走 personal_write_id_table（can_modify），\n\
+             不该混进读侧可见性表 —— 语义不同（写要求 owner，读允许 public）"
+        );
+        assert!(
+            personal_write_id_table("get_weekly_report").is_none(),
+            "get_weekly_report 是只读，不应被 can_modify 拦（否则公开数据也读不了）"
+        );
+    }
+}
+
 #[cfg(test)]
 mod ownership_coverage_tests {
     //! **每一条登记为个人数据的写命令，都必须真的能被门禁取到行 id。**
