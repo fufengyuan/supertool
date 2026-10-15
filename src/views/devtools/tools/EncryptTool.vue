@@ -151,7 +151,16 @@
         <div class="flex items-center justify-between mb-2.5">
           <h4 class="text-xs font-semibold text-base-content/70 flex items-center gap-1.5"><SvgIcon name="arrowUp" size="12" /> 输出</h4>
           <div class="flex items-center gap-1.5">
-            <label class="flex items-center gap-1 text-[11px] text-base-content/50" v-if="mode === 'encrypt' || !isAsymmetric">
+            <!--
+              ⚠️ 这里原先写 `v-if="mode === 'encrypt' || !isAsymmetric"`：
+              **SM2/RSA 解密时下拉被隐藏**，可解密分支（`processSM2Internal` 等）
+              依然按 `cipherFormat.value` 决定按 hex 还是 base64 解析。
+              于是用户看不到、也无法修改这个**真正决定解析方式**的值 ——
+              实测：工具自己输出的 hex 密文切到解密后粘回去，占位符写着 base64、
+              实际却按上一次加密时留下的 cipherFormat 解析，直接失败且无从调整。
+              下拉既然参与解析，就必须始终可见。
+            -->
+            <label class="flex items-center gap-1 text-[11px] text-base-content/50">
               密文格式
               <select v-model="cipherFormat" class="select select-xs select-bordered bg-base-200/60 w-[90px]" title="密文输出/输入格式（base64 兼容常见工具）">
                 <option value="base64">Base64</option>
@@ -252,7 +261,11 @@ const ivPlaceholder = computed(() => {
 
 const inputPlaceholder = computed(() => {
   if (isAsymmetric.value) {
-    return mode.value === 'encrypt' ? '输入要加密的文本（仅支持 UTF-8）...' : '输入要解密的文本（base64）...'
+    // 解密分支按 cipherFormat 解析（hex / base64），占位符必须说真话 ——
+    // 原先写死「（base64）」，与用户所选格式不符会误导排错。
+    if (mode.value === 'encrypt') {return '输入要加密的文本（仅支持 UTF-8）...'}
+    const ctFmt = cipherFormat.value === 'hex' ? 'hex' : 'base64'
+    return `输入要解密的密文（${ctFmt}）...`
   }
   const fmt = mode.value === 'encrypt' ? plainFormat.value : cipherFormat.value
   const fmtName = fmt === 'hex' ? 'hex' : fmt === 'base64' ? 'base64' : 'UTF-8 文本'
