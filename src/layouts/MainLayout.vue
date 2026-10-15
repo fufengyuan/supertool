@@ -320,7 +320,22 @@ const lanStore = useLanStore()
 
 /** 当前路由是否为 Agent 相关 */
 
-const sidebarCollapsed = ref(false)
+// ⚠️ 侧栏折叠状态**必须走 appStore**（2026-10-16 浏览器实测）。
+//
+// 原先这里是组件局部的 `ref(false)` —— 折叠后**刷新即弹回展开**：
+// 实测折叠到 64px、重载后回到 192px，且 localStorage / settings 表里
+// 没有任何记录（说明从未持久化过）。
+//
+// 而 `appStore` 里其实**早就备好了** `restoreState` / `saveState`，
+// 只是两个函数**从未被任何地方调用**（全项目 grep 无调用点）——
+// 于是 `appStore.sidebarCollapsed` 永远是默认值 false，
+// 「设置没保存住」的用户体感来源于此。
+//
+// 改用 store 的 `sidebarCollapsed`，并在挂载时 restore、卸载/隐藏时 save。
+const sidebarCollapsed = computed({
+  get: () => appStore.sidebarCollapsed,
+  set: (v: boolean) => { appStore.sidebarCollapsed = v },
+})
 const showLan = ref(false)
 const settingsStore = useSettingsStore()
 
@@ -432,8 +447,19 @@ function openGlobalSearch() {
 
 let unlistenFns: (() => void)[] = []
 
+// 刷新 / 关闭标签页走的是 visibilitychange（onUnmounted 不会触发），
+// 侧栏折叠这类状态若只在卸载时保存，用户"折叠后刷新"仍会丢失。
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    appStore.saveState().catch(() => {})
+  }
+})
+
 onMounted(async () => {
   const api = getTauriAPI()
+  // 恢复上次的应用状态（侧栏折叠 / 过滤 / 排序 等）——
+  // `restoreState` 此前**从未被调用**，导致侧栏折叠刷新即丢失（实测）。
+  appStore.restoreState().catch(() => {})
   // 启动时检测 CLI 版本差异（dmg 用户也能拿到新 CLI）
   checkCliVersion()
   // 统一主题初始化：从 settings.json 加载（cupcake/sunset），替代旧 getSetting('theme') dark/light
@@ -476,6 +502,9 @@ onMounted(async () => {
 })
 
 onUnmounted(async () => {
+  // 保存当前应用状态（此前 saveState 也从未被调用）——
+  // 只在真正离开界面时写库，避免每次折叠都往返一次。
+  appStore.saveState().catch(() => {})
   for (const unlisten of unlistenFns) {
     try { unlisten() } catch {}
   }
