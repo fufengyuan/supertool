@@ -108,7 +108,14 @@ const inputTimezone = ref('Asia/Shanghai')
 const dateOutput = ref('')
 
 function convertTsToDate() {
-  if (!timestampInput.value) { dateOutput.value = ''; return }
+  // ★ 必须用 `== null` 而非 `!` —— `timestampInput` 是**数字**，
+  //   而 `0`（1970-01-01T00:00:00Z）是完全合法的时间戳。
+  //   原实现 `!timestampInput.value` 把 `0` 当空值 → 输入 0 时**没有任何结果**
+  //   （浏览器实测：输入 1 有结果，输入 0 空白）。用户查 epoch 起点会以为工具坏了。
+  if (timestampInput.value == null || Number.isNaN(timestampInput.value)) {
+    dateOutput.value = ''
+    return
+  }
   let ts = timestampInput.value
   // Auto-detect: if < 1e12, treat as seconds
   if (ts < 1e12) {ts *= 1000}
