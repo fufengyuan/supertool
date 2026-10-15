@@ -141,15 +141,26 @@
         <DataBackup />
       </div>
       <EncryptionKeyCard />
-      <!-- 磁盘清理是**桌面端独占**能力：它扫描/删除的是「运行它的那台机器」的磁盘
-           （get_disk_info / scan_directory / scan_by_category / get_cache_paths /
-            find_duplicates / delete_items / get_home_dir / clean_temp_dir ——
-            这 8 个命令在 web dispatch 里**一个都没有**）。
-           Web 端不隐藏的话，面板会渲染出来但顶部挂一条红色内部错误：
-           「缓存路径加载失败: Web 端暂未实现命令: get_cache_paths」——
-           既把内部命令名泄露给用户，又让人以为功能坏了。
-           与 `canManageAccounts` 同一范式：前端隐藏只是体验优化，
-           真正的边界仍在后端（未实现的命令不会被执行）。 -->
+      <!-- 磁盘清理**只在桌面端展示**，但它的原因已经变了，别照旧注释理解：
+
+           · 旧事实（写这段注释时）：这 8 个命令在 web dispatch 里**一个都没有**，
+             所以"后端不可达"天然成立，隐藏只是防止顶部挂红色内部错误
+             （「…Web 端暂未实现命令: get_cache_paths」会泄露内部命令名）。
+
+           · 现在的状态（2026-10-15）：为做能力对齐，这些命令**已全部注册进 Web**，
+             所以「未实现的命令不会被执行」这句**不再成立**。
+             继续隐藏 UI 的理由也变了 —— 不是因为不可达，而是因为：
+             **磁盘清理操作的是「运行 webserver 的那台机器」的磁盘**，
+             不是浏览器用户自己的机器；把它暴露给 Web 用户等于让他们
+             去清理服务器宿主的磁盘，语义上就不该出现在远程界面里。
+
+           · ★ 因此真正的边界现在必须在后端：
+             `webserver/src/security.rs::requires_admin` 已把
+             `delete_items` / `clean_temp_dir` 纳入 admin-only
+             （只读的 scan_*/get_* 与作用于用户自己远程服务器的
+             delete_sftp_file / clean_nginx_www_dir 刻意不拦，避免过度拦截）。
+             **UI 隐藏 ≠ 访问控制** —— 非管理员仍可直接 POST /api/invoke，
+             所以不要靠 `v-if` 当安全手段。 -->
       <div v-if="isDesktop" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
         <DiskCleaner />
       </div>

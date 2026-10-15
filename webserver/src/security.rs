@@ -149,7 +149,36 @@ pub fn requires_admin(cmd: &str) -> bool {
             //   db_redis_delete_key / db_redis_zset_remove / db_redis_stream_delete
             //   es_delete_document          单条键/文档删除，与「删笔记」同级
             //   db_redis_stream_group_create 创建消费者组，非破坏性
-            | "db_execute_structure_sync"
+            // —— **服务器宿主**文件系统的破坏性删除（2026-10-15 补）——
+          //
+          // 起因是我为 nginx/功能对齐把磁盘清理的 9 个命令注册进了 Web，
+          // 这**撤掉了原来的边界**：`SettingsView.vue` 里那段注释写着
+          // 「这 8 个命令在 web dispatch 里一个都没有」「真正的边界仍在后端
+          // （未实现的命令不会被执行）」—— 注册之后这句话**已经不成立**，
+          // 而前端只是 `v-if="isDesktop"` 隐藏了 UI：**UI 隐藏 ≠ API 不可达**。
+          //
+          // 更关键的是语义：磁盘清理删的是"**运行 webserver 的那台机器**"的
+          // 磁盘，不是浏览器用户自己的机器。所以非管理员登录用户
+          // 直接 POST `/api/invoke {cmd:"delete_items"}` 就能删服务器宿主文件。
+          // 与已列入的 `db_backup_delete` 相比，它的破坏性只高不低。
+          //
+          // 边界（吸取"过度拦截"的教训，刻意**不列**）：
+          //   delete_sftp_file / clean_nginx_www_dir
+          //     —— 作用在**用户自己配置的远程服务器**上，且是 SFTP 面板
+          //        在 Web 上的日常操作（删一个看得见的文件）；
+          //        两者都已有 `validate_delete_path` 路径护栏（第 15/19 条）。
+          //   scan_directory / find_duplicates / get_disk_info / get_cache_paths
+          //     / get_home_dir —— 只读，普通用户可见磁盘占用属日常功能。
+          | "delete_items"
+              // ⚠️ **刻意不列 `clean_temp_dir`**：
+              //   它只清 `~/.supertool/tmp/image`（应用**自己**的临时目录，
+              //   见 core/logic/file_ops.rs::clean_image_temp_dir），
+              //   不碰宿主其它文件；且有既有的边界测试把它作为
+              //   "无害命令不该被误加门禁"的反例（`audit_query_is_admin_only`）。
+              //   我第一版把它和 delete_items 一起加了，被那条测试当场拦下 ——
+              //   又一次"加护栏前先确认不误伤正当用法"。
+              // —— 上面同类的远程 DDL / 批量同步 ——
+              | "db_execute_structure_sync"
             | "db_execute_data_sync"
             | "db_redis_exec"
             | "es_delete_index"
@@ -629,6 +658,62 @@ mod tests {
     }
 
     #[test]
+    /// ★ 宿主本机删除必须 admin-only —— 而**不能**只靠前端隐藏 UI。
+    ///
+    /// ## 背景（2026-10-15）
+    ///
+    /// `SettingsView.vue` 里那段注释写着：
+    ///
+    ///   「磁盘清理是**桌面端独占**能力 … 这 8 个命令在 web dispatch 里
+    ///    **一个都没有** … 真正的边界仍在后端（未实现的命令不会被执行）」
+    ///
+    /// 但后续为功能对齐把 9 个磁盘清理命令注册进了 Web —— **这句话失效了**，
+    /// 而前端只加了 `v-if="isDesktop"`：**UI 隐藏 ≠ API 不可达**。
+    ///
+    /// 语义上更要紧：磁盘清理删的是"**运行 webserver 的那台机器**"的磁盘，
+    /// 不是浏览器用户自己的机器。任何已登录的非管理员直接
+    /// `POST /api/invoke {cmd:"delete_items"}` 即可删宿主文件。
+    ///
+    /// 本测试锁住这个**后端**边界（前端隐藏只是体验优化）。
+    #[test]
+    fn host_filesystem_deletion_requires_admin() {
+        assert!(
+            requires_admin("delete_items"),
+            "`delete_items` 删的是**服务器宿主**的文件系统（路径由调用方给），\
+             必须 admin-only。\n\
+             前端 `v-if=\"isDesktop\"` 只是隐藏 UI，不能当访问控制 ——\
+             非管理员直接调 /api/invoke 即可绕过。"
+        );
+    }
+
+    /// 反向：**作用在用户自己配置的远程主机**上的操作不应被 admin 拦。
+    ///
+    /// （吸取"过度拦截"的教训：上一轮我把只读监控误按审批门禁拦了，
+    ///  导致生产服务器监控在 Web 上坏掉。边界要按"谁受影响"划，
+    ///  不是按命令名里有没有 delete/sync。）
+    #[test]
+    fn remote_and_readonly_operations_stay_available() {
+        for cmd in [
+            "delete_sftp_file",   // 用户自己服务器上删自己看得见的文件（有路径护栏）
+            "clean_nginx_www_dir", // 同上，作用在目标机且已有护栏
+            "scan_directory",     // 只读
+            "find_duplicates",    // 只读
+            "get_disk_info",      // 只读
+            "db_query",           // 只读（有 SQL 白名单）
+            // 只清应用**自己**的临时目录（~/.supertool/tmp/image），不碰宿主文件；
+            // 我一度把它和 delete_items 一起加门禁，被 `audit_query_is_admin_only`
+            // 里既有的反例当场拦下 —— 说明"按名字像不像危险"来划边界是错的，
+            // 要看**它实际动谁的文件**。
+            "clean_temp_dir",
+        ] {
+            assert!(
+                !requires_admin(cmd),
+                "`{cmd}` 不应要求 admin —— 它作用在用户自己的目标机上，\
+                 或是只读操作；过度拦截会让日常功能不可用。"
+            );
+        }
+    }
+
     fn high_risk_commands_require_admin() {
         for cmd in [
             "export_all_data",
