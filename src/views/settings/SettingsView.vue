@@ -293,12 +293,26 @@ function webLogout() {
 }
 
 async function loadAppInfo() {
+  // ⚠️ 两个**互不相关**的取值原先挤在同一个 try 里（2026-10-16 实测）：
+  //   `getAppVersion()` 一旦抛错，下面 `appConfigDir()` 就**根本不会执行**，
+  //   `dataDir` 被 catch 一并置成 '-' —— 用户看到"数据目录 -"，
+  //   而实际上数据目录是能读到的。
+  //
+  //   Web 版当前的表现恰好是对的（getAppVersion 成功、appConfigDir 失败），
+  //   所以只从界面上看不出来；但这是**顺序耦合**：任何一次版本读取的
+  //   瞬时失败都会连带把数据目录显示成空，且无法从界面分辨。
+  //
+  //   拆成各自独立的 try，让"读不到"精确对应到"哪一项读不到"。
   try {
-    const api = getTauriAPI()
-    const v = await api.getAppVersion()
+    const v = await getTauriAPI().getAppVersion()
     if (v) {appVersion.value = v}
+  } catch {
+    // 版本读不到就保留空串（界面显示占位），不影响数据目录
+  }
+  try {
     dataDir.value = await appConfigDir()
   } catch {
+    // Web 版没有 Tauri 的 appConfigDir，属预期降级
     dataDir.value = '-'
   }
 }
