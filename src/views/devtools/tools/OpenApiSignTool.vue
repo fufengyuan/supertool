@@ -143,7 +143,7 @@ import { ref } from 'vue'
 import CryptoJS from 'crypto-js'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import ToolPage from '../components/ToolPage.vue'
-import { copyText } from '../toolUtils'
+import { copyText, buildSignData } from '../toolUtils'
 import { useToast } from '@/composables/useToast'
 
 defineEmits<{ back: [] }>()
@@ -157,13 +157,6 @@ const signInput = ref('')
 const signOutput = ref('')
 const signDataPreview = ref('')
 
-/** TreeMap 语义：key 字典序；空字符串值不参与（Java 端约定"空字符不参与加/验签"） */
-function buildSignData(params: Record<string, unknown>): string {
-  const keys = Object.keys(params)
-    .filter(k => params[k] !== null && params[k] !== undefined && params[k] !== '')
-    .sort()
-  return keys.map(k => `${k}=${params[k]}`).join('&')
-}
 
 function md5(s: string): string {
   return CryptoJS.MD5(s).toString()
@@ -192,7 +185,13 @@ function doSign() {
     signOutput.value = md5(`${signData}&key=${signKey.value.trim()}`)
     toast.success('签名已生成')
   } catch (e: any) {
-    toast.error(`参数不是合法 JSON：${e.message}`)
+    // buildSignData 抛的是给人看的业务提示（如"含嵌套结构"），
+    // 不能叠上 "参数不是合法 JSON：" 前缀，否则会把人往错的方向带。
+    if (e instanceof SyntaxError) {
+      toast.error(`参数不是合法 JSON：${e.message}`)
+    } else {
+      toast.error(e.message)
+    }
   }
 }
 
@@ -255,7 +254,12 @@ function doVerify() {
     verifyResult.value = { ok: localSign === remoteSign, remoteSign, localSign }
     if (verifyResult.value.ok) {toast.success('验签通过')} else {toast.error('验签失败')}
   } catch (e: any) {
-    toast.error(`响应不是合法 JSON：${e.message}`)
+    // 同上：业务提示不叠 "响应不是合法 JSON" 前缀
+    if (e instanceof SyntaxError) {
+      toast.error(`响应不是合法 JSON：${e.message}`)
+    } else {
+      toast.error(e.message)
+    }
   }
 }
 

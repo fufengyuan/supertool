@@ -651,3 +651,32 @@ export function buildDiffRows(
   }
   return result
 }
+
+/* ─── OpenAPI 签名拼串（TreeMap 语义，纯函数，移出以便直接测试）─── */
+
+/** TreeMap 语义：key 字典序；空字符串值不参与（Java 端约定"空字符不参与加/验签"） */
+export function buildSignData(params: Record<string, unknown>): string {
+  const keys = Object.keys(params)
+    .filter(k => params[k] !== null && params[k] !== undefined && params[k] !== '')
+    .sort()
+  // ⚠️ 嵌套对象/数组必须拒绝，不能静默强转（2026-10-16 浏览器实测）。
+  //   原实现 `${k}=${params[k]}` 会把对象强转成 "[object Object]" 参与签名：
+  //
+  //     输入 {"a":"z","b":{"x":1}}  →  待签名串 "a=z&b=[object Object]"
+  //
+  //   而 Java 端 TreeMap 里的对象 toString() 由具体 JSON 库决定
+  //   （Hutool/fastjson 给 {"x":1}，Jackson 带空格，嵌套 key 顺序取决于
+  //   服务端解析后的容器类型）—— 两边不一致时签名必然验不过，
+  //   而用户这边看到的是"签名已生成"，排查方向会被完全带偏。
+  //   所以宁可报错让用户先扁平化，也不产出一个静默错误的签名。
+  //   （验签方向不同：服务端 data 本身是 TreeMap，序列化有序可复现，
+  //   所以那里对 data 走 sortedJsonString 是成立的。）
+  const nested = keys.filter(k => typeof params[k] === 'object')
+  if (nested.length) {
+    throw new Error(
+      `参数含嵌套结构（${nested.join('、')}）。JS 与 Java 对对象的字符串化结果不同` +
+      '（JS 得到 "[object Object]"，Java 取决于 JSON 库），无法保证签名一致，请先扁平化为字符串/数字/布尔。',
+    )
+  }
+  return keys.map(k => `${k}=${params[k]}`).join('&')
+}
