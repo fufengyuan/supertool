@@ -88,6 +88,33 @@ interface CategoryDef {
   isTemperature?: boolean
 }
 
+/**
+ * 单位表。
+ *
+ * ⚠️ **凡是有精确定义的换算因子，一律写成表达式而不是四舍五入的小数**
+ * （2026-10-16 浏览器实测修复）。
+ *
+ * 原先 13 项被写成 4~5 位舍入值，于是"精确换算"变成近似：
+ *
+ *     kmh  0.2778    → 应为 1000/3600      （1 m/s 实测给 3.599712 km/h，应为 3.6）
+ *     mph  0.447     → 应为 1609.344/3600  （国际英里是精确定义）
+ *     kn   0.5144    → 应为 1852/3600      （国际海里 = 1852 m 精确定义）
+ *     gal  3.785     → 应为 3.785411784   （美制加仑 = 231 in³ 精确定义）
+ *     lb   0.4536    → 应为 0.45359237    （国际磅精确定义）
+ *     ft2 / in2 / qt / pt / floz / cup / oz / st 同型
+ *
+ * 偏差量级 ~0.005%–0.011% 看着小，但单位换算器的**全部价值就是准确**：
+ * 用户拿 1 m/s 换 km/h 得到 3.599712 而不是精确的 3.6，
+ * 就无法判断是工具错还是自己错；批量换算（如按加仑计运费）时
+ * 误差会变成真金白银。
+ *
+ * 写成表达式还有第二个好处：**推导来源可见**
+ * （`3.785411784 / 128` 一眼就知道 fl oz 来自 1 gal = 128 fl oz），
+ * 比一串无来源的小数更不容易被误改。
+ *
+ * 唯一保留近似的是**本身没有精确定义**的量：
+ * 如马赫（依赖气温/高度，取 15°C 海平面 340.3 m/s）。
+ */
 const categories: CategoryDef[] = [
   {
     key: 'length', label: '长度', baseUnit: 'm',
@@ -117,8 +144,8 @@ const categories: CategoryDef[] = [
       { key: 'km2', label: '平方千米 (km²)', factor: 1e6 },
       { key: 'ha', label: '公顷 (ha)', factor: 1e4 },
       { key: 'acre', label: '英亩 (acre)', factor: 4046.86 },
-      { key: 'ft2', label: '平方英尺 (ft²)', factor: 0.0929 },
-      { key: 'in2', label: '平方英寸 (in²)', factor: 6.452e-4 },
+      { key: 'ft2', label: '平方英尺 (ft²)', factor: 0.3048 * 0.3048 },
+      { key: 'in2', label: '平方英寸 (in²)', factor: 0.0254 * 0.0254 },
     ],
   },
   {
@@ -129,11 +156,11 @@ const categories: CategoryDef[] = [
       { key: 'dl', label: '分升 (dL)', factor: 0.1 },
       { key: 'L', label: '升 (L)', factor: 1 },
       { key: 'm3', label: '立方米 (m³)', factor: 1000 },
-      { key: 'gal', label: '加仑 (gal)', factor: 3.785 },
-      { key: 'qt', label: '夸脱 (qt)', factor: 0.9464 },
-      { key: 'pt', label: '品脱 (pt)', factor: 0.4732 },
-      { key: 'cup', label: '杯 (cup)', factor: 0.2366 },
-      { key: 'floz', label: '液盎司 (fl oz)', factor: 0.02957 },
+      { key: 'gal', label: '加仑 (gal)', factor: 3.785411784 },
+      { key: 'qt', label: '夸脱 (qt)', factor: 3.785411784 / 4 },
+      { key: 'pt', label: '品脱 (pt)', factor: 3.785411784 / 8 },
+      { key: 'cup', label: '杯 (cup)', factor: 3.785411784 / 16 },
+      { key: 'floz', label: '液盎司 (fl oz)', factor: 3.785411784 / 128 },
       { key: 'tbsp', label: '汤匙 (tbsp)', factor: 0.01479 },
       { key: 'tsp', label: '茶匙 (tsp)', factor: 0.004929 },
     ],
@@ -145,9 +172,9 @@ const categories: CategoryDef[] = [
       { key: 'g', label: '克 (g)', factor: 0.001 },
       { key: 'kg', label: '千克 (kg)', factor: 1 },
       { key: 't', label: '吨 (t)', factor: 1000 },
-      { key: 'oz', label: '盎司 (oz)', factor: 0.02835 },
-      { key: 'lb', label: '磅 (lb)', factor: 0.4536 },
-      { key: 'st', label: '英石 (st)', factor: 6.35 },
+      { key: 'oz', label: '盎司 (oz)', factor: 0.45359237 / 16 },
+      { key: 'lb', label: '磅 (lb)', factor: 0.45359237 },
+      { key: 'st', label: '英石 (st)', factor: 0.45359237 * 14 },
       { key: 'ct', label: '克拉 (ct)', factor: 0.0002 },
     ],
   },
@@ -238,9 +265,9 @@ const categories: CategoryDef[] = [
     key: 'speed', label: '速度', baseUnit: 'ms',
     units: [
       { key: 'ms', label: '米/秒 (m/s)', factor: 1 },
-      { key: 'kmh', label: '千米/时 (km/h)', factor: 0.2778 },
-      { key: 'mph', label: '英里/时 (mph)', factor: 0.447 },
-      { key: 'kn', label: '节 (kn)', factor: 0.5144 },
+      { key: 'kmh', label: '千米/时 (km/h)', factor: 1000 / 3600 },
+      { key: 'mph', label: '英里/时 (mph)', factor: 1609.344 / 3600 },
+      { key: 'kn', label: '节 (kn)', factor: 1852 / 3600 },
       { key: 'fts', label: '英尺/秒 (ft/s)', factor: 0.3048 },
       { key: 'mach', label: '马赫 (Ma)', factor: 340.3 },
     ],

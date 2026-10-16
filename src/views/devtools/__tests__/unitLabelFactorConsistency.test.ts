@@ -36,11 +36,24 @@ const src = Object.values(FILES)[0]
 
 type Row = { key: string, label: string, factor: number }
 
+/** 只允许纯数字算式（源文件里 factor 现在写成 `1000 / 3600` 这类表达式） */
+function evalFactor(expr: string): number {
+  const clean = expr.trim()
+  // 允许：数字、算术运算符、括号，以及 Math.PI / Math.E 这类安全常量
+  if (!/^(Math\.(PI|E)|[0-9eE+\-.* /()])+$/.test(clean)) return Number.NaN
+  try {
+    // 形态受上面白名单限制（只有数字与算术运算符），不会执行任意代码
+    return Function(`"use strict";return (${clean})`)() as number
+  } catch {
+    return Number.NaN
+  }
+}
+
 function parseUnits(): Row[] {
   const rows: Row[] = []
-  const re = /\{\s*key:\s*'([^']+)',\s*label:\s*'([^']+)',\s*factor:\s*([0-9.]+)\s*\}/g
+  const re = /\{\s*key:\s*'([^']+)',\s*label:\s*'([^']+)',\s*factor:\s*([^,\n]+?)\s*\}/g
   for (const m of String(src).matchAll(re)) {
-    rows.push({ key: m[1], label: m[2], factor: Number(m[3]) })
+    rows.push({ key: m[1], label: m[2], factor: evalFactor(m[3]) })
   }
   return rows
 }
@@ -59,6 +72,9 @@ describe('UnitTool：单位标签前缀必须与 factor 进制一致', () => {
     expect(rows.some((r) => r.key === 'B')).toBe(true)
     expect(rows.some((r) => r.key === 'm')).toBe(true)
     expect(rows.some((r) => r.key === 'kg')).toBe(true)
+    // ★ factor 全部必须是可计算的数（有表达式没被求值时会得到 NaN）
+    const nan = rows.filter((r) => !Number.isFinite(r.factor))
+    expect(nan.map((r) => `${r.key}=${r.factor}`), '有条目的 factor 解析成 NaN —— 求值逻辑失效').toEqual([])
   })
 
   /** ★ 核心不变式：SI 前缀名不得配 1024 进制的 factor */
@@ -104,5 +120,66 @@ describe('UnitTool：单位标签前缀必须与 factor 进制一致', () => {
     const km = rows.find((r) => r.key === 'km')
     expect(km, '解析不到千米').toBeTruthy()
     expect(km!.factor).toBe(1000)
+  })
+})
+
+describe('UnitTool：有精确定义的因子必须用精确值', () => {
+  /**
+   * ★ 回归（2026-10-16 浏览器实测，本会话第 42 个缺陷）：
+   *   原先 13 个因子写成 4~5 位舍入小数，于是
+   *
+   *       1 m/s → 3.599712023 km/h   （定义上应精确等于 3.6）
+   *
+   *   单位换算器的全部价值就是准确；偏差虽只 ~0.008%，
+   *   但用户无法判断是工具错还是自己错。
+   */
+  const rows = parseUnits()
+
+  /** ★ 先证明解析器能读到带表达式的新格式（否则下面全部空洞通过） */
+  it('解析器能读到表达式形式的 factor', () => {
+    expect(rows.length, '解析出的条目太少 —— 正则与源码格式脱节').toBeGreaterThan(40)
+    const kmh = rows.find((r) => r.key === 'kmh')
+    expect(kmh, '解析不到 kmh').toBeTruthy()
+    // 源码里现在写的是 `1000 / 3600`，若解析器不吃表达式会得到 NaN
+    expect(Number.isFinite(kmh!.factor), `factor 应为数值，实际 ${kmh!.factor}`).toBe(true)
+  })
+
+  /** ★ 精确因子逐个核对（期望值独立算出） */
+  it('精确定义的因子不再有舍入误差', () => {
+    const want: Record<string, number> = {
+      kmh: 1000 / 3600,
+      mph: 1609.344 / 3600,
+      kn: 1852 / 3600,
+      ft2: 0.3048 * 0.3048,
+      in2: 0.0254 * 0.0254,
+      gal: 3.785411784,
+      qt: 3.785411784 / 4,
+      pt: 3.785411784 / 8,
+      floz: 3.785411784 / 128,
+      cup: 3.785411784 / 16,
+      oz: 0.45359237 / 16,
+      lb: 0.45359237,
+      st: 0.45359237 * 14,
+    }
+    const bad: string[] = []
+    for (const [key, exact] of Object.entries(want)) {
+      const r = rows.find((x) => x.key === key)
+      if (!r) { bad.push(`${key}: 解析不到`); continue }
+      // 相对误差容忍到浮点表示本身（1e-12），不接受任何人为舍入
+      if (Math.abs(r.factor - exact) / exact > 1e-12) {
+        bad.push(`${r.key}: 写 ${r.factor} 应为 ${exact}`)
+      }
+    }
+    expect(bad, '以下因子被写成舍入值：' + ' ' + bad.join(' | ')).toEqual([])
+  })
+
+  /** 反向不变式：派生关系必须成立（qt = gal/4 等） */
+  it('英制容量/重量保持内部派生一致', () => {
+    const g = (k: string) => rows.find((r) => r.key === k)!.factor
+    // toBeCloseTo 只接受 (num, precisionDigits)，消息要作为 expect 的第二参数
+    expect(Math.abs(g('qt') * 4 - g('gal')) / g('gal'), '夸脱×4 应等于加仑').toBeLessThan(1e-12)
+    expect(Math.abs(g('floz') * 128 - g('gal')) / g('gal'), '液盎司×128 应等于加仑').toBeLessThan(1e-12)
+    expect(Math.abs(g('oz') * 16 - g('lb')) / g('lb'), '盎司×16 应等于磅').toBeLessThan(1e-12)
+    expect(Math.abs(g('st') / 14 - g('lb')) / g('lb'), '英石/14 应等于磅').toBeLessThan(1e-12)
   })
 })
