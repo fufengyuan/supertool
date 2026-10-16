@@ -56,25 +56,42 @@ export function baseConvert(numStr: string, fromBase: number, toBase: number): s
   // Normalize input
   const normalized = numStr.trim()
   if (!normalized) {return ''}
-  
-  // Convert to BigInt
+
+  // ⚠️ 两个缺陷（2026-10-16 浏览器实测 + 可执行证据）都在原 ≤36 分支里：
+  //
+  //     bigInt = BigInt(parseInt(normalized, fromBase))
+  //
+  // 1. **精度静默丢失**：`parseInt('9007199254740993', 10)` 先得到
+  //    number `9007199254740992`（2^53+1 不可表示），再 BigInt() 已救不回
+  //    —— 用户输入的数被悄悄改掉。而 base > 36 的分支一直走纯 BigInt，
+  //    同一函数里两套实现精度不一致。
+  // 2. **尾部垃圾被忽略**：`parseInt('255xyz', 10)` 返回 `255`，
+  //    非法输入被当合法。
+  //
+  // 现在**全部进制统一走 customParseBigInt**（逐字符建表校验 + 纯 BigInt），
+  // 并显式处理符号 —— 顺带修掉 base > 36 无法输入负数的不对称。
+  // 注意这只收紧了两类确实错误的输入（超精度数、垃圾字符），
+  // 不会影响任何合法输入（'0x' 前缀这类原本就是"垃圾被吞"的形态）。
+  let negative = false
+  let digits = normalized
+  if (digits[0] === '-') {negative = true; digits = digits.slice(1)}
+  else if (digits[0] === '+') {digits = digits.slice(1)}
+  if (!digits) {return '错误: 无效的输入'}
+
   let bigInt: bigint
   try {
-    if (fromBase <= 36) {
-      bigInt = BigInt(parseInt(normalized, fromBase))
-    } else {
-      // For bases > 36, we need custom parsing
-      bigInt = customParseBigInt(normalized, fromBase)
-    }
+    bigInt = customParseBigInt(digits, fromBase)
   } catch {
     return '错误: 无效的输入'
   }
-  
+  if (negative) {bigInt = -bigInt}
+
   // Convert to target base
   if (toBase <= 36) {
     return bigInt.toString(toBase).toUpperCase()
   } else {
-    return customToString(bigInt, toBase)
+    // customToString 只处理非负值（传负数会返回空串）→ 取绝对值再补符号
+    return negative ? '-' + customToString(-bigInt, toBase) : customToString(bigInt, toBase)
   }
 }
 
