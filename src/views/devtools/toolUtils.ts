@@ -219,3 +219,52 @@ export function formatText(text: string, format: TextFormat = 'auto', pretty = t
       return pretty ? raw : raw.replace(/\s*\n\s*/g, '')
   }
 }
+
+/* ─── JsonPath ─── */
+
+/**
+ * 把 JsonPath 切成片段，**保留 `..`（递归下降）标记**。
+ *
+ * ## 为什么不能用普通 split
+ *
+ * `JsonTool.vue` 原实现是 `path.split(/(?<!\.)\./)` —— 该正则的负向后视
+ * 「不匹配前面是点的点」，于是 `$..price` 被切成 `[".price"]`（只剩一个点），
+ * 而下游判断 `part.startsWith('..')` **永远为假** →
+ * 整个「递归下降」分支从未执行过。
+ *
+ * 2026-10-16 浏览器实测：`$..price`、`$..author`、`$..x` 恒返回空，
+ * 而 `$..author` / `$..price` 正是**这个工具自己的速查列表里的示例** ——
+ * 用户点示例没结果，界面上还不报错。
+ *
+ * ## 为什么要逐字符扫描
+ *
+ * 两个约束同时存在：
+ *   · `..` 必须与紧随的键名**合并**成 `..key`；
+ *   · **`[ ]` 内的点不算分隔符**（`$.list[0].x` 中 `list[0]` 是一整段）。
+ * 单靠正则很难同时满足（本会话第一版用 split+reduce 修补，
+ * 实测把 `$.store.book[*].author` 错切成一段、`$..a.b` 也切错），
+ * 所以这里用显式扫描。
+ */
+export function splitJsonPath(path: string): string[] {
+  const s = path.replace(/^\$/, '')
+  const parts: string[] = []
+  let i = 0
+  while (i < s.length) {
+    if (s[i] === '.') {
+      const recursive = s[i + 1] === '.'
+      i += recursive ? 2 : 1
+      let j = i
+      let depth = 0
+      while (j < s.length) {
+        const c = s[j]
+        if (c === '[') { depth++ } else if (c === ']') { depth-- } else if (c === '.' && depth === 0) { break }
+        j++
+      }
+      parts.push((recursive ? '..' : '') + s.slice(i, j))
+      i = j
+    } else {
+      i++
+    }
+  }
+  return parts.filter((p) => p !== '')
+}

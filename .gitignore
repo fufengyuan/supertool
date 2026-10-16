@@ -30,4 +30,5 @@ __pycache__/
 
 # graphflow 工具产物
 .graphflow/
+.graphflow-cache/
 graphflow-out/

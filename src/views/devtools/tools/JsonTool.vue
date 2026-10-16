@@ -98,7 +98,7 @@
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import ToolPage from '../components/ToolPage.vue'
 import { ref, computed } from 'vue'
-import { copyText } from '../toolUtils'
+import { copyText, splitJsonPath } from '../toolUtils'
 import { useToast } from '@/composables/useToast'
 
 defineEmits<{ back: [] }>()
@@ -524,8 +524,23 @@ function evaluateJsonPath(obj: any, path: string): any {
   if (path === '$') { return obj }
 
   let current: any = obj
-  // Split by . but handle $.. (recursive descent) specially
-  const parts = path.replace(/^\$/, '').split(/(?<!\.)\./).filter(p => p !== '')
+  // ⚠️ 切分必须**保留 `..`**（2026-10-16 浏览器实测修复）。
+  //
+  // 原实现是 `split(/(?<!\.)\./)` —— 该正则用负向后视「不匹配前面是点的点」，
+  // 于是 `$..price` 被切成 **`[".price"]`**（只剩一个点），
+  // 而 `part.startsWith('..')` **永远为假** →
+  // 下面整个「递归下降」分支（`..key` / `$..` 全量收集）**从未执行过**。
+  //
+  // 实测：`$..price` 恒返回空（`$.store.book[*].author`、`$.store.bicycle.price`
+  // 这类普通路径都正常，所以界面上看不出是 bug，只当"没这个字段"）。
+  // JsonPath 的递归下降是**标准语法**，且该工具自己的「速查」里
+  // 就列着 `$..author`、`$..price` 作为示例 —— 示例点了没结果。
+  //
+  // 修法：用「点前面不能是点」换成「保留连续点」的切分 ——
+  // 即先按 `..` 与 `.` 分别识别，产出 `..key` 这样的片段。
+  // 逐字符扫描切分：`.` 与 `..` 都作分隔符，且 `..` 标记并入紧随的片段。
+  // 关键点：**`[ ]` 内的点不切**（`book[0].title` 要整体作为一段）。
+  const parts = splitJsonPath(path)
 
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]
