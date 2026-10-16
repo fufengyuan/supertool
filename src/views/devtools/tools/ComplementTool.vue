@@ -55,7 +55,7 @@
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import ToolPage from '../components/ToolPage.vue'
 import { ref, computed, watch } from 'vue'
-import { copyText } from '../toolUtils'
+import { copyText, computeComplement, computeComplement64, type ComplementResult } from '../toolUtils'
 import { useToast } from '@/composables/useToast'
 
 defineEmits<{ back: [] }>()
@@ -65,14 +65,7 @@ const input = ref<number | null>(null)
 const bitWidth = ref(32)
 const error = ref('')
 
-interface ComplementResult {
-  original: string
-  inverse: string
-  complement: string
-  hex: string
-  oct: string
-  unsigned: string
-}
+
 
 const result = ref<ComplementResult | null>(null)
 
@@ -96,136 +89,9 @@ const infoRows = computed(() => {
   ]
 })
 
-function computeComplement(value: number, bits: number): ComplementResult | string {
-  const maxVal = Math.pow(2, bits - 1) - 1
-  const minVal = -Math.pow(2, bits - 1)
 
-  if (value > maxVal || value < minVal) {
-    return `超出 ${bits} 位有符号整数范围 [${minVal}, ${maxVal}]`
-  }
 
-  if (!Number.isInteger(value)) {
-    return '请输入整数'
-  }
 
-  // For small bit widths, use BigInt to avoid precision issues
-  const isNegative = value < 0
-  const absVal = Math.abs(value)
-
-  // Calculate unsigned representation for the complement
-  let unsignedVal: number
-  if (isNegative) {
-    unsignedVal = Math.pow(2, bits) - absVal
-  } else {
-    unsignedVal = value
-  }
-
-  // For 64-bit, we need to be careful with JavaScript number precision
-  // Use BigInt for the full calculation
-  const bigBits = BigInt(bits)
-  const bigAbsVal = BigInt(absVal)
-  const bigTwo = BigInt(2)
-  const bigPow2 = bigTwo ** bigBits
-
-  // Original code (原码): sign bit + magnitude
-  let original = ''
-  if (isNegative) {
-    original = '1' + absVal.toString(2).padStart(bits - 1, '0')
-  } else {
-    original = '0' + absVal.toString(2).padStart(bits - 1, '0')
-  }
-
-  // Inverse code (反码): for positive = original; for negative = sign bit + inverted magnitude bits
-  let inverse = ''
-  if (!isNegative) {
-    inverse = original
-  } else {
-    // Sign bit stays 1, magnitude bits are inverted
-    const magnitudeBits = absVal.toString(2).padStart(bits - 1, '0')
-    const inverted = magnitudeBits.split('').map(b => b === '0' ? '1' : '0').join('')
-    inverse = '1' + inverted
-  }
-
-  // Complement code (补码): for positive = original; for negative = inverse + 1
-  let complement = ''
-  if (!isNegative) {
-    complement = original
-  } else {
-    // Calculate using BigInt for precision
-    const complementBits = (bigPow2 - bigAbsVal).toString(2).padStart(bits, '0')
-    complement = complementBits.slice(-bits) // Take only the last 'bits' characters
-  }
-
-  // Hex and octal from complement
-  const hex = '0x' + (unsignedVal >>> 0).toString(16).toUpperCase()
-  const oct = '0o' + (unsignedVal >>> 0).toString(8)
-
-  return {
-    original,
-    inverse,
-    complement,
-    hex,
-    oct,
-    unsigned: String(unsignedVal),
-  }
-}
-
-function computeComplement64(value: number, bits: 64): ComplementResult | string {
-  if (!Number.isInteger(value)) {
-    return '请输入整数'
-  }
-
-  const isNegative = value < 0
-  const absVal = BigInt(Math.abs(value))
-  const bigTwo = BigInt(2)
-  const bigPow2 = bigTwo ** BigInt(bits)
-
-  // Original code
-  let original = ''
-  if (isNegative) {
-    original = '1' + absVal.toString(2).padStart(bits - 1, '0')
-  } else {
-    original = '0' + absVal.toString(2).padStart(bits - 1, '0')
-  }
-
-  // Inverse code
-  let inverse = ''
-  if (!isNegative) {
-    inverse = original
-  } else {
-    const magnitudeBits = absVal.toString(2).padStart(bits - 1, '0')
-    const inverted = magnitudeBits.split('').map(b => b === '0' ? '1' : '0').join('')
-    inverse = '1' + inverted
-  }
-
-  // Complement code
-  let complement = ''
-  if (!isNegative) {
-    complement = original
-  } else {
-    complement = (bigPow2 - absVal).toString(2)
-    while (complement.length < bits) {complement = '0' + complement}
-    complement = complement.slice(-bits)
-  }
-
-  // Hex
-  const unsignedVal = isNegative ? bigPow2 - absVal : absVal
-  const hexStr = unsignedVal.toString(16).toUpperCase()
-  const hex = '0x' + hexStr
-
-  // Octal
-  const octStr = unsignedVal.toString(8)
-  const oct = '0o' + octStr
-
-  return {
-    original,
-    inverse,
-    complement,
-    hex,
-    oct,
-    unsigned: unsignedVal.toString(),
-  }
-}
 
 function convert() {
   error.value = ''

@@ -412,3 +412,179 @@ export function phpUnserialize(str: string): any {
 
   return parse()
 }
+
+/* ─── 原码 / 反码 / 补码（纯计算，从 ComplementTool.vue 移出以便直接测试）─── */
+
+export interface ComplementResult {
+  original: string
+  inverse: string
+  complement: string
+  hex: string
+  oct: string
+  unsigned: string
+}
+
+export function computeComplement(value: number, bits: number): ComplementResult | string {
+  const maxVal = Math.pow(2, bits - 1) - 1
+  const minVal = -Math.pow(2, bits - 1)
+
+  if (value > maxVal || value < minVal) {
+    return `超出 ${bits} 位有符号整数范围 [${minVal}, ${maxVal}]`
+  }
+
+  if (!Number.isInteger(value)) {
+    return '请输入整数'
+  }
+
+  // For small bit widths, use BigInt to avoid precision issues
+  const isNegative = value < 0
+  const absVal = Math.abs(value)
+
+  // Calculate unsigned representation for the complement
+  let unsignedVal: number
+  if (isNegative) {
+    unsignedVal = Math.pow(2, bits) - absVal
+  } else {
+    unsignedVal = value
+  }
+
+  // For 64-bit, we need to be careful with JavaScript number precision
+  // Use BigInt for the full calculation
+  const bigBits = BigInt(bits)
+  const bigAbsVal = BigInt(absVal)
+  const bigTwo = BigInt(2)
+  const bigPow2 = bigTwo ** bigBits
+
+  // 原码 / 反码的可表示范围与补码**不同**（2026-10-16 浏览器实测修复）。
+  //
+  // 上面的范围检查用的是**补码**范围 [-2^(bits-1), 2^(bits-1)-1]，
+  // 对补码是对的；但**原码与反码**是「符号位 + 数值位」，
+  // 数值位只有 bits-1 位，所以它们的可表示范围是 **[-127, 127]**（8 位时）。
+  //
+  // 原实现直接 `'1' + absVal.toString(2).padStart(bits - 1, '0')`：
+  // 传 -128 时 `absVal = 128`，它的二进制**本身就有 8 位**，
+  // `padStart(7)` 不会截断 → 拼出 **9 位**串：
+  //
+  //     8 位原码  →  110000000   ← 9 位，且根本不是任何合法编码
+  //     8 位反码  →  101111111   ← 同上
+  //     8 位补码  →  10000000    ← 正确（补码确实能表示 -128）
+  //
+  // 用户在一个标着「8 位」的工具里拿到 9 位结果，会当成自己理解错了。
+  // 现在给明确说明，而不是产出错误位串。
+  const origMin = -(2 ** (bits - 1) - 1)   // 原码/反码可表示的负值下限
+  const notRepresentable = isNegative && absVal > 2 ** (bits - 1) - 1
+  const naText = `不可表示（${bits} 位原码/反码范围 [${origMin}, ${2 ** (bits - 1) - 1}]，仅补码支持 ${-(2 ** (bits - 1))}）`
+
+  // Original code (原码): sign bit + magnitude
+  let original = ''
+  if (notRepresentable) {
+    original = naText
+  } else if (isNegative) {
+    original = '1' + absVal.toString(2).padStart(bits - 1, '0')
+  } else {
+    original = '0' + absVal.toString(2).padStart(bits - 1, '0')
+  }
+
+  // Inverse code (反码): for positive = original; for negative = sign bit + inverted magnitude bits
+  let inverse = ''
+  if (notRepresentable) {
+    inverse = naText
+  } else if (!isNegative) {
+    inverse = original
+  } else {
+    // Sign bit stays 1, magnitude bits are inverted
+    const magnitudeBits = absVal.toString(2).padStart(bits - 1, '0')
+    const inverted = magnitudeBits.split('').map(b => b === '0' ? '1' : '0').join('')
+    inverse = '1' + inverted
+  }
+
+  // Complement code (补码): for positive = original; for negative = inverse + 1
+  let complement = ''
+  if (!isNegative) {
+    complement = original
+  } else {
+    // Calculate using BigInt for precision
+    const complementBits = (bigPow2 - bigAbsVal).toString(2).padStart(bits, '0')
+    complement = complementBits.slice(-bits) // Take only the last 'bits' characters
+  }
+
+  // Hex and octal from complement
+  const hex = '0x' + (unsignedVal >>> 0).toString(16).toUpperCase()
+  const oct = '0o' + (unsignedVal >>> 0).toString(8)
+
+  return {
+    original,
+    inverse,
+    complement,
+    hex,
+    oct,
+    unsigned: String(unsignedVal),
+  }
+}
+
+export function computeComplement64(value: number, bits: 64): ComplementResult | string {
+  if (!Number.isInteger(value)) {
+    return '请输入整数'
+  }
+
+  const isNegative = value < 0
+  const absVal = BigInt(Math.abs(value))
+  const bigTwo = BigInt(2)
+  const bigPow2 = bigTwo ** BigInt(bits)
+
+  // 与上面小位宽分支**同一条规则**：64 位的原码/反码同样只能表示
+  // [-(2^63-1), 2^63-1]，传 -2^63 时会拼出 **65 位**串。
+  const magnitudeMax = (2n ** BigInt(bits - 1)) - 1n
+  const notRepresentable = isNegative && absVal > magnitudeMax
+  const naText = `不可表示（${bits} 位原码/反码范围 [-${magnitudeMax.toString()}, ${magnitudeMax.toString()}]，仅补码支持 -${(magnitudeMax + 1n).toString()}）`
+
+  // Original code
+  let original = ''
+  if (notRepresentable) {
+    original = naText
+  } else if (isNegative) {
+    original = '1' + absVal.toString(2).padStart(bits - 1, '0')
+  } else {
+    original = '0' + absVal.toString(2).padStart(bits - 1, '0')
+  }
+
+  // Inverse code
+  let inverse = ''
+  if (notRepresentable) {
+    inverse = naText
+  } else if (!isNegative) {
+    inverse = original
+  } else {
+    const magnitudeBits = absVal.toString(2).padStart(bits - 1, '0')
+    const inverted = magnitudeBits.split('').map(b => b === '0' ? '1' : '0').join('')
+    inverse = '1' + inverted
+  }
+
+  // Complement code
+  let complement = ''
+  if (!isNegative) {
+    complement = original
+  } else {
+    complement = (bigPow2 - absVal).toString(2)
+    while (complement.length < bits) {complement = '0' + complement}
+    complement = complement.slice(-bits)
+  }
+
+  // Hex
+  const unsignedVal = isNegative ? bigPow2 - absVal : absVal
+  const hexStr = unsignedVal.toString(16).toUpperCase()
+  const hex = '0x' + hexStr
+
+  // Octal
+  const octStr = unsignedVal.toString(8)
+  const oct = '0o' + octStr
+
+  return {
+    original,
+    inverse,
+    complement,
+    hex,
+    oct,
+    unsigned: unsignedVal.toString(),
+  }
+}
