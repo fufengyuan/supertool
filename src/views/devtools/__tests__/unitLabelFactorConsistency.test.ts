@@ -183,3 +183,66 @@ describe('UnitTool：有精确定义的因子必须用精确值', () => {
     expect(Math.abs(g('st') / 14 - g('lb')) / g('lb'), '英石/14 应等于磅').toBeLessThan(1e-12)
   })
 })
+
+describe('UnitTool：其余类别的精确因子（第二批，本会话第 43 个缺陷）', () => {
+  /**
+   * ★ 我第一轮的扫描只覆盖了 14 个键，**漏掉 16 个同型问题**：
+   *   `psi / mmHg / Torr / hp / BTUh / BTU / eV / lbft3 / lbin3 / lbf /
+   *    pdl / acre / tbsp / tsp / ly / au`
+   *   —— 都是「定义精确却写成四舍五入」。
+   *   教训：**扫描字典覆盖不全 == 结论为假**。第一批里我看到 psi/lbf
+   *   偏差 ~0.00003% 就放过了，那是同一形态，不该放过。
+   *
+   * 顺带发现一个更实的错：**mmHg 与 Torr 被写成同一个 133.322**，
+   * 而按定义两者并不相等：
+   *
+   *     mmHg(conventional) = 133.322387415 Pa
+   *     Torr              = 101325/760  = 133.322368421… Pa
+   */
+  const rows = parseUnits()
+  const f = (k: string) => {
+    const r = rows.find((x) => x.key === k)
+    expect(r, `解析不到 ${k}（解析器失效？）`).toBeTruthy()
+    return r!.factor
+  }
+
+  it('第二批因子等于权威精确定义', () => {
+    const want: Array<[string, number]> = [
+      ['psi', 0.45359237 * 9.80665 / (0.0254 * 0.0254)],
+      ['mmHg', 133.322387415],
+      ['Torr', 101325 / 760],
+      ['hp', 550 * 0.3048 * 0.45359237 * 9.80665],
+      ['BTUh', 1055.05585262 / 3600],
+      ['BTU', 1055.05585262],
+      ['eV', 1.602176634e-19],
+      ['lbft3', 0.45359237 / (0.3048 ** 3)],
+      ['lbin3', 0.45359237 / (0.0254 ** 3)],
+      ['lbf', 0.45359237 * 9.80665],
+      ['pdl', 0.45359237 * 0.3048],
+      ['acre', 43560 * 0.3048 * 0.3048],
+      ['tbsp', 3.785411784 / 256],
+      ['tsp', 3.785411784 / 768],
+      ['ly', 9460730472580800],
+      ['au', 149597870700],
+    ]
+    const bad: string[] = []
+    for (const [k, exact] of want) {
+      if (Math.abs(f(k) - exact) / exact > 1e-12) bad.push(`${k}: 写 ${f(k)} 应为 ${exact}`)
+    }
+    expect(bad, '仍有舍入值：' + bad.join(' | ')).toEqual([])
+  })
+
+  /** ★ mmHg 与 Torr 是两个不同的单位，不得同值 */
+  it('mmHg 与 Torr 不相等（曾被写成同一个数）', () => {
+    expect(f('mmHg'), '两者按定义不同').not.toBe(f('Torr'))
+    expect(Math.abs(f('mmHg') - f('Torr')) / f('Torr'), '差异极小但存在').toBeGreaterThan(1e-8)
+  })
+
+  /** 派生关系：psi = lbf / in²；acre = 43560 ft² */
+  it('跨类别派生关系成立', () => {
+    expect(f('psi') * 0.0254 * 0.0254).toBeCloseTo(f('lbf'), 9)
+    expect(f('acre') / (0.3048 * 0.3048)).toBeCloseTo(43560, 6)
+    expect(f('tbsp') * 3).toBeCloseTo(f('tsp') * 3 * 3, 12)
+    expect(f('BTUh') * 3600).toBeCloseTo(f('BTU'), 9)
+  })
+})
