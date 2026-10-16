@@ -65,3 +65,40 @@
 
 **共同教训**：判据写窄了漏报、写宽了误报，唯一可靠的验证方式是
 **拿已知案例双向各跑一次**（已知死的必须被抓、已知活的必须不被抓）。
+## 追加（同日第二轮）：`.vue` 里的本地死函数
+
+`dead_export_check.py` 只看 `export function`，**看不见 `.vue` `<script setup>`
+里的本地函数** —— 而 Vue 的本地函数是给模板用的，不一定 export。
+这是扫描器的盲区，补一条记录。
+
+### 已确认的一处
+
+| 位置 | 函数 | 状态 |
+| :--- | :--- | :--- |
+| `views/cicd/CiCdConfig.vue:343` | `openInFileManager(path)` | 剥注释后**全文件只有 2 处引用**：它自己的声明 + 体内 `getTauriAPI().openInFileManager(path)`。模板里 0 次、无裸调用、**也没有以回调引用形式传给 `addEventListener`** —— 确为死代码。 |
+
+它内部是 `.catch(() => {})`，看着像上一个已修缺陷（悬浮球静默失败）的同型 ——
+**但因为没人调用，那个静默 catch 永远不会执行**，所以**不是用户可见缺陷**，
+只登记、不改。
+
+### ⚠️ 我的通用判据在这一轮失效了（重要，别重用这版）
+
+我试着把判据推广到「`.vue` 里定义但从未使用的本地函数」，**报出 367 个**。
+抽查即证伪：
+
+| 候选 | 真相 |
+| :--- | :--- |
+| `App.vue → onDoubleClick` | `document.addEventListener('dblclick', onDoubleClick)` —— **以引用传递** |
+| `App.vue → onCmdK` | `addEventListener('keydown', onCmdK)` + `removeEventListener` 同上 |
+
+**盲区：函数作为回调引用传递时没有 `()`，我的判据只认「裸调用」和「模板出现名字」。**
+367 个里绝大多数是这一类。因此：
+
+    · 该通用判据**不可信，未纳入脚本**；
+    · 对 `openInFileManager` 的结论改用**定向人工核实**得出
+      （剥注释后枚举全部引用逐个看，而不是套判据）；
+    · 若要自动化，必须先处理「引用式传递」：
+      `addEventListener(x, FN)` / `:handler="FN"` / `setTimeout(FN, …)` 等形态。
+
+这与本文件前面记的是同一课：**判据必须先拿已知案例探一次**——
+这次是"已知活代码（onDoubleClick）必须不被报出"这一向没过。
