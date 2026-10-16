@@ -182,6 +182,15 @@ defineOptions({ name: 'ServerManager' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { getTauriAPI } from '../../utils/tauri-api'
+// ⚠️ CI/CD 页与本页共用 `useSharedCicdData` 的**模块级缓存**，而两边都是
+// 常驻 tab（不会重新挂载）。写数据的一方**必须显式失效**，否则对方永远
+// 看不到变更 —— 与 `GitRepoList.vue` 同一约定。
+//
+// 2026-10-16 浏览器实测：Git 页当年修好了（3 处失效调用），**服务器页漏了**。
+// 复现路径：进 CI/CD 页（此时 0 台服务器，缓存记为已加载）→ 切到服务器页
+// 用真实 UI 添加一台 → 切回 CI/CD 新建向导第 3 步，**仍是「暂无服务器」**，
+// 部署配置根本无法选择目标机，且只能整页刷新才恢复。
+import { invalidateSharedCicdData } from '../../composables/useSharedCicdData'
 import ServerItem from './ServerItem.vue';
 import ServerForm from './ServerForm.vue';
 import TerminalPanel from './TerminalPanel.vue';
@@ -470,6 +479,7 @@ async function deleteServer(serverId: string) {
   try {
     await getTauriAPI().deleteServer(serverId);
     delete connectionStatusMap.value[serverId];
+    invalidateSharedCicdData();
     await loadServers();
     toast.success('服务器已删除');
   } catch (error) {
@@ -497,6 +507,7 @@ async function saveGroup() {
       });
       toast.success('分组已添加');
     }
+    invalidateSharedCicdData();
     cancelEditGroup();
     await loadGroups();
   } catch (error) {
@@ -645,6 +656,7 @@ async function saveServer() {
       toast.success('服务器已添加');
     }
     closeModal();
+    invalidateSharedCicdData();
     await loadServers();
   } catch (error) {
     handleError(error, { context: 'saveServer' });

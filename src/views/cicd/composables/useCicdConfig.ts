@@ -1,5 +1,5 @@
 import { getTauriAPI } from '../../../utils/tauri-api'
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
+import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue';
 import { useToast } from '../../../composables/useToast';
 import { useErrorHandler } from '../../../composables/useErrorHandler';
 import { useSharedCicdData } from '../../../composables/useSharedCicdData';
@@ -1182,6 +1182,23 @@ export function useCicdConfig() {
     window.setTimeout(() => {
       runToolDetection().catch((e) => handleError(e, { context: '工具检测' }));
     }, 50);
+  });
+
+  // ⚠️ 组件被 `<keep-alive>` 缓存（`MainLayout.vue:135`），切回本页时
+  // **`onMounted` 不会再触发** —— 这是 2026-10-16 实测到的关键点。
+  //
+  // 现场：进 CI/CD（0 台服务器，缓存记为已加载）→ 切到「服务器」页用真实 UI
+  // 添加一台 → 切回 CI/CD 新建向导第 3 步，**仍是「暂无服务器」**，
+  // 部署配置无法选择目标机，只能整页刷新才恢复。
+  //
+  // 我第一版只在 `ServerManager.vue` 的写入处补了 `invalidateSharedCicdData()`
+  // —— 那只把 `_loaded` 置回 false，**并没有人再去调 `shared.load()`**：
+  // `onMounted` 已被 keep-alive 跳过，而 `load(refresh=false)` 即使被调到
+  // 也会因"未失效则跳过"而不重取。标志位与重取是两件事，缺一不可。
+  //
+  // 因此这里补上激活时的重取（`refresh=true` 保证真正取数）。
+  onActivated(() => {
+    shared.load(true).catch((err) => handleError(err, { context: '激活时刷新 CI/CD 数据' }));
   });
 
   onBeforeUnmount(() => {
