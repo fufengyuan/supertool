@@ -21,8 +21,23 @@
       </button>
     </div>
 
-    <!-- 开关区：从侧栏底部挪过来的低频开关 -->
-    <div class="mt-8">
+    <!--
+      开关区：从侧栏底部挪过来的低频开关。
+
+      ⚠️ 整块在 Web 版**不渲染**（`v-if="isDesktop"`），与磁盘清理页同一范式
+      （`SettingsView.vue` 的 `v-if="isDesktop"`）。
+
+      为什么是隐藏而不是"可见 + 点击后提示"：悬浮待办小球是**桌面原生窗口能力**
+      （置顶子窗口），`toggle_floating_todo` 只在 Tauri 侧实现，Web dispatch
+      未注册 —— 浏览器里这个功能**根本不存在**，不是"暂时不可用"。
+      留着入口只会让用户对一件永远做不到的事反复点击、等待一个提示。
+
+      （上一版改法是"点击后 toast 提示"，但那仍是把一个不可达的功能摆成可用；
+      入口隐藏后 toast 只作为兜底保留，见 `toggleFloatingTodo`。）
+
+      下一区段若加入 Web 可用的开关，需把 `v-if` 收到本卡片自己身上，而非整块。
+    -->
+    <div v-if="isDesktop" class="mt-8">
       <h2 class="text-sm font-bold text-base-content mb-3">开关</h2>
       <div class="bg-base-100 border border-base-content/10 rounded-xl p-5 flex items-center justify-between">
         <div>
@@ -47,6 +62,12 @@ import { useToast } from '@/composables/useToast'
 
 const router = useRouter()
 const toast = useToast()
+
+/**
+ * 桌面端（Tauri）判定。整会话不变，故用常量而非 computed
+ * （与 `ChatWindow.vue:320` 一致；`SettingsView.vue` 用了 computed，两者等价）。
+ */
+const isDesktop = isTauri()
 
 const items = [
   {
@@ -89,7 +110,8 @@ const items = [
   // 13 个用例全绿，而真实后端一次都没被调用过。
   //
   // 处置：**先摘掉入口**，组件与路由保留（实现完成后把这一项加回来即可）。
-  // 若决定不做这个功能，再连同 `src/components/kanban/` 与路由一并删除。
+  // 2026-10-16 决定：不实现，已连同 `src/components/kanban/`（5 个组件 + 测试）、
+  // 路由、tabStore、TabBar 图标与映射、navIconColors、白名单条目一并移除。
   {
     path: '/projects',
     icon: '📁',
@@ -115,6 +137,12 @@ const items = [
  * 静默失败是比报错更差的形式：用户不知道是"点到了"、
  * "在加载"、还是"这个功能没有"。这里按项目既有范式
  * （`isTauri()` + 明确提示）处理，并把真实错误暴露出来。
+ *
+ * 2026-10-16 起 Web 版的入口卡片已整体 `v-if="isDesktop"` 隐藏 ——
+ * 浏览器里悬浮待办（置顶原生窗口）根本不存在。本函数里的
+ * `!isTauri()` 分支**降级为兜底**：防入口将来被重新暴露、或判定
+ * 时机异常（如入口渲染在判定完成前）。测试也随行为改写
+ * （断言 Web 版不渲染卡片）。
  */
 async function toggleFloatingTodo() {
   if (!isTauri()) {

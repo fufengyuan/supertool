@@ -14,7 +14,6 @@ export const NAV_ICON_COLORS: Record<string, string> = {
   'projects': '#f59e0b', // 琥珀
   'weekly-report': '#7c3aed',
   'accounting': '#16a34a',
-  'kanban': '#65a30d',
   // 运维
   'servers': '#06b6d4', // 青
   'cicd': '#8b5cf6', // 紫罗兰

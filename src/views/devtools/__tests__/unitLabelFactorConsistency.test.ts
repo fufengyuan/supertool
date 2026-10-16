@@ -18,7 +18,8 @@ import { describe, it, expect } from 'vitest'
  * 换算**内存（二进制）**时数是对的，但标签在撒谎。
  *
  * 修正：改用 IEC 二进制前缀（KiB/MiB/GiB/…），标签与 factor 一致。
- * （是否**另外**提供 SI 十进制单位属产品取舍，见 `docs/pending-decisions.md`。）
+ * （后续已**另外**补上 SI 十进制单位 kB/MB/GB/TB/PB —— 见下面第二个 describe；
+ *   磁盘容量 / 带宽按 SI 标注，缺了它用户换算硬盘时会系统性算错。）
  *
  * ## 判据形式
  *
@@ -120,6 +121,84 @@ describe('UnitTool：单位标签前缀必须与 factor 进制一致', () => {
     const km = rows.find((r) => r.key === 'km')
     expect(km, '解析不到千米').toBeTruthy()
     expect(km!.factor).toBe(1000)
+  })
+})
+
+describe('UnitTool：数据存储的 SI 十进制单位（kB/MB/GB/TB/PB）', () => {
+  /**
+   * 2026-10 新增：上一轮把 1024 进制的项改名为 IEC（KiB/MiB/…）之后，
+   * SI 十进制单位是**缺失**的 —— 而磁盘容量、网络带宽、流量账单
+   * 全都按 SI 标注（1 MB = 10⁶ B）。缺了它，用户换算硬盘容量时
+   * 只能拿到偏 4.86 %～12.6 % 的数（GB vs GiB）。
+   *
+   * 这里锁三件事：
+   *   1. 五档 SI 单位存在，且因子是**精确的 10 的幂**（不是近似、不是 1024）；
+   *   2. SI 与同名 IEC 档**必须不相等**（GB ≠ GiB），否则等于白加；
+   *   3. 相邻档之间保持 1000 倍递推，同 IEC 侧保持 1024 倍递推。
+   */
+  const rows = parseUnits()
+  const f = (k: string) => {
+    const r = rows.find((x) => x.key === k)
+    expect(r, `解析不到 ${k}（解析器失效？）`).toBeTruthy()
+    return r!.factor
+  }
+
+  const SI: Record<string, number> = { kB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12, PB: 1e15 }
+  const IEC: Record<string, number> = {
+    KiB: 1024, MiB: 1048576, GiB: 1073741824, TiB: 1099511627776, PiB: 1125899906842624,
+  }
+
+  /** ★ 检测器有效性：断言必须建立「真的解析到了这几行」之上，否则空洞通过 */
+  it('五档 SI 单位都能被解析到，且 label 含各自前缀', () => {
+    for (const key of Object.keys(SI)) {
+      const r = rows.find((x) => x.key === key)
+      expect(r, `解析不到 ${key} —— 解析正则与源码格式脱节`).toBeTruthy()
+      expect(r!.label.includes(key), `${key} 的 label 必须含该前缀，避免名实不符：${r!.label}`).toBe(true)
+    }
+  })
+
+  it('SI 因子是精确的 10 的幂（不得写成近似或 1024 进制）', () => {
+    const bad: string[] = []
+    for (const [key, exact] of Object.entries(SI)) {
+      const got = f(key)
+      if (got !== exact) bad.push(`${key}: 写 ${got} 应为 ${exact}`)
+      // 独立复核：10^3n 且不是 2 的幂（2 的幂意味着误用了 1024 进制）
+      const n = Math.log10(got)
+      if (!Number.isInteger(n) || n % 3 !== 0) bad.push(`${key}: ${got} 不是 10 的 3 次幂整数倍`)
+      if (Number.isInteger(Math.log2(got))) bad.push(`${key}: ${got} 是 2 的幂，疑似 1024 进制`)
+    }
+    expect(bad, 'SI 十进制存储单位因子有误：' + bad.join(' | ')).toEqual([])
+  })
+
+  /** ★ 同名片段不能同值：加了 SI 却与 IEC 相等，等于没加 */
+  it('SI 与 IEC 同名档位不相等（GB ≠ GiB）', () => {
+    const pairs: Array<[string, string]> = [['kB', 'KiB'], ['MB', 'MiB'], ['GB', 'GiB'], ['TB', 'TiB'], ['PB', 'PiB']]
+    for (const [a, b] of pairs) {
+      expect(f(a), `${a} 与 ${b} 按定义不同（10^3 vs 2^10），同值即有一侧写错`).not.toBe(f(b))
+    }
+    // 递推关系：SI 相邻档 1000 倍，IEC 相邻档 1024 倍
+    expect(Math.abs(f('PB') / f('TB') - 1000), 'SI 相邻档应为 1000 倍').toBeLessThan(1e-9)
+    expect(Math.abs(f('PiB') / f('TiB') - 1024), 'IEC 相邻档应为 1024 倍').toBeLessThan(1e-9)
+  })
+
+  /** 换算链路：1 GB → MB / B 的期望值（源码因子驱动，非硬编码结果） */
+  it('SI 侧换算自洽：1 GB = 1000 MB = 10^9 B', () => {
+    const toB = (v: number, k: string) => v * f(k)
+    const fromB = (v: number, k: string) => v / f(k)
+    const oneGbInBytes = toB(1, 'GB')
+    expect(oneGbInBytes).toBe(1e9)
+    // 使用 toBeCloseTo 处理浮点精度
+    expect(fromB(oneGbInBytes, 'MB')).toBeCloseTo(1000, 9)
+    // 往返：1 MB → 字节 → MB 必须回到 1
+    expect(fromB(toB(1, 'MB'), 'MB')).toBeCloseTo(1, 9)
+    expect(toB(1, 'MB')).toBe(1e6)
+  })
+
+  /** IEC 侧不受新增加入影响（防"顺手改数学"） */
+  it('IEC 五档因子保持 1024 的幂', () => {
+    for (const [key, exact] of Object.entries(IEC)) {
+      expect(f(key), `${key} 因子被改动`).toBe(exact)
+    }
   })
 })
 

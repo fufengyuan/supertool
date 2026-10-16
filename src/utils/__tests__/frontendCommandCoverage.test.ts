@@ -142,22 +142,6 @@ const ALLOWED_MISSING: Record<string, string> = {
   // 组件与路由保留，因此命令名仍在源码里 → 需白名单放行。
   // 与上面"无调用方的死代码"不同，这里是**为实现而保留**的代码；
   // 若将来决定不做，应连同 src/components/kanban/、路由和本组白名单一起删除。
-  kanban_list_boards: '看板后端未实现；入口已从更多功能摘除（组件保留待实现）',
-  kanban_list_tasks: '同上',
-  kanban_list_assignees: '同上',
-  kanban_switch_board: '同上',
-  kanban_create_board: '同上',
-  kanban_dispatch: '同上',
-  kanban_show_task: '同上',
-  kanban_assign_task: '同上',
-  kanban_reclaim_task: '同上',
-  kanban_complete_task: '同上',
-  kanban_unblock_task: '同上',
-  kanban_archive_task: '同上',
-  kanban_add_comment: '同上',
-  kanban_block_task: '同上',
-  kanban_create_task: '同上',
-  kanban_get_task_log: '同上',
 }
 
 describe('前端调用的命令必须在 Rust 侧存在', () => {

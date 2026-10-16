@@ -39,7 +39,7 @@ import {
   IconDashboard, IconList, IconCalendarWeek, IconFolders, IconCoin,
   IconServer, IconRocket, IconNotes, IconWorld, IconDatabase,
   IconMessage, IconTool, IconClock, IconUser, IconRobot,
-  IconBrain, IconHistory, IconSettings, IconCalendar, IconAlertTriangle,
+  IconBrain, IconHistory, IconSettings, IconAlertTriangle,
   IconTerminal, IconNotebook, IconGitBranch, IconLock, IconPlug,
   IconCloud, IconTrash, IconChartBar, IconPhoto,
 } from '@tabler/icons-vue'
@@ -57,8 +57,7 @@ const iconMap: Record<string, any> = {
   devtools: IconTerminal, notes: IconNotebook, git: IconGitBranch,
   mfa: IconLock, vpn: IconPlug, 'data-backup': IconCloud,
   'disk-cleaner': IconTrash, report: IconChartBar, settings: IconSettings,
-  'image-processor': IconPhoto, kanban: IconCalendar,
-  tools: IconTool, cron: IconClock, providers: IconServer,
+  'image-processor': IconPhoto, tools: IconTool, cron: IconClock, providers: IconServer,
   models: IconRobot, skills: IconBrain, memory: IconBrain,
 
 }

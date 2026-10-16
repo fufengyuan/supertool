@@ -134,11 +134,6 @@ const routes = [
         component: () => import('../views/devtools/DevTools.vue'),
       },
       {
-        path: 'kanban',
-        name: 'Kanban',
-        component: () => import('../components/kanban/KanbanBoard.vue'),
-      },
-      {
         path: 'image',
         name: 'ImageProcessor',
         meta: { title: '图像处理' },
