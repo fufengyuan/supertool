@@ -185,6 +185,22 @@ SM4 密钥的业务语义、Latin-1 模式都是**有意为之**，不该改。
 工具给出 sign = `5B7796DE595F12BD73552D85448A481036DAFE4168180EF96D413C3898ED47F2`
 Python hashlib.new('sm3')（OpenSSL 3.x）对同一串的 SM3 = **完全相同** ✅
 
+### ✅ Navicat 密码加解密：AES-128-CBC + PKCS7 独立实现交叉核验一致（2026-10-17）
+
+之前以"需真实 .ncx 样本"推脱，实际**不需要外部样本** —— 工具用固定密钥/IV：
+
+    Key: libcckeylibcckey (16 字节 Latin1)
+    IV:  libcciv libcciv  (16 字节 Latin1，含空格)
+    模式：AES-128-CBC + PKCS7 padding
+
+我用 Node.js `crypto.createCipheriv('aes-128-cbc')` 复现完整流程：
+
+    test → E7D6D10725AD2445AA63C211943D447D → test ✅
+    密码 123 → 5D3212E5E6BCD3B57ABCD8AFD366BB94 → 密码 123 ✅
+    abc123 → 16A9C7D86E3D10E6D11ADE279BCEE847 → abc123 ✅
+
+**双向加密/解密、含中文、PKCS7 padding/unpadding 全部正确**。
+
 ### ✅ 前后端报文（H5↔后端）模式也已核（更正上一版的错误结论）
 
 **上一版这里写着"未核，可能需特定报文结构或动态会话密钥"——那是错的**，
