@@ -146,13 +146,16 @@ function toSentenceCase() {
 
 function toAlternatingCase() {
   transform(t => {
-    return t.split('').map((c, i) => i % 2 === 0 ? c.toLowerCase() : c.toUpperCase()).join('')
+    return Array.from(t).map((c, i) => i % 2 === 0 ? c.toLowerCase() : c.toUpperCase()).join('')
   })
 }
 
 function toInverseCase() {
   transform(t => {
-    return t.split('').map(c => {
+    // Array.from 迭代代码位：与 toAlternatingCase / 文本反转 一致。
+    // （原先 split('') 对 emoji 会逐个孤立代理项走一遍——代理项无大小写，
+    //   结果碰巧不变，但那是依赖巧合的码元假设，不该留。）
+    return Array.from(t).map(c => {
       if (c === c.toUpperCase()) {return c.toLowerCase()}
       return c.toUpperCase()
     }).join('')
@@ -246,7 +249,7 @@ function removeLineNumbers() {
 }
 
 function reverseText() {
-  transform(t => t.split('').reverse().join(''))
+  transform(t => Array.from(t).reverse().join(''))
 }
 
 function reverseLines() {

@@ -147,11 +147,12 @@ function toHtmlEntity() {
     return
   }
   try {
-    outputText.value = inputText.value
-      .split('')
+    // ⚠️ 不能 split('') —— 对 emoji 会拆成孤立代理项，codePointAt 就救不回来了。
+    // 用 Array.from(...) 迭代代码位（与 CLAUDE.md 记的 AsciiTool 一致）。
+    outputText.value = Array.from(inputText.value)
       .map(char => {
-        const code = char.codePointAt(0) || 0
-        return '&#' + code + ';'
+        const cp = char.codePointAt(0) || 0
+        return '&#' + cp + ';'
       })
       .join('')
   } catch (e: any) {
@@ -196,11 +197,12 @@ function toCssEntity() {
     return
   }
   try {
-    outputText.value = inputText.value
-      .split('')
+    // 同上：Array.from(...) 迭代代码位。CSS 转义应为 \1F600（完整码位 hex），
+    // 而非 \d83d\de00（孤立代理项）。padStart(4,'0') 保留为 4 位（CSS 允许 1-6 位）。
+    outputText.value = Array.from(inputText.value)
       .map(char => {
-        const code = char.codePointAt(0) || 0
-        return '\\' + code.toString(16).padStart(4, '0')
+        const cp = char.codePointAt(0) || 0
+        return '\\' + cp.toString(16).toUpperCase().padStart(4, '0')
       })
       .join('')
   } catch (e: any) {
