@@ -14,10 +14,16 @@
           导出所有模块数据为压缩包，包含：待办、项目、笔记、服务器（<b>含密码密文</b>）、CI/CD、MFA、周报等全部数据表。
         </div>
 
-        <button @click="exportFullBackup" class="btn btn-primary" :disabled="isExporting">
+        <button @click="exportFullBackup" class="btn btn-primary" :disabled="isExporting || desktopOnly" :title="desktopOnly ? '完整备份需要桌面客户端（浏览器版未提供此能力）' : ''">
           <template v-if="isExporting">导出中...</template>
           <template v-else><SvgIcon name="save" size="14" /> 完整备份 (.stbackup)</template>
         </button>
+      </div>
+
+      <!-- Web 版明确告知：两个入口都需要桌面客户端（避免用户反复试、误以为权限问题） -->
+      <div v-if="desktopOnly" class="alert alert-warning text-sm py-3">
+        <SvgIcon name="alertTriangle" size="18" />
+        <span>当前为浏览器版，未提供完整备份的导入 / 导出能力，请在桌面客户端使用。</span>
       </div>
 
       <!-- 导入 -->
@@ -43,7 +49,8 @@
         <button
           @click="importFullBackup"
           class="btn btn-success self-start"
-          :disabled="isImporting"
+          :disabled="isImporting || desktopOnly"
+          :title="desktopOnly ? '恢复备份需要桌面客户端（浏览器版未提供此能力）' : ''"
         >
           <template v-if="isImporting">导入中...</template>
           <template v-else><SvgIcon name="folder" size="14" /> 导入备份</template>
@@ -276,9 +283,9 @@
 <script setup lang="ts">
 defineOptions({ name: 'DataBackup' })
 import * as logger from '../../services/logger'
-import { getTauriAPI } from '../../utils/tauri-api'
+import { getTauriAPI, isTauri } from '../../utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { useErrorHandler } from '../../composables/useErrorHandler';
 
 const { handleError } = useErrorHandler();
@@ -339,6 +346,18 @@ const dataDir = ref({
 const lastBackupStatus = ref<{ type: 'success' | 'error' | 'info' | 'warning'; message: string } | null>(null);
 
 // 导出JSON
+// ⚠️ 完整备份的导入/导出走 Tauri 专属能力（`export_data` / `import_data`），
+//   **Web 版没有注册这两个命令**（2026-10-16 浏览器实测：
+//   点「完整备份」立刻得到「Web 端暂未实现命令: export_data」）。
+//
+//   原来的问题是**界面把不可用的功能当作可用呈现**：大按钮、正常的 disabled
+//   状态、成功文案模板一应俱全，只有点下去才知道不行 —— 用户会以为是自己
+//   环境/权限的问题，而不是"这个入口本来就不提供"。
+//
+//   项目既有范式是 `isTauri()` 判断 + 明确说明（见 `ImageProcessor.vue`
+//   与 `desktopOnlyGuards.test.ts`），这里沿用：Web 版禁用按钮并直说原因。
+const desktopOnly = computed(() => !isTauri())
+
 const exportFullBackup = async () => {
   isExporting.value = true;
   message.value = '';
