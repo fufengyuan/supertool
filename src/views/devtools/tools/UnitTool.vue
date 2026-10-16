@@ -250,11 +250,28 @@ const categories: CategoryDef[] = [
     units: [
       { key: 'bit', label: '比特 (bit)', factor: 0.125 },
       { key: 'B', label: '字节 (B)', factor: 1 },
-      { key: 'KB', label: '千字节 (KB)', factor: 1024 },
-      { key: 'MB', label: '兆字节 (MB)', factor: 1048576 },
-      { key: 'GB', label: '吉字节 (GB)', factor: 1073741824 },
-      { key: 'TB', label: '太字节 (TB)', factor: 1099511627776 },
-      { key: 'PB', label: '拍字节 (PB)', factor: 1125899906842624 },
+      // ⚠️ 下面的 factor 全是 **1024 进制**（2^10、2^20、…），
+      //   但原先的 key/label 写的是 KB / MB / GB / TB / PB
+      //   —— 那是 **SI 十进制**名（10^3、10^6、…）。
+      //
+      //   2026-10-16 浏览器实测：选「兆字节 (MB)」输入 1，
+      //   字节数给的是 **1048576**，而任何标准工具里 1 MB = **1000000** B
+      //   —— 偏差 4.86%，且随量级放大（1 PB 差到 12.6%）。
+      //   用户拿它算磁盘/流量（SI）会得到系统性错误的数。
+      //
+      //   修正：改用 **IEC 二进制前缀**（KiB/MiB/GiB/…），
+      //   让标签与 factor 一致。数学保持不变 ——
+      //   因为 1024 进制在存储语境里本身就是常用的一种，
+      //   错的是把 2^20 叫作 MB。
+      //
+      //   注：**是否需要同时提供 SI 十进制（kB/MB/GB）单位**属产品取舍
+      //   （会改变下拉选项数量与既有使用习惯），我没有擅自加，
+      //   已记入 docs/pending-decisions.md。
+      { key: 'KiB', label: 'KiB（1024 字节）', factor: 1024 },
+      { key: 'MiB', label: 'MiB（1024 KiB）', factor: 1048576 },
+      { key: 'GiB', label: 'GiB（1024 MiB）', factor: 1073741824 },
+      { key: 'TiB', label: 'TiB（1024 GiB）', factor: 1099511627776 },
+      { key: 'PiB', label: 'PiB（1024 TiB）', factor: 1125899906842624 },
     ],
   },
   {
