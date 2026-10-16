@@ -605,3 +605,49 @@ export function computeComplement64(value: number, bits: 64): ComplementResult |
     unsigned: unsignedVal.toString(),
   }
 }
+
+/* ─── 文本对比：把 diff 变更列表展开成带行号的展示行（纯函数，便于直接测试） ─── */
+
+export interface DiffRow {
+  type: 'added' | 'removed' | 'equal'
+  marker: string
+  value: string
+  added?: boolean
+  removed?: boolean
+  lineNo: number
+}
+
+/**
+ * `changes` 为 `diff` 库的返回（只用到 added / removed / value 三个字段）。
+ *
+ * 行号语义：removed 推进左行号、added 推进右行号、equal 同时推进；
+ * 展示用行号 removed 取左、其余取右（与 `DiffTool.vue` 既有显示一致）。
+ */
+export function buildDiffRows(
+  changes: Array<{ value: string; added?: boolean; removed?: boolean }>,
+): DiffRow[] {
+  const result: DiffRow[] = []
+  let leftLineNo = 0
+  let rightLineNo = 0
+
+  for (const change of changes) {
+    const type = change.added ? 'added' : change.removed ? 'removed' : 'equal'
+    const marker = change.added ? '+' : change.removed ? '-' : ' '
+    const value = change.value.replace(/\n$/, '')
+    const lines = value.split('\n')
+    for (const line of lines) {
+      if (type === 'removed') {
+        leftLineNo++
+        result.push({ type, marker, value: line, added: change.added, removed: change.removed, lineNo: leftLineNo })
+      } else if (type === 'added') {
+        rightLineNo++
+        result.push({ type, marker, value: line, added: change.added, removed: change.removed, lineNo: rightLineNo })
+      } else {
+        leftLineNo++
+        rightLineNo++
+        result.push({ type, marker, value: line, lineNo: rightLineNo })
+      }
+    }
+  }
+  return result
+}

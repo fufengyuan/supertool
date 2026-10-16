@@ -128,7 +128,7 @@ function runDiff() {
     let changes: Change[]
 
     if (diffMode.value === 'lines') {
-      changes = diffLines(left.value, right.value, { newlineIsToken: true })
+      changes = diffLines(left.value, right.value)
     } else {
       changes = diffWords(left.value, right.value)
     }
