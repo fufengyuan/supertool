@@ -1009,9 +1009,6 @@ pub enum NoteCommands {
         /// 分组 ID
         #[arg(long)]
         group_id: Option<String>,
-        /// 标签（逗号分隔）
-        #[arg(long)]
-        tags: Option<String>,
     },
     /// 更新笔记
     Update {
@@ -1026,9 +1023,6 @@ pub enum NoteCommands {
         /// 分组 ID
         #[arg(long)]
         group_id: Option<String>,
-        /// 标签（逗号分隔）
-        #[arg(long)]
-        tags: Option<String>,
     },
     /// 删除笔记
     Delete { id: String },
@@ -1042,9 +1036,6 @@ pub enum NoteCommands {
     AddGroup {
         /// 名称
         name: String,
-        /// 颜色（如 #ff0000）
-        #[arg(long)]
-        color: Option<String>,
     },
     /// 更新分组
     UpdateGroup {
@@ -1053,9 +1044,6 @@ pub enum NoteCommands {
         /// 名称
         #[arg(long)]
         name: Option<String>,
-        /// 颜色（如 #ff0000）
-        #[arg(long)]
-        color: Option<String>,
     },
     /// 删除分组
     DeleteGroup { id: String },

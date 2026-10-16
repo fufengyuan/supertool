@@ -25,11 +25,10 @@ pub async fn cmd_note(runtime: &mut CliRuntime, action: &crate::types::NoteComma
             title,
             content,
             group_id,
-            tags,
         } => {
             let data = serde_json::json!({
                 "title": title, "content": content.as_deref().unwrap_or(""),
-                "groupId": group_id, "tags": tags.as_deref().unwrap_or(""),
+                "groupId": group_id,
                 "createdAt": chrono::Utc::now().to_rfc3339(),
                 "updatedAt": chrono::Utc::now().to_rfc3339(),
             });
@@ -46,7 +45,6 @@ pub async fn cmd_note(runtime: &mut CliRuntime, action: &crate::types::NoteComma
             title,
             content,
             group_id,
-            tags,
         } => {
             let mut updates = serde_json::Map::new();
             if let Some(t) = title {
@@ -57,9 +55,6 @@ pub async fn cmd_note(runtime: &mut CliRuntime, action: &crate::types::NoteComma
             }
             if let Some(g) = group_id {
                 updates.insert("groupId".to_string(), serde_json::Value::String(g.clone()));
-            }
-            if let Some(t) = tags {
-                updates.insert("tags".to_string(), serde_json::Value::String(t.clone()));
             }
             updates.insert(
                 "updatedAt".to_string(),
@@ -98,9 +93,9 @@ pub async fn cmd_note(runtime: &mut CliRuntime, action: &crate::types::NoteComma
                 print_note_groups(&result);
             }
         }
-        NoteCommands::AddGroup { name, color } => {
+        NoteCommands::AddGroup { name } => {
             let data =
-                serde_json::json!({ "name": name, "color": color.as_deref().unwrap_or("#6366f1") });
+                serde_json::json!({ "name": name });
             let result = runtime
                 .core
                 .add_note_group(data)
@@ -113,13 +108,10 @@ pub async fn cmd_note(runtime: &mut CliRuntime, action: &crate::types::NoteComma
                 print_error(&format!("添加失败: {}", result));
             }
         }
-        NoteCommands::UpdateGroup { id, name, color } => {
+        NoteCommands::UpdateGroup { id, name } => {
             let mut updates = serde_json::Map::new();
             if let Some(n) = name {
                 updates.insert("name".to_string(), serde_json::Value::String(n.clone()));
-            }
-            if let Some(c) = color {
-                updates.insert("color".to_string(), serde_json::Value::String(c.clone()));
             }
             let result = runtime
                 .core

@@ -329,6 +329,7 @@ export interface DbConnectionConfig {
 }
 
 export interface Server {
+
   id: string;
   name: string;
   host: string;
@@ -347,20 +348,23 @@ export interface Server {
   description?: string;
   groupId?: string | null;
   requiresApproval?: boolean;
-  orderNum?: number;
+  
   createdAt?: string;
   updatedAt?: string;
+
 }
 
 export interface ServerGroup {
+
   id: string;
   name: string;
   color?: string;
   description?: string;
   parentId?: string | null;
-  orderNum?: number;
+  
   createdAt?: string;
   updatedAt?: string;
+
 }
 
 export interface ApiResponse<T = any> {
@@ -389,6 +393,7 @@ export interface NotificationSettings {
 }
 
 export interface Note {
+
   id: string;
   title: string;
   content: string;
@@ -397,22 +402,26 @@ export interface Note {
   pinned?: boolean;
   createdAt: string;
   updatedAt: string;
-  orderNum?: number;
+  
+
 }
 
 export interface NoteGroup {
+
+
   id: string;
   name: string;
   icon?: string;
-  color?: string;
-  orderNum?: number;
+  
+  
   createdAt: string;
   updatedAt?: string;
+
+
 }
 
 export interface WeeklyReport {
   id: string;
-  title: string;
   content: string;
   weekStart: string;
   weekEnd: string;

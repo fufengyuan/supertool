@@ -2,7 +2,7 @@
   <div class="max-w-4xl mx-auto">
     <div class="mb-6">
       <h1 class="text-2xl font-bold">更多功能</h1>
-      <p class="text-sm text-base-content/60 mt-1">低频使用的工具与开关，从菜单收进来集中跳转</p>
+      <p class="text-sm text-base-content/60 mt-1">{{ isDesktop ? '低频使用的工具与开关，从菜单收进来集中跳转' : '低频使用的工具，从菜单收进来集中跳转' }}</p>
     </div>
 
     <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4">

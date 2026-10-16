@@ -1640,7 +1640,6 @@ export function useNotesAPI() {
     addNoteGroup: async (group: Partial<NoteGroup>): Promise<NoteGroup> => {
       const full = {
         id: group.id ?? crypto.randomUUID(), name: group.name ?? '',
-        color: group.color ?? '#6c63ff',
         createdAt: group.createdAt ?? new Date().toISOString(),
         updatedAt: group.updatedAt ?? new Date().toISOString(),
       }
