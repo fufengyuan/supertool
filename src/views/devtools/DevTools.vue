@@ -195,7 +195,7 @@ const toolComponents: Record<string, ReturnType<typeof defineAsyncComponent>> = 
   unit: defineAsyncComponent(() => import('./tools/UnitTool.vue')),
   uuid: defineAsyncComponent(() => import('./tools/UuidTool.vue')),
   ws: defineAsyncComponent(() => import('./tools/WsTool.vue')),
-  apidebugger: defineAsyncComponent(() => import('./tools/ApiDebugger.vue')),
+  // apidebugger 已从 DevToolRegistry 摘除（后端 5 个 api_* 命令未实现），故不挂载
   html2md: defineAsyncComponent(() => import('./tools/HtmlToMdTool.vue')),
   image: defineAsyncComponent(() => import('./tools/ImageTool.vue')),
   loan: defineAsyncComponent(() => import('./tools/LoanCalcTool.vue')),

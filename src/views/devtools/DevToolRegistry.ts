@@ -48,7 +48,16 @@ export const DEV_TOOL_REGISTRY: DevTool[] = [
   { id: 'ipcalc', name: 'IP网络计算器', icon: 'server', category: 'network', description: '子网掩码, IP进制换算', offline: true, keywords: 'ip calc subnet mask ipwljsq' },
   { id: 'armhex', name: 'ARM/HEX', icon: 'tool', category: 'network', description: 'ARM指令与HEX互转', offline: false, keywords: 'arm hex instruction armhex' },
   { id: 'ws', name: 'WebSocket调试', icon: 'plug', category: 'network', description: 'WebSocket 在线调试', offline: false, keywords: 'websocket ws debug wsdc' },
-  { id: 'apidebugger', name: '接口调试', icon: 'zap', category: 'network', description: 'HTTP 接口调试，仿 Postman', offline: false, keywords: 'api http debug postman jkts' },
+  // ⚠️ 接口调试器卡片已摘除（2026-10-16 决策）。
+  //   它的 5 个 api_* 命令在 core / tauri / webserver **三层都没有实现**，
+  //   含「发送请求本身」api_http_request —— 点进去完全用不了。
+  //   而它当时是「开发工具」页 39 张卡之一，**其余 38 张已全部实测可用**，
+  //   所以这张卡格外显眼（用户会以为只是这一个功能坏了，而不是整个没实现）。
+  //   浏览器实测：目标填本机可达地址 http://127.0.0.1:1510/api/health 依然报
+  //   「Web 端暂未实现命令: api_http_request」—— 排除了网络/CORS 因素。
+  //   组件 `tools/ApiDebugger.vue`（805 行）与 tauri-api 里的 5 个包装方法
+  //   **暂时保留**：若将来要实现 api_http_request（有现成的 SSRF 护栏范式可复用），
+  //   接回来只需在此重新注册一行。
 
   // === 进制/单位 ===
   { id: 'baseconv', name: '进制转换', icon: 'pencil', category: 'convert', description: '2-64进制互转', offline: true, keywords: 'base convert radix jzzh' },

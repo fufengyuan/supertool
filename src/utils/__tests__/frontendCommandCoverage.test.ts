@@ -103,11 +103,11 @@ const ALLOWED_MISSING: Record<string, string> = {
   //
   // 处置：这是**产品决策**（补一套 HTTP 客户端 + 历史表，或摘掉入口），
   // 与看板同类 —— 不由我单方面选。
-  api_http_request: '★ 三端皆无实现（不只是 Web）；ApiDebugger 的 sendRequest，错误写进响应面板',
-  api_requests_add: '★ 三端皆无实现；接口调试历史的写入',
-  api_requests_delete: '★ 三端皆无实现；接口调试历史的删除',
-  api_requests_get_all: '★ 三端皆无实现；挂载时加载历史，失败只打 console（列表静默为空）',
-  api_requests_update: '★ 三端皆无实现；接口调试历史的更新',
+  api_http_request: '卡片已摘除；三端皆无实现（含发送请求本身），点进去完全用不了',
+  api_requests_add: '卡片已摘除；三端皆无实现，历史写入功能不可用',
+  api_requests_delete: '卡片已摘除；三端皆无实现，历史删除功能不可用',
+  api_requests_get_all: '卡片已摘除；三端皆无实现，历史列表静默为空',
+  api_requests_update: '卡片已摘除；三端皆无实现，历史更新功能不可用',
 
   // ── 局域网协作广播：Web 端无此概念，静默 no-op ──
   //
@@ -124,12 +124,6 @@ const ALLOWED_MISSING: Record<string, string> = {
   // 把 9 个有调用方的命令误标成"无调用方"（见下方注释）。
   assign_task: '仅 API 声明、无调用方（协同指派未接入 UI）',
   screenshot: '仅 API 声明、无调用方',
-  upload_session_add: '仅 API 声明、无调用方（分片上传未接入 UI）',
-  upload_session_cancel: '同上',
-  upload_session_check_conflicts: '同上',
-  upload_session_start: '同上',
-  upload_session_commit: '同上',
-  write_log_file: '仅 API 声明、无调用方（日志写回未接入 UI）',
   export_word_report: '已在 WeeklyReport.vue 改为前端生成 .doc（源码有注释说明），命令弃用',
 
   // ── Kanban（看板）：整组后端不存在 ──
@@ -222,7 +216,13 @@ describe('白名单中「无调用方」的说法必须属实', () => {
         }
       }
     }
-    expect(checked, '没有被检查的条目 —— 理由文案可能变了').toBeGreaterThan(3)
+    // 阈值依据：全项目**只剩**这 2 条「仅声明、无调用方」的白名单条目
+    //   （assign_task / screenshot）。原先是 8 条 —— 2026-10-16 按决策清掉了
+    //   upload_session_*（5 个分片上传）与 write_log_file（1 个）的**声明本身**，
+    //   声明没了，白名单条目也一并删除，所以这里天然减少。
+    // 仍要求 > 1：万一将来有人改了所有理由文案（比如不再写"无调用方"），
+    // 这个筛选会一条都匹配不到 → 本测试就变成永远绿的空壳，故保留下限。
+    expect(checked, '没有被检查的条目 —— 理由文案可能变了').toBeGreaterThan(1)
     expect(
       bad,
       '白名单理由与实际不符（判断"有无调用方"必须按**包装方法名**搜，不是命令名）：\n  ' +

@@ -2692,7 +2692,6 @@ export interface TauriAPI {
   getDeployLogs: (configId: string, limit?: number) => Promise<any>
   getDeployStepLogs: (deployLogId: string) => Promise<any>
   readLogFile: (logId: string) => Promise<any>
-  writeLogFile: (logId: string, content: string) => Promise<any>
   readLogFileLines: (filePath: string, start: number, count: number, keyword?: string) => Promise<any>
   findLogMatches: (filePath: string, keyword: string) => Promise<number[]>
   gunzipLocalFile: (gzPath: string) => Promise<{ decompressedPath: string; bytesWritten: number }>
@@ -2709,11 +2708,6 @@ export interface TauriAPI {
   uploadFileWithProgress: (uploadId: string, serverId: string, serverName: string, remotePath: string, localPath: string, fileName: string) => Promise<any>
   uploadFolder: (serverId: string, localPath: string, remotePath: string) => Promise<any>
   sftpUploadFolderZip: (serverId: string, localDir: string, remoteDir: string) => Promise<any>
-  uploadSessionStart: (serverId: string, remotePath: string) => Promise<any>
-  uploadSessionAdd: (sessionId: string, localPath: string, remotePath: string) => Promise<any>
-  uploadSessionCheckConflicts: (sessionId: string) => Promise<any>
-  uploadSessionCommit: (sessionId: string) => Promise<any>
-  uploadSessionCancel: (sessionId: string) => Promise<any>
   dbRedisStreamInfo: (id: string, dbIndex: number, stream: string) => Promise<any>
   dbRedisStreams: (id: string, dbIndex: number, pattern: string) => Promise<any>
   dbRedisStreamAdd: (id: string, dbIndex: number, stream: string, fields: Record<string, unknown>) => Promise<any>
@@ -3622,7 +3616,6 @@ export function getTauriAPI(): TauriAPI {
     rollback: async (configId: string, logId: string) => tauriCall("rollback", { configId, logId }),
     getDeployLogs: async (configId: string, limit?: number) => tauriCall("get_deploy_logs", { configId, limit }),
     getDeployStepLogs: async (deployLogId: string) => tauriCall("get_deploy_step_logs", { deployLogId }),
-    writeLogFile: async (logId: string, content: string) => tauriCall("write_log_file", { logId, content }),
     writeSystemLog: async (level: string, prefix: string, message: string) => {
       await tauriInvoke("write_system_log", { level, prefix, message }, true)
     },
@@ -3631,11 +3624,7 @@ export function getTauriAPI(): TauriAPI {
     listSftpDir: async (serverId: string, path: string) => tauriCall("list_sftp_dir", { serverId, path }),
     openSftpFileEditor: async (serverId: string, filePath: string) => tauriCall("open_sftp_file_editor", { serverId, filePath }),
     deleteSftpFile: async (serverId: string, filePath: string, isDir = false) => tauriCall("delete_sftp_file", { serverId, filePath, isDir }),
-    sftpCreateDir: async (serverId: string, path: string) => tauriCall("sftp_create_dir", { serverId, path }),    uploadSessionStart: async (serverId: string, remotePath: string) => tauriCall("upload_session_start", { serverId, remotePath }),
-    uploadSessionAdd: async (sessionId: string, localPath: string, remotePath: string) => tauriCall("upload_session_add", { sessionId, localPath, remotePath }),
-    uploadSessionCheckConflicts: async (sessionId: string) => tauriCall("upload_session_check_conflicts", { sessionId }),
-    uploadSessionCommit: async (sessionId: string) => tauriCall("upload_session_commit", { sessionId }),
-    uploadSessionCancel: async (sessionId: string) => tauriCall("upload_session_cancel", { sessionId }),
+    sftpCreateDir: async (serverId: string, path: string) => tauriCall("sftp_create_dir", { serverId, path }),
     // Redis Stream
     dbRedisStreamInfo: async (id: string, dbIndex: number, stream: string) => tauriCall("db_redis_stream_info", { id, dbIndex, stream }),
     dbRedisStreams: async (id: string, dbIndex: number, pattern: string) => tauriCall("db_redis_streams", { id, dbIndex, pattern }),
