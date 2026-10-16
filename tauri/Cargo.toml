@@ -1,6 +1,6 @@
 [package]
 name = "supertool"
-version = "7.73.62"
+version = "7.73.63"
 description = "SuperTool - Tauri 2.0 Migration"
 authors = ["fufengyuan"]
 edition = "2024"

@@ -42,9 +42,11 @@
 defineOptions({ name: 'MoreToolsHub' })
 import { useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import { getTauriAPI } from '@/utils/tauri-api'
+import { getTauriAPI, isTauri } from '@/utils/tauri-api'
+import { useToast } from '@/composables/useToast'
 
 const router = useRouter()
+const toast = useToast()
 
 const items = [
   {
@@ -102,9 +104,28 @@ const items = [
   },
 ]
 
-/** 打开/关闭待办悬浮球（关闭后同样的入口可重新打开） */
-function toggleFloatingTodo() {
-  getTauriAPI().toggleFloatingTodo().catch(() => {})
+/**
+ * 打开/关闭待办悬浮球（关闭后同样的入口可重新打开）。
+ *
+ * ⚠️ 原实现是 `getTauriAPI().toggleFloatingTodo().catch(() => {})`
+ * —— **catch 静默吞掉一切**。而 `toggle_floating_todo` 是桌面专属能力，
+ * Web 版没有这个命令（2026-10-16 浏览器实测：点击后页面**毫无反应**，
+ * 既不报错也不提示）。
+ *
+ * 静默失败是比报错更差的形式：用户不知道是"点到了"、
+ * "在加载"、还是"这个功能没有"。这里按项目既有范式
+ * （`isTauri()` + 明确提示）处理，并把真实错误暴露出来。
+ */
+async function toggleFloatingTodo() {
+  if (!isTauri()) {
+    toast.warning('悬浮待办小球需要桌面客户端（浏览器版未提供此能力）')
+    return
+  }
+  try {
+    await getTauriAPI().toggleFloatingTodo()
+  } catch (err) {
+    toast.error('切换悬浮球失败：' + ((err as Error)?.message || String(err)))
+  }
 }
 </script>
 
