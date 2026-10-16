@@ -40,7 +40,7 @@ import SvgIcon from '@/components/ui/SvgIcon.vue'
 import ToolPage from '../components/ToolPage.vue'
 import { ref } from 'vue'
 import yaml from 'js-yaml'
-import { copyText } from '../toolUtils'
+import { copyText, simpleXmlParse, phpUnserialize } from '../toolUtils'
 import { useToast } from '@/composables/useToast'
 
 defineEmits<{ back: [] }>()
@@ -172,62 +172,6 @@ function xmlToJson(xmlStr: string): string {
   return JSON.stringify(obj, null, 2)
 }
 
-function simpleXmlParse(xml: string): any {
-  const result: any = {}
-
-  function parseNode(str: string): any {
-    // Remove XML declaration and comments
-    str = str.replace(/<\?xml[^?]*\?>/g, '').replace(/<!--[\s\S]*?-->/g, '')
-
-    // Find root tag
-    const rootMatch = str.match(/<(\w+)(\s[^>]*)?>([\s\S]*)<\/\1>/)
-    if (!rootMatch) {
-      // Try self-closing
-      const selfMatch = str.match(/<(\w+)\s*\/>/)
-      if (selfMatch) {return { [selfMatch[1]]: null }}
-      return str.trim()
-    }
-
-    const tagName = rootMatch[1]
-    let content = rootMatch[3].trim()
-
-    // Check if content has nested tags
-    if (content.includes('<')) {
-      const children: any = {}
-      let remaining = content
-      while (remaining.trim()) {
-        // Match a tag
-        const tagMatch = remaining.match(/<(\w+)(\s[^>]*)?>([\s\S]*?)<\/\1>/) || remaining.match(/<(\w+)(\s[^>]*)?\/>/)
-        if (!tagMatch) {break}
-
-        const childName = tagMatch[1]
-        let childValue: any
-
-        if (tagMatch[3] !== undefined) {
-          childValue = parseNode(`<${childName}>${tagMatch[3]}</${childName}>`)
-        } else {
-          childValue = null
-        }
-
-        if (children[childName] !== undefined) {
-          if (!Array.isArray(children[childName])) {
-            children[childName] = [children[childName]]
-          }
-          children[childName].push(childValue)
-        } else {
-          children[childName] = childValue
-        }
-
-        remaining = remaining.slice(tagMatch[0].length).trim()
-      }
-      return { [tagName]: children }
-    } else {
-      return { [tagName]: content }
-    }
-  }
-
-  return parseNode(xml)
-}
 
 /* ─── JSON ↔ YAML ─── */
 function jsonToYaml(jsonStr: string): string {
@@ -332,71 +276,6 @@ function phpSerializeToJson(phpSer: string): string {
   return JSON.stringify(obj, null, 2)
 }
 
-function phpUnserialize(str: string): any {
-  let pos = 0
-
-  function parse(): any {
-    if (pos >= str.length) {return null}
-
-    const type = str[pos]
-    pos += 2 // skip type and colon
-
-    switch (type) {
-      case 'N':
-        pos++ // skip semicolon
-        return null
-      case 'b': {
-        const val = str[pos] === '1'
-        pos += 2
-        return val
-      }
-      case 'i': {
-        const end = str.indexOf(';', pos)
-        const val = parseInt(str.substring(pos, end))
-        pos = end + 1
-        return val
-      }
-      case 'd': {
-        const end = str.indexOf(';', pos)
-        const val = parseFloat(str.substring(pos, end))
-        pos = end + 1
-        return val
-      }
-      case 's': {
-        const lenEnd = str.indexOf(':', pos)
-        const len = parseInt(str.substring(pos, lenEnd))
-        pos = lenEnd + 2 // skip : and "
-        const val = str.substring(pos, pos + len)
-        pos += len + 2 // skip string and closing " and ;
-        return val
-      }
-      case 'a': {
-        const lenEnd = str.indexOf(':', pos)
-        const len = parseInt(str.substring(pos, lenEnd))
-        pos = lenEnd + 2 // skip : and {
-        const result: any = {}
-        for (let i = 0; i < len; i++) {
-          const key = parse()
-          const value = parse()
-          if (typeof key === 'number' && key === i) {
-            if (!Array.isArray(result)) {Object.assign(result, [])}
-          }
-          if (Array.isArray(result)) {
-            result.push(value)
-          } else {
-            result[String(key)] = value
-          }
-        }
-        pos++ // skip }
-        return Array.isArray(result) ? result : Object.keys(result).length > 0 ? result : []
-      }
-      default:
-        throw new Error(`Unknown serialize type: ${type}`)
-    }
-  }
-
-  return parse()
-}
 
 /* ─── JSON ↔ Properties ─── */
 function jsonToProperties(jsonStr: string): string {

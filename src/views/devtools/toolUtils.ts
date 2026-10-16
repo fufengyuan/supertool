@@ -268,3 +268,147 @@ export function splitJsonPath(path: string): string[] {
   }
   return parts.filter((p) => p !== '')
 }
+
+/* ─── 序列化转换：纯解析器（从 SerialTool.vue 移出以便直接测试）─── */
+
+export function simpleXmlParse(xml: string): any {
+  /**
+   * 返回**某个标签的内容**（值或子对象），**不含标签名本身**。
+   *
+   * ⚠️ 原先没有这个函数：子节点走的是 `parseNode('<a>1</a>')`，
+   * 而 `parseNode` 的返回值**已经带上了标签名**（`{a:"1"}`），
+   * 调用方又把它塞进 `children['a']` → 于是每层都多包一次标签名：
+   *
+   *     <root><a>1</a></root>          →  {"root":{"a":{"a":"1"}}}      应为 {"root":{"a":"1"}}
+   *     <root><c><d>true</d></c></root> →  {"root":{"c":{"c":{"d":{"d":"true"}}}}}
+   *
+   * 实测后果：**JSON → XML → JSON 往返不一致**
+   * （`{"list":[1,2],"name":"x"}` 回来变成
+   *  `{"root":{"list":[{"list":"1"},{"list":"2"}],"name":{"name":"x"}}}`），
+   *  而这个工具就宣传「双向互转」。
+   *
+   * 现在只有最外层包一次标签名，子层由父级决定键。
+   */
+  function parseInner(content: string): any {
+    if (!content.includes('<')) {return content}
+    const children: any = {}
+    let remaining = content
+    while (remaining.trim()) {
+      const tagMatch = remaining.match(/<(\w+)(\s[^>]*)?>([\s\S]*?)<\/\1>/) || remaining.match(/<(\w+)(\s[^>]*)?\/>/)
+      if (!tagMatch) {break}
+
+      const childName = tagMatch[1]
+      const childValue = tagMatch[3] !== undefined ? parseInner(tagMatch[3].trim()) : null
+
+      if (children[childName] !== undefined) {
+        if (!Array.isArray(children[childName])) {
+          children[childName] = [children[childName]]
+        }
+        children[childName].push(childValue)
+      } else {
+        children[childName] = childValue
+      }
+
+      remaining = remaining.slice(tagMatch[0].length).trim()
+    }
+    return children
+  }
+
+  function parseNode(str: string): any {
+    // Remove XML declaration and comments
+    str = str.replace(/<\?xml[^?]*\?>/g, '').replace(/<!--[\s\S]*?-->/g, '')
+
+    // Find root tag
+    const rootMatch = str.match(/<(\w+)(\s[^>]*)?>([\s\S]*)<\/\1>/)
+    if (!rootMatch) {
+      // Try self-closing
+      const selfMatch = str.match(/<(\w+)\s*\/>/)
+      if (selfMatch) {return { [selfMatch[1]]: null }}
+      return str.trim()
+    }
+
+    // 只有最外层包一次标签名
+    return { [rootMatch[1]]: parseInner(rootMatch[3].trim()) }
+  }
+
+  return parseNode(xml)
+}
+
+export function phpUnserialize(str: string): any {
+  let pos = 0
+
+  function parse(): any {
+    if (pos >= str.length) {return null}
+
+    const type = str[pos]
+    pos += 2 // skip type and colon
+
+    switch (type) {
+      case 'N':
+        pos++ // skip semicolon
+        return null
+      case 'b': {
+        const val = str[pos] === '1'
+        pos += 2
+        return val
+      }
+      case 'i': {
+        const end = str.indexOf(';', pos)
+        const val = parseInt(str.substring(pos, end))
+        pos = end + 1
+        return val
+      }
+      case 'd': {
+        const end = str.indexOf(';', pos)
+        const val = parseFloat(str.substring(pos, end))
+        pos = end + 1
+        return val
+      }
+      case 's': {
+        const lenEnd = str.indexOf(':', pos)
+        const len = parseInt(str.substring(pos, lenEnd))
+        pos = lenEnd + 2 // skip : and "
+        const val = str.substring(pos, pos + len)
+        pos += len + 2 // skip string and closing " and ;
+        return val
+      }
+      case 'a': {
+        const lenEnd = str.indexOf(':', pos)
+        const len = parseInt(str.substring(pos, lenEnd))
+        pos = lenEnd + 2 // skip : and {
+        // 先把键值对**原样收集**，最后再决定是数组还是对象。
+        //
+        // ⚠️ 原实现在循环里试图「发现 i:0 / i:1… 就把 result 变成数组」，
+        // 但用的是 `Object.assign(result, [])` —— 对普通对象来说这是**空操作**
+        // （空数组没有自有可枚举属性），`result` 永远还是对象，
+        // 于是 `Array.isArray(result)` 恒为 false，
+        // **PHP 列表被转成字符串键对象**：
+        //
+        //     a:1:{i:0;s:1:\"x\";}  →  {\"0\":\"x\"}      应为 [\"x\"]
+        //
+        // 后果：`JSON → PHP Serialize → JSON` 往返时数组全部变形
+        //（`{\"b\":[1,2]}` 回来变成 `{\"b\":{\"0\":1,\"1\":2}}`），
+        // 而同一工具里的 Properties → JSON 却能正确产出数组 —— 行为不一致。
+        //
+        // 规则与 PHP `json_encode` 一致：键恰为 0..n-1 的连续整数 → 数组，
+        // 否则 → 对象（稀疏整键如 i:3/i:7 保持对象，符合 PHP 行为）。
+        const entries: Array<[unknown, unknown]> = []
+        for (let i = 0; i < len; i++) {
+          const key = parse()
+          const value = parse()
+          entries.push([key, value])
+        }
+        pos++ // skip }
+        const isList = entries.every(([k], i) => typeof k === 'number' && k === i)
+        if (isList) {return entries.map(([, v]) => v)}
+        const obj: any = {}
+        for (const [k, v] of entries) {obj[String(k)] = v}
+        return obj
+      }
+      default:
+        throw new Error(`Unknown serialize type: ${type}`)
+    }
+  }
+
+  return parse()
+}
