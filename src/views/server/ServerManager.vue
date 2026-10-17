@@ -50,8 +50,10 @@
         </div>
         <div class="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-2">
           <ServerItem
-            v-for="server in sec.servers"
+            v-for="(server, idx) in sec.servers"
             :key="server.id"
+            class="server-card-in"
+            :style="{ '--i': idx }"
             :server="server"
             :connection-status="connectionStatusMap[server.id] || 'offline'"
             @terminal="openTerminal"
@@ -690,5 +692,20 @@ function closeModal() {
   opacity: 1;
   max-height: 5000px;
   transform: translateY(0);
+}
+
+/* 服务器卡片错峰入场（与 Dashboard .dash-card 同一动效语言） */
+.server-card-in {
+  animation: serverIn 0.28s cubic-bezier(0.32, 0.72, 0.35, 1) both;
+}
+@keyframes serverIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+/* 用内联 --i 变量做递增延迟（≤12 个可见，延迟上限 0.33s，不会拖沓） */
+.server-card-in { animation-delay: calc(min(var(--i, 0), 12) * 30ms); }
+
+@media (prefers-reduced-motion: reduce) {
+  .server-card-in { animation: none; }
 }
 </style>
