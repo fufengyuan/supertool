@@ -132,9 +132,11 @@
         <TabBar v-if="tabStore.tabs.length > 0" />
         <main class="flex-1 overflow-y-auto p-3 md:p-4 lg:p-6 pb-20 md:pb-4">
           <router-view v-slot="{ Component }">
-            <keep-alive :max="8" :include="tabStore.includeList">
-              <component :is="Component" />
-            </keep-alive>
+            <transition name="page" mode="out-in">
+              <keep-alive :max="8" :include="tabStore.includeList">
+                <component :is="Component" />
+              </keep-alive>
+            </transition>
           </router-view>
         </main>
       </div>

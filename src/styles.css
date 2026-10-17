@@ -120,3 +120,92 @@ body {
 }
 
 .fade-in { animation: fadeIn 0.2s ease; }
+
+/* ============================================================
+   SuperTool UI 美化 — 全局页面过渡（theme-agnostic）
+   ============================================================ */
+
+@layer utilities {
+  /* 页面切换淡入淡出（所有路由页面生效） */
+  .page-enter-active,
+  .page-leave-active {
+    transition: opacity 150ms ease-in-out, transform 150ms ease;
+  }
+  .page-enter-from,
+  .page-leave-to {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* ============================================================
+   SuperTool UI 美化 — 全局微交互（主题令牌驱动，深浅色自适应）
+   原则：零硬编码色值（全部由 --color-base-* 令牌派生）；
+        只挂在 DaisyUI 已被大量使用的类上（btn ×1143 / input ×339 等），
+        改一处、全站生效；动画克制（≤200ms），桌面工具以利落为先。
+   ============================================================ */
+
+@layer utilities {
+  /* —— 按钮：悬停轻微上浮 + 按压回弹（作用于全部 1143 处 .btn） —— */
+  .btn {
+    transition: transform 120ms ease, box-shadow 150ms ease, filter 150ms ease;
+    will-change: transform;
+  }
+  .btn:hover {
+    transform: translateY(-1px);
+    filter: brightness(1.05);
+  }
+  .btn:active {
+    transform: translateY(0) scale(0.98);
+    filter: brightness(0.97);
+    transition-duration: 60ms;
+  }
+
+  /* —— 卡片：可交互卡片悬停上浮（仅对本身是 .card 的 9 处生效） —— */
+  .card {
+    transition: transform 180ms ease, box-shadow 200ms ease;
+  }
+  .card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 24px -6px color-mix(in oklab, var(--color-base-content) 18%, transparent);
+  }
+
+  /* —— 输入框：聚焦环用主题色派生（339 input + 72 textarea + select 全覆盖） —— */
+  .input:focus,
+  .textarea:focus,
+  .select:focus {
+    outline: none;
+    border-color: color-mix(in oklab, var(--color-primary) 55%, var(--color-base-100));
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-primary) 22%, transparent);
+  }
+
+  /* —— 骨架屏/加载 shimmer（复用给 loading 场景） —— */
+  @keyframes shimmer {
+    from { background-position: -200% 0; }
+    to   { background-position: 200% 0; }
+  }
+  .st-shimmer {
+    background: linear-gradient(
+      90deg,
+      color-mix(in oklab, var(--color-base-content) 6%, transparent) 25%,
+      color-mix(in oklab, var(--color-base-content) 12%, transparent) 50%,
+      color-mix(in oklab, var(--color-base-content) 6%, transparent) 75%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.4s ease-in-out infinite;
+  }
+
+  /* —— 入场动画（修复既有死代码：.fade-in 定义了但 0 处使用 → 现在给
+        需要入场动画的容器一个可直接用的类；keyframes 复用既有定义） —— */
+  .st-fade-up {
+    animation: slideUp 0.25s ease both;
+  }
+
+  /* —— 尊重系统"减少动态效果"设置（无障碍，必备） —— */
+  @media (prefers-reduced-motion: reduce) {
+    .btn, .card, .page-enter-active, .page-leave-active, .st-shimmer, .st-fade-up {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+}
