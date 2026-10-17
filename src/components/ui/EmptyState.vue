@@ -1,5 +1,5 @@
 <template>
-  <div class="flex flex-col items-center justify-center py-10 px-5 gap-3 text-center text-base-content/60">
+  <div class="flex flex-col items-center justify-center py-10 px-5 gap-3 text-center text-base-content/60 empty-state">
     <svg
       v-if="!$slots.icon"
       viewBox="0 0 24 24"
@@ -25,3 +25,13 @@ defineProps({
   subtext: { type: String, default: '' },
 })
 </script>
+
+<style scoped>
+/* 空态卡片淡入（与 Dashboard .dash-card 同一动效语言） */
+.empty-state { animation: emptyIn 0.25s ease both; }
+@keyframes emptyIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .empty-state { animation: none; }
+}
+</style>
