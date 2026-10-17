@@ -267,3 +267,38 @@ Python 独立实现（`hashlib.new('sm3')`，走 OpenSSL 3.x）对同一串的 S
 
 规矩：**先用 `innerText` 确认输出出现在哪个容器，再决定读哪个元素**；
 不要用「第一个 textarea」当输出。
+
+## UI 动效体系（2026-10-17 美化两轮，浏览器实测验收）
+
+### 动效清单与覆盖
+
+| 动效 | 挂载点 | 覆盖范围 | 实测方式 |
+| :--- | :--- | :--- | :--- |
+| 页面过渡 | `MainLayout.vue` router-view `<transition name="page" mode="out-in">` | 全部 30+ 路由页 | MutationObserver 抓 `page-leave/enter-*` 完整生命周期类 |
+| 按钮微交互 | `.btn:hover/:active`（translateY/brightness/scale） | `.btn` × 1143 处 | CDP **真实指针** hover → `matrix(1,0,0,1,0,-1)` |
+| 输入聚焦环 | `.input/.textarea/.select:focus` | input×339 + textarea×72 | computed boxShadow 含 `color-mix(in oklab, var(--color-primary) 22%...)` |
+| 服务器卡片入场 | `ServerItem` + `.server-card-in`（--i 错峰） | ServerManager 列表 | `animationName: serverIn`，终态 opacity 1 |
+| 空态淡入 | `EmptyState.vue` 根元素 `.empty-state` | ProjectList / GitRepoList（仅此 2 处使用该组件） | /projects 实测 `emptyIn-xxx` |
+| TabBar 高亮条 | `.tab-item::after` scaleX 0→1 | 标签栏（≥2 标签） | 激活 `matrix(1,0,0,1,0,0)`，切换正确迁移 |
+| 数字滚动 | `useCountUp`（**既有实现**，勿重复造） | Dashboard 统计卡 | 已存在，未改动 |
+
+### 三条结构性保证（后续改动不得破坏）
+
+1. **零硬编码色值**：动效层全部 `var(--color-primary/base-content)` + `color-mix(in oklab, ...)` 派生，深浅色自动适配。核验方法：`sed -n '/全局微交互/,$p' src/styles.css | grep -cE "#[0-9a-f]{3,6}"` 应为 0。
+2. **prefers-reduced-motion 全量降级**：每处动画都有对应 `@media (prefers-reduced-motion: reduce)` 关闭。
+3. **动效语言统一**：同一 cubic-bezier(.32,.72,.35,1) 曲线、时长档位 120–280ms，不发明新曲线。
+
+### 验收方法论（本会话踩坑换来的，做动效验收必读）
+
+| 坑 | 教训 |
+| :--- | :--- |
+| 轮询 8ms 间隔报"过渡没生效" | Vue transition 类窗口只有 ~150ms，轮询会错过——**必须用 MutationObserver** |
+| `grep -c "btn:hover{transform..."` = 0 判定规则丢失 | esbuild 会**重排属性顺序**，grep 模式不能写死属性顺序 |
+| `dispatchEvent(mouseover)` 后 transform 仍 none | **合成事件不触发 CSS `:hover` 伪类**——必须用 CDP 真实指针（mcp hover 工具） |
+| 列表动画"没看到" | **空列表下 v-for 不执行**——先造数据再验收 |
+| "ServerManager 0 动画" | grep 模式漏了 `transition:`——统计口径先对齐再下结论 |
+| TabBar style 块"改了"却不在产物 | **多步脚本中途断言失败 = 整个脚本不落盘**，部分成功 ≠ 全部成功；每步写后读回复核 |
+
+### 上线包
+
+7.80.0 包含第一轮（过渡+微交互+入场+空态）；TabBar 高亮条在之后的提交，需重新打包。
