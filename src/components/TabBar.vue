@@ -3,9 +3,9 @@
     <div
       v-for="tab in tabStore.tabs"
       :key="tab.id"
-      class="group flex items-center gap-1.5 px-3 h-full cursor-pointer border-r border-base-300 transition-colors shrink-0"
+      class="tab-item group flex items-center gap-1.5 px-3 h-full cursor-pointer border-r border-base-300 transition-colors shrink-0"
       :class="tab.id === tabStore.activeTabId
-        ? 'bg-base-200 text-base-content font-medium'
+        ? 'tab-active bg-base-200 text-base-content font-medium'
         : 'text-base-content/60 hover:bg-base-200/50 hover:text-base-content'"
       @click="onTabClick(tab)"
       @mousedown.middle.prevent="onCloseTab(tab.id)"
@@ -82,4 +82,29 @@ function onCloseTab(id: string) {
 
 <style scoped>
 .tab-scrollbar::-webkit-scrollbar { height: 0; }
+
+/* 激活标签底部高亮条：scaleX 展开动画（主题令牌派生，深浅色自适应） */
+.tab-item {
+  position: relative;
+}
+.tab-item::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--color-primary);
+  border-radius: 2px 2px 0 0;
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform 0.22s cubic-bezier(0.32, 0.72, 0.35, 1);
+}
+.tab-item.tab-active::after {
+  transform: scaleX(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-item::after { transition: none; }
+}
 </style>
