@@ -384,7 +384,6 @@
         </div>
       </div>
     </div>
-  </div>
 
     <!-- 确认删除对话框 -->
     <dialog ref="deleteConfirmDialog" class="modal">
@@ -699,6 +698,7 @@
       </div>
       <form method="dialog" class="modal-backdrop"><button @click="cancelFilePicker">close</button></form>
     </dialog>
+  </div>
 </template>
 
 <script setup lang="ts">

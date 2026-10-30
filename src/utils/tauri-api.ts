@@ -87,11 +87,32 @@ function setImToken(token: string | null) {
   else localStorage.removeItem(IM_TOKEN_KEY)
 }
 
+/** 解析 JWT token 并获取 exp 字段（秒级时间戳） */
+function parseJwtExp(token: string): number | null {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
+    return payload.exp ? Number(payload.exp) : null
+  } catch {
+    return null
+  }
+}
+
+/** 检查 token 是否即将过期（剩余 <5 分钟则视为过期） */
+function isTokenExpiringSoon(token: string): boolean {
+  const exp = parseJwtExp(token)
+  if (!exp) return true // 无法解析视为过期
+  const now = Math.floor(Date.now() / 1000)
+  return exp - now < 300 // 5 分钟缓冲
+}
+
 /** 桌面端：确保有本机 Web 服务的 JWT（**开箱即用**）。
  *  无 token 时直接登录内置身份（desktop / 后端启动时幂等创建），
  *  用户之后可在 IM 页「身份」入口重命名或登录其他已有账号。Web 端复用主 token。
  *
- *  注意：这里**没有注册**——HTTP 注册端点已删除，账号只在进程内部创建。 */
+ *  注意：这里**没有注册**——HTTP 注册端点已删除，账号只在进程内部创建。
+ *  **重要**：2026-10-21 修复 token 过期导致 WS 重连风暴。过期 token 会立即触发重新登录。 */
 async function ensureImToken(): Promise<string | null> {
   // Web 端复用主 token（同源）
   if (!isTauri()) return getToken()
@@ -101,9 +122,15 @@ async function ensureImToken(): Promise<string | null> {
     console.error('[IM] 桌面端未发现本机内置 Web 服务（候选端口均未响应）')
     return null
   }
-  // 有 im token 直接用（无效时 imInvoke 会收到 401 并清理）
+  // 有 im token 但可能已过期 → 检查有效期
   const existing = getImToken()
-  if (existing) return existing
+  if (existing) {
+    if (!isTokenExpiringSoon(existing)) {
+      return existing // 未过期，直接使用
+    }
+    console.warn('[IM] IM token 已过期或即将过期，将重新登录')
+    setImToken(null) // 清理过期 token
+  }
   // 登录内置身份（desktop 账号由 webserver 启动时幂等创建，前端只做 login）
   try {
     const CRED = { username: 'desktop', password: 'desktop-embedded' }

@@ -132,7 +132,8 @@
         <TabBar v-if="tabStore.tabs.length > 0" />
         <main class="flex-1 overflow-y-auto p-3 md:p-4 lg:p-6 pb-20 md:pb-4">
           <router-view v-slot="{ Component }">
-            <transition name="page" mode="out-in">
+            <!-- 去掉 mode="out-in"：fragment 根页面会导致 isLeaving 永久卡死，后续所有页面白屏 -->
+            <transition name="page">
               <keep-alive :max="8" :include="tabStore.includeList">
                 <component :is="Component" />
               </keep-alive>
