@@ -503,6 +503,18 @@ pub enum CicdCommands {
         /// 以 JSON 格式输出
         #[arg(short, long)]
         json: bool,
+        /// 只列出 id/名称/分组/本地路径 命中该关键词的条目（不区分大小写）
+        #[arg(long, value_name = "KEYWORD")]
+        filter: Option<String>,
+        /// 只列出指定分组的条目（按名称包含匹配）
+        #[arg(long, value_name = "GROUP")]
+        group: Option<String>,
+        /// 额外显示本地路径/分支（核对 mall-server vs seller-mall-server 这类近似名时看这些）
+        #[arg(long)]
+        verbose: bool,
+        /// 把 JSON 结果整份写入文件（避免 -j 被管道截断后 parse 失败）
+        #[arg(long, value_name = "PATH")]
+        out: Option<String>,
     },
     /// 查看部署配置状态
     Status {
@@ -528,6 +540,12 @@ pub enum CicdCommands {
         /// 部署环境名（多环境配置用），对应 GUI 的「部署环境」下拉；留空用配置默认值
         #[arg(short = 'e', long)]
         environment: Option<String>,
+        /// 目标名称断言：与实际条目名称**不完全一致**时拒绝部署（exit 2），并列出相近条目
+        ///
+        /// 这次拦的是「mall-server vs seller-mall-server」这类近似名误选：
+        /// 名字差几个字、仓库完全不同，部署到错的地方再回滚代价很大。
+        #[arg(long, value_name = "NAME")]
+        expect_name: Option<String>,
         /// 以 JSON 格式输出
         #[arg(short, long)]
         json: bool,

@@ -9,6 +9,12 @@ pub fn is_dangerous_command(cmd: &str) -> bool {
     supertool_core::logic::ssh_guard::is_dangerous_command(cmd)
 }
 
+/// 命中黑名单时的**可执行替代写法**（同样下沉 core，三端共用一份）。
+/// 只拦不给路会让调用方改写成等价的危险命令，见 core 侧说明。
+pub fn danger_hint(cmd: &str) -> Option<&'static str> {
+    supertool_core::logic::ssh_guard::danger_hint(cmd)
+}
+
 pub fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{}B", bytes)

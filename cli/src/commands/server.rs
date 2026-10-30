@@ -225,10 +225,14 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
             // 必须在最前：否则连接失败会提前 return，告警永不触发（我第一版就写错了）。
             warn_if_timeout_ineffective(*timeout);
             // 拦截高危命令（CLI 层防护，防止 AI 误操作）
+            // ★ 拦了必须给替代写法：否则调用方会改写成黑名单没覆盖的等价危险命令。
             if is_dangerous_command(command) {
                 return Err(output::fail(
                     output::EXIT_DANGEROUS,
-                    "检测到高危命令，CLI 已拦截。如需执行请在 GUI 中手动操作。",
+                    format!(
+                        "检测到高危命令，CLI 已拦截。\n  替代写法：{}\n  确需原样执行请在 GUI 中手动操作。",
+                        danger_hint(command).unwrap_or("（无对应替代写法，请拆分命令后重试）")
+                    ),
                 ));
             }
             // 检查服务器是否开启执行审核
@@ -698,7 +702,10 @@ done || echo "未找到 Java 进程""#;
             if is_dangerous_command(script) {
                 return Err(output::fail(
                     output::EXIT_DANGEROUS,
-                    "检测到高危命令，CLI 已拦截。如需执行请在 GUI 中手动操作。",
+                    format!(
+                        "检测到高危命令，CLI 已拦截。\n  替代写法：{}\n  确需原样执行请在 GUI 中手动操作。",
+                        danger_hint(script).unwrap_or("（无对应替代写法，请拆分命令后重试）")
+                    ),
                 ));
             }
             // 检查服务器是否开启执行审核

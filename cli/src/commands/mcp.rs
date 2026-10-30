@@ -391,7 +391,10 @@ async fn server_exec(rt: &mut CliRuntime, args: &Value) -> Result<Value, String>
     let command = req_str(args, "command")?;
     // 高危命令拦截（与 CLI 一致）
     if is_dangerous_command(&command) {
-        return Err("高危命令已被拦截，如需执行请使用 GUI 手动操作".into());
+        return Err(format!(
+            "高危命令已被拦截。替代写法：{}；确需原样执行请使用 GUI 手动操作",
+            crate::utils::danger_hint(&command).unwrap_or("（无对应替代写法，请拆分命令后重试）")
+        ));
     }
     // requiresApproval 检查
     let servers = rt.core.get_all_servers().await?;
