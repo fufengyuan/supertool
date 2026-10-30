@@ -25,10 +25,14 @@ pub fn init_lan_service_with_db(db_path: &str) {
     let _ = core_lan::init_lan_service_with_db(db_path);
 }
 
-/// Auto-start LAN service on app launch — 注入 emitter 后走 core 启动兜底。
+/// Auto-start LAN service on app launch — 先启动（初始化单例），再注入 emitter。
+///
+/// 顺序不能反：`init_lan_service_with_db` 只建了单例壳（内部仍是 None），
+/// 此时 `set_lan_emitter` 会因「LAN 服务未启动」失败。历史实现正是先注入后启动，
+/// 导致 emitter 从未注入 → 对端消息落库但不推前端（需重开对话框才可见）。
 pub fn auto_start_lan(app: &tauri::AppHandle) {
-    let _ = core_lan::set_lan_emitter(make_app_emitter(app));
     let _ = core_lan::auto_start_lan_core(None);
+    attach_emitter(app);
 }
 
 /// Helper: 给 LAN 服务注入 emitter（在启动/复用服务后 attach）
@@ -49,6 +53,9 @@ pub fn lan_start(
     user_id: String,
     user_name: String,
 ) -> Result<serde_json::Value, String> {
+    // 先注入（服务已存在但未运行时立刻生效）；服务是本次刚创建时首次注入会失败，
+    // 故启动后再补注入一次。配合 core 侧「线程运行时读取 emitter」，两条路径都不会丢事件。
+    attach_emitter(&app);
     let result = core_lan::lan_start(user_id, user_name);
     attach_emitter(&app);
     result

@@ -122,7 +122,10 @@ pub struct LanService {
     local_ip: Mutex<String>,
     /// 事件出口。解耦 GUI 事件层：tauri 壳注入「app.emit 转发」闭包，
     /// Web 端注入「EventBus.emit_json 转发」闭包。None = 静默（CLI/测试）。
-    emitter: Mutex<Option<Arc<dyn LanEmitter>>>,
+    /// **必须是 Arc<Mutex<…>> 而非裸 Mutex**：接收/心跳/TCP 线程在启动时只拿句柄、
+    /// 每次发事件时才读当前值。否则线程启动时快照 None，之后注入的 emitter 永远收不到
+    /// —— 表现为「对端消息已落库但界面不刷新，必须重开对话框」。
+    emitter: Arc<Mutex<Option<Arc<dyn LanEmitter>>>>,
 
     /// SQLite connection for message/transfer persistence
     db_conn: Arc<Mutex<Connection>>,
@@ -165,7 +168,7 @@ impl LanService {
             is_running: AtomicBool::new(false),
             stop_flag: Arc::new(AtomicBool::new(false)),
             local_ip: Mutex::new(String::new()),
-            emitter: Mutex::new(None),
+            emitter: Arc::new(Mutex::new(None)),
             db_conn,
         }
     }
@@ -267,7 +270,7 @@ impl LanService {
         let msg_history = Arc::clone(&self.message_history);
         let file_transfers = Arc::clone(&self.file_transfers);
         let receive_path = self.receive_path.lock().unwrap().clone();
-        let recv_emitter = self.emitter.lock().unwrap().clone();
+        let recv_emitter = Arc::clone(&self.emitter);
         let db_conn = Arc::clone(&self.db_conn);
         let tcp_p = tcp_port;
 
@@ -317,6 +320,8 @@ impl LanService {
                         }
                         if let Ok(text) = std::str::from_utf8(&buf[..len]) {
                             if let Ok(data) = serde_json::from_str::<serde_json::Value>(text) {
+                                // 每包现读 emitter：注入晚于线程启动也能生效（不再快照 None）
+                                let cur_emitter = recv_emitter.lock().unwrap().clone();
                                 Self::handle_udp_message(
                                     &data,
                                     &addr,
@@ -331,7 +336,7 @@ impl LanService {
                                     &file_transfers,
                                     &receive_path,
                                     tcp_p,
-                                    &recv_emitter,
+                                    &cur_emitter,
                                     &db_conn,
                                 );
                             } else {
@@ -477,13 +482,15 @@ impl LanService {
             let heartbeat_stop = Arc::clone(&self.stop_flag);
             let heartbeat_peers = Arc::clone(&self.peers);
             let heartbeat_log = Arc::clone(&self.log_buffer);
-            let heartbeat_emitter = self.emitter.lock().unwrap().clone();
+            let heartbeat_emitter = Arc::clone(&self.emitter);
             let heartbeat_db = Arc::clone(&self.db_conn);
 
             thread::spawn(move || {
                 while !heartbeat_stop.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-                    Self::check_offline_peers(&heartbeat_peers, &heartbeat_log, &heartbeat_emitter, &heartbeat_db);
+                    // 每轮现读 emitter：注入晚于线程启动也能生效
+                    let cur_emitter = heartbeat_emitter.lock().unwrap().clone();
+                    Self::check_offline_peers(&heartbeat_peers, &heartbeat_log, &cur_emitter, &heartbeat_db);
                 }
             });
         }
@@ -498,7 +505,7 @@ impl LanService {
             let my_user_id = self.user_id.clone();
             let my_nick = self.nick_name.lock().unwrap().clone();
             let db_conn = Arc::clone(&self.db_conn);
-            let tcp_emitter = self.emitter.lock().unwrap().clone();
+            let tcp_emitter = Arc::clone(&self.emitter);
 
             thread::spawn(move || {
                 let listener =
@@ -524,7 +531,8 @@ impl LanService {
                         let uid = my_user_id.clone();
                         let nick = my_nick.clone();
                         let dc = Arc::clone(&db_conn);
-                        let ah = tcp_emitter.clone();
+                        // 每条连接现读 emitter（注入时机无关）
+                        let ah = tcp_emitter.lock().unwrap().clone();
                         thread::spawn(move || {
                             Self::handle_tcp_connection(
                                 stream, &rp, &tf, &lg, &uid, &nick, &dc, &ah,

@@ -206,6 +206,44 @@ async function loadMessageHistory(reset = false) {
   }
 }
 
+// 通知外部刷新未读徽标（LanUsers 监听 window 事件；emit 保留给父组件兼容）
+function notifyUnreadReload() {
+  try { window.dispatchEvent(new CustomEvent('lan:reload-unread')) } catch { /* noop */ }
+  emit('refresh-unread');
+}
+
+/**
+ * 兜底增量刷新：拉最新一页消息，只合并本地没有的 id。
+ *
+ * 为什么需要：实时消息依赖后端 UDP/TCP 事件桥，一旦事件丢失（服务重启后线程
+ * 快照了空 emitter、丢包、页面休眠）消息就只在 SQLite 里，用户必须关掉对话框
+ * 重开才能看到。这里在对话框打开期间做轻量兜底（本地库查询，代价极低）。
+ */
+async function refreshLatestMessages() {
+  if (!props.peer || isLoadingMore.value) {return;}
+  const peerId = props.peer.id;
+  try {
+    const latest = await getTauriAPI().lanGetMessagesBetween(
+      myUserInfo.value.id,
+      peerId,
+      PAGE_SIZE,
+      0
+    );
+    // peer 可能在 await 期间被切换/关闭，丢弃过期结果
+    if (props.peer?.id !== peerId) {return;}
+    const list = [...(((latest as any[]) || []))].reverse().map(normalizeMessage);
+    const known = new Set(messages.value.map(m => m.id));
+    const fresh = list.filter(m => m.id && !known.has(m.id));
+    if (fresh.length === 0) {return;}
+    messages.value = [...messages.value, ...fresh];
+    scrollToBottom();
+    await getTauriAPI().lanMarkMessagesRead(peerId);
+    notifyUnreadReload();
+  } catch {
+    // 兜底刷新失败静默：不打扰用户，等下一次轮询或实时事件
+  }
+}
+
 // 滚动处理
 function handleScroll() {
   const container = messagesContainerRef.value;
@@ -614,6 +652,9 @@ watch(() => props.peer?.id, (newId) => {
 });
 
 const cleanupFns: (() => void)[] = [];
+// 对话框打开期间的兜底增量刷新定时器（实时事件之外的保险）
+let latestPollTimer: ReturnType<typeof setInterval> | null = null;
+const LATEST_POLL_MS = 4000;
 
 onMounted(async () => {
   await loadUserInfo();
@@ -636,6 +677,9 @@ onMounted(async () => {
         };
         messages.value = [...messages.value, newMsg];
         scrollToBottom();
+        // 对话框开着时收到新消息：立刻置已读并通知未读徽标归零
+        getTauriAPI().lanMarkMessagesRead(props.peer!.id).catch(() => { /* noop */ })
+        notifyUnreadReload();
       }
     }));
   cleanupFns.push(await getTauriAPI().lanOnFileTransferStarted((data: any) => {
@@ -755,9 +799,16 @@ onMounted(async () => {
     }
   });
   cleanupFns.push(unlistenDragDrop as unknown as () => void);
+
+  // 兜底增量刷新：对话框打开期间定时拉最新消息，实时事件丢失时也能自动出现
+  latestPollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) {return;}
+    void refreshLatestMessages();
+  }, LATEST_POLL_MS);
 });
 
 onUnmounted(() => {
+  if (latestPollTimer) { clearInterval(latestPollTimer); latestPollTimer = null; }
   cleanupFns.forEach(fn => fn());
   selectedFiles.value.clear();
 });

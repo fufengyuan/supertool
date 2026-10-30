@@ -473,6 +473,8 @@ async function refreshDiscovery() {
 const AUTO_RECONNECT_MS = 12000
 let reconnectTimer: ReturnType<typeof setInterval> | null = null
 let peerLostRetryTimer: ReturnType<typeof setTimeout> | null = null
+// 收到消息后的未读徽标刷新（防抖，避免连续多条消息反复查库）
+let unreadRefreshTimer: ReturnType<typeof setTimeout> | null = null
 
 function hasOfflinePeer(): boolean {
   return peers.value.some(p => getStatusClass(p) === 'offline')
@@ -616,6 +618,17 @@ onMounted(async () => {
       peer.avatarPath = data.avatarPath;
     }
   }));
+
+  // 收到任意局域网消息 → 防抖刷新未读徽标。
+  // 此前未读只在 ChatPanel 加载历史后触发（且 MainLayout 未接 refresh-unread），
+  // 导致「对话没打开时新消息没有任何提示」。DB 是未读的权威来源，这里只做触发。
+  cleanupIpcListeners.push(await getTauriAPI().lanOnMessage(() => {
+    if (unreadRefreshTimer) { clearTimeout(unreadRefreshTimer) }
+    unreadRefreshTimer = setTimeout(() => {
+      unreadRefreshTimer = null;
+      void loadUnreadCounts();
+    }, 400);
+  }));
 });
 
 onUnmounted(() => {
@@ -624,6 +637,7 @@ onUnmounted(() => {
   window.removeEventListener('offline', handleNetworkOffline);
   if (reconnectTimer) { clearInterval(reconnectTimer); reconnectTimer = null }
   if (peerLostRetryTimer) { clearTimeout(peerLostRetryTimer); peerLostRetryTimer = null }
+  if (unreadRefreshTimer) { clearTimeout(unreadRefreshTimer); unreadRefreshTimer = null }
   cleanupIpcListeners.forEach(fn => fn());
   cleanupIpcListeners = [];
 });
