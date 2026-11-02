@@ -155,11 +155,18 @@
                 v-model.number="searchDays"
                 type="number"
                 min="1"
-                max="30"
+                max="365"
                 class="input input-bordered w-[58px] h-8 min-h-0 text-xs text-center px-1"
-                title="回溯最近 N 天（含今天，1-30）"
+                title="回溯最近 N 天（含今天，1-365；后端上限 365，超了会明确报错）"
               />
               <span class="text-[11px] text-base-content/60">天</span>
+              <label
+                class="flex items-center gap-1 text-[11px] text-base-content/70 cursor-pointer"
+                title="只统计每天命中行数，不返回日志内容。窗口大时必开：带上下文的搜索会被单次 1MB 输出上限截断（实测 7 天即撞穿）"
+              >
+                <input v-model="statByDay" type="checkbox" class="checkbox checkbox-xs" />
+                按天统计
+              </label>
             </template>
             <template v-else-if="searchScope === 'date'">
               <input
@@ -250,6 +257,34 @@
         </div>
 
         <div class="flex-1 overflow-y-auto p-2 font-mono text-xs leading-relaxed allow-select" ref="logContainer" @scroll="onScroll" style="overflow-anchor: none">
+          <!-- 「最近N天」按天统计面板：先看每天命中量，再点「查这天」下钻。
+               大窗口下带上下文的搜索会被后端单次 1MB 输出上限截断（实测 7 天即撞穿）。 -->
+          <div
+            v-if="summaryRows.length > 0"
+            class="px-3 py-2 border-b border-base-300 bg-base-200/40"
+          >
+            <div class="flex items-center gap-2 mb-1 text-xs">
+              <span class="font-semibold">按天命中统计</span>
+              <span class="text-base-content/70">合计 ${summaryTotal} 行</span>
+              <span class="text-[11px] text-base-content/50">（${summaryRows.length} 天有命中，点「查这天」看明细）</span>
+            </div>
+            <div class="max-h-56 overflow-auto">
+              <table class="table table-xs">
+                <tbody>
+                  <tr v-for="d in summaryRows" :key="d.date">
+                    <td class="w-24 font-mono">{{ d.date }}</td>
+                    <td class="w-20 text-right">{{ d.matches }} 行</td>
+                    <td class="text-[11px] text-base-content/60 truncate max-w-[420px]">
+                      {{ d.files.map((f) => f.base).join(' · ') }}
+                    </td>
+                    <td class="w-16 text-right">
+                      <button class="btn btn-ghost btn-xs" @click="drillDay(d.date)">查这天</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
           <div v-if="displayLines.length === 0 && !isStreaming && !hasSearched"
             class="log-empty flex h-full flex-col items-center justify-center gap-2 text-base-content/50">
             <SvgIcon :name="queryMode === 'stream' ? 'fileText' : 'search'" size="36" stroke-width="1.4" class="opacity-35" />
@@ -815,6 +850,11 @@ const searchFailed = ref(false)
 // 日期后缀通配符匹配（app.log.2026-08-06 / app.log-20260806），天然覆盖各服务器
 // 各自的轮转数量差异，无需在此限定文件数。
 const searchScope = ref<'current' | 'days' | 'date'>('current')
+// 「最近N天」的按天统计（默认开）：大窗口带上下文搜索必然撞单次 1MB 输出上限，
+// 实测 7 天 × 默认 50 行上下文即被截断、结果不可用；统计模式只回每天命中数（几百字节）。
+const statByDay = ref(true)
+const summaryRows = ref<Array<{ date: string; matches: number; files: Array<{ base: string; count: number }> }>>([])
+const summaryTotal = ref(0)
 const searchDays = ref(1)
 const searchDate = ref('')
 // 搜索导航
@@ -2467,7 +2507,8 @@ async function doSearch() {
     }
     searchDateParam = searchDate.value
   } else if (searchScope.value === 'days') {
-    const n = Math.max(1, Math.min(30, Math.floor(searchDays.value || 1)))
+    // 与后端 MAX_SEARCH_DAYS(365) 对齐：超上限由后端显式报错，不在这里静默夹断
+    const n = Math.max(1, Math.min(365, Math.floor(searchDays.value || 1)))
     searchDaysParam = n
   }
 
@@ -2483,13 +2524,44 @@ async function doSearch() {
   toast.info('正在搜索...')
 
   try {
+    const useSummary = searchScope.value === 'days' && statByDay.value
+    if (!useSummary) {
+      summaryRows.value = []
+      summaryTotal.value = 0
+    }
     const result = await getTauriAPI().logSearch({
       query: searchKeyword.value.trim(),
       presetId: selectedPreset.value.id,
       lines: searchContextLines.value,
       date: searchDateParam,
-      days: searchDaysParam
+      days: searchDaysParam,
+      summary: useSummary
     })
+
+    // 统计模式：只回每天命中数，不渲染日志行；点某天再下钻单日明细
+    if (useSummary && result?.byDay) {
+      const scopeText = `最近 ${searchDaysParam} 天`
+      summaryRows.value = (result.byDay as any[]).map((d: any) => ({
+        date: d.date,
+        matches: d.matches ?? 0,
+        files: (d.files || []).map((f: any) => ({
+          base: String(f.path || '').split('/').pop() || '',
+          count: f.count ?? 0
+        }))
+      }))
+      summaryTotal.value = result?.totalMatches ?? 0
+      logLines.value = []
+      nextTick(() => updateMatchIndices())
+      if (result?.truncated) {
+        toast.error('统计输出被截断，结果不完整；请缩小天数窗口后重试')
+      } else if (!summaryRows.value.length) {
+        toast.info(`${scopeText}按天统计：未找到匹配`)
+      } else {
+        toast.success(`${scopeText}按天统计：合计 ${summaryTotal.value} 行命中，点某天的「查这天」看明细`)
+      }
+      return
+    }
+    summaryRows.value = []
 
     if (result?.matches) {
       // 高亮预计算：全量渲染下逐行 v-html 在每次跳转（currentMatchId 变化）时都会重跑正则替换，
@@ -2528,7 +2600,7 @@ async function doSearch() {
       // 后端输出截断（单次 SSH 输出超上限）：结果不完整，必须明确告知——
       // 否则「只搜到几条」会被误读成「线上只发生了几次」
       if (result?.truncated) {
-        toast.error(`${scopeLabel}搜索输出超单次传输上限已被截断，结果不完整！请缩小范围或降低上下文行数`)
+        toast.error(`${scopeLabel}搜索结果被截断（输出超单次上限），结果不完整！改用「按天统计」，或缩小天数/上下文行数`)
       } else if (totalMatches === 0) {
         toast.info(`搜索完成（${scopeLabel}）：未找到匹配。检索范围：${result?.scope?.serverCount ?? 0} 台服务器`)
       } else {
@@ -2547,6 +2619,14 @@ async function doSearch() {
   } finally {
     isSearching.value = false
   }
+}
+
+// 从「按天统计」下钻到单日明细：转成 date 范围、关掉统计，复用同一条搜索链路
+function drillDay(date: string) {
+  searchScope.value = 'date'
+  searchDate.value = date
+  statByDay.value = false
+  doSearch()
 }
 
 // 日志行缓冲 — 批量添加减少 Vue 重渲染

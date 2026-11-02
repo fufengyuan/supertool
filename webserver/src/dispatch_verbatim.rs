@@ -1708,7 +1708,8 @@ pub async fn dispatch_verbatim(
             let date = arg_str_opt(&args, "date");
             let days = args.get("days").and_then(|v| v.as_u64());
             let regex = args.get("regex").and_then(|v| v.as_bool());
-            supertool_core::commands_logs::log_search_core(&state.core, preset_id, keyword, lines, date, days, regex).await
+            let summary = args.get("summary").and_then(|v| v.as_bool());
+            supertool_core::commands_logs::log_search_core(&state.core, preset_id, keyword, lines, date, days, regex, summary).await
         },
         // ===== core::logs :: log_tail_core =====
         "log_tail" => {

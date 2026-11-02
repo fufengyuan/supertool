@@ -68,9 +68,10 @@ pub async fn log_search_core(
     date: Option<String>,
     days: Option<u64>,
     regex: Option<bool>,
+    summary: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let result = core
-        // 第 7 个参数是 summary：GUI/Web 走原有上下文模式，固定 false。
+        // 第 7 个参数是 summary：GUI 的「按天统计」会传 true，其余调用方传 None/false。
         // 这样能给 CLI/MCP 加统计能力，又不动 tauri/web 的命令签名（避免生成代码漂移）。
         .log_search(
             &preset_id,
@@ -79,7 +80,7 @@ pub async fn log_search_core(
             date.as_deref(),
             days,
             regex.unwrap_or(false),
-            false,
+            summary.unwrap_or(false),
         )
         .await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)

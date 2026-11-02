@@ -62,9 +62,10 @@ pub async fn log_search(
     date: Option<String>,
     days: Option<u64>,
     regex: Option<bool>,
+    summary: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] log_search() called");
-    core_logs::log_search_core(&core, preset_id, keyword, lines, date, days, regex).await
+    core_logs::log_search_core(&core, preset_id, keyword, lines, date, days, regex, summary).await
 }
 
 #[tauri::command(rename_all = "camelCase")]

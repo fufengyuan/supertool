@@ -1931,13 +1931,14 @@ export function useLogsAPI() {
       const res = await tauriInvoke<string>('delete_log_preset', { id })
       if (!res.success) {throw new Error(res.error)}
     },
-    logSearch: async (params: { query?: string; presetId?: string; lines?: number; date?: string; days?: number }): Promise<any> => {
+    logSearch: async (params: { query?: string; presetId?: string; lines?: number; date?: string; days?: number; summary?: boolean }): Promise<any> => {
       const res = await tauriCall<any>('log_search', {
         presetId: params.presetId,
         keyword: params.query,
         lines: params.lines ?? 50,
         date: params.date || null,
         days: params.days ?? null,
+        summary: params.summary ?? false,
       })
       return res
     },
@@ -3168,7 +3169,8 @@ export function getTauriAPI(): TauriAPI {
       keyword: (params as any).keyword || (params as any).query,
       lines: (params as any).lines ?? 50,
       date: (params as any).date ?? null,
-      days: (params as any).days ?? null
+      days: (params as any).days ?? null,
+      summary: (params as any).summary ?? false
     }),
     logTail: logs.logTail,
     logsLoadMore: logs.logsLoadMore,
