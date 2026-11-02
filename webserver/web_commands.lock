@@ -165,6 +165,7 @@ es_update_index_settings
 export_accounting_csv
 export_all_data
 export_csv
+extract_sftp_archive
 fetch_ai_models
 fetch_nginx_config
 fetch_page_content
@@ -471,4 +472,5 @@ wireguard_passwordless_install
 wireguard_passwordless_status
 wireguard_passwordless_uninstall
 wireguard_update
+write_sftp_file
 write_to_terminal

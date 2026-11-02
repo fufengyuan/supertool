@@ -2726,6 +2726,8 @@ export interface TauriAPI {
   getServerMonitor: (serverId: string, commands: string[]) => Promise<any>
   listSftpDir: (serverId: string, path: string) => Promise<any>
   openSftpFileEditor: (serverId: string, filePath: string) => Promise<any>
+  writeSftpFile: (serverId: string, filePath: string, content: string) => Promise<any>
+  extractSftpArchive: (serverId: string, filePath: string) => Promise<any>
   deleteSftpFile: (serverId: string, filePath: string, isDir?: boolean) => Promise<any>
   getDownloadsDir: () => Promise<any>
   downloadFile: (serverId: string, remotePath: string, localPath: string) => Promise<any>
@@ -3651,6 +3653,8 @@ export function getTauriAPI(): TauriAPI {
     getServerMonitor: async (serverId: string, commands: string[]) => tauriCall("get_server_monitor", { serverId, commands }),
     listSftpDir: async (serverId: string, path: string) => tauriCall("list_sftp_dir", { serverId, path }),
     openSftpFileEditor: async (serverId: string, filePath: string) => tauriCall("open_sftp_file_editor", { serverId, filePath }),
+  writeSftpFile: async (serverId: string, filePath: string, content: string) => tauriCall("write_sftp_file", { serverId, filePath, content }),
+  extractSftpArchive: async (serverId: string, filePath: string) => tauriCall("extract_sftp_archive", { serverId, filePath }),
     deleteSftpFile: async (serverId: string, filePath: string, isDir = false) => tauriCall("delete_sftp_file", { serverId, filePath, isDir }),
     sftpCreateDir: async (serverId: string, path: string) => tauriCall("sftp_create_dir", { serverId, path }),
     // Redis Stream

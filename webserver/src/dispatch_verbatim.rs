@@ -1063,6 +1063,26 @@ pub async fn dispatch_verbatim(
         state.core.sftp_download_file(&server_id, &file_path).await
 
         },
+        // ===== servers :: write_sftp_file =====
+        "write_sftp_file" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let file_path = arg_str(&args, "filePath")?;
+            let content = arg_str(&args, "content")?;
+
+    state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_write_text_file(&server_id, &file_path, &content)
+            .await
+
+        },
+        // ===== servers :: extract_sftp_archive =====
+        "extract_sftp_archive" => {
+            let server_id = arg_str(&args, "serverId")?;
+            let file_path = arg_str(&args, "filePath")?;
+
+    state.core.ensure_ssh_connected(&server_id).await?;
+        state.core.sftp_extract_archive(&server_id, &file_path).await
+
+        },
         // ===== core::database :: db_connect =====
         "db_connect" => {
             let config: supertool_core::db_pool::DbConnectionConfig = serde_json::from_value(arg_value(&args, "config")).map_err(|e| format!("解析连接配置失败: {}", e))?;

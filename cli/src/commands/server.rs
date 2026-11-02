@@ -498,7 +498,19 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
             if let Some(error) = resp.get("error").and_then(|v| v.as_str()) {
                 anyhow::bail!("{}", error);
             }
-            let files: Vec<serde_json::Value> = resp.as_array().cloned().unwrap_or_default();
+            // core 返回的是 {success, files}，历史上这里直接 as_array() -> None ->
+            // 一律空列表：stool server ls 长期「ok:true + 0 项」，把「读不到」伪装成「目录是空的」。
+            // 现在优先读 files，兼容旧的数组形态，两者都没有就报错而不是静默给空。
+            let files: Vec<serde_json::Value> = match resp.get("files").and_then(|v| v.as_array()) {
+                Some(arr) => arr.clone(),
+                None => match resp.as_array() {
+                    Some(arr) => arr.clone(),
+                    None => anyhow::bail!(
+                        "目录列表返回形态异常（既无 files 字段也不是数组）: {}",
+                        resp
+                    ),
+                },
+            };
             if *json || runtime.json_mode {
                 print_json(&files);
             } else {

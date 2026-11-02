@@ -314,6 +314,30 @@ pub async fn open_sftp_file_editor(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub async fn write_sftp_file(
+    core: State<'_, supertool_core::logic::CoreService>,
+    server_id: String,
+    file_path: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] write_sftp_file() called");
+    core.ensure_ssh_connected(&server_id).await?;
+    core.sftp_write_text_file(&server_id, &file_path, &content)
+        .await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn extract_sftp_archive(
+    core: State<'_, supertool_core::logic::CoreService>,
+    server_id: String,
+    file_path: String,
+) -> Result<serde_json::Value, String> {
+    log::info!("[Tauri CMD] extract_sftp_archive() called");
+    core.ensure_ssh_connected(&server_id).await?;
+    core.sftp_extract_archive(&server_id, &file_path).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub async fn delete_sftp_file(
     core: State<'_, supertool_core::logic::CoreService>,
     server_id: String,

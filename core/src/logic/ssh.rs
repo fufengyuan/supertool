@@ -69,6 +69,13 @@ pub struct SftpFile {
     #[serde(rename = "modifyTime")]
     pub modify_time: String,
     pub permissions: String,
+    /// 是否符号链接。readdir 返回的是**链接自身**属性，所以必须单独标记，
+    /// 否则「链接到目录」会被当成普通文件（双击打开报错、也进不去目录）。
+    #[serde(rename = "isSymlink", default)]
+    pub is_symlink: bool,
+    /// 链接指向的目标（readlink 结果）；非链接为 None
+    #[serde(rename = "linkTarget", default)]
+    pub link_target: Option<String>,
 }
 
 /// 服务器连接配置
@@ -727,6 +734,14 @@ impl SshService {
     }
 
     /// 创建 SFTP 会话并列出目录
+    /// 判断 readdir 返回的 perm 是否为符号链接（S_IFLNK 位）。
+    ///
+    /// 抽成纯函数是为了能单测：readdir 给的是链接自身属性，
+    /// 不判这一位，「链接目录」就会退化成文件（真实用户反馈的缺陷）。
+    fn mode_is_symlink(perm: Option<u32>) -> bool {
+        matches!(perm, Some(p) if p & 0o170000 == 0o120000)
+    }
+
     pub fn list_remote_dir(
         &self,
         server_id: &str,
@@ -767,7 +782,21 @@ impl SshService {
         let files: Vec<SftpFile> = readdir
             .iter()
             .map(|(path, stat)| {
-                let file_type = if stat.is_dir() { "directory" } else { "file" };
+                let is_symlink = Self::mode_is_symlink(stat.perm);
+                let mut file_type = if stat.is_dir() { "directory" } else { "file" };
+                let mut link_target = None;
+                if is_symlink {
+                    // stat() 跟随链接，用它判断「链接指向的是不是目录」；
+                    // 目录链接必须报 directory，前端才敢进入。
+                    if let Ok(target) = sftp.stat(path) {
+                        if target.is_dir() {
+                            file_type = "directory";
+                        }
+                    }
+                    if let Ok(t) = sftp.readlink(path) {
+                        link_target = Some(t.to_string_lossy().to_string());
+                    }
+                }
                 let size = stat.size.unwrap_or(0);
                 let mtime = stat
                     .mtime
@@ -788,6 +817,8 @@ impl SshService {
                     size,
                     modify_time: mtime,
                     permissions: perms,
+                    is_symlink,
+                    link_target,
                 }
             })
             .collect();
@@ -817,6 +848,30 @@ impl SshService {
             &base64::engine::general_purpose::STANDARD,
             &contents,
         ))
+    }
+
+    /// 覆盖写入远程文本文件（编辑器保存）。
+    ///
+    /// 走 SFTP 而不是把内容拼进 shell 重定向：文件内容里的引号、换行、$( )
+    /// 一旦拼进命令就是注入面（CLAUDE.md 第 9 条），SFTP 写入没有这个入口。
+    pub fn write_remote_text_file(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+        content: &str,
+    ) -> Result<u64, String> {
+        let sftp_lock = self.get_sftp(server_id)?;
+        let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+        let expanded_path = Self::expand_remote_path(&sftp, remote_path)?;
+
+        let mut file = sftp
+            .create(Path::new(&expanded_path))
+            .map_err(|e| format!("创建远程文件失败: {}", e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("写入远程文件失败: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("刷新远程文件失败: {}", e))?;
+        Ok(content.len() as u64)
     }
 
     /// 创建远程目录

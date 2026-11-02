@@ -652,6 +652,8 @@ fn main() {
             commands::servers::sftp_get_downloads_dir,
             commands::servers::list_sftp_dir,
             commands::servers::open_sftp_file_editor,
+            commands::servers::write_sftp_file,
+            commands::servers::extract_sftp_archive,
             commands::servers::delete_sftp_file,
             commands::servers::sftp_create_dir,
             // Database commands (external DB connections)

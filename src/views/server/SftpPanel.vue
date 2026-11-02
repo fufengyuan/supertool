@@ -115,11 +115,19 @@
             @dblclick="handleDoubleClick(file)"
           >
             <span v-if="selectedFile?.name === file.name" class="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-primary"></span>
-            <span class="flex items-center shrink-0 transition-transform duration-150 group-hover:scale-110">
+            <span class="flex items-center gap-0.5 shrink-0 transition-transform duration-150 group-hover:scale-110">
               <SvgIcon v-if="file.type === 'directory'" name="folder" size="20" class="text-[#f9a825]" />
               <SvgIcon v-else name="file" size="20" class="text-base-content/60" />
+              <span
+                v-if="file.isSymlink"
+                class="text-[10px] leading-none text-info"
+                :title="'符号链接 → ' + (file.linkTarget || '未知目标')"
+              >@</span>
             </span>
-            <span class="flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-xs">{{ file.name }}</span>
+            <span
+              class="flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-xs"
+              :title="file.isSymlink ? file.name + '  →  ' + (file.linkTarget || '') : file.name"
+            >{{ file.name }}</span>
             <span class="w-[70px] shrink-0 text-right text-xs text-base-content/60">{{ formatSize(file.size) }}</span>
             <span class="w-[130px] shrink-0 text-xs text-base-content/60">{{ formatDate(file.modifyTime) }}</span>
             <div class="flex shrink-0 items-center gap-1 transition-opacity duration-150"
@@ -132,7 +140,40 @@
                 <button @click.stop="deleteFile(file)" class="btn btn-ghost btn-xs btn-square text-error" title="删除">
                   <SvgIcon name="trash" size="14" />
                 </button>
-              </template>
+                  <!-- 远程文件编辑器：双击文件打开，读写都走 SFTP（不落本地临时文件）。
+         二进制文件只读并可下载，避免把乱码写回后损坏原文件。 -->
+    <div v-if="editorOpen" class="absolute inset-0 z-[1100] flex flex-col bg-base-100/95 backdrop-blur-sm">
+      <div class="flex items-center gap-2 border-b border-base-content/10 bg-base-200 px-3 py-2">
+        <SvgIcon name="file" size="16" class="shrink-0 text-base-content/60" />
+        <span class="flex-1 truncate text-xs font-medium" :title="editorPath">{{ editorFile?.name }}</span>
+        <span v-if="editorBinary" class="shrink-0 text-[11px] text-warning">二进制（只读）</span>
+        <span v-else-if="editorDirty" class="shrink-0 text-[11px] text-warning">未保存</span>
+        <button class="btn btn-ghost btn-xs" @click="editorOpen = false">关闭</button>
+        <button
+          class="btn btn-primary btn-xs"
+          :disabled="editorSaving || editorLoading || editorBinary || !editorDirty"
+          @click="saveEditor"
+        >
+          <span v-if="editorSaving" class="loading loading-spinner loading-xs"></span>保存
+        </button>
+      </div>
+      <div v-if="editorLoading" class="flex flex-1 items-center justify-center gap-2 text-xs text-base-content/60">
+        <span class="loading loading-spinner loading-sm"></span>读取中...
+      </div>
+      <div v-else-if="editorBinary" class="flex flex-1 flex-col items-center justify-center gap-3 text-xs text-base-content/60">
+        <SvgIcon name="warning" size="32" class="text-warning/70" />
+        <p>该文件不是文本（含二进制字节或非 UTF-8），无法在编辑器里编辑。</p>
+        <button class="btn btn-sm btn-ghost" @click="downloadFile(editorFile)">下载到本地</button>
+      </div>
+      <textarea
+        v-else
+        v-model="editorContent"
+        class="flex-1 w-full resize-none bg-base-100 p-3 font-mono text-xs leading-relaxed outline-none"
+        spellcheck="false"
+        @input="editorDirty = true"
+      ></textarea>
+    </div>
+</template>
             </div>
           </div>
         </TransitionGroup>
@@ -231,14 +272,21 @@ import { ref, onMounted, onUnmounted, watch, computed } from 'vue';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { tempDir } from '@tauri-apps/api/path';
 import { writeFile, mkdir, remove, readDir, stat } from '@tauri-apps/plugin-fs';
+// 解压前确认必须用 plugin-dialog 的 confirm：原生 confirm() 在 Tauri 里静默返回 false
+import { confirm } from '@tauri-apps/plugin-dialog';
 import { useToast } from '../../composables/useToast';
 import { useErrorHandler } from '../../composables/useErrorHandler';
+import { isArchiveName, joinRemotePath, base64ToText } from './sftpUtils';
 
 interface SftpFile {
   name: string;
   type: string;
   size?: number;
   modifyTime?: string;
+  /** 后端 readdir 给的是链接自身属性，链接到目录时 type 已由后端纠正为 directory */
+  isSymlink?: boolean;
+  /** 链接指向的目标（readlink 结果） */
+  linkTarget?: string;
 }
 
 import type { Server } from '../../types'
@@ -568,23 +616,102 @@ function enterDir(file: any) {
   }
 }
 
+// ───────── 远程文件编辑器（双击文件打开） ─────────
+const editorOpen = ref(false)
+const editorLoading = ref(false)
+const editorSaving = ref(false)
+const editorDirty = ref(false)
+const editorBinary = ref(false)
+const editorContent = ref('')
+const editorFile = ref<any>(null)
+const editorPath = ref('')
+
 async function handleDoubleClick(file: any) {
   if (file.type === 'directory') {
     enterDir(file);
-  } else {
-    await openFileEditor(file);
+    return;
   }
+  if (isArchiveName(file.name)) {
+    await extractArchive(file);
+    return;
+  }
+  await openFileEditor(file);
 }
 
 async function openFileEditor(file: any) {
+  if (!file) {return}
+  editorFile.value = file
+  editorPath.value = joinRemotePath(currentPath.value, file.name)
+  editorContent.value = ''
+  editorBinary.value = false
+  editorDirty.value = false
+  editorLoading.value = true
+  editorOpen.value = true
   try {
-    const remotePath = currentPath.value + '/' + file.name;
-    const result = await getTauriAPI().openSftpFileEditor(props.server.id, remotePath);
+    const result = await getTauriAPI().openSftpFileEditor(props.server.id, editorPath.value);
     if (!result?.success) {
-      toast.error(`打开文件失败: ${result?.error}`);
+      editorOpen.value = false
+      toast.error(`打开文件失败: ${result?.error || '未知错误'}`);
+      return
+    }
+    const text = base64ToText(result.content)
+    if (text === null) {
+      editorBinary.value = true
+    } else {
+      editorContent.value = text
     }
   } catch (error: any) {
+    editorOpen.value = false
     handleError(error, { context: 'SFTP openFileEditor' });
+  } finally {
+    editorLoading.value = false
+  }
+}
+
+async function saveEditor() {
+  if (!editorFile.value || editorBinary.value) {return}
+  editorSaving.value = true
+  try {
+    const res = await getTauriAPI().writeSftpFile(props.server.id, editorPath.value, editorContent.value)
+    // Tauri 命令失败可能返回 {success:false} 而不抛异常（项目既有约定）
+    if (res && res.success === false) {
+      toast.error(`保存失败: ${res.error || '未知错误'}`)
+      return
+    }
+    editorDirty.value = false
+    editorOpen.value = false
+    toast.success(`已保存: ${editorFile.value?.name}`)
+    await loadDir()
+  } catch (error: any) {
+    handleError(error, { context: 'SFTP saveEditor' })
+  } finally {
+    editorSaving.value = false
+  }
+}
+
+/** 双击压缩包：在服务器上解压到当前目录（同名覆盖） */
+async function extractArchive(file: any) {
+  if (!file) {return}
+  const ok = await confirm(
+    `在服务器上解压 ${file.name}` + ' 到当前目录？同名文件会被覆盖。',
+    { title: '解压压缩包', kind: 'warning' },
+  )
+  if (!ok) {return}
+  busyRows.value = { ...busyRows.value, [file.name]: true }
+  try {
+    const res = await getTauriAPI().extractSftpArchive(props.server.id, joinRemotePath(currentPath.value, file.name))
+    if (res && res.success === false) {
+      toast.error(`解压失败: ${res.error || '未知错误'}`)
+      return
+    }
+    toast.success(`已解压到 ${res?.data?.targetDir || currentPath.value}`)
+    await loadDir()
+  } catch (error: any) {
+    handleError(error, { context: 'SFTP extractArchive' })
+  } finally {
+    const next = { ...busyRows.value }
+    delete next[file.name]
+    busyRows.value = next
   }
 }
 

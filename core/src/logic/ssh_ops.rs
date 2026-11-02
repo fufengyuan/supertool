@@ -225,6 +225,77 @@ impl super::CoreService {
             .await?;
         Ok(json!({"success": true, "content": content}))
     }
+    /// SFTP: 覆盖写入远程文本文件（文件编辑器保存）
+    pub async fn sftp_write_text_file(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+        content: &str,
+    ) -> Result<Value, String> {
+        let path = validate_remote_path(remote_path)?.to_string();
+        let sid = server_id.to_string();
+        let body = content.to_string();
+        let written = self
+            .run_ssh_with_retry(server_id, move |ssh| {
+                ssh.write_remote_text_file(&sid, &path, &body)
+            })
+            .await?;
+        Ok(json!({"success": true, "data": {"bytesWritten": written}}))
+    }
+
+    /// SFTP: 远程解压压缩包（双击压缩包时调用）
+    ///
+    /// 解压到压缩包所在目录。路径来自调用方，所以先过 validate_remote_path
+    /// （绝对路径 / 无 .. / 非根），再对目录与文件名分别做单引号转义 ——
+    /// 文件名里带空格或引号在真实服务器上很常见。
+    pub async fn sftp_extract_archive(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+    ) -> Result<Value, String> {
+        let path = validate_remote_path(remote_path)?;
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((d, n)) if !n.is_empty() => (if d.is_empty() { "/" } else { d }, n),
+            _ => return Err(format!("无法解析文件路径: {}", path)),
+        };
+        let kind = archive_kind(name).ok_or_else(|| {
+            format!(
+                "不支持自动解压: {}（支持 zip/jar/war/tar/tar.gz/tgz/tar.bz2/tar.xz）",
+                name
+            )
+        })?;
+        let cmd = build_extract_command(dir, name, kind);
+        let resp = self.exec_ssh_command(server_id, &cmd).await?;
+        let ok = resp
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let output = resp
+            .get("output")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let err_output = resp
+            .get("error_output")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !ok {
+            let detail = if !err_output.trim().is_empty() {
+                err_output.trim().to_string()
+            } else if !output.trim().is_empty() {
+                output.trim().to_string()
+            } else {
+                "未知错误（目标机可能缺少 unzip / tar）".to_string()
+            };
+            return Err(format!("解压失败: {}", detail));
+        }
+        Ok(json!({
+            "success": true,
+            "data": { "targetDir": dir, "file": name, "kind": kind, "output": output },
+        }))
+    }
+
     pub async fn sftp_create_dir(
         &self,
         server_id: &str,
@@ -538,5 +609,116 @@ mod sftp_delete_guard_tests {
             "合法路径不应被护栏拦下，实际: {:?}",
             err
         );
+    }
+}
+
+
+// ─────────────── SFTP 解压/路径校验（纯函数，便于单测） ───────────────
+
+/// 单引号转义（远程 shell 用）。本文件内自用，避免跨模块依赖。
+fn sq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 校验远程文件路径：绝对路径、非根、不含 ..、非空。
+///
+/// 刻意不要求层级 >= 2：解压/写文件只作用于该文件本身，/tmp/x.zip 是正常输入，
+/// 而删除类操作那条规则（nginx::validate_delete_path）要求更深，两者目的不同。
+fn validate_remote_path(path: &str) -> Result<&str, String> {
+    let t = path.trim();
+    if t.is_empty() {
+        return Err("远程路径不能为空".to_string());
+    }
+    if !t.starts_with('/') {
+        return Err(format!("必须是绝对路径: {}", t));
+    }
+    if t == "/" {
+        return Err("不能对根目录执行该操作".to_string());
+    }
+    if t.split('/').any(|seg| seg == "..") {
+        return Err(format!("路径不能包含 ..: {}", t));
+    }
+    Ok(t)
+}
+
+/// 归档扩展名 → 解压方式。None = 不支持自动解压。
+fn archive_kind(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    for (suffix, kind) in [
+        (".tar.gz", "tgz"),
+        (".tgz", "tgz"),
+        (".tar.bz2", "tbz2"),
+        (".tbz2", "tbz2"),
+        (".tar.xz", "txz"),
+        (".txz", "txz"),
+        (".tar", "tar"),
+        (".zip", "zip"),
+        (".jar", "zip"),
+        (".war", "zip"),
+    ] {
+        if lower.ends_with(suffix) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// 拼解压命令：先 cd 到文件所在目录，再按类型解压（覆盖同名文件）。
+fn build_extract_command(dir: &str, file_name: &str, kind: &str) -> String {
+    let d = sq(dir);
+    let f = sq(file_name);
+    match kind {
+        "zip" => format!("cd {} && unzip -o -q {} 2>&1", d, f),
+        "tgz" => format!("cd {} && tar -xzf {} 2>&1", d, f),
+        "tbz2" => format!("cd {} && tar -xjf {} 2>&1", d, f),
+        "txz" => format!("cd {} && tar -xJf {} 2>&1", d, f),
+        _ => format!("cd {} && tar -xf {} 2>&1", d, f),
+    }
+}
+
+#[cfg(test)]
+mod sftp_archive_tests {
+    use super::*;
+
+    #[test]
+    fn archive_kind_covers_common_suffixes_case_insensitively() {
+        assert_eq!(archive_kind("app.zip"), Some("zip"));
+        assert_eq!(archive_kind("APP.ZIP"), Some("zip"));
+        assert_eq!(archive_kind("a.tar.gz"), Some("tgz"));
+        assert_eq!(archive_kind("a.tgz"), Some("tgz"));
+        assert_eq!(archive_kind("a.tar.bz2"), Some("tbz2"));
+        assert_eq!(archive_kind("a.tar.xz"), Some("txz"));
+        assert_eq!(archive_kind("a.tar"), Some("tar"));
+        // jar/war 本质是 zip，双击解压对运维很实用
+        assert_eq!(archive_kind("server.jar"), Some("zip"));
+        // 不能把 .tar.gz 误判成 .tar（后缀顺序敏感）
+        assert_eq!(archive_kind("x.tar.gz"), Some("tgz"));
+        assert_eq!(archive_kind("app.log"), None);
+        assert_eq!(archive_kind("a.gz"), None);
+    }
+
+    #[test]
+    fn extract_command_quotes_paths() {
+        let cmd = build_extract_command("/srv/my app", "it's a.zip", "zip");
+        assert!(cmd.contains("unzip -o -q"), "{}", cmd);
+        assert!(cmd.contains("cd '/srv/my app'"), "{}", cmd);
+        assert!(
+            cmd.contains("'it'\\''s a.zip'"),
+            "目录/文件名的单引号必须转义: {}",
+            cmd
+        );
+        let t = build_extract_command("/opt", "x.tar.gz", "tgz");
+        assert!(t.contains("tar -xzf"), "{}", t);
+    }
+
+    #[test]
+    fn remote_path_validation_rejects_traversal_and_root() {
+        assert!(validate_remote_path("/tmp/a.zip").is_ok());
+        assert!(validate_remote_path("").is_err());
+        assert!(validate_remote_path("/").is_err());
+        assert!(validate_remote_path("relative/a.zip").is_err());
+        assert!(validate_remote_path("/tmp/../etc/a.zip").is_err());
+        // 只作用于文件本身，层级 1 是合法输入（与删除类规则区分）
+        assert!(validate_remote_path("/a.zip").is_ok());
     }
 }
