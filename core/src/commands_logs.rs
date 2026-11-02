@@ -70,7 +70,17 @@ pub async fn log_search_core(
     regex: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let result = core
-        .log_search(&preset_id, &keyword, lines, date.as_deref(), days, regex.unwrap_or(false))
+        // 第 7 个参数是 summary：GUI/Web 走原有上下文模式，固定 false。
+        // 这样能给 CLI/MCP 加统计能力，又不动 tauri/web 的命令签名（避免生成代码漂移）。
+        .log_search(
+            &preset_id,
+            &keyword,
+            lines,
+            date.as_deref(),
+            days,
+            regex.unwrap_or(false),
+            false,
+        )
         .await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }

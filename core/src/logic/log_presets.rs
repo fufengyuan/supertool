@@ -350,10 +350,21 @@ impl super::CoreService {
         date: Option<&str>,
         days: Option<u64>,
         regex_mode: bool,
+        summary: bool,
     ) -> Result<Value, String> {
         // 日期参数校验前置：非法 --date 曾被静默忽略并退化为「全量搜索」——用户以为
         // 在查某一天，实际拿到无关全量结果，且无任何提示。这里直接报错，避免误导排障结论。
         let date = normalize_search_date(date)?;
+        // 天数上限显式报错（历史实现是静默 min(30)，回显却是原值 —— 说的和做的不是一回事）。
+        if let Some(n) = days {
+            if n > MAX_SEARCH_DAYS {
+                return Err(format!(
+                    "--days {} 超出单次上限 {} 天。请分批查（例如 --date 逐天，或 --days {}），\
+                     否则会生成上万个 find 条件把远程 shell 拖死",
+                    n, MAX_SEARCH_DAYS, MAX_SEARCH_DAYS
+                ));
+            }
+        }
 
         let spec = LogKeywordSpec::parse(keyword, regex_mode);
         if spec.is_empty() {
@@ -401,8 +412,16 @@ impl super::CoreService {
             return Err(format!("预设 {} 没有配置日志路径", preset_id));
         }
 
-        let cmd = build_grep_command(&preset, keyword, lines, date.as_deref(), days, regex_mode);
+        let cmd = if summary {
+            build_count_command(&preset, keyword, date.as_deref(), days, regex_mode)
+        } else {
+            build_grep_command(&preset, keyword, lines, date.as_deref(), days, regex_mode)
+        };
         let mut matches = Vec::new();
+        // summary 模式：远程只回「文件|命中行数」，本地按日期聚合。
+        // 这样输出体积与命中数无关（几百字节），彻底避开 1MB 单命令输出上限 ——
+        // 上下文模式在 7 天窗口下必然撞上限，parse 完只剩 1 条 match，等于不可用。
+        let mut per_file_counts: Vec<(String, String, u64)> = Vec::new();
         // 是否有服务器命中输出截断（1MB 上限）——截断会让结果不完整，必须回传给用户，
         // 否则「只搜到 1 条」会被误读为「线上只发生过 1 次」。
         let mut truncated_any = false;
@@ -503,6 +522,16 @@ impl super::CoreService {
             };
             match output {
                 Ok(exec_result) => {
+                    if summary {
+                        if exec_result.truncated {
+                            truncated_any = true;
+                        }
+                        let sname = s["name"].as_str().unwrap_or("").to_string();
+                        for (path, count) in parse_count_output(&exec_result.output) {
+                            per_file_counts.push((path, sname.clone(), count));
+                        }
+                        continue;
+                    }
                     let lines = parse_grep_output(&exec_result.output, &spec);
                     let match_count = lines
                         .iter()
@@ -539,16 +568,32 @@ impl super::CoreService {
 
         // 检索范围回显：让「无匹配」可被区分为「线上确实没有」与「检索范围/截断异常」。
         // 缺了它，用户无从判断结果是否可信（曾因此把「没搜到」误读为「从未发生」）。
-        let total_matches: usize = matches
-            .iter()
-            .map(|m| m["matchCount"].as_u64().unwrap_or(0) as usize)
-            .sum();
+        let by_day = if summary {
+            summarize_by_day(&per_file_counts)
+        } else {
+            Vec::new()
+        };
+        let total_matches: usize = if summary {
+            by_day
+                .iter()
+                .map(|d| d["matches"].as_u64().unwrap_or(0) as usize)
+                .sum()
+        } else {
+            matches
+                .iter()
+                .map(|m| m["matchCount"].as_u64().unwrap_or(0) as usize)
+                .sum()
+        };
         let scope = json!({
             "logPaths": preset["logPath"].as_str().unwrap_or(""),
             "serverCount": server_ids.len(),
             "date": date,
             "days": days,
+            // 实际生效的天数 = 传入值（超上限已在上方报错），保证「回显 == 执行」
+            "effectiveDays": days,
+            "daysCap": MAX_SEARCH_DAYS,
             "contextLines": lines,
+            "summary": summary,
             "historical": date.is_some() || days.is_some(),
         });
 
@@ -562,6 +607,8 @@ impl super::CoreService {
         let mut resp = json!({
             "presetId": preset_id,
             "keyword": keyword,
+            "summary": summary,
+            "byDay": by_day,
             "matches": matches,
             "totalMatches": total_matches,
             "truncated": truncated_any,
@@ -762,6 +809,12 @@ fn shell_quote_path(p: &str) -> String {
     }
 }
 
+/// 单次历史查询允许的最大天数（显式上限，超了报错而不是静默夹断）。
+///
+/// 取值理由：按文件名日期匹配，一天一个轮转文件；365 天覆盖「查一年内某次故障」，
+/// 同时防止 --days 99999 生成上万个 find 条件把远程 shell 拖死。
+const MAX_SEARCH_DAYS: u64 = 365;
+
 /// 校验并归一化 `--date` 参数。
 ///
 /// 历史实现：`date_name_filters` 解析失败会返回空串，调用方见过滤条件为空就直接
@@ -800,7 +853,11 @@ fn date_name_filters(date: Option<&str>, days: Option<u64>) -> String {
             dates.push(parsed);
         }
     } else {
-        let n = days.unwrap_or(1).max(1).min(30) as i64;
+        // ★ 这里**不能**再夹断。历史上是 .min(30)，于是 --days 90 实际只查 30 天，
+        // 而 scope 回报的却是用户传的 90 —— 回显与真实执行不一致，用户以为查了 90 天。
+        // 2026-10-30 实测：--days 30/90/200 的结果行数几乎相同（35477/35474/35477）。
+        // 超上限由 log_search 入口显式报错（见 MAX_SEARCH_DAYS），绝不静默换语义。
+        let n = days.unwrap_or(1).max(1) as i64;
         for i in 0..n {
             dates.push(today - chrono::Duration::days(i));
         }
@@ -1001,6 +1058,141 @@ fn partial_failure_hint(failed: &[Value]) -> Option<String> {
             .collect::<Vec<_>>()
             .join("、")
     ))
+}
+
+/// 生成 summary 模式的「按文件计数」命令。
+///
+/// 与 build_grep_command 的区别：不返回日志内容，只返回「路径|命中行数」。
+/// 体积与命中数无关（每文件一行、几百字节），因此不可能撞 1MB 单命令输出上限 ——
+/// 而带上下文的搜索在 7 天窗口下必然撞上限、parse 完只剩 1 条 match，等于不可用。
+fn build_count_command(
+    preset: &Value,
+    keyword: &str,
+    date: Option<&str>,
+    days: Option<u64>,
+    regex_mode: bool,
+) -> String {
+    let log_type = preset["logType"].as_str().unwrap_or("file");
+    let log_path = preset["logPath"].as_str().unwrap_or("");
+    if log_type != "file" {
+        return format!(
+            "echo '{} 类型暂不支持 --summary 统计（历史按文件计数），请用 log tail 或普通 search'",
+            log_type
+        );
+    }
+    let spec = LogKeywordSpec::parse(keyword, regex_mode);
+    let escaped_kw = spec.pattern.replace('\'', "'\\''");
+    // $1=关键字，$2=当前文件；grep -c 无命中时退出码 1，用 || true 兜住，
+    // ${c:-0} 再兜一层（部分 busybox 上管道失败会让 c 为空）
+    let count_script = format!(
+        "case \"$2\" in *.gz) c=$(gzip -cd -- \"$2\" 2>/dev/null | grep -c {} -e \"$1\" || true) ;; *) c=$(grep -c {} -e \"$1\" -- \"$2\" 2>/dev/null || true) ;; esac; printf \"%s|%s\\n\" \"$2\" \"${{c:-0}}\"",
+        spec.grep_flag, spec.grep_flag
+    );
+    // 与既有实现一致用 \;（每文件一次 sh）：busybox find/sh 对 -exec ... + 支持不完整
+    let exec = format!("-exec sh -c '{}' sh '{}' {{}} \\;", count_script, escaped_kw);
+    let date_filter = if date.is_some() || days.is_some() {
+        date_name_filters(date, days)
+    } else {
+        String::new()
+    };
+    let paths: Vec<String> = log_path
+        .split('\n')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| p.trim().to_string())
+        .collect();
+    let cmds: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let q = shell_quote_path(p);
+            if date_filter.is_empty() {
+                format!(
+                    "DIR=$(dirname {}); BASE=$(basename {}); find \"$DIR\" -maxdepth 1 -type f \\( -name \"$BASE\" -o -name \"$BASE.*\" -o -name \"$BASE-*\" \\) -a {} 2>/dev/null",
+                    q, q, exec
+                )
+            } else {
+                format!(
+                    "DIR=$(dirname {}); BASE=$(basename {}); find \"$DIR\" -maxdepth 1 -type f \\( -name \"$BASE\" -o -name \"$BASE.*\" -o -name \"$BASE-*\" \\) -a {} -a {} 2>/dev/null",
+                    q, q, date_filter, exec
+                )
+            }
+        })
+        .collect();
+    cmds.join(" ; ")
+}
+
+/// 解析 summary 输出：每行「路径|命中行数」。无法解析的行直接丢弃（echo 提示等）。
+fn parse_count_output(output: &str) -> Vec<(String, u64)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (path, cnt) = line.rsplit_once('|')?;
+            let path = path.trim();
+            if path.is_empty() {
+                return None;
+            }
+            let cnt: u64 = cnt.trim().parse().ok()?;
+            Some((path.to_string(), cnt))
+        })
+        .collect()
+}
+
+/// 从文件名里取日期：优先 YYYY-MM-DD，其次 YYYYMMDD；取不到返回 None
+/// （调用方按「今天」处理 —— 未轮转的活动日志就是今天的数据）。
+fn date_from_filename(path: &str) -> Option<chrono::NaiveDate> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let b = name.as_bytes();
+    if b.len() >= 10 {
+        for i in 0..=(b.len() - 10) {
+            if let Ok(seg) = std::str::from_utf8(&b[i..i + 10]) {
+                if let Ok(d) = chrono::NaiveDate::parse_from_str(seg, "%Y-%m-%d") {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    if b.len() >= 8 {
+        for i in 0..=(b.len() - 8) {
+            let seg = &b[i..i + 8];
+            if seg.iter().all(|c| c.is_ascii_digit()) {
+                if let Ok(d) = chrono::NaiveDate::parse_from_str(
+                    std::str::from_utf8(seg).unwrap_or_default(),
+                    "%Y%m%d",
+                ) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 把「文件 → 命中数」按日期聚合成按天倒序的表（最近的在最前）。
+fn summarize_by_day(rows: &[(String, String, u64)]) -> Vec<Value> {
+    let today = chrono::Local::now().date_naive();
+    let mut agg: std::collections::BTreeMap<chrono::NaiveDate, (u64, Vec<Value>)> =
+        std::collections::BTreeMap::new();
+    for (path, server, count) in rows {
+        let d = date_from_filename(path).unwrap_or(today);
+        let entry = agg.entry(d).or_insert((0, Vec::new()));
+        entry.0 += *count;
+        if *count > 0 {
+            entry.1.push(json!({
+                "path": path,
+                "serverName": server,
+                "count": count,
+            }));
+        }
+    }
+    agg.into_iter()
+        .rev()
+        .map(|(d, (matches, files))| {
+            json!({
+                "date": d.format("%Y-%m-%d").to_string(),
+                "matches": matches,
+                "files": files,
+            })
+        })
+        .collect()
 }
 
 fn build_grep_command(
@@ -1282,6 +1474,133 @@ mod tests {
     // ==================== 时间参数校验（问题 2 回归） ====================
     // 历史缺陷：非法 --date 被静默忽略，date_name_filters 返回空串 → 调用方走全量分支，
     // 用户以为在查某一天却拿到全量结果。现在必须在入口报错。
+
+    /// 计数命令的壳层形状：这些片段错一个，--summary 就永远返回 0 命中。
+    /// 用 --nocapture 跑可以把整条命令打出来，便于在本地 shell 里复现。
+    #[test]
+    fn count_command_shape_is_executable() {
+        let preset = json!({
+            "logPath": "/var/log/app/server.log",
+            "logType": "file",
+        });
+        let cmd = build_count_command(&preset, "ERROR", None, Some(3), false);
+        println!("CMD>>>{}<<<", cmd);
+        assert!(cmd.contains("-exec sh -c"), "缺少 -exec：{cmd}");
+        assert!(cmd.contains("grep -c -F"), "计数必须用 grep -c 且保持 -F 字面量：{cmd}");
+        assert!(cmd.contains("printf"), "必须输出 path|count：{cmd}");
+        assert!(cmd.contains("-name \"$BASE.*\""), "必须覆盖轮转文件：{cmd}");
+        // 不含上下文参数：统计模式绝不能带 -C
+        assert!(!cmd.contains(" -C "), "统计模式不该带上下文：{cmd}");
+    }
+
+    /// 行为测试：生成的命令**真的能在 shell 里跑出计数**。
+    ///
+    /// 这是本模块唯一能抓住「引号把脚本切断」的测试。第一版写的是
+    /// printf '%s|%s\n'（单引号），而整段脚本已被 -exec sh -c '...' 的单引号
+    /// 包住 → 引号提前闭合、脚本静默失效：--summary 恒 0 命中且无任何报错。
+    /// 纯 contains 断言抓不到这种缺陷，必须在真实 shell 里执行一遍。
+    #[test]
+    fn count_command_actually_counts_in_a_real_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("app.log");
+        std::fs::write(&base, "INFO ok\nERROR one\nERROR two\n").expect("write active");
+        std::fs::write(
+            dir.path().join("app.log.2026-10-29"),
+            "ERROR three\nINFO ok\n",
+        )
+        .expect("write rotated");
+
+        let preset = json!({
+            "logPath": base.to_string_lossy().to_string(),
+            "logType": "file",
+        });
+        // 不传 date/days：不做日期过滤，直接验证「匹配 + 计数 + 输出」整条链路
+        let cmd = build_count_command(&preset, "ERROR", None, None, false);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("run count command");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let rows = parse_count_output(&stdout);
+        assert_eq!(
+            rows.iter()
+                .find(|(p, _)| p.ends_with("app.log"))
+                .map(|(_, c)| *c),
+            Some(2),
+            "活动日志应数到 2 行；实际输出：{stdout:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|(p, _)| p.ends_with("app.log.2026-10-29"))
+                .map(|(_, c)| *c),
+            Some(1),
+            "轮转日志应数到 1 行；实际输出：{stdout:?}"
+        );
+    }
+
+    #[test]
+    fn count_output_parses_and_ignores_noise() {
+        let out = "/var/log/a.log|12
+/var/log/a.log.2026-10-29.gz|7
+echo noise
+
+/var/log/zero.log|0
+";
+        let rows = parse_count_output(out);
+        assert_eq!(
+            rows,
+            vec![
+                ("/var/log/a.log".to_string(), 12),
+                ("/var/log/a.log.2026-10-29.gz".to_string(), 7),
+                ("/var/log/zero.log".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn date_from_filename_handles_both_naming_styles() {
+        assert_eq!(
+            date_from_filename("/var/log/app.log.2026-10-29.gz"),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 29)
+        );
+        assert_eq!(
+            date_from_filename("/var/log/app.log-20261028"),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 28)
+        );
+        assert_eq!(date_from_filename("/var/log/app.log"), None);
+        // 数字轮转（.1/.2）没有日期，不能瞎猜
+        assert_eq!(date_from_filename("/var/log/app.log.3.gz"), None);
+    }
+
+    #[test]
+    fn summary_groups_by_day_desc_and_sums() {
+        let today = chrono::Local::now().date_naive();
+        let rows = vec![
+            ("/var/log/app.log".to_string(), "s1".to_string(), 5u64),
+            ("/var/log/app.log.2026-10-29.gz".to_string(), "s1".to_string(), 7u64),
+            ("/var/log/app.log.2026-10-29.1.gz".to_string(), "s1".to_string(), 100u64),
+            ("/var/log/other.log.2026-10-28.gz".to_string(), "s2".to_string(), 0u64),
+        ];
+        let by_day = summarize_by_day(&rows);
+        // 最近的在最前
+        assert_eq!(by_day[0]["date"].as_str().unwrap(), today.format("%Y-%m-%d").to_string());
+        assert_eq!(by_day[0]["matches"].as_u64().unwrap(), 5);
+        // 同一天两个文件要合并，且只保留有命中的文件
+        let d29 = by_day
+            .iter()
+            .find(|d| d["date"].as_str().unwrap() == "2026-10-29")
+            .expect("2026-10-29 应存在");
+        assert_eq!(d29["matches"].as_u64().unwrap(), 107);
+        assert_eq!(d29["files"].as_array().unwrap().len(), 2);
+        // 0 命中的文件不进 files 列表
+        let d28 = by_day
+            .iter()
+            .find(|d| d["date"].as_str().unwrap() == "2026-10-28")
+            .expect("2026-10-28 应存在");
+        assert_eq!(d28["matches"].as_u64().unwrap(), 0);
+        assert!(d28["files"].as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn normalize_search_date_rejects_malformed_values() {

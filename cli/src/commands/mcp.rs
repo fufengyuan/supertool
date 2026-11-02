@@ -205,7 +205,7 @@ fn list_tools() -> Value {
              禁止表述为「未找到」「无记录」「未发生」；\
              ② 返回 failedCount>0 = 有服务器未被检索，结果不代表全貌，回答时必须声明「部分节点检索失败」，\
              禁止据此断定事件未发生；\
-             ③ truncated=true = 输出被截断结果不完整，需缩小范围重查。\
+             ③ truncated=true = 输出被截断结果不完整，需缩小范围重查（优先改用 summary=true 看每天命中数，或 lines=0 只要命中行）。\
              只有 failedCount=0 且 truncated=false 且 totalMatches=0 时，才允许说「该范围内没有记录」。\
              【参数】仅支持本工具列出的参数；最简用法 log search <preset_id> 'keyword'，\
              多关键词写 a|b（自动 OR 无需转义），历史日志用 date/days。\
@@ -216,7 +216,8 @@ fn list_tools() -> Value {
                 "lines": { "type": "integer", "description": "上下文行数（命中行前后各取 N 行），默认 50" },
                 "regex": { "type": "boolean", "description": "为 true 时整串按 ERE 正则匹配，默认按字面量" },
                 "date": { "type": "string", "description": "查指定日期 YYYY-MM-DD 的轮转日志（含归档），格式非法会报错" },
-                "days": { "type": "integer", "description": "查最近 N 天（含今天）的日志，默认只查当前日志文件" },
+                "days": { "type": "integer", "description": "查最近 N 天（含今天）的日志，上限 365；超上限报错不静默" },
+                "summary": { "type": "boolean", "description": "只返回按天/按文件的命中行数统计（不返回日志内容）。窗口大于 3 天或 truncated=true 时必须用它，否则输出会被 1MB 上限截断" },
             }),
             &["preset", "keyword"],
         ),
@@ -564,9 +565,10 @@ async fn log_search(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> 
     // 历史查询参数与 CLI/GUI 对齐：此前 MCP 不透传，工具调用方无法查轮转日志
     let date = args.get("date").and_then(|v| v.as_str());
     let days = args.get("days").and_then(|v| v.as_u64());
+    let summary = args.get("summary").and_then(|v| v.as_bool()).unwrap_or(false);
     let id = resolve_preset(rt, preset).await?;
     rt.core
-        .log_search(&id, &keyword, lines, date, days, regex)
+        .log_search(&id, &keyword, lines, date, days, regex, summary)
         .await
 }
 

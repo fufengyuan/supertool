@@ -49,6 +49,10 @@ pub fn print_guide() {
     println!("    stool git pull --path <repo>        stool git push --path <repo>");
     println!("  日志管理:");
     println!("    stool log list [-j]                 stool log search <id> 'keyword'");
+    println!("    stool log search <id> 'kw' --days 7 --summary     最近 7 天：只看每天命中行数（大窗口首选，不会截断）");
+    println!("    stool log search <id> 'kw' --days 7 --match-only  最近 7 天：只要命中行，不要上下文");
+    println!("    · -l 是「命中行前后各几行上下文」，不是条数；--days 上限 365，超了直接报错；");
+    println!("    · 大窗口别用默认 -l 50：会撞 1MB 单命令输出上限被截断，结果不完整。");
     println!("    stool log search <id> 'kw' --date 2026-08-06   历史轮转日志");
     println!("    stool log search <id> 'kw' --days 7            最近 7 天");
     println!("    stool log search <id> '购卡|PrepaidCard'        多关键词 OR");

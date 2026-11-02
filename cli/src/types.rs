@@ -800,9 +800,18 @@ pub enum LogCommands {
         preset_id: String,
         /// 搜索关键字（含 | 时按多关键词 OR 拆分，各关键词共享 -l 行数配额）
         keyword: String,
-        /// 上下文行数：命中行前后各取 N 行一起返回（search 专用；结果行数为此值的数倍）
+        /// 上下文行数：命中行前后各取 N 行一起返回（不是「返回几条命中」！）
+        ///
+        /// 窗口一大就爆量：--days 7 配默认 50 实测 19114 行，并会撞 1MB 单命令输出上限
+        /// 被截断（parse 完只剩 1 条 match）。大窗口请改用 --summary 或 --match-only。
         #[arg(short = 'l', long, default_value = "50")]
         lines: usize,
+        /// 只要命中行、不要上下文（等价 -l 0）
+        #[arg(long)]
+        match_only: bool,
+        /// 只统计每天/每文件的命中行数，不返回日志内容（窗口大时首选；输出极小不会截断）
+        #[arg(long)]
+        summary: bool,
         /// 搜索历史日志：指定日期 YYYY-MM-DD（查该天写入的轮转日志文件）
         #[arg(long, conflicts_with = "days")]
         date: Option<String>,

@@ -81,6 +81,8 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
             preset_id,
             keyword,
             lines,
+            match_only,
+            summary,
             date,
             days,
             json,
@@ -88,9 +90,19 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
         } => {
             runtime.set_json(*json);
             let actual_id = resolve_preset_id(runtime, preset_id).await?;
+            // --match-only 就是 -l 0 的显式写法：不再要求用户猜「-l 是上下文还是条数」
+            let context_lines = if *match_only { 0 } else { *lines };
             let resp: serde_json::Value = runtime
                 .core
-                .log_search(&actual_id, keyword, *lines, date.as_deref(), *days, *regex)
+                .log_search(
+                    &actual_id,
+                    keyword,
+                    context_lines,
+                    date.as_deref(),
+                    *days,
+                    *regex,
+                    *summary,
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
 
@@ -108,6 +120,7 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
             if let Some(scope) = resp.get("scope").filter(|v| !v.is_null()) {
                 let servers = scope.get("serverCount").and_then(|v| v.as_u64()).unwrap_or(0);
                 let ctx = scope.get("contextLines").and_then(|v| v.as_u64()).unwrap_or(0);
+                let is_summary = scope.get("summary").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut range = String::from("当前日志文件");
                 if let Some(d) = scope.get("date").and_then(|v| v.as_str()) {
                     range = format!("日期 {}", d);
@@ -115,11 +128,17 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                     range = format!("最近 {} 天", n);
                 }
                 println!(
-                    "  📋 检索范围: {} 台服务器 · {} · 命中行前后各 {} 行上下文{}",
+                    "  📋 检索范围: {} 台服务器 · {} · {}{}",
                     servers,
                     range,
-                    ctx,
-                    if range.contains("当前日志文件") { "" } else { "（含轮转归档）" }
+                    if is_summary {
+                        "按天统计命中行数（不返回内容，含轮转归档）".to_string()
+                    } else if ctx == 0 {
+                        "仅命中行（无上下文）".to_string()
+                    } else {
+                        format!("命中行前后各 {} 行上下文", ctx)
+                    },
+                    if is_summary || range.contains("当前日志文件") { "" } else { "（含轮转归档）" }
                 );
                 // 多关键词 OR 时 grep -E 的命中行与上下文行按出现顺序共用同一份输出，
                 // 排在后的关键词更容易被输出上限挤出——说明清楚以免用户误以为各查一份
@@ -131,10 +150,49 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
             println!("  {}", "─".repeat(60));
             if resp.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false) {
                 println!(
-                    "  🚨 输出超过单次上限已被截断，结果不完整！请缩小范围（加 --date/--days）或降低 -l"
+                    "  🚨 输出超过单次上限已被截断，结果不完整！改法：① 加 --summary 只看每天命中数（输出极小、不会截断） ② 加 --match-only 去掉上下文的 50 倍放大 ③ 用 --date 指定单天"
                 );
                 println!("  {}", "─".repeat(60));
             }
+            // 统计模式：只出「按天命中数」表，再让用户挑一天下钻。
+            // 这是「最近 N 天」最合适的入口 —— 大窗口下上下文模式必然被 1MB 输出上限切碎。
+            if resp.get("summary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let by_day = resp
+                    .get("byDay")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                println!("  {}", "─".repeat(60));
+                if by_day.is_empty() {
+                    println!("  0 命中（该范围内没有任何文件命中该关键字）");
+                }
+                for d in &by_day {
+                    let date = d.get("date").and_then(|v| v.as_str()).unwrap_or("-");
+                    let n = d.get("matches").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let files = d
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    println!("  {}  {:>9} 行  ({} 个文件)", date, n, files.len());
+                    for f in files.iter().take(5) {
+                        let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        let c = f.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        println!("      {:>9}  {}", c, path);
+                    }
+                    if files.len() > 5 {
+                        println!("      ... 另 {} 个文件", files.len() - 5);
+                    }
+                }
+                println!("  {}", "─".repeat(60));
+                let total = resp.get("totalMatches").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!(
+                    "  合计 {} 行命中。下钻某天：stool log search {} '{}' --date <上面的日期>",
+                    total, preset_id, keyword
+                );
+                return Ok(());
+            }
+
             if let Some(matches) = resp.get("matches").and_then(|v| v.as_array()) {
                 for r in matches {
                     let sname = r.get("serverName").and_then(|v| v.as_str()).unwrap_or("");
