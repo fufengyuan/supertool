@@ -108,7 +108,12 @@ pub async fn test_ai_model_raw(
             "latencyMs": started.elapsed().as_millis() as u64,
             "reply": llm::clip(&turn.text, 200),
         })),
-        Err(e) => Ok(json!({ "ok": false, "error": e })),
+        Err(e) => Ok(json!({
+            "ok": false,
+            // 必须带上提供商名：前端对探测失败只有一条提示，缺了它用户不知道
+            // 是哪个模型/网关不通（曾实测：返回「模型返回 502：」但看不出是哪个提供商）。
+            "error": format!("{}：{}", route.provider_name, e),
+        })),
     }
 }
 
