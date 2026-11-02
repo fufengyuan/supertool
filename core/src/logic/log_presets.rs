@@ -422,6 +422,8 @@ impl super::CoreService {
         // 这样输出体积与命中数无关（几百字节），彻底避开 1MB 单命令输出上限 ——
         // 上下文模式在 7 天窗口下必然撞上限，parse 完只剩 1 条 match，等于不可用。
         let mut per_file_counts: Vec<(String, String, u64)> = Vec::new();
+        // 诊断行（#DIR/#BASE/find 报错）：0 命中时用来区分「没文件」和「命令失败」
+        let mut diagnostics: Vec<String> = Vec::new();
         // 是否有服务器命中输出截断（1MB 上限）——截断会让结果不完整，必须回传给用户，
         // 否则「只搜到 1 条」会被误读为「线上只发生过 1 次」。
         let mut truncated_any = false;
@@ -530,6 +532,7 @@ impl super::CoreService {
                         for (path, count) in parse_count_output(&exec_result.output) {
                             per_file_counts.push((path, sname.clone(), count));
                         }
+                        diagnostics.extend(parse_count_diagnostics(&exec_result.output));
                         continue;
                     }
                     let lines = parse_grep_output(&exec_result.output, &spec);
@@ -609,6 +612,9 @@ impl super::CoreService {
             "keyword": keyword,
             "summary": summary,
             "byDay": by_day,
+            // 只在 0 命中时回传诊断：#DIR/#BASE/#LS/#FILES 用来区分
+            // 「目录不对 / 没匹配到文件 / 匹配到了但没命中」。有结果时不需要噪音。
+            "diagnostics": if total_matches == 0 { diagnostics } else { Vec::new() },
             "matches": matches,
             "totalMatches": total_matches,
             "truncated": truncated_any,
@@ -838,12 +844,46 @@ fn normalize_search_date(date: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
+/// 生成 shell case 的日期通配分支（替代 find -name）。
+///
+/// 为什么不用 find：生产机实测 find DIR -maxdepth 1 只打印目录本身、枚举不到子项
+/// （同机 ls 正常），于是所有历史查询静默 0 命中 —— 症状与「目录里真没文件」一样，
+/// 排查代价极高。shell 通配由 shell 自己展开，不依赖 find 的实现。
+fn shell_date_case_pattern(date: Option<&str>, days: Option<u64>) -> String {
+    // 既没给 --date 也没给 --days = 查「当前日志文件」，不做任何文件名日期过滤。
+    // （早期漏了这个早退，会把无日期参数误当成「只看今天」，把活动日志也过滤掉。）
+    if date.is_none() && days.is_none() {
+        return String::new();
+    }
+    if date.is_none() {
+        let n = days.unwrap_or(1).max(1).min(MAX_SEARCH_DAYS) as i64;
+        let today = chrono::Local::now().date_naive();
+        let mut parts: Vec<String> = Vec::new();
+        for i in 0..n {
+            let d = today - chrono::Duration::days(i);
+            parts.push(format!("*{}*", d.format("%Y-%m-%d")));
+            parts.push(format!("*{}*", d.format("%Y%m%d")));
+        }
+        return parts.join("|");
+    }
+    let Some(date) = date else {
+        return String::new();
+    };
+    let Ok(d) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
+        return String::new();
+    };
+    let mut parts = vec![format!("*{}*", d.format("%Y-%m-%d"))];
+    parts.push(format!("*{}*", d.format("%Y%m%d")));
+    parts.join("|")
+}
+
 /// 生成历史轮转日志的 find -name 匹配条件（按文件名中的日期后缀对齐，而非 mtime）。
 ///
 /// 背景：gzip 轮转日志的文件名后缀等于「数据日期」，而 mtime 是「压缩/轮转时间」（多为次日），
 /// 旧实现用 `-newermt` 按 mtime 匹配会有一天的数据偏移（搜 08-19 命中 08-18 数据）。
 /// 这里改为匹配文件名后缀，常见两种命名：`app.log.2026-08-06(.gz)` 与 `app.log-20260806(.gz)`；
 /// 当日日期同时出现在未轮转（无日期后缀）的活动日志中，故当天额外纳入 `$BASE`。
+#[allow(dead_code)]
 fn date_name_filters(date: Option<&str>, days: Option<u64>) -> String {
     let today = chrono::Local::now().date_naive();
     let today_iso = today.format("%Y-%m-%d").to_string();
@@ -1082,19 +1122,8 @@ fn build_count_command(
     }
     let spec = LogKeywordSpec::parse(keyword, regex_mode);
     let escaped_kw = spec.pattern.replace('\'', "'\\''");
-    // $1=关键字，$2=当前文件；grep -c 无命中时退出码 1，用 || true 兜住，
-    // ${c:-0} 再兜一层（部分 busybox 上管道失败会让 c 为空）
-    let count_script = format!(
-        "case \"$2\" in *.gz) c=$(gzip -cd -- \"$2\" 2>/dev/null | grep -c {} -e \"$1\" || true) ;; *) c=$(grep -c {} -e \"$1\" -- \"$2\" 2>/dev/null || true) ;; esac; printf \"%s|%s\\n\" \"$2\" \"${{c:-0}}\"",
-        spec.grep_flag, spec.grep_flag
-    );
-    // 与既有实现一致用 \;（每文件一次 sh）：busybox find/sh 对 -exec ... + 支持不完整
-    let exec = format!("-exec sh -c '{}' sh '{}' {{}} \\;", count_script, escaped_kw);
-    let date_filter = if date.is_some() || days.is_some() {
-        date_name_filters(date, days)
-    } else {
-        String::new()
-    };
+    let case_pat = shell_date_case_pattern(date, days);
+
     let paths: Vec<String> = log_path
         .split('\n')
         .filter(|p| !p.trim().is_empty())
@@ -1104,20 +1133,65 @@ fn build_count_command(
         .iter()
         .map(|p| {
             let q = shell_quote_path(p);
-            if date_filter.is_empty() {
-                format!(
-                    "DIR=$(dirname {}); BASE=$(basename {}); find \"$DIR\" -maxdepth 1 -type f \\( -name \"$BASE\" -o -name \"$BASE.*\" -o -name \"$BASE-*\" \\) -a {} 2>/dev/null",
-                    q, q, exec
-                )
+            let date_clause = if case_pat.is_empty() {
+                String::new()
             } else {
-                format!(
-                    "DIR=$(dirname {}); BASE=$(basename {}); find \"$DIR\" -maxdepth 1 -type f \\( -name \"$BASE\" -o -name \"$BASE.*\" -o -name \"$BASE-*\" \\) -a {} -a {} 2>/dev/null",
-                    q, q, date_filter, exec
-                )
-            }
+                format!("case \"$f\" in {} ) ;; *) continue ;; esac; ", case_pat)
+            };
+            // 纯 shell 通配枚举：不依赖 find（生产机上 find 枚举不到子项，见
+            // shell_date_case_pattern 的注释）。-f/-L 双判据兼容「普通文件」与「符号链接」。
+            // 尾行 #FILES 是探针：本次实际参与统计的文件数，用来区分「没文件」与「没命中」。
+            format!(
+                "DIR=$(dirname {q}); BASE=$(basename {q}); echo \"#DIR $DIR\"; echo \"#BASE $BASE\"; echo \"#LS\" $(ls -1 \"$DIR\" 2>&1 | wc -l); n=0; for f in \"$DIR\"/\"$BASE\" \"$DIR\"/\"$BASE\".* \"$DIR\"/\"$BASE\"-*; do [ -f \"$f\" ] || [ -L \"$f\" ] || continue; {date_clause}case \"$f\" in *.gz) c=$(gzip -cd -- \"$f\" 2>/dev/null | grep -c {flag} -e '{kw}' || true) ;; *) c=$(grep -c {flag} -e '{kw}' -- \"$f\" 2>/dev/null || true) ;; esac; n=$((n+1)); printf \"%s|%s\\n\" \"$f\" \"${{c:-0}}\"; done; echo \"#FILES $n\"",
+                q = q,
+                date_clause = date_clause,
+                flag = spec.grep_flag,
+                kw = escaped_kw,
+            )
         })
         .collect();
     cmds.join(" ; ")
+}
+
+/// 收集 summary 输出里的诊断行：#DIR / #BASE 回显，以及 find 的报错（No such file 等）。
+///
+/// 0 命中必须能区分「目录里确实没有匹配文件」与「命令根本没跑对」。
+/// 生产机踩过：HOME 未展开导致路径成了 /logs，find 报错被 2>/dev/null 吞掉，
+/// 用户只看到一句「搜不到」。
+fn parse_count_diagnostics(output: &str) -> Vec<String> {
+    // 口径：**任何不能被解析成「路径|数字」的行**都是诊断信息。
+    // 错误行优先（find/grep 不可用、目录不存在、权限不足），其余按出现顺序补足，
+    // 上限 12 条 —— 太小的上限会把真正的错误挤出视野（踩过：8 条里全是 # 探针行）。
+    let mut errors: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let parseable = match t.rsplit_once('|') {
+            Some((path, cnt)) => !path.trim().is_empty() && cnt.trim().parse::<u64>().is_ok(),
+            None => false,
+        };
+        if parseable {
+            continue;
+        }
+        let looks_like_error = t.contains("not found")
+            || t.contains("No such file")
+            || t.contains("Permission denied")
+            || t.contains("error")
+            || t.contains("error");
+        if looks_like_error {
+            if !errors.contains(&t.to_string()) {
+                errors.push(t.to_string());
+            }
+        } else if !others.contains(&t.to_string()) {
+            others.push(t.to_string());
+        }
+    }
+    errors.extend(others);
+    errors.truncate(12);
+    errors
 }
 
 /// 解析 summary 输出：每行「路径|命中行数」。无法解析的行直接丢弃（echo 提示等）。
@@ -1303,14 +1377,19 @@ fn build_grep_command(
             // 解压分支（gz_exec）自解压 *.gz，其余经 sh -c 透传 grep 直读，
             //  2>/dev/null 抑制 gzip 的 "not in gzip format" 噪音
             if date.is_some() || days.is_some() {
-                let date_filter = date_name_filters(date, days);
-                if !date_filter.is_empty() {
+                let case_pat = shell_date_case_pattern(date, days);
+                if !case_pat.is_empty() {
+                    // 与统计路径保持一致：纯 shell 通配 + 不依赖 find（原因见
+                    // shell_date_case_pattern 注释）。gz 分支自解压，其余直读。
                     let cmds: Vec<String> = paths
                         .iter()
                         .map(|p| {
+                            let q = shell_quote_path(p);
                             format!(
-                                "DIR=$(dirname {}); BASE=$(basename {}); find \"$DIR\" -maxdepth 1 -type f \\( -name \"$BASE\" -o -name \"$BASE.*\" -o -name \"$BASE-*\" \\) -a {} -a {} 2>/dev/null",
-                                q(p), q(p), date_filter, gz_exec,
+                                "DIR=$(dirname {q}); BASE=$(basename {q}); for f in \"$DIR\"/\"$BASE\" \"$DIR\"/\"$BASE\".* \"$DIR\"/\"$BASE\"-*; do [ -f \"$f\" ] || [ -L \"$f\" ] || continue; case \"$f\" in {pat}) ;; *) continue ;; esac; case \"$f\" in *.gz) gzip -cd -- \"$f\" 2>/dev/null | {grep} ;; *) {grep} -- \"$f\" 2>/dev/null ;; esac; done",
+                                q = q,
+                                pat = case_pat,
+                                grep = grep,
                             )
                         })
                         .collect();
@@ -1475,8 +1554,6 @@ mod tests {
     // 历史缺陷：非法 --date 被静默忽略，date_name_filters 返回空串 → 调用方走全量分支，
     // 用户以为在查某一天却拿到全量结果。现在必须在入口报错。
 
-    /// 计数命令的壳层形状：这些片段错一个，--summary 就永远返回 0 命中。
-    /// 用 --nocapture 跑可以把整条命令打出来，便于在本地 shell 里复现。
     #[test]
     fn count_command_shape_is_executable() {
         let preset = json!({
@@ -1485,20 +1562,34 @@ mod tests {
         });
         let cmd = build_count_command(&preset, "ERROR", None, Some(3), false);
         println!("CMD>>>{}<<<", cmd);
-        assert!(cmd.contains("-exec sh -c"), "缺少 -exec：{cmd}");
-        assert!(cmd.contains("grep -c -F"), "计数必须用 grep -c 且保持 -F 字面量：{cmd}");
-        assert!(cmd.contains("printf"), "必须输出 path|count：{cmd}");
-        assert!(cmd.contains("-name \"$BASE.*\""), "必须覆盖轮转文件：{cmd}");
-        // 不含上下文参数：统计模式绝不能带 -C
-        assert!(!cmd.contains(" -C "), "统计模式不该带上下文：{cmd}");
+        // 不再依赖 find（生产机 find 失效的回归锁）
+        assert!(!cmd.contains("find "), "历史查询不应再依赖 find：{cmd}");
+        assert!(cmd.contains("for f in "), "应使用 shell 通配循环：{cmd}");
+        assert!(
+            cmd.contains("[ -f \"$f\" ] || [ -L \"$f\" ]"),
+            "需同时接受普通文件与符号链接：{cmd}"
+        );
+        assert!(cmd.contains("case \"$f\" in *20"), "应有日期通配过滤：{cmd}");
+        assert!(cmd.contains("gzip -cd -- \"$f\""), "gz 必须自解压：{cmd}");
+        assert!(cmd.contains("printf \"%s|%s") && cmd.contains("\"$f\""), "必须输出 path|count：{cmd}");
+        assert!(cmd.contains("${c:-0}"), "计数值要有兜底：{cmd}");
+        assert!(cmd.contains("#FILES"), "应回传参与统计的文件数（诊断）：{cmd}");
     }
 
-    /// 行为测试：生成的命令**真的能在 shell 里跑出计数**。
-    ///
-    /// 这是本模块唯一能抓住「引号把脚本切断」的测试。第一版写的是
-    /// printf '%s|%s\n'（单引号），而整段脚本已被 -exec sh -c '...' 的单引号
-    /// 包住 → 引号提前闭合、脚本静默失效：--summary 恒 0 命中且无任何报错。
-    /// 纯 contains 断言抓不到这种缺陷，必须在真实 shell 里执行一遍。
+    /// 日期通配分支：--date 单天；--days 展开成 N 天 × 两种命名。
+    #[test]
+    fn shell_date_case_pattern_covers_both_naming_styles() {
+        let one = shell_date_case_pattern(Some("2026-11-01"), None);
+        assert!(one.contains("*2026-11-01*"), "{}", one);
+        assert!(one.contains("*20261101*"), "{}", one);
+
+        let three = shell_date_case_pattern(None, Some(3));
+        assert_eq!(three.matches('*').count(), 12, "3 天 × 2 命名 × 2 星号：{}", three);
+
+        // 非法日期不应产出能匹配一切的空分支
+        assert!(shell_date_case_pattern(Some("2026-13-99"), None).is_empty());
+    }
+
     #[test]
     fn count_command_actually_counts_in_a_real_shell() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1641,7 +1732,7 @@ echo noise
         assert!(normalize_search_date(Some("2026/09/11")).is_err());
         // 而合法日期必须产出带日期过滤的历史命令
         let cmd = build_grep_command(&preset, "kw", 0, Some("2026-09-11"), None, false);
-        assert!(cmd.contains("find"), "历史查询应走 find 分支: {cmd}");
+        assert!(cmd.contains("for f in "), "历史查询应走 shell 通配分支: {cmd}");
         assert!(cmd.contains("2026-09-11"), "应含日期过滤条件: {cmd}");
     }
 
@@ -1801,11 +1892,14 @@ echo noise
         let cmd = build_grep_command(&preset, "支付下单", 0, Some("2026-08-18"), None, false);
         assert!(!cmd.contains("newermt"), "不应再按 mtime 匹配: {}", cmd);
         assert!(cmd.contains("gzip -cd"), "应含 gz 解压分支: {}", cmd);
-        assert!(cmd.contains("-name \"*2026-08-18*\"") || cmd.contains("-name \"*20260818*\""),
-            "应按文件名后缀日期过滤: {}", cmd);
-        // 关键字以位置参数 "$1" 传入（历史分支脚本内不直接内嵌关键字）
-        assert!(cmd.contains("sh -c ") && cmd.contains("'支付下单'"),
-            "应使用 sh -c 分支且关键字以位置参数传入: {}", cmd);
+        // 日期过滤改为 shell case 通配（不再依赖 find -name）
+        assert!(
+            cmd.contains("case \"$f\" in *2026-08-18*") || cmd.contains("*20260818*"),
+            "应按文件名后缀日期过滤: {}",
+            cmd
+        );
+        // 关键字内联在 -e 里（不再走 sh -c 位置参数）
+        assert!(cmd.contains("-e '支付下单'"), "关键字应内联传入: {}", cmd);
     }
 
     #[test]

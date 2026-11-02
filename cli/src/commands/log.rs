@@ -165,6 +165,7 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                 println!("  {}", "─".repeat(60));
                 if by_day.is_empty() {
                     println!("  0 命中（该范围内没有任何文件命中该关键字）");
+                    print_diagnostics(&resp);
                 }
                 for d in &by_day {
                     let date = d.get("date").and_then(|v| v.as_str()).unwrap_or("-");
@@ -175,10 +176,22 @@ pub async fn cmd_log(runtime: &mut CliRuntime, action: &LogCommands) -> Result<(
                         .cloned()
                         .unwrap_or_default();
                     println!("  {}  {:>9} 行  ({} 个文件)", date, n, files.len());
+                    // 多机预设里同一个路径会在每台机器各出现一次，只打路径会看着像重复行
+                    let multi_server = resp
+                        .get("scope")
+                        .and_then(|s| s.get("serverCount"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        > 1;
                     for f in files.iter().take(5) {
                         let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
                         let c = f.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                        println!("      {:>9}  {}", c, path);
+                        if multi_server {
+                            let sname = f.get("serverName").and_then(|v| v.as_str()).unwrap_or("");
+                            println!("      {:>9}  {}:{}", c, sname, path);
+                        } else {
+                            println!("      {:>9}  {}", c, path);
+                        }
                     }
                     if files.len() > 5 {
                         println!("      ... 另 {} 个文件", files.len() - 5);
@@ -367,3 +380,21 @@ async fn resolve_preset_id(runtime: &mut CliRuntime, preset_id: &str) -> Result<
     }
     Ok(preset_id.to_string())
 }
+
+/// 打印 0 命中的检索诊断（#DIR/#BASE/#LS/#FILES）。
+///
+/// 有它才能区分三种「0 命中」：目录不对/无权限、匹配到 0 个文件、匹配到了但关键字没命中。
+/// 生产机上就是因为没有这层信息，把「命令没跑对」当成了「线上没发生」。
+fn print_diagnostics(resp: &serde_json::Value) {
+    let Some(diags) = resp.get("diagnostics").and_then(|v| v.as_array()) else {
+        return;
+    };
+    if diags.is_empty() {
+        return;
+    }
+    println!("  \u{1F50E} 检索诊断（0 命中的原因线索）：");
+    for d in diags.iter().filter_map(|v| v.as_str()) {
+        println!("      {}", d);
+    }
+}
+
