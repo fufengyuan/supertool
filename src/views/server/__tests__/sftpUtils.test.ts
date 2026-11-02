@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { isArchiveName, joinRemotePath, base64ToText } from '../sftpUtils'
+import { isArchiveName, joinRemotePath, base64ToText, openActionForFile, EDITOR_MAX_BYTES } from '../sftpUtils'
 
 /**
  * 双击行为的三个判据 —— 错了都不会报错，只会「静默不工作」：
@@ -21,11 +21,38 @@ describe('isArchiveName', () => {
     expect(isArchiveName('ROOT.war')).toBe(true)
   })
 
+  it('单文件压缩也要识别（日志轮转产物就是它）', () => {
+    // 用户实测反馈：yudao-server.log.2026-11-01.0.gz 双击直接进编辑器，
+    // 因为清单里只有 .tar.gz 没有 .gz —— 单文件压缩被漏掉了
+    expect(isArchiveName('yudao-server.log.2026-11-01.0.gz')).toBe(true)
+    expect(isArchiveName('a.GZ')).toBe(true)
+    expect(isArchiveName('a.bz2')).toBe(true)
+    expect(isArchiveName('a.xz')).toBe(true)
+    expect(isArchiveName('a.zst')).toBe(true)
+  })
+
   it('不把普通文件误判成压缩包', () => {
     expect(isArchiveName('app.log')).toBe(false)
-    expect(isArchiveName('a.gz')).toBe(false)
     expect(isArchiveName('zip')).toBe(false)
     expect(isArchiveName('')).toBe(false)
+  })
+})
+
+describe('openActionForFile', () => {
+  it('目录 → 进入；压缩包 → 解压（含单文件 gz）', () => {
+    expect(openActionForFile({ name: 'sub', type: 'directory' })).toBe('enter')
+    expect(openActionForFile({ name: 'a.zip', type: 'file' })).toBe('extract')
+    expect(openActionForFile({ name: 'base.log.0.gz', type: 'file' })).toBe('extract')
+  })
+
+  it('普通文件 → 编辑器', () => {
+    expect(openActionForFile({ name: 'base.log', type: 'file', size: 1024 })).toBe('editor')
+  })
+
+  it('超大文件不进编辑器（避免几十 MB base64 进内存卡界面）', () => {
+    expect(openActionForFile({ name: 'big.log', type: 'file', size: EDITOR_MAX_BYTES + 1 })).toBe('too-large')
+    // 压缩包优先于体积：解压是服务端操作，与本地内存无关
+    expect(openActionForFile({ name: 'big.zip', type: 'file', size: 999 * 1024 * 1024 })).toBe('extract')
   })
 })
 

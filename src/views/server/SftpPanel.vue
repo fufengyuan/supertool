@@ -256,6 +256,9 @@
       <div v-else-if="editorBinary" class="flex flex-1 flex-col items-center justify-center gap-3 text-xs text-base-content/60">
         <SvgIcon name="warning" size="32" class="text-warning/70" />
         <p>该文件不是文本（含二进制字节或非 UTF-8），无法在编辑器里编辑。</p>
+        <p class="text-[11px] text-base-content/45">
+          如果它其实是压缩包（扩展名不常见），双击不会解压 —— 请下载到本地处理。
+        </p>
         <button class="btn btn-sm btn-ghost" @click="downloadFile(editorFile)">下载到本地</button>
       </div>
       <textarea
@@ -281,7 +284,7 @@ import { writeFile, mkdir, remove, readDir, stat } from '@tauri-apps/plugin-fs';
 import { confirm } from '@tauri-apps/plugin-dialog';
 import { useToast } from '../../composables/useToast';
 import { useErrorHandler } from '../../composables/useErrorHandler';
-import { isArchiveName, joinRemotePath, base64ToText } from './sftpUtils';
+import { openActionForFile, joinRemotePath, base64ToText } from './sftpUtils';
 
 interface SftpFile {
   name: string;
@@ -632,15 +635,24 @@ const editorFile = ref<any>(null)
 const editorPath = ref('')
 
 async function handleDoubleClick(file: any) {
-  if (file.type === 'directory') {
-    enterDir(file);
-    return;
+  // 类型判断收敛在 openActionForFile（可单测），事件里不再散落 if：
+  // 目录 > 压缩包（含 .gz/.bz2/.xz/.zst 单文件压缩）> 过大文件 > 编辑器
+  const action = openActionForFile(file)
+  if (action === 'enter') {
+    enterDir(file)
+    return
   }
-  if (isArchiveName(file.name)) {
-    await extractArchive(file);
-    return;
+  if (action === 'extract') {
+    await extractArchive(file)
+    return
   }
-  await openFileEditor(file);
+  if (action === 'too-large') {
+    toast.warning(
+      `${file.name} 体积 ${formatSize(file.size)} 超过编辑器上限（2MB），未打开。可用右侧「下载」按钮取回本地查看。`,
+    )
+    return
+  }
+  await openFileEditor(file)
 }
 
 async function openFileEditor(file: any) {

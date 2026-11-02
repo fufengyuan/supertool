@@ -644,6 +644,9 @@ fn validate_remote_path(path: &str) -> Result<&str, String> {
 /// 归档扩展名 → 解压方式。None = 不支持自动解压。
 fn archive_kind(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
+    // ★ 顺序敏感：多段后缀必须排在单段之前，否则 a.tar.gz 会先命中 .gz。
+    // 单文件压缩（.gz/.bz2/.xz/.zst）也要支持：日志轮转出来的
+    // xxx.log.2026-11-01.0.gz 就是单文件 gzip，用户双击的期望就是解压出明文。
     for (suffix, kind) in [
         (".tar.gz", "tgz"),
         (".tgz", "tgz"),
@@ -655,6 +658,10 @@ fn archive_kind(name: &str) -> Option<&'static str> {
         (".zip", "zip"),
         (".jar", "zip"),
         (".war", "zip"),
+        (".gz", "gzip"),
+        (".bz2", "bzip2"),
+        (".xz", "xz"),
+        (".zst", "zstd"),
     ] {
         if lower.ends_with(suffix) {
             return Some(kind);
@@ -672,6 +679,11 @@ fn build_extract_command(dir: &str, file_name: &str, kind: &str) -> String {
         "tgz" => format!("cd {} && tar -xzf {} 2>&1", d, f),
         "tbz2" => format!("cd {} && tar -xjf {} 2>&1", d, f),
         "txz" => format!("cd {} && tar -xJf {} 2>&1", d, f),
+        // 单文件压缩：-k 保留原压缩包（否则解压完包就没了，用户会以为文件丢失）
+        "gzip" => format!("cd {} && gzip -dk -- {} 2>&1", d, f),
+        "bzip2" => format!("cd {} && bzip2 -dk -- {} 2>&1", d, f),
+        "xz" => format!("cd {} && xz -dk -- {} 2>&1", d, f),
+        "zstd" => format!("cd {} && zstd -d --keep -- {} 2>&1", d, f),
         _ => format!("cd {} && tar -xf {} 2>&1", d, f),
     }
 }
@@ -691,10 +703,16 @@ mod sftp_archive_tests {
         assert_eq!(archive_kind("a.tar"), Some("tar"));
         // jar/war 本质是 zip，双击解压对运维很实用
         assert_eq!(archive_kind("server.jar"), Some("zip"));
-        // 不能把 .tar.gz 误判成 .tar（后缀顺序敏感）
+        // 不能把 .tar.gz 误判成 .tar/.gz（后缀顺序敏感）
         assert_eq!(archive_kind("x.tar.gz"), Some("tgz"));
+        // 单文件压缩必须识别 —— 日志轮转产物 xxx.log.2026-11-01.0.gz 就是这种，
+        // 漏掉它会走到「编辑器 → 二进制只读」，用户反馈「压缩包怎么不排序解压」
+        assert_eq!(archive_kind("yudao-server.log.2026-11-01.0.gz"), Some("gzip"));
+        assert_eq!(archive_kind("a.GZ"), Some("gzip"));
+        assert_eq!(archive_kind("a.bz2"), Some("bzip2"));
+        assert_eq!(archive_kind("a.xz"), Some("xz"));
+        assert_eq!(archive_kind("a.zst"), Some("zstd"));
         assert_eq!(archive_kind("app.log"), None);
-        assert_eq!(archive_kind("a.gz"), None);
     }
 
     #[test]
@@ -709,6 +727,10 @@ mod sftp_archive_tests {
         );
         let t = build_extract_command("/opt", "x.tar.gz", "tgz");
         assert!(t.contains("tar -xzf"), "{}", t);
+        // 单文件 gzip 解压必须保留原包（-k），否则解压完压缩包消失
+        let g = build_extract_command("/var/log", "a.log.0.gz", "gzip");
+        assert!(g.contains("gzip -dk --"), "{}", g);
+        assert!(g.contains("cd '/var/log'"), "{}", g);
     }
 
     #[test]

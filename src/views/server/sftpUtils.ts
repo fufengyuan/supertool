@@ -2,29 +2,60 @@
  * SFTP 面板的纯逻辑工具（与 Vue 组件解耦，便于单测）。
  *
  * 抽出来的原因：这些判断错了不会报错、只会「静默不工作」——
- * 比如压缩包后缀顺序写反（.tar.gz 被判成 .tar）就会用错解压命令；
- * base64 文本判定不严则会把二进制塞进 textarea、保存时损坏原文件。
+ * 压缩包后缀顺序写反（.tar.gz 被判成 .gz）就会用错解压命令；
+ * base64 文本判定不严则会把二进制塞进 textarea、保存时损坏原文件；
+ * 大文件没有体积保护则会把几十 MB 的文件 base64 进内存再渲染。
  */
 
-/** 压缩包后缀 → 解压方式（与 core::logic::ssh_ops::archive_kind 保持一致，后端才是权威） */
-const ARCHIVE_SUFFIXES: Array<[string, string]> = [
-  ['.tar.gz', 'tgz'],
-  ['.tgz', 'tgz'],
-  ['.tar.bz2', 'tbz2'],
-  ['.tbz2', 'tbz2'],
-  ['.tar.xz', 'txz'],
-  ['.txz', 'txz'],
-  ['.tar', 'tar'],
-  ['.zip', 'zip'],
-  ['.jar', 'zip'],
-  ['.war', 'zip'],
+/** 压缩包后缀（顺序敏感：多段后缀必须排在单段之前） */
+const ARCHIVE_SUFFIXES = [
+  '.tar.gz',
+  '.tgz',
+  '.tar.bz2',
+  '.tbz2',
+  '.tar.xz',
+  '.txz',
+  '.tar',
+  '.zip',
+  '.jar',
+  '.war',
+  '.gz',
+  '.bz2',
+  '.xz',
+  '.zst',
 ]
 
-/** 是否可自动解压的压缩包（大小写不敏感；顺序敏感，长后缀优先） */
+/**
+ * 编辑器体积上限：超过就只在提示里给下载入口。
+ * 双击 10MB 的日志会把整份内容 base64 进内存并渲染进 textarea，直接卡界面。
+ */
+export const EDITOR_MAX_BYTES = 2 * 1024 * 1024
+
+/** 是否可自动解压（大小写不敏感；.gz 这类单文件压缩也算，日志轮转产物就是它） */
 export function isArchiveName(name: string): boolean {
   if (!name) {return false}
   const lower = name.toLowerCase()
-  return ARCHIVE_SUFFIXES.some(([suffix]) => lower.endsWith(suffix))
+  return ARCHIVE_SUFFIXES.some((suffix) => lower.endsWith(suffix))
+}
+
+export type OpenAction = 'enter' | 'extract' | 'editor' | 'too-large'
+
+/**
+ * 双击一个条目该做什么 —— 把「文件类型判断」收敛成一个函数，避免散落在模板/事件里。
+ *
+ * 优先级：目录 > 压缩包 > 过大文件 > 编辑器。
+ * 压缩包优先于体积：解压是服务端操作，与本地内存无关。
+ */
+export function openActionForFile(file: {
+  name: string
+  type?: string
+  size?: number
+}): OpenAction {
+  if (!file?.name) {return 'too-large'}
+  if (file.type === 'directory') {return 'enter'}
+  if (isArchiveName(file.name)) {return 'extract'}
+  if ((file.size ?? 0) > EDITOR_MAX_BYTES) {return 'too-large'}
+  return 'editor'
 }
 
 /**
