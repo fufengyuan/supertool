@@ -280,8 +280,10 @@ import { ref, onMounted, onUnmounted, watch, computed } from 'vue';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { tempDir } from '@tauri-apps/api/path';
 import { writeFile, mkdir, remove, readDir, stat } from '@tauri-apps/plugin-fs';
-// 解压前确认必须用 plugin-dialog 的 confirm：原生 confirm() 在 Tauri 里静默返回 false
-import { confirm } from '@tauri-apps/plugin-dialog';
+// 解压前确认走项目统一的 confirmDialog 包装：
+// 直接调 @tauri-apps/plugin-dialog 在 Web 端会静默失效（点了没反应），
+// 项目有全局护栏测试锁这一条（utils/__tests__/pluginDialog.test.ts）。
+import { confirmDialog } from '@/utils/confirmDialog';
 import { useToast } from '../../composables/useToast';
 import { useErrorHandler } from '../../composables/useErrorHandler';
 import { openActionForFile, joinRemotePath, base64ToText } from './sftpUtils';
@@ -709,7 +711,7 @@ async function saveEditor() {
 /** 双击压缩包：在服务器上解压到当前目录（同名覆盖） */
 async function extractArchive(file: any) {
   if (!file) {return}
-  const ok = await confirm(
+  const ok = await confirmDialog(
     `在服务器上解压 ${file.name}` + ' 到当前目录？同名文件会被覆盖。',
     { title: '解压压缩包', kind: 'warning' },
   )
