@@ -265,20 +265,20 @@
           >
             <div class="flex items-center gap-2 mb-1 text-xs">
               <span class="font-semibold">按天命中统计</span>
-              <span class="text-base-content/70">合计 ${summaryTotal} 行</span>
-              <span class="text-[11px] text-base-content/50">（${summaryRows.length} 天有命中，点「查这天」看明细）</span>
+              <span class="text-base-content/70">合计 {{ summaryTotal }} 行</span>
+              <span class="text-[11px] text-base-content/50">（{{ summaryRows.length }} 天有命中，点「查这天」看明细）</span>
             </div>
             <div class="max-h-56 overflow-auto">
               <table class="table table-xs">
                 <tbody>
-                  <tr v-for="d in summaryRows" :key="d.date">
+                  <tr v-for="d in summaryRows" :key="d.date" :class="d.matches === 0 ? 'opacity-50' : ''">
                     <td class="w-24 font-mono">{{ d.date }}</td>
                     <td class="w-20 text-right">{{ d.matches }} 行</td>
                     <td class="text-[11px] text-base-content/60 truncate max-w-[420px]">
                       {{ d.files.map((f) => f.base).join(' · ') }}
                     </td>
-                    <td class="w-16 text-right">
-                      <button class="btn btn-ghost btn-xs" @click="drillDay(d.date)">查这天</button>
+                    <td class="w-20 whitespace-nowrap text-right">
+                      <button class="btn btn-ghost btn-xs whitespace-nowrap" @click="drillDay(d.date)">查这天</button>
                     </td>
                   </tr>
                 </tbody>
@@ -292,7 +292,7 @@
             <p class="m-0 text-[11px] opacity-70">{{ queryMode === 'stream' ? '流式模式实时追加输出，自动滚到最新' : '搜索模式按时间倒序返回匹配行' }}</p>
           </div>
 
-          <div v-if="queryMode === 'search' && searchKeyword.trim() && !isSearching && displayLines.length === 0 && hasSearched" class="flex items-center justify-center h-full text-base-content/60">
+          <div v-if="queryMode === 'search' && searchKeyword.trim() && !isSearching && displayLines.length === 0 && hasSearched && summaryRows.length === 0" class="flex items-center justify-center h-full text-base-content/60">
             <!-- ★ 失败与"无匹配"必须区分：前者不能说"未找到匹配结果"，
                  否则 toast 消失后页面长期误导（详见 searchFailed 定义处注释）。 -->
             <p v-if="searchFailed">搜索未成功（服务器不可达或执行失败），结果不可用 —— 请查看错误提示</p>
