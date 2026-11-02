@@ -140,39 +140,6 @@
                 <button @click.stop="deleteFile(file)" class="btn btn-ghost btn-xs btn-square text-error" title="删除">
                   <SvgIcon name="trash" size="14" />
                 </button>
-                  <!-- 远程文件编辑器：双击文件打开，读写都走 SFTP（不落本地临时文件）。
-         二进制文件只读并可下载，避免把乱码写回后损坏原文件。 -->
-    <div v-if="editorOpen" class="absolute inset-0 z-[1100] flex flex-col bg-base-100/95 backdrop-blur-sm">
-      <div class="flex items-center gap-2 border-b border-base-content/10 bg-base-200 px-3 py-2">
-        <SvgIcon name="file" size="16" class="shrink-0 text-base-content/60" />
-        <span class="flex-1 truncate text-xs font-medium" :title="editorPath">{{ editorFile?.name }}</span>
-        <span v-if="editorBinary" class="shrink-0 text-[11px] text-warning">二进制（只读）</span>
-        <span v-else-if="editorDirty" class="shrink-0 text-[11px] text-warning">未保存</span>
-        <button class="btn btn-ghost btn-xs" @click="editorOpen = false">关闭</button>
-        <button
-          class="btn btn-primary btn-xs"
-          :disabled="editorSaving || editorLoading || editorBinary || !editorDirty"
-          @click="saveEditor"
-        >
-          <span v-if="editorSaving" class="loading loading-spinner loading-xs"></span>保存
-        </button>
-      </div>
-      <div v-if="editorLoading" class="flex flex-1 items-center justify-center gap-2 text-xs text-base-content/60">
-        <span class="loading loading-spinner loading-sm"></span>读取中...
-      </div>
-      <div v-else-if="editorBinary" class="flex flex-1 flex-col items-center justify-center gap-3 text-xs text-base-content/60">
-        <SvgIcon name="warning" size="32" class="text-warning/70" />
-        <p>该文件不是文本（含二进制字节或非 UTF-8），无法在编辑器里编辑。</p>
-        <button class="btn btn-sm btn-ghost" @click="downloadFile(editorFile)">下载到本地</button>
-      </div>
-      <textarea
-        v-else
-        v-model="editorContent"
-        class="flex-1 w-full resize-none bg-base-100 p-3 font-mono text-xs leading-relaxed outline-none"
-        spellcheck="false"
-        @input="editorDirty = true"
-      ></textarea>
-    </div>
 </template>
             </div>
           </div>
@@ -260,6 +227,44 @@
           <button class="btn btn-error btn-sm" @click="confirmDelete">删除</button>
         </div>
       </div>
+    </div>
+    <!-- 远程文件编辑器：双击文件打开，读写都走 SFTP（不落本地临时文件）。
+         位置很关键：必须是**根容器的直接子节点**。根是 fixed 定位，绝对定位的
+         inset-0 才会铺满整个面板；上一版误插进文件列表的 v-if 模板里，
+         于是只占了列表中的一条、内容挤成一行（用户截图反馈）。 -->
+    <div
+      v-if="editorOpen"
+      class="absolute inset-0 z-[1100] flex flex-col overflow-hidden rounded-xl bg-base-100/95 backdrop-blur-sm"
+    >
+      <div class="flex items-center gap-2 border-b border-base-content/10 bg-base-200 px-3 py-2">
+        <SvgIcon name="file" size="16" class="shrink-0 text-base-content/60" />
+        <span class="flex-1 truncate text-xs font-medium" :title="editorPath">{{ editorFile?.name }}</span>
+        <span v-if="editorBinary" class="shrink-0 text-[11px] text-warning">二进制（只读）</span>
+        <span v-else-if="editorDirty" class="shrink-0 text-[11px] text-warning">未保存</span>
+        <button class="btn btn-ghost btn-xs" @click="editorOpen = false">关闭</button>
+        <button
+          class="btn btn-primary btn-xs"
+          :disabled="editorSaving || editorLoading || editorBinary || !editorDirty"
+          @click="saveEditor"
+        >
+          <span v-if="editorSaving" class="loading loading-spinner loading-xs"></span>保存
+        </button>
+      </div>
+      <div v-if="editorLoading" class="flex flex-1 items-center justify-center gap-2 text-xs text-base-content/60">
+        <span class="loading loading-spinner loading-sm"></span>读取中...
+      </div>
+      <div v-else-if="editorBinary" class="flex flex-1 flex-col items-center justify-center gap-3 text-xs text-base-content/60">
+        <SvgIcon name="warning" size="32" class="text-warning/70" />
+        <p>该文件不是文本（含二进制字节或非 UTF-8），无法在编辑器里编辑。</p>
+        <button class="btn btn-sm btn-ghost" @click="downloadFile(editorFile)">下载到本地</button>
+      </div>
+      <textarea
+        v-else
+        v-model="editorContent"
+        class="min-h-0 flex-1 w-full resize-none bg-base-100 p-3 font-mono text-xs leading-relaxed outline-none"
+        spellcheck="false"
+        @input="editorDirty = true"
+      ></textarea>
     </div>
   </div>
 </template>
