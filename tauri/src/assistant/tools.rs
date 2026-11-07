@@ -1011,21 +1011,23 @@ pub async fn execute(core: &CoreService, name: &str, args: &Value) -> ToolExec {
             let Some(id) = as_str(args, "serverId") else {
                 return err("缺少参数 serverId");
             };
-            match core.get_server_by_id(id).await {
-                Ok(server) if !server.is_null() => {
-                    // 凭据只在内存里传给 ssh 层，绝不进入返回给模型的任何字段
-                    match core.test_server_connection(server).await {
-                        Ok(_) => ok(json!({"ok": true, "serverId": id})),
-                        Err(e) => ok(json!({
-                            "ok": false,
-                            "serverId": id,
-                            "reason": redact_text(&e),
-                            "hints": knowledge::match_error_hints(&e),
-                        })),
-                    }
-                }
-                Ok(_) => err(format!("服务器不存在: {id}")),
-                Err(e) => err(format!("读取服务器失败: {e}")),
+            // ★ 必须走 `ssh_test_connection`（与 GUI/CLI/Web 同一个入口），只传 serverId。
+            //   历史 bug：这里先 `get_server_by_id` 再传给 `test_server_connection`，
+            //   而 `get_server_by_id` **会移除 password**（只留 hasPassword）→
+            //   等于拿"无凭据"去连，必然认证失败。
+            //   `ssh_test_connection` 内部走 `resolve_ssh_config`（取密文并解密），
+            //   凭据不经过任何返回给模型的字段。
+            match core
+                .ssh_test_connection(json!({ "serverId": id }))
+                .await
+            {
+                Ok(_) => ok(json!({"ok": true, "serverId": id})),
+                Err(e) => ok(json!({
+                    "ok": false,
+                    "serverId": id,
+                    "reason": redact_text(&e),
+                    "hints": knowledge::match_error_hints(&e),
+                })),
             }
         }
         "list_db_connections" => match read_db_connections(core) {

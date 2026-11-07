@@ -333,10 +333,13 @@ pub enum ServerCommands {
         /// 登录用户名
         user: Option<String>,
     },
-    /// 测试 SSH 连通性
+    /// 测试 SSH 连通性（凭据从库里取，与 exec 同源）
     Test {
         /// 记录 ID
         id: String,
+        /// 以 JSON 格式输出
+        #[arg(short, long)]
+        json: bool,
     },
     /// 执行远程命令（危险命令会被拦截）
     Exec {

@@ -171,45 +171,31 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             print_success(&format!("服务器已删除: {}", name));
         }
-        ServerCommands::Test { id } => {
-            let servers: serde_json::Value = runtime
+        ServerCommands::Test { id, json } => {
+            runtime.set_json(*json);
+            // ★ 必须走 `ssh_test_connection`（与 GUI/Web 同一个入口），只传 serverId，
+            //   让它自己去库里取凭据（密码是密文要解密、或读密钥路径）。
+            //
+            //   历史 bug：这里曾手工拼一个只含 host/port/username 的 config 传给
+            //   `test_server_connection`，密码与密钥全丢失 → 明明 `exec` 能连通，
+            //   `test` 却报认证失败，误导成"凭证没存"。根因是重复实现了凭据解析，
+            //   与 `ssh_test_connection` 里的 `resolve_ssh_config` 分叉。
+            let resp: serde_json::Value = runtime
                 .core
-                .get_all_servers()
+                .ssh_test_connection(serde_json::json!({ "serverId": id }))
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
-            let servers = servers.as_array().cloned().unwrap_or_default();
-            if let Some(s) = servers
-                .iter()
-                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            if resp
+                .get("success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
             {
-                let config = serde_json::json!({
-                    "id": id,
-                    "host": s.get("host").and_then(|v| v.as_str()).unwrap_or(""),
-                    "port": s.get("port").and_then(|v| v.as_u64()).unwrap_or(22),
-                    "username": s.get("username").and_then(|v| v.as_str()).unwrap_or("root"),
-                    "name": s.get("name").and_then(|v| v.as_str()).unwrap_or("")
-                });
-                let resp: serde_json::Value = runtime
-                    .core
-                    .test_server_connection(config)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
-                if resp
-                    .get("success")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    print_success("连接测试成功");
-                } else {
-                    print_error(&format!(
-                        "连接失败: {}",
-                        resp.get("error")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("未知错误")
-                    ));
-                }
+                print_success("连接测试成功");
             } else {
-                anyhow::bail!("未找到服务器: {}（可用 stool server list 核对 id）", id);
+                print_error(&format!(
+                    "连接失败: {}",
+                    resp.get("error").and_then(|v| v.as_str()).unwrap_or("未知错误")
+                ));
             }
         }
         ServerCommands::Exec {
@@ -1037,5 +1023,39 @@ mod timeout_contract_tests {
         assert!(should_warn(cap + 1), "超过上限应告警");
         assert!(!should_warn(cap), "等于上限不应告警（仍可正常完成）");
         assert!(!should_warn(1), "小于上限不应告警");
+    }
+
+    /// `server test` 必须按 id 走库里的凭据，不得自己拼配置。
+    ///
+    /// 回归背景（2026-11-07）：`server test <id>` 曾手工拼一个只含
+    /// `id/host/port/username/name` 的 config 传给 `test_server_connection`，
+    /// 而那个入口只吃调用方传入的明文凭据 —— 密码与密钥双双丢失，
+    /// 于是同一台机器 `server exec` 能连通、`server test` 却报
+    /// 「没有可用的认证方式」，把 AI 误导成"凭证没存"。
+    ///
+    /// 根因是**凭据解析被重复实现**：`ssh_ops::ssh_test_connection` 里已有
+    /// 从库里取凭据（解密密文 / 读密钥路径）的正确路径，CLI 没有复用它。
+    /// 本测试守住「只能有一个入口」这一结论。
+    #[test]
+    fn server_test_must_use_db_credentials_not_hand_built_config() {
+        let src = include_str!("server.rs");
+        // 取出 Test 分支的代码块，避免误判其它分支
+        let start = src
+            .find("ServerCommands::Test {")
+            .expect("Test 分支应存在");
+        let body = &src[start..start + 1600.min(src.len() - start)];
+
+        assert!(
+            body.contains("ssh_test_connection"),
+            "server test 必须调用 core.ssh_test_connection（统一凭据入口），\
+             否则会重演「exec 能连、test 认证失败」的 bug"
+        );
+        // 反向守卫：不允许再手工拼 host/port/username 的 config
+        for forbidden in ["\"host\":", "\"username\":", "\"port\":"] {
+            assert!(
+                !body.contains(forbidden),
+                "server test 不应手工拼配置字段 {forbidden} —— 凭据必须从库里取"
+            );
+        }
     }
 }
