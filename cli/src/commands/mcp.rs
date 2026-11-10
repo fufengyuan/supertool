@@ -3,6 +3,7 @@
 //! 工具内部直接调用 supertool-core（与 CLI 命令等价），输出 JSON 结构化结果。
 //! 安全：危险工具（server_exec/cicd_deploy）在工具层检查高危命令与 requiresApproval。
 
+use crate::approval;
 use crate::runtime::CliRuntime;
 use crate::utils::is_dangerous_command;
 use serde_json::{Value, json};
@@ -123,7 +124,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 fn list_tools() -> Value {
     let tools = vec![
         // ---- server ----
-        tool("server_list", "列出所有 SSH 服务器（含分组、requiresApproval 状态）", json!({}), &[]),
+        tool("server_list", "列出可用 SSH 服务器（含分组）。⚠️ 开启审批的服务器不在列表中，只能到 GUI 操作", json!({}), &[]),
         tool(
             "server_exec",
             "在服务器上执行 shell 命令（危险命令与需审批服务器会被拦截）",
@@ -137,7 +138,7 @@ fn list_tools() -> Value {
             &["id", "command"],
         ),
         // ---- cicd ----
-        tool("cicd_list", "列出全部 CI/CD 部署配置", json!({}), &[]),
+        tool("cicd_list", "列出可用 CI/CD 部署配置。⚠️ 开启审批的配置不在列表中，只能到 GUI 操作", json!({}), &[]),
         tool(
             "cicd_deploy",
             "触发一次部署并等待结束（需审批的配置会被拦截，请提示用户在 GUI 确认）",
@@ -158,7 +159,7 @@ fn list_tools() -> Value {
             &["config_id"],
         ),
         // ---- db ----
-        tool("db_list", "列出已配置的数据库连接（MySQL/PostgreSQL/Redis，密码隐藏）", json!({}), &[]),
+        tool("db_list", "列出可用数据库连接（密码隐藏）。⚠️ 开启审批的连接不在列表中，只能到 GUI 操作", json!({}), &[]),
         tool(
             "db_query",
             "执行 SQL 查询并返回结果行（仅建议 SELECT 等只读查询）",
@@ -296,17 +297,15 @@ fn list_resources() -> Value {
 
 async fn read_resource(rt: &mut CliRuntime, uri: &str) -> Value {
     let text = match uri {
-        "stool://servers" => {
-            match rt.core.get_all_servers().await {
-                Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
-                Err(e) => e,
-            }
-        }
+        "stool://servers" => match visible_servers(rt).await {
+            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+            Err(e) => e,
+        },
         "stool://log-presets" => match rt.core.get_log_presets().await {
             Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
             Err(e) => e,
         },
-        "stool://cicd-configs" => match rt.core.get_all_cicd_data().await {
+        "stool://cicd-configs" => match visible_cicd_data(rt).await {
             Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
             Err(e) => e,
         },
@@ -329,9 +328,9 @@ async fn read_resource(rt: &mut CliRuntime, uri: &str) -> Value {
 
 async fn call_tool(rt: &mut CliRuntime, name: &str, args: &Value) -> Value {
     let result: Result<Value, String> = match name {
-        "server_list" => rt.core.get_all_servers().await,
+        "server_list" => visible_servers(rt).await,
         "server_exec" => server_exec(rt, args).await,
-        "cicd_list" => rt.core.get_all_cicd_data().await,
+        "cicd_list" => visible_cicd_data(rt).await,
         "cicd_deploy" => cicd_deploy(rt, args).await,
         "cicd_history" => cicd_history(rt, args).await,
         "db_list" => db_list(rt).await,
@@ -474,6 +473,7 @@ async fn cicd_deploy(rt: &mut CliRuntime, args: &Value) -> Result<Value, String>
 
 async fn cicd_history(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> {
     let config_id = req_str(args, "config_id")?;
+    ensure_cicd_not_gated(rt, &config_id)?;
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as i64;
     let history = rt.core.get_deploy_history_by_config(config_id, limit);
     Ok(serde_json::to_value(history).map_err(|e| e.to_string())?)
@@ -496,7 +496,40 @@ async fn db_list(rt: &mut CliRuntime) -> Result<Value, String> {
             }
         }
     }
-    Ok(conns)
+    // 审批连接不出现在 AI 可见列表（开关语义：只能从 GUI 操作）
+    let (visible, _hidden) = approval::split_visible(
+        conns.as_array().cloned().unwrap_or_default(),
+        |c| approval::requires_approval(c),
+    );
+    Ok(Value::Array(visible))
+}
+
+/// 可见服务器列表：审批服务器（requiresApproval）不出现在 AI 可见面。
+async fn visible_servers(rt: &mut CliRuntime) -> Result<Value, String> {
+    let all = rt.core.get_all_servers().await?;
+    let items = all.as_array().cloned().unwrap_or_default();
+    let (visible, _hidden) = approval::split_visible(items, |s| approval::requires_approval(s));
+    Ok(Value::Array(visible))
+}
+
+/// 可见 CICD 全量数据：去掉审批配置**及其**模块/日志/历史/步骤日志
+/// （只删配置本身不够，子表里的 configId 仍会把 id 泄漏给 AI）。
+async fn visible_cicd_data(rt: &mut CliRuntime) -> Result<Value, String> {
+    let data = rt.core.get_all_cicd_data().await?;
+    let (filtered, _hidden) = approval::filter_cicd_data(data);
+    Ok(filtered)
+}
+
+/// CICD 配置审批门禁（AI 面）：命中即返回可读错误（MCP 工具返回 String）。
+fn ensure_cicd_not_gated(rt: &CliRuntime, config_id: &str) -> Result<(), String> {
+    let configs = rt.core.get_cicd_configs().map_err(|e| e.to_string())?;
+    if let Some(c) = configs.iter().find(|c| c.id == config_id) {
+        if c.requires_approval {
+            let name = if c.name.is_empty() { config_id } else { &c.name };
+            return Err(approval::blocked_message(approval::KIND_CICD, name));
+        }
+    }
+    Ok(())
 }
 
 async fn db_query(rt: &mut CliRuntime, args: &Value) -> Result<Value, String> {
@@ -694,6 +727,12 @@ async fn get_db_config(
         .iter()
         .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(db_id))
         .ok_or_else(|| format!("未找到数据库连接: {}", db_id))?;
+    if approval::requires_approval(conn) {
+        return Err(approval::blocked_message(
+            approval::KIND_DB,
+            approval::display_name(conn, db_id),
+        ));
+    }
     serde_json::from_value(conn.clone()).map_err(|e| format!("解析连接配置失败: {}", e))
 }
 

@@ -1,3 +1,4 @@
+mod approval;
 mod commands;
 mod guide;
 mod output;

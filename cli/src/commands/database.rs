@@ -1,4 +1,4 @@
-use crate::output;
+use crate::approval;
 use crate::output::*;
 use crate::runtime::CliRuntime;
 use crate::types::*;
@@ -10,6 +10,10 @@ pub async fn cmd_db(rt: &mut CliRuntime, action: &DbCommands) -> Result<()> {
     match action {
         DbCommands::List { json } => {
             let conns = get_db_connections(rt).await?;
+            // 审批连接不出现在 CLI 列表（开关语义：只能从 GUI 操作）
+            let (conns, hidden) =
+                approval::split_visible(conns, |c| approval::requires_approval(c));
+            approval::hint_hidden(approval::KIND_DB, hidden);
             if *json || rt.json_mode {
                 print_json(&conns);
             } else {
@@ -45,10 +49,8 @@ pub async fn cmd_db(rt: &mut CliRuntime, action: &DbCommands) -> Result<()> {
             print_success("CLI 无状态连接，无需断开。");
         }
         DbCommands::Query { db_id, sql, json } => {
-            // 生产环境护栏：审批连接上只读 SQL 放行，写 SQL 拦截
-            if !supertool_core::logic::sql_safety::is_read_only_sql(sql) {
-                check_db_connection_write(rt, db_id).await?;
-            }
+            // 审批连接在 get_db_config 内统一拦截（连只读也不放行：
+            // 该开关的文案是「开启后 CLI 无法执行 SQL」，语义是 CLI 完全不可用）
             let config = get_db_config(rt, db_id).await?;
             let resp = rt
                 .core
@@ -185,8 +187,6 @@ pub async fn cmd_redis(
             }
         }
         RedisCommands::Set { key, value } => {
-            // 生产环境护栏：写命令在审批连接上拦截
-            check_db_connection_write(rt, db_id).await?;
             let resp = rt
                 .core
                 .db_redis_set_key(&config, db_index, key, value, 0)
@@ -199,8 +199,6 @@ pub async fn cmd_redis(
             }
         }
         RedisCommands::Delete { key } => {
-            // 生产环境护栏：写命令在审批连接上拦截
-            check_db_connection_write(rt, db_id).await?;
             let resp = rt
                 .core
                 .db_redis_delete_key(&config, db_index, key)
@@ -398,41 +396,14 @@ async fn get_db_config(rt: &mut CliRuntime, db_id: &str) -> Result<DbConnectionC
         .iter()
         .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(db_id))
         .ok_or_else(|| anyhow::anyhow!("未找到数据库连接: {}（可用 stool db list 核对 id）", db_id))?;
+    // ★ 单一收口：所有 db 操作（query/tables/databases/structure/data/redis）都经过这里。
+    //   审批连接一律拒绝（含只读）—— 该开关文案是「开启后 CLI 无法执行 SQL」。
+    if approval::requires_approval(conn) {
+        let name = approval::display_name(conn, db_id);
+        return Err(approval::blocked(approval::KIND_DB, name));
+    }
     serde_json::from_value(conn.clone())
         .map_err(|e| anyhow::anyhow!("解析连接配置失败: {}", e))
-}
-
-/// 生产环境护栏：数据库连接开启审批（requiresApproval=true）时禁止写操作（只读查询放行）
-async fn check_db_connection_write(rt: &mut CliRuntime, db_id: &str) -> Result<()> {
-    let setting = rt
-        .core
-        .get_setting("db_connections")
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-    let connections: Vec<serde_json::Value> = match setting {
-        serde_json::Value::String(s) => serde_json::from_str(&s).unwrap_or_default(),
-        serde_json::Value::Array(arr) => arr,
-        _ => vec![],
-    };
-    let conn = connections
-        .iter()
-        .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(db_id))
-        .ok_or_else(|| anyhow::anyhow!("未找到数据库连接: {}（可用 stool db list 核对 id）", db_id))?;
-    if conn
-        .get("requiresApproval")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        let name = conn.get("name").and_then(|v| v.as_str()).unwrap_or(db_id);
-        return Err(output::fail(
-            output::EXIT_UNAUTHORIZED,
-            format!(
-                "数据库连接「{}」已开启审批（生产环境），CLI 禁止写操作。只读查询不受限，请在 GUI 中操作写操作。",
-                name
-            ),
-        ));
-    }
-    Ok(())
 }
 
 // ── Output formatters ──

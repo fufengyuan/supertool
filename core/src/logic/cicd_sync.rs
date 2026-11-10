@@ -28,6 +28,19 @@ impl super::CoreService {
         })
     }
 
+    /// 按 id 取单条部署日志（不存在返回 None）。
+    ///
+    /// 用途：CLI `cicd step-logs` 只拿得到 deployLogId，要做「审批配置禁止 CLI 操作」
+    /// 的判定必须先反查出它所属的 configId —— 该判定在 CLI 层，core 只提供查询。
+    pub fn get_deploy_log_by_id(
+        &self,
+        deploy_log_id: &str,
+    ) -> Result<Option<crate::db::cicd::DeployLog>, String> {
+        self.db_read(|conn| {
+            crate::db::cicd::get_deploy_log_by_id(conn, deploy_log_id).map_err(|e| e.to_string())
+        })?
+    }
+
     /// 部署历史（deploy_history 表已废弃，2026-08 起改读 deploy_logs）。
     /// 返回 DeployLog：id/status 与原 DeployHistory 兼容，
     /// 时间字段用 start_time（部署开始时间）

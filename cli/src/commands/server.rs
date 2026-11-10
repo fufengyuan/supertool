@@ -1,9 +1,56 @@
+use crate::approval;
 use crate::output;
 use crate::output::*;
 use crate::runtime::CliRuntime;
 use crate::types::*;
 use crate::utils::*;
 use anyhow::Result;
+
+/// 该子命令目标服务器 id（`list` / `add` 没有目标）。
+///
+/// 用穷尽 match 而不是 `_`：新增子命令时编译器会强制在此登记，
+/// 避免新命令悄悄绕过审批门禁（这是本模块唯一的漏点风险）。
+fn target_server_id(action: &ServerCommands) -> Option<&str> {
+    match action {
+        ServerCommands::List { .. } | ServerCommands::Add { .. } => None,
+        ServerCommands::Test { id, .. }
+        | ServerCommands::Exec { id, .. }
+        | ServerCommands::Health { id, .. }
+        | ServerCommands::Diagnose { id, .. }
+        | ServerCommands::Delete { id }
+        | ServerCommands::Read { id, .. }
+        | ServerCommands::Ls { id, .. }
+        | ServerCommands::Download { id, .. }
+        | ServerCommands::Upload { id, .. }
+        | ServerCommands::Mkdir { id, .. }
+        | ServerCommands::JavaPs { id, .. }
+        | ServerCommands::ExecBatch { id, .. }
+        | ServerCommands::Rm { id, .. }
+        | ServerCommands::JavaRestart { id, .. } => Some(id.as_str()),
+    }
+}
+
+/// 审批资源（requiresApproval）只能从 GUI 操作：按 id/名称命中即 exit 3。
+///
+/// 放在 `match action` 之前统一拦截：逐个命令加检查必然漏（14 个带目标的分支）。
+async fn guard_approval_target(rt: &mut CliRuntime, action: &ServerCommands) -> Result<()> {
+    let Some(key) = target_server_id(action) else {
+        return Ok(());
+    };
+    let servers: serde_json::Value = rt
+        .core
+        .get_all_servers()
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let items = servers.as_array().cloned().unwrap_or_default();
+    if let Some(s) = approval::find_by_id_or_name(&items, key) {
+        if approval::requires_approval(s) {
+            let name = approval::display_name(s, key);
+            return Err(approval::blocked(approval::KIND_SERVER, name));
+        }
+    }
+    Ok(())
+}
 
 /// 当调用方请求的超时**大于**实际生效上限时，如实告警。
 ///
@@ -72,6 +119,7 @@ pub(crate) async fn check_server_approval(rt: &mut CliRuntime, id: &str) -> Resu
 }
 
 pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Result<()> {
+    guard_approval_target(runtime, action).await?;
     match action {
         ServerCommands::List { json } => {
             let servers: serde_json::Value = runtime
@@ -80,6 +128,11 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             let servers = servers.as_array().cloned().unwrap_or_default();
+            // 审批服务器（生产）不出现在 CLI 列表里：开关的语义是「只能从 GUI 操作」，
+            // 列表展示等于把 id 交给 AI，下一步操作必然被拒，徒增无效往返。
+            let (servers, hidden) =
+                approval::split_visible(servers, |s| approval::requires_approval(s));
+            approval::hint_hidden(approval::KIND_SERVER, hidden);
             if *json || runtime.json_mode {
                 print_json(&servers);
             } else {
@@ -1039,11 +1092,19 @@ mod timeout_contract_tests {
     #[test]
     fn server_test_must_use_db_credentials_not_hand_built_config() {
         let src = include_str!("server.rs");
-        // 取出 Test 分支的代码块，避免误判其它分支
+        // 取出 Test **分发**分支的代码块，避免误判其它分支。
+        //
+        // 锚点必须唯一且按行边界切片：`target_server_id()` 里也有
+        // `ServerCommands::Test { id, .. }` 这种模式，用裸 "ServerCommands::Test {"
+        // 会锚到那里；再按固定字节数切片还会切进中文注释的字符中间直接 panic。
         let start = src
-            .find("ServerCommands::Test {")
-            .expect("Test 分支应存在");
-        let body = &src[start..start + 1600.min(src.len() - start)];
+            .find("ServerCommands::Test { id, json } =>")
+            .expect("Test 分发分支应存在");
+        let tail = &src[start..];
+        let end = tail
+            .find("\n        ServerCommands::")
+            .unwrap_or(tail.len());
+        let body = &tail[..end];
 
         assert!(
             body.contains("ssh_test_connection"),
@@ -1055,6 +1116,99 @@ mod timeout_contract_tests {
             assert!(
                 !body.contains(forbidden),
                 "server test 不应手工拼配置字段 {forbidden} —— 凭据必须从库里取"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod approval_target_tests {
+    use super::*;
+
+    fn sample(v: &ServerCommands) -> Option<&str> {
+        target_server_id(v)
+    }
+
+    #[test]
+    fn list_and_add_have_no_target() {
+        assert_eq!(sample(&ServerCommands::List { json: false }), None);
+        assert_eq!(
+            sample(&ServerCommands::Add {
+                name: "n".into(),
+                host: "h".into(),
+                port: None,
+                user: None,
+            }),
+            None,
+            "新增服务器不对既有审批资源操作，不应被门禁拦截"
+        );
+    }
+
+    #[test]
+    fn targeting_commands_report_server_id() {
+        // 覆盖全部带目标的子命令：漏注册一个就等于给它开了后门
+        let cases: Vec<ServerCommands> = vec![
+            ServerCommands::Test { id: "s".into(), json: false },
+            ServerCommands::Exec {
+                id: "s".into(),
+                command: "ls".into(),
+                timeout: 30,
+                json: false,
+            },
+            ServerCommands::Health { id: "s".into(), json: false },
+            ServerCommands::Diagnose { id: "s".into(), json: false },
+            ServerCommands::Delete { id: "s".into() },
+            ServerCommands::Read {
+                id: "s".into(),
+                path: "/tmp/a".into(),
+                json: false,
+            },
+            ServerCommands::Ls {
+                id: "s".into(),
+                path: None,
+                json: false,
+            },
+            ServerCommands::Download {
+                id: "s".into(),
+                remote: "/tmp/a".into(),
+                output: None,
+                json: false,
+            },
+            ServerCommands::Upload {
+                id: "s".into(),
+                local: "/tmp/a".into(),
+                remote: "/tmp/b".into(),
+                json: false,
+            },
+            ServerCommands::Mkdir {
+                id: "s".into(),
+                path: "/tmp/a".into(),
+                json: false,
+            },
+            ServerCommands::JavaPs { id: "s".into(), json: false },
+            ServerCommands::ExecBatch {
+                id: "s".into(),
+                script: "/tmp/a".into(),
+                timeout: 30,
+                json: false,
+            },
+            ServerCommands::Rm {
+                id: "s".into(),
+                path: "/tmp/a".into(),
+                json: false,
+            },
+            ServerCommands::JavaRestart {
+                id: "s".into(),
+                name: "app".into(),
+                timeout: 30,
+                json: false,
+            },
+        ];
+        for c in &cases {
+            assert_eq!(
+                sample(c),
+                Some("s"),
+                "带目标的子命令必须能被审批门禁识别，否则会绕过 requiresApproval"
             );
         }
     }

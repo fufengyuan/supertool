@@ -1,3 +1,4 @@
+use crate::approval;
 use crate::output;
 use crate::output::*;
 use crate::runtime::CliRuntime;
@@ -19,6 +20,10 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
                 .core
                 .get_cicd_configs()
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+            // 审批配置不出现在 CLI 列表（开关语义：只能从 GUI 操作）
+            let (configs, hidden) =
+                approval::split_visible(configs, |c: &CicdConfig| c.requires_approval);
+            approval::hint_hidden(approval::KIND_CICD, hidden);
             let total = configs.len();
             // 先建行视图再过滤：行视图只用 5 个字段，过滤/分组因此可以脱离
             // CicdConfig 单测（见文末 cicd_target_guard_tests）。
@@ -92,6 +97,8 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             }
         }
         CicdCommands::Status { project_id, json } => {
+            // 该子命令实际参数是配置 id —— 审批配置同样不允许从 CLI 查看
+            check_cicd_approval(rt, project_id)?;
             let configs = rt
                 .core
                 .get_cicd_configs()
@@ -324,6 +331,7 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             limit,
             json,
         } => {
+            check_cicd_approval(rt, config_id)?;
             rt.set_json(*json);
             let logs = rt
                 .core
@@ -342,6 +350,10 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             deploy_log_id,
             json,
         } => {
+            // 只有 deploy_log_id：先反查所属配置，再套审批门禁
+            if let Ok(Some(log)) = rt.core.get_deploy_log_by_id(deploy_log_id) {
+                check_cicd_approval(rt, &log.config_id)?;
+            }
             let step_logs = rt
                 .core
                 .get_deploy_step_logs(deploy_log_id)
@@ -443,6 +455,7 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             }
         }
         CicdCommands::Modules { config_id, json } => {
+            check_cicd_approval(rt, config_id)?;
             let modules = rt
                 .core
                 .get_deploy_modules(config_id)
@@ -466,6 +479,7 @@ pub async fn cmd_cicd(rt: &mut CliRuntime, action: &CicdCommands) -> Result<()> 
             status,
             json,
         } => {
+            check_cicd_approval(rt, config_id)?;
             let history = rt
                 .core
                 .get_deploy_history_by_config(config_id, *limit as i64)
