@@ -570,7 +570,12 @@ pub fn lan_send_message(peer_id: String, content: String) -> Result<serde_json::
     log::info!("[Tauri CMD] lan_send_message() called");
     require_lan()?;
     let result = with_lan(|lan| match lan.send_message(&peer_id, &content) {
-        Ok(sent) => serde_json::json!({ "success": true, "data": { "sent": sent } }),
+        // messageId 必须回传：前端用它作为乐观消息的 id，与数据库行保持一致，
+        // 否则「发出后回显两条」（本地随机 id + 兜底拉库的数据库行）。
+        Ok(message_id) => serde_json::json!({
+            "success": true,
+            "data": { "sent": true, "messageId": message_id }
+        }),
         Err(e) => serde_json::json!({ "success": false, "error": e }),
     });
     Ok(result.unwrap_or(serde_json::json!({ "success": false, "error": "LAN 服务未启动" })))

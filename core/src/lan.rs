@@ -1605,7 +1605,13 @@ impl LanService {
     }
 
     /// Send a text message to a peer. Also persists to DB.
-    pub fn send_message(&self, peer_id: &str, content: &str) -> Result<bool, String> {
+    /// 发送文本消息，成功时返回**服务端生成的 messageId**。
+    ///
+    /// 为什么返回 id：前端发送后要立刻在气泡列表里插入乐观消息，而落库用的是后端
+    /// 生成的 `msg-<uuid>`。若前端拿不到这个 id（历史实现返回裸 bool），本地消息
+    /// 只能自己编一个随机 id —— 与数据库行对不上，任何「按 id 增量合并」的兜底刷新
+    /// 都会把同一行当成新消息再插一条，表现为**发出后回显两条**（重开对话框正常）。
+    pub fn send_message(&self, peer_id: &str, content: &str) -> Result<String, String> {
         if !self.is_running.load(Ordering::SeqCst) {
             return Err("LAN service not running".to_string());
         }
@@ -1668,6 +1674,7 @@ impl LanService {
                 FILE_TRANSFER_PORT
             );
             self.send_message_tcp(&peer, &msg_id, content, &to_name)
+                .map(|_| msg_id.clone())
         } else {
             // Use UDP for small messages (fast)
             let msg = serde_json::json!({
@@ -1689,7 +1696,7 @@ impl LanService {
                     match udp.send_to(data.as_bytes(), &target) {
                         Ok(sent_bytes) => {
                             log::info!("[LAN] UDP sent {} bytes (payload {})", sent_bytes, data_len);
-                            return Ok(true);
+                            return Ok(msg_id.clone());
                         }
                         Err(e) => {
                             log::error!("[LAN] UDP send failed: {} (payload {} bytes)", e, data_len);

@@ -87,6 +87,7 @@ import ChatMessage from './ChatMessage.vue';
 import ChatInput from './ChatInput.vue';
 import TaskAssign from './TaskAssign.vue';
 import { DEFAULT_LAN_AVATAR } from './avatarPresets';
+import { mergeLatestMessages } from './chatMerge';
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import { useErrorHandler } from '../../composables/useErrorHandler';
 
@@ -232,11 +233,12 @@ async function refreshLatestMessages() {
     // peer 可能在 await 期间被切换/关闭，丢弃过期结果
     if (props.peer?.id !== peerId) {return;}
     const list = [...(((latest as any[]) || []))].reverse().map(normalizeMessage);
-    const known = new Set(messages.value.map(m => m.id));
-    const fresh = list.filter(m => m.id && !known.has(m.id));
-    if (fresh.length === 0) {return;}
-    messages.value = [...messages.value, ...fresh];
-    scrollToBottom();
+    // 统一走 mergeLatestMessages：按 id 去重；本地 `_local` 占位消息就地升级为数据库行，
+    // 不会因为"本地随机 id ≠ 数据库 id"而把同一句话插成两条（2026-11-10 报障）。
+    const { messages: merged, added, upgraded } = mergeLatestMessages(messages.value as any[], list);
+    if (added === 0 && upgraded === 0) {return;}
+    messages.value = merged as any[];
+    if (added > 0) {scrollToBottom();}
     await getTauriAPI().lanMarkMessagesRead(peerId);
     notifyUnreadReload();
   } catch {
@@ -462,8 +464,10 @@ async function sendMessage() {
     }
   }
 
-  // 使用服务端生成的 messageId
-  const msgId = result.messageId || crypto.randomUUID();
+  // 使用服务端回传的 messageId（= 数据库行 id）。缺失时用本地临时 id 并标 `_local`，
+  // 兜底增量刷新会就地把它升级成数据库行 —— 否则同一句话会出现两条气泡。
+  const serverId = typeof result?.messageId === 'string' ? result.messageId : '';
+  const msgId = serverId || crypto.randomUUID();
   const newMsg = {
     id: msgId,
     fromUserId: myUserInfo.value.id,
@@ -473,6 +477,7 @@ async function sendMessage() {
     content: content,
     type: 'text',
     createdAt: new Date().toISOString(),
+    ...(serverId ? {} : { _local: true }),
   };
 
   messages.value = [...messages.value, newMsg];

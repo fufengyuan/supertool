@@ -1296,14 +1296,18 @@ export function useLanAPI() {
       //   `res.error` 也是 undefined（真正的错误在内层）。
       //   于是 ChatPanel 把**发送失败**的消息照常加进 UI，
       //   用户以为已送达，对方永远收不到（且无任何提示）。
-      //   同时 ChatPanel 读取的 `queued`/`messageId`/`incompatibleVersion`
-      //   在 core 的发送响应里**根本不存在**（messageId 只在接收事件里）——
-      //   那些分支是死的；这里把内层 error 透传后，失败至少能被感知。
+      //   同时 ChatPanel 读取的 `queued`/`incompatibleVersion`
+      //   在 core 的发送响应里**根本不存在**（那些分支是死的）；这里把内层 error 透传后，失败至少能被感知。
+      //
+      // ★ `messageId` 自 2026-11-10 起由后端回传（`send_message` 返回落库 id）。
+      //   历史实现只在**接收**事件里有 messageId，发送侧没有 → 前端乐观消息只能用
+      //   随机 id，与数据库行对不上，兜底增量刷新会把同一行再插一条（发出后回显两条）。
       const data = unwrapLanPayload(res.data)
       const ok = !!res.success && (data as any)?.success !== false && (data as any)?.sent === true
       return {
         success: ok,
         sent: ok,
+        messageId: ok ? ((data as any)?.messageId as string | undefined) : undefined,
         error: ok ? undefined : ((data as any)?.error || res.error || '消息发送失败'),
       }
     },

@@ -107,9 +107,17 @@ describe('局域网实时消息：前端实时订阅与兜底', () => {
 
   it('ChatPanel 打开期间有兜底增量刷新，且卸载时清理定时器', () => {
     expect(CHAT_PANEL, '应有兜底刷新函数').toContain('refreshLatestMessages')
-    expect(CHAT_PANEL, '兜底应只按 id 增量合并').toContain('const fresh = list.filter')
+    expect(CHAT_PANEL, '兜底合并必须走 mergeLatestMessages（按 id 去重 + 就地升级本地占位）')
+      .toContain('mergeLatestMessages(')
     expect(CHAT_PANEL, '卸载必须清理轮询定时器（否则泄漏 + 幽灵请求）')
       .toContain('if (latestPollTimer) { clearInterval(latestPollTimer); latestPollTimer = null; }')
+  })
+
+  it('发送后的乐观消息必须采用服务端 messageId（否则同一句话回显两条）', () => {
+    expect(CHAT_PANEL, '必须读取后端回传的 messageId')
+      .toContain('result.messageId')
+    expect(CHAT_PANEL, '拿不到服务端 id 时必须标记 _local，供兜底合并就地升级')
+      .toContain('_local: true')
   })
 
   it('LanUsers 订阅消息事件以实时刷新未读徽标', () => {
