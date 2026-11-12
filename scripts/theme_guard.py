@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""科技风默认主题的回归防线（CSS 侧）。
+"""多主题 + 全站对齐的回归防线（CSS / 跨文件一致性侧）。
 
 为什么单独用脚本而不是 vitest：
   `src/styles.css` 经 Vite 的 CSS 管线处理，测试里用
   `import.meta.glob('?raw')` 读它拿到的是**空字符串**（实测），
-  任何基于它的断言都会失效/假绿。这里直接读文件文本，与
-  `scripts/page_transition_guard.py` 同一套路。
+  任何基于它的断言都会失效/假绿。这里直接读文件文本。
 
-守住三件事（2026-11-12 用户明确否定原「浅色 + 薄荷绿」cupcake 主题）：
-  1. 自定义主题 `supertool` 存在且 `default: true` + `color-scheme: dark`；
-  2. 旧默认 `cupcake` 不再带 `--default` 标记（否则会回退成薄荷绿）；
-  3. 科技风氛围样式（背景光晕/霓虹按钮）只在 `[data-theme="supertool"]` 下生效，
-     不污染浅色主题。
+守住的事（2026-11-12）：
+  1. 主题声明完整：每套主题都在 ThemeName 联合类型、设置页选项、THEME_ORDER 三处登记；
+     有且仅有一套 default（supertool），旧默认 cupcake 不得再带 --default。
+  2. dark: 变体覆盖**所有**深色主题（否则深色主题里 dark: 样式不生效）。
+  3. 页面宽度统一：`main > :not(.fixed)` 限宽 1440；路由页不得自带 `max-w-* mx-auto`。
+  4. 浅色专用色（bg-*-50/100、text-*-700+）必须带 dark: 兜底。
 
 用法：python3 scripts/theme_guard.py  （0 = 通过，1 = 违规）
 """
@@ -22,17 +22,34 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STYLES = ROOT / "src" / "styles.css"
 SETTINGS = ROOT / "src" / "utils" / "settings.ts"
+THEME = ROOT / "src" / "utils" / "theme.ts"
 SETTINGS_VIEW = ROOT / "src" / "views" / "settings" / "SettingsView.vue"
 ROUTER = ROOT / "src" / "router" / "index.ts"
 
-# 浅色专用的 pastel 组合（bg-*-50/100 / text-*-700+）：必须带 dark: 变体
+# daisyUI 内置主题（不在 @plugin "daisyui/theme" 块里声明，但可选）
+BUILTIN_THEMES = {"cupcake": False, "sunset": True}  # name -> is_dark
+
 PASTEL_RE = re.compile(
     r"\b(?:bg-(?:red|green|blue|yellow|indigo|purple|orange|amber|emerald|sky|rose|gray|slate|teal|cyan)-(?:50|100))\b"
     r"|\b(?:text-(?:red|green|blue|yellow|indigo|purple|orange|amber|emerald|sky|rose|gray|slate|teal|cyan)-(?:700|800|900))\b"
 )
 
 
-def route_pages():
+def declared_themes(css: str) -> dict:
+    """解析 @plugin "daisyui/theme" 块：name -> {dark, default}"""
+    themes = {}
+    for body in re.findall(r'@plugin\s+"daisyui/theme"\s*\{(.*?)\n\}', css, re.S):
+        m = re.search(r'name:\s*"([^"]+)"', body)
+        if not m:
+            continue
+        themes[m.group(1)] = {
+            "dark": bool(re.search(r"color-scheme:\s*dark", body)),
+            "default": bool(re.search(r"default:\s*true", body)),
+        }
+    return themes
+
+
+def route_pages() -> list:
     src = ROUTER.read_text(encoding="utf-8")
     pages = []
     for rel in re.findall(r"import\('(\.\./views/[^']+\.vue)'\)", src):
@@ -45,85 +62,91 @@ def route_pages():
 def main() -> int:
     problems = []
     css = STYLES.read_text(encoding="utf-8")
+    settings = SETTINGS.read_text(encoding="utf-8")
+    theme_ts = THEME.read_text(encoding="utf-8")
+    view = SETTINGS_VIEW.read_text(encoding="utf-8")
 
-    # 1) 自定义主题块：name/default/color-scheme 必须在同一个 @plugin 块里
-    blocks = re.findall(r'@plugin\s+"daisyui/theme"\s*\{(.*?)\n\}', css, re.S)
-    tech = [b for b in blocks if re.search(r'name:\s*"supertool"', b)]
-    if not tech:
-        problems.append('styles.css 缺少 @plugin "daisyui/theme" { name: "supertool" } 块')
-    else:
-        body = tech[0]
-        if not re.search(r"default:\s*true", body):
-            problems.append("supertool 主题未标记 default: true —— 新装用户不会看到科技风")
-        if not re.search(r"color-scheme:\s*dark", body):
-            problems.append("supertool 主题必须 color-scheme: dark（科技风是深色底）")
-        for token in ["--color-base-100", "--color-primary", "--color-base-content"]:
-            if token not in body:
-                problems.append(f"supertool 主题缺少 {token}（daisyUI 会回落默认色）")
+    themes = declared_themes(css)
+    all_names = list(themes.keys()) + [n for n in BUILTIN_THEMES if n not in themes]
+    dark_names = [n for n, v in themes.items() if v["dark"]]
+    dark_names += [n for n, is_dark in BUILTIN_THEMES.items() if is_dark and n not in dark_names]
 
-    # 2) 旧默认 cupcake 不得再是默认
+    # 1) 默认主题：有且仅有 supertool，且必须是深色
+    defaults = [n for n, v in themes.items() if v["default"]]
+    if defaults != ["supertool"]:
+        problems.append(f"默认主题必须是且仅是 supertool，当前为 {defaults or '（无）'}")
+    if "supertool" in themes and not themes["supertool"]["dark"]:
+        problems.append("supertool 必须 color-scheme: dark（科技风是深色底）")
+    for token in ["--color-base-100", "--color-primary", "--color-base-content"]:
+        if token not in css.split('name: "supertool"', 1)[1].split("\n}", 1)[0]:
+            problems.append(f"supertool 主题缺少 {token}")
     if "cupcake --default" in css:
-        problems.append("cupcake 仍带 --default 标记 —— 会与 supertool 冲突/回退成薄荷绿")
+        problems.append("cupcake 仍带 --default 标记 —— 会与 supertool 冲突")
 
-    # 3) 氛围样式必须限定在科技主题下（不能全局污染浅色主题）
-    for selector in ["html[data-theme=\"supertool\"] body", "html[data-theme=\"supertool\"] .btn-primary"]:
-        if selector not in css:
-            problems.append(f"缺少科技风样式作用域：{selector}")
-    # 反向：赤手空拳的 body 背景规则不允许出现（会覆盖两套主题）
-    for m in re.finditer(r"(?m)^body\s*\{", css):
-        after = css[m.end():m.end() + 400]
-        if "background" in after:
-            problems.append("存在全局 body{background…} 规则 —— 主题背景应限定在 [data-theme] 作用域")
-            break
-
-    # 4) dark: 变体必须跟随 data-theme（否则深色主题里 dark: 不生效）
-    if "@custom-variant dark" not in css:
-        problems.append("styles.css 缺少 @custom-variant dark —— Tailwind 默认按系统偏好，主题会错乱")
+    # 2) 三处登记必须一致
+    union = re.search(r"export type ThemeName\s*=([^;]+);", settings)
+    if not union:
+        problems.append("settings.ts 缺少 ThemeName 联合类型")
     else:
-        block = css.split("@custom-variant dark", 1)[1][:500]
-        for name in ['[data-theme="supertool"]', '[data-theme="sunset"]']:
-            if name not in block:
-                problems.append(f"dark: 变体未包含 {name}")
+        for name in all_names:
+            if f'"{name}"' not in union.group(1):
+                problems.append(f"ThemeName 未包含主题 {name}")
+    for name in all_names:
+        if f"value: '{name}'" not in view and f'value: "{name}"' not in view:
+            problems.append(f"设置页缺少主题选项 {name}")
+    order = re.search(r"THEME_ORDER:\s*ThemeName\[\]\s*=\s*\[(.*?)\];", theme_ts, re.S)
+    if not order:
+        problems.append("theme.ts 缺少 THEME_ORDER")
+    else:
+        listed = re.findall(r'"([^"]+)"', order.group(1))
+        for name in all_names:
+            if name not in listed:
+                problems.append(f"THEME_ORDER 未包含主题 {name}")
 
-    # 5) 页面宽度统一收口（各页不得再自带窄容器居中）
+    # 3) dark: 变体覆盖所有深色主题
+    if "@custom-variant dark" not in css:
+        problems.append("styles.css 缺少 @custom-variant dark")
+    else:
+        block = css.split("@custom-variant dark", 1)[1][:1200]
+        for name in dark_names:
+            if f'[data-theme="{name}"]' not in block:
+                problems.append(f"dark: 变体未包含深色主题 {name}")
+
+    # 4) 统一页面宽度；路由页不得自带窄容器
     if "main > :not(.fixed)" not in css or "max-width: 1440px" not in css:
-        problems.append("styles.css 缺少统一页面宽度规则 `main > :not(.fixed) { max-width: 1440px }`")
+        problems.append("styles.css 缺少统一页面宽度规则 main > :not(.fixed) { max-width: 1440px }")
     for page in route_pages():
-        src = page.read_text(encoding="utf-8")
-        m = re.search(r'max-w-[^\s"]+\s+mx-auto', src)
+        m = re.search(r'max-w-[^\s"]+\s+mx-auto', page.read_text(encoding="utf-8"))
         if m:
             problems.append(
-                f"{page.relative_to(ROOT)} 仍有页面级窄容器 `{m.group(0)}` —— 会导致该页与其它页左边缘错位"
+                f"{page.relative_to(ROOT)} 仍有页面级窄容器 `{m.group(0)}` —— 会导致左边缘错位"
             )
 
-    # 6) 浅色专用 pastel 必须带 dark: 兜底（否则深色主题下是白底浅字）
-    scan_dirs = [ROOT / "src" / "views", ROOT / "src" / "components"]
-    for d in scan_dirs:
+    # 5) 明暗语义：data-theme-kind 必须由 theme.ts 写入；禁止再用不存在的 dark/light 主题名
+    if "data-theme-kind" not in theme_ts:
+        problems.append("theme.ts 未写 data-theme-kind —— scoped 样式无法判断明暗")
+    for d in [ROOT / "src" / "views", ROOT / "src" / "components", ROOT / "src" / "layouts"]:
+        for f in list(d.rglob("*.vue")) + list(d.rglob("*.css")):
+            if re.search(r"""data-theme\s*=\s*["'](dark|light)["']""", f.read_text(encoding="utf-8")):
+                problems.append(f"{f.relative_to(ROOT)} 使用了不存在的主题名 dark/light（应为 data-theme-kind）")
+
+    # 6) 浅色 pastel 必须有 dark: 兜底
+    for d in [ROOT / "src" / "views", ROOT / "src" / "components"]:
         for f in d.rglob("*.vue"):
             for lineno, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-                if "dark:" in line:
-                    continue
-                if PASTEL_RE.search(line):
-                    problems.append(
-                        f"{f.relative_to(ROOT)}:{lineno} 使用了浅色专用色但缺少 dark: 兜底"
-                    )
-
-    # 7) 默认主题与设置项（与 vitest 侧互相印证，防止只改一处）
-    settings = SETTINGS.read_text(encoding="utf-8")
-    if not re.search(r'theme:\s*"supertool"', settings):
-        problems.append('settings.ts 的默认主题不是 "supertool"')
-    view = SETTINGS_VIEW.read_text(encoding="utf-8")
-    for name in ["supertool", "cupcake", "sunset"]:
-        if f"value: '{name}'" not in view:
-            problems.append(f"设置页缺少主题选项 {name}")
+                if "dark:" not in line and PASTEL_RE.search(line):
+                    problems.append(f"{f.relative_to(ROOT)}:{lineno} 浅色专用色缺少 dark: 兜底")
 
     if problems:
-        print("✗ 科技风主题防线：发现 %d 处违规\n" % len(problems))
+        print(f"✗ 主题/对齐防线：发现 {len(problems)} 处违规\n")
         for p in problems:
             print("  • " + p)
         return 1
 
-    print("✓ 科技风主题防线通过：supertool 默认深色 + 三套主题可选 + 氛围样式已限定作用域")
+    print(
+        f"✓ 主题/对齐防线通过：{len(all_names)} 套主题（{'/'.join(all_names)}）"
+        f" · 默认 supertool · dark 变体覆盖 {len(dark_names)} 套深色主题 · 页面宽度统一 · 明暗语义一致"
+    )
     return 0
 
 

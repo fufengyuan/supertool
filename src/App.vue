@@ -149,7 +149,7 @@ onMounted(async () => {
     useLanStore().init()
   } catch { /* lan store may fail if not available */ }
 
-  // Check theme — 统一主题由 MainLayout 初始化（settingsStore → cupcake/sunset）
+  // Check theme — 统一主题由 MainLayout 初始化（settingsStore → 多套主题，默认科技风）
 
   // Menu shortcuts — 等这些监听器注册完成，菜单点击才会响应
   const unlistenAbout = await api.onMenuAbout(() => {
@@ -205,14 +205,11 @@ onUnmounted(async () => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: #1a1a2e;
-  color: #fff;
+  /* 跟随当前主题：7 套风格切换时启动页不再固定深色 */
+  background: var(--color-base-100);
+  color: var(--color-base-content);
   user-select: none;
   pointer-events: all;
-}
-:global([data-theme='light']) .app-splash {
-  background: #f5f5f7;
-  color: #1a1a2e;
 }
 .app-splash__icon {
   font-size: 64px;

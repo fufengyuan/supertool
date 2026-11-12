@@ -3,7 +3,22 @@ import { Store } from "@tauri-apps/plugin-store";
 import { isTauri } from "./tauri-api";
 
 /** 主题名（与 src/styles.css 中 daisyUI 主题声明必须一致） */
-export type ThemeName = "supertool" | "cupcake" | "sunset";
+export type ThemeName =
+    | "supertool"
+    | "cyber"
+    | "obsidian"
+    | "ocean"
+    | "aurora"
+    | "cupcake"
+    | "sunset";
+
+/** 浅色主题集合；其余一律按深色处理（侧栏/图标对比度、dark: 变体都依赖它） */
+export const LIGHT_THEMES: readonly ThemeName[] = ["aurora", "cupcake"];
+
+/** 主题是否为深色底 */
+export function isDarkTheme(theme: ThemeName): boolean {
+    return !LIGHT_THEMES.includes(theme);
+}
 
 export interface UserSettings {
     theme: ThemeName;

@@ -272,30 +272,30 @@ function clearAll() {
   z-index: 1;
 }
 
-:global([data-theme="dark"]) .diff-line-no {
+:global([data-theme-kind="dark"]) .diff-line-no {
   color: rgba(255, 255, 255, 0.3);
   border-right-color: rgba(255, 255, 255, 0.08);
 }
 
-:global([data-theme="dark"]) .diff-added {
+:global([data-theme-kind="dark"]) .diff-added {
   background-color: rgba(34, 197, 94, 0.18);
 }
 
-:global([data-theme="dark"]) .diff-added .diff-marker,
-:global([data-theme="dark"]) .diff-added .diff-content {
+:global([data-theme-kind="dark"]) .diff-added .diff-marker,
+:global([data-theme-kind="dark"]) .diff-added .diff-content {
   color: rgb(134, 239, 172);
 }
 
-:global([data-theme="dark"]) .diff-removed {
+:global([data-theme-kind="dark"]) .diff-removed {
   background-color: rgba(239, 68, 68, 0.18);
 }
 
-:global([data-theme="dark"]) .diff-removed .diff-marker,
-:global([data-theme="dark"]) .diff-removed .diff-content {
+:global([data-theme-kind="dark"]) .diff-removed .diff-marker,
+:global([data-theme-kind="dark"]) .diff-removed .diff-content {
   color: rgb(252, 165, 165);
 }
 
-:global([data-theme="dark"]) .diff-panel-header {
+:global([data-theme-kind="dark"]) .diff-panel-header {
   background-color: rgba(255, 255, 255, 0.06);
 }
 </style>

@@ -14,6 +14,9 @@
    ============================================================ */
 @custom-variant dark (&:where(
   [data-theme="supertool"], [data-theme="supertool"] *,
+  [data-theme="cyber"], [data-theme="cyber"] *,
+  [data-theme="obsidian"], [data-theme="obsidian"] *,
+  [data-theme="ocean"], [data-theme="ocean"] *,
   [data-theme="sunset"], [data-theme="sunset"] *
 ));
 
@@ -66,6 +69,146 @@
   --noise: 0;
 }
 
+/* ===== 赛博霓虹（深色 · 品红 + 青 + 荧光绿） ===== */
+@plugin "daisyui/theme" {
+  name: "cyber";
+  color-scheme: dark;
+
+  --color-base-100: oklch(13% 0.03 310);
+  --color-base-200: oklch(17% 0.034 310);
+  --color-base-300: oklch(22% 0.04 310);
+  --color-base-content: oklch(92% 0.02 320);
+  --color-primary: oklch(68% 0.25 340);
+  --color-primary-content: oklch(98% 0.012 340);
+  --color-secondary: oklch(80% 0.14 200);
+  --color-secondary-content: oklch(15% 0.03 200);
+  --color-accent: oklch(85% 0.18 120);
+  --color-accent-content: oklch(18% 0.04 120);
+  --color-neutral: oklch(24% 0.03 310);
+  --color-neutral-content: oklch(92% 0.015 310);
+  --color-info: oklch(78% 0.13 220);
+  --color-info-content: oklch(16% 0.025 220);
+  --color-success: oklch(80% 0.16 150);
+  --color-success-content: oklch(16% 0.03 150);
+  --color-warning: oklch(84% 0.15 85);
+  --color-warning-content: oklch(20% 0.04 85);
+  --color-error: oklch(70% 0.21 20);
+  --color-error-content: oklch(16% 0.03 20);
+  --radius-selector: 0.375rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* ===== 曜石金（近黑 · 琥珀金 + 银） ===== */
+@plugin "daisyui/theme" {
+  name: "obsidian";
+  color-scheme: dark;
+
+  --color-base-100: oklch(11% 0.004 90);
+  --color-base-200: oklch(15% 0.005 90);
+  --color-base-300: oklch(20% 0.006 90);
+  --color-base-content: oklch(90% 0.01 90);
+  --color-primary: oklch(80% 0.14 85);
+  --color-primary-content: oklch(20% 0.04 85);
+  --color-secondary: oklch(80% 0.02 250);
+  --color-secondary-content: oklch(18% 0.02 250);
+  --color-accent: oklch(70% 0.17 55);
+  --color-accent-content: oklch(18% 0.04 55);
+  --color-neutral: oklch(22% 0.005 250);
+  --color-neutral-content: oklch(90% 0.01 250);
+  --color-info: oklch(75% 0.1 230);
+  --color-info-content: oklch(16% 0.02 230);
+  --color-success: oklch(72% 0.12 150);
+  --color-success-content: oklch(16% 0.03 150);
+  --color-warning: oklch(82% 0.15 85);
+  --color-warning-content: oklch(20% 0.04 85);
+  --color-error: oklch(66% 0.18 25);
+  --color-error-content: oklch(96% 0.01 25);
+  --radius-selector: 0.25rem;
+  --radius-field: 0.375rem;
+  --radius-box: 0.5rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* ===== 深海（深蓝绿 · 青碧 + 天蓝） ===== */
+@plugin "daisyui/theme" {
+  name: "ocean";
+  color-scheme: dark;
+
+  --color-base-100: oklch(16% 0.03 220);
+  --color-base-200: oklch(20% 0.034 220);
+  --color-base-300: oklch(25% 0.04 220);
+  --color-base-content: oklch(88% 0.02 200);
+  --color-primary: oklch(78% 0.13 180);
+  --color-primary-content: oklch(16% 0.03 180);
+  --color-secondary: oklch(75% 0.12 230);
+  --color-secondary-content: oklch(16% 0.03 230);
+  --color-accent: oklch(85% 0.16 120);
+  --color-accent-content: oklch(18% 0.04 120);
+  --color-neutral: oklch(24% 0.03 220);
+  --color-neutral-content: oklch(90% 0.015 210);
+  --color-info: oklch(78% 0.12 220);
+  --color-info-content: oklch(16% 0.025 220);
+  --color-success: oklch(79% 0.14 160);
+  --color-success-content: oklch(16% 0.03 160);
+  --color-warning: oklch(84% 0.15 86);
+  --color-warning-content: oklch(20% 0.04 86);
+  --color-error: oklch(70% 0.19 17);
+  --color-error-content: oklch(16% 0.03 17);
+  --radius-selector: 0.375rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* ===== 极光浅色（冷白 · 湖蓝 + 紫罗兰） ===== */
+@plugin "daisyui/theme" {
+  name: "aurora";
+  color-scheme: light;
+
+  --color-base-100: oklch(98% 0.008 240);
+  --color-base-200: oklch(95% 0.012 240);
+  --color-base-300: oklch(91% 0.016 240);
+  --color-base-content: oklch(26% 0.03 250);
+  --color-primary: oklch(62% 0.15 230);
+  --color-primary-content: oklch(98% 0.01 230);
+  --color-secondary: oklch(55% 0.2 295);
+  --color-secondary-content: oklch(98% 0.01 295);
+  --color-accent: oklch(65% 0.13 170);
+  --color-accent-content: oklch(15% 0.03 170);
+  --color-neutral: oklch(35% 0.02 250);
+  --color-neutral-content: oklch(98% 0.01 250);
+  --color-info: oklch(65% 0.13 230);
+  --color-info-content: oklch(98% 0.01 230);
+  --color-success: oklch(60% 0.14 155);
+  --color-success-content: oklch(98% 0.01 155);
+  --color-warning: oklch(75% 0.15 80);
+  --color-warning-content: oklch(20% 0.04 80);
+  --color-error: oklch(60% 0.2 25);
+  --color-error-content: oklch(98% 0.01 25);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
 /* ============================================================
    统一页面内容宽度 / 左边缘
    ------------------------------------------------------------
@@ -83,8 +226,21 @@ main > :not(.fixed) {
 /* ============================================================
    科技主题的氛围层（仅 supertool 生效，浅色/深色主题保持原样）
    ============================================================ */
-html[data-theme="supertool"] body {
+html[data-theme="supertool"] body,
+html[data-theme="cyber"] body,
+html[data-theme="obsidian"] body,
+html[data-theme="ocean"] body {
   background-color: var(--color-base-100);
+  background-image:
+    radial-gradient(900px 520px at 6% -10%, color-mix(in oklab, var(--color-primary) 16%, transparent), transparent 62%),
+    radial-gradient(760px 420px at 100% 0%, color-mix(in oklab, var(--color-secondary) 14%, transparent), transparent 60%);
+  background-attachment: fixed;
+}
+
+/* 点阵纹理：科技/赛博/深海（曜石金保持纯净黑） */
+html[data-theme="supertool"] body,
+html[data-theme="cyber"] body,
+html[data-theme="ocean"] body {
   background-image:
     radial-gradient(900px 520px at 6% -10%, color-mix(in oklab, var(--color-primary) 16%, transparent), transparent 62%),
     radial-gradient(760px 420px at 100% 0%, color-mix(in oklab, var(--color-secondary) 14%, transparent), transparent 60%),
@@ -93,14 +249,30 @@ html[data-theme="supertool"] body {
   background-attachment: fixed;
 }
 
+/* 极光浅色：极轻的冷色光晕，保持浅色主题的干净 */
+html[data-theme="aurora"] body {
+  background-image:
+    radial-gradient(900px 520px at 8% -12%, color-mix(in oklab, var(--color-primary) 10%, transparent), transparent 60%),
+    radial-gradient(700px 380px at 100% 0%, color-mix(in oklab, var(--color-secondary) 8%, transparent), transparent 58%);
+  background-attachment: fixed;
+}
+
 /* 主按钮：霓虹描边 + 外发光（只作用于 .btn-primary，不影响其他按钮层级） */
-html[data-theme="supertool"] .btn-primary {
+html[data-theme="supertool"] .btn-primary,
+html[data-theme="cyber"] .btn-primary,
+html[data-theme="obsidian"] .btn-primary,
+html[data-theme="ocean"] .btn-primary,
+html[data-theme="sunset"] .btn-primary {
   box-shadow:
     inset 0 1px 0 color-mix(in oklab, white 18%, transparent),
     0 0 0 1px color-mix(in oklab, var(--color-primary) 55%, transparent),
     0 12px 30px -16px color-mix(in oklab, var(--color-primary) 80%, transparent);
 }
-html[data-theme="supertool"] .btn-primary:hover {
+html[data-theme="supertool"] .btn-primary:hover,
+html[data-theme="cyber"] .btn-primary:hover,
+html[data-theme="obsidian"] .btn-primary:hover,
+html[data-theme="ocean"] .btn-primary:hover,
+html[data-theme="sunset"] .btn-primary:hover {
   box-shadow:
     inset 0 1px 0 color-mix(in oklab, white 22%, transparent),
     0 0 0 1px color-mix(in oklab, var(--color-primary) 80%, transparent),
@@ -109,7 +281,15 @@ html[data-theme="supertool"] .btn-primary:hover {
 
 /* 选中态页签/侧栏项：底部青色光线（科技风常见的中控台暗示） */
 html[data-theme="supertool"] .tab-active,
-html[data-theme="supertool"] [data-nav-active="true"] {
+html[data-theme="supertool"] [data-nav-active="true"],
+html[data-theme="cyber"] .tab-active,
+html[data-theme="cyber"] [data-nav-active="true"],
+html[data-theme="obsidian"] .tab-active,
+html[data-theme="obsidian"] [data-nav-active="true"],
+html[data-theme="ocean"] .tab-active,
+html[data-theme="ocean"] [data-nav-active="true"],
+html[data-theme="sunset"] .tab-active,
+html[data-theme="sunset"] [data-nav-active="true"] {
   box-shadow: inset 0 -2px 0 0 var(--color-primary);
 }
 

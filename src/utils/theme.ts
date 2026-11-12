@@ -1,11 +1,19 @@
 import { ref, watch } from "vue";
-import { useSettingsStore, type ThemeName } from "./settings";
+import { useSettingsStore, isDarkTheme, type ThemeName } from "./settings";
 
 /**
- * 主题顺序（切换快捷键按此循环）。
- * 科技风放第一位：它是默认主题，也是产品定位。
+ * 主题顺序（设置页与快捷键切换都按此顺序）。
+ * 先深色风格、后浅色，科技风固定第一位（默认主题）。
  */
-const THEME_ORDER: ThemeName[] = ["supertool", "cupcake", "sunset"];
+const THEME_ORDER: ThemeName[] = [
+    "supertool",
+    "cyber",
+    "obsidian",
+    "ocean",
+    "aurora",
+    "cupcake",
+    "sunset",
+];
 
 const currentTheme = ref<ThemeName>("supertool");
 
@@ -17,6 +25,11 @@ export function useTheme() {
         // 更新 data-theme 属性
         if (typeof document !== "undefined") {
             document.documentElement.setAttribute("data-theme", theme);
+            // 明暗语义单独暴露：scoped CSS / 第三方样式用它判断，避免到处枚举主题名
+            document.documentElement.setAttribute(
+                "data-theme-kind",
+                isDarkTheme(theme) ? "dark" : "light",
+            );
         }
 
         currentTheme.value = theme;

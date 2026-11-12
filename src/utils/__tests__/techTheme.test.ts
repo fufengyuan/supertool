@@ -40,7 +40,11 @@ const SETTINGS_VIEW = pick(
 describe('主题默认值与迁移（settings.ts）', () => {
   it('默认主题是 supertool', () => {
     expect(SETTINGS).toMatch(/theme:\s*"supertool"/)
-    expect(SETTINGS, '主题类型需包含三套').toMatch(/type ThemeName\s*=\s*"supertool"\s*\|\s*"cupcake"\s*\|\s*"sunset"/)
+    // 主题清单（新增主题时同步本数组；跨文件一致性由 scripts/theme_guard.py 兜底）
+    expect(SETTINGS, 'ThemeName 需声明全部风格').toMatch(/type ThemeName\s*=/)
+    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'cupcake', 'sunset']) {
+      expect(SETTINGS, `ThemeName 缺少 ${name}`).toContain(`"${name}"`)
+    }
   })
 
   it('老用户迁移只改旧默认 cupcake，显式选过 sunset 的保留', () => {
@@ -51,18 +55,31 @@ describe('主题默认值与迁移（settings.ts）', () => {
 })
 
 describe('主题切换与深色判定', () => {
-  it('切换顺序包含三套主题（科技风在首位）', () => {
-    expect(THEME).toMatch(/THEME_ORDER[^=]*=\s*\["supertool",\s*"cupcake",\s*"sunset"\]/)
+  it('切换顺序包含全部主题，且科技风在首位', () => {
+    const m = THEME.match(/THEME_ORDER:\s*ThemeName\[\]\s*=\s*\[([\s\S]*?)\]/)
+    expect(m, '找不到 THEME_ORDER').toBeTruthy()
+    const listed = [...m![1].matchAll(/"([^"]+)"/g)].map(x => x[1])
+    expect(listed[0], '默认主题科技风应在首位').toBe('supertool')
+    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'cupcake', 'sunset']) {
+      expect(listed, `THEME_ORDER 缺少 ${name}`).toContain(name)
+    }
   })
 
-  it('科技风按深色处理（侧栏/图标配色依赖 isDark）', () => {
-    expect(LAYOUT, 'isDark 不能只认 sunset —— 科技风也是深色').toContain(
-      "const isDark = computed(() => settingsStore.theme !== 'cupcake')"
+  it('深色判定集中在 isDarkTheme（浅色主题 = aurora / cupcake）', () => {
+    expect(SETTINGS, '应提供 isDarkTheme 与 LIGHT_THEMES').toContain('isDarkTheme')
+    expect(SETTINGS).toMatch(/LIGHT_THEMES[^=]*=\s*\["aurora",\s*"cupcake"\]/)
+    expect(LAYOUT, 'MainLayout 应调用 isDarkTheme，而不是硬编码某个主题名').toContain(
+      'const isDark = computed(() => isDarkTheme(settingsStore.theme))'
     )
   })
 
-  it('设置页提供三套主题（不再只有浅/深开关）', () => {
-    for (const name of ['supertool', 'cupcake', 'sunset']) {
+  it('明暗语义通过 data-theme-kind 暴露（scoped 样式不枚举主题名）', () => {
+    expect(THEME, 'theme.ts 应写入 data-theme-kind').toContain('data-theme-kind')
+    expect(THEME, '应基于 isDarkTheme 判定明暗').toContain('isDarkTheme')
+  })
+
+  it('设置页提供全部 7 套主题（可视化选择器）', () => {
+    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'cupcake', 'sunset']) {
       expect(SETTINGS_VIEW, `设置页应提供 ${name} 选项`).toContain(`value: '${name}'`)
     }
     expect(SETTINGS_VIEW, '应使用 setTheme 而不是二态 toggle').toContain('setTheme(')

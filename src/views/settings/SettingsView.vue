@@ -78,17 +78,27 @@
           {{ t('settings.theme') }}
         </h2>
         <div class="flex flex-col gap-3">
-          <div class="flex items-center justify-between gap-4 flex-wrap">
-            <span class="text-sm font-medium text-base-content/70">{{ t('settings.currentTheme') }}</span>
-            <div class="join">
-              <button
-                v-for="opt in themeOptions"
-                :key="opt.value"
-                class="join-item btn btn-sm"
-                :class="settingsStore.theme === opt.value ? 'btn-primary' : 'btn-ghost border border-base-content/10'"
-                @click="setTheme(opt.value)"
-              >{{ t(opt.label) }}</button>
-            </div>
+          <span class="text-sm font-medium text-base-content/70">{{ t('settings.currentTheme') }}</span>
+          <!-- 主题选择器：色板 + 名称，点选即生效（7 套风格） -->
+          <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+            <button
+              v-for="opt in themeOptions"
+              :key="opt.value"
+              class="flex items-center gap-2.5 rounded-lg border p-2 text-left transition-all duration-150"
+              :class="settingsStore.theme === opt.value
+                ? 'border-primary bg-primary/10 shadow-[0_0_0_1px_var(--color-primary)]'
+                : 'border-base-content/10 hover:border-primary/40 hover:bg-base-content/5'"
+              :title="t(opt.label)"
+              @click="setTheme(opt.value)"
+            >
+              <span class="flex h-9 w-12 shrink-0 overflow-hidden rounded-md border border-base-content/15">
+                <span class="flex-1" :style="{ background: opt.colors[0] }"></span>
+                <span class="w-2.5" :style="{ background: opt.colors[1] }"></span>
+                <span class="w-2.5" :style="{ background: opt.colors[2] }"></span>
+              </span>
+              <span class="min-w-0 flex-1 text-xs font-medium truncate">{{ t(opt.label) }}</span>
+              <SvgIcon v-if="settingsStore.theme === opt.value" name="check" :size="13" class="shrink-0 text-primary" />
+            </button>
           </div>
         </div>
       </div>
@@ -249,11 +259,20 @@ const route = useRoute()
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
 const { setTheme } = useTheme()
-// 主题三选一：科技风（默认）/ 浅色 / 深色
-const themeOptions: { value: ThemeName; label: string }[] = [
-  { value: 'supertool', label: 'settings.themes.supertool' },
-  { value: 'cupcake', label: 'settings.themes.cupcake' },
-  { value: 'sunset', label: 'settings.themes.sunset' },
+// 主题清单：与 src/styles.css 的 daisyUI 主题声明、ThemeName 必须一致。
+// colors = [底色, 主色, 辅色]，仅用于选择器色板预览，不做运行时取色。
+const themeOptions: {
+  value: ThemeName
+  label: string
+  colors: [string, string, string]
+}[] = [
+  { value: 'supertool', label: 'settings.themes.supertool', colors: ['#0b1220', '#4f9cf9', '#8b5cf6'] },
+  { value: 'cyber', label: 'settings.themes.cyber', colors: ['#0b0614', '#ff2ea6', '#22d3ee'] },
+  { value: 'obsidian', label: 'settings.themes.obsidian', colors: ['#0b0b0d', '#f5b942', '#f97316'] },
+  { value: 'ocean', label: 'settings.themes.ocean', colors: ['#0a1a1f', '#2dd4bf', '#38bdf8'] },
+  { value: 'aurora', label: 'settings.themes.aurora', colors: ['#f5f8fc', '#0ea5e9', '#7c3aed'] },
+  { value: 'cupcake', label: 'settings.themes.cupcake', colors: ['#faf7f5', '#65c3c8', '#ef9fbc'] },
+  { value: 'sunset', label: 'settings.themes.sunset', colors: ['#1f1a2e', '#ff865b', '#ffd166'] },
 ]
 const { switchLanguage } = useLanguage()
 

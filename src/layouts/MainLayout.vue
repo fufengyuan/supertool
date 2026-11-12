@@ -211,7 +211,7 @@ import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useAppStore } from '@/stores/appStore'
 import { useLanStore } from '@/stores/lanStore'
 import { useTabStore } from '@/stores/tabStore'
-import { useSettingsStore } from '@/utils/settings'
+import { useSettingsStore, isDarkTheme } from '@/utils/settings'
 import { useTheme } from '@/utils/theme'
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
 import { useI18n } from 'vue-i18n'
@@ -365,7 +365,7 @@ const { toggleTheme: toggleThemeSetting, applyTheme } = useTheme()
 const { t } = useI18n()
 
 // 除浅色 cupcake 外都是深色底（科技风 supertool 也是深色）
-const isDark = computed(() => settingsStore.theme !== 'cupcake')
+const isDark = computed(() => isDarkTheme(settingsStore.theme))
 const chatPeer = ref<{ id: string; name: string; avatar?: string; version?: string } | null>(null)
 const lanStarted = ref(false)
 
