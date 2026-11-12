@@ -1,13 +1,19 @@
 import { ref, watch } from "vue";
-import { useSettingsStore } from "./settings";
+import { useSettingsStore, type ThemeName } from "./settings";
 
-const currentTheme = ref<string>("cupcake");
+/**
+ * 主题顺序（切换快捷键按此循环）。
+ * 科技风放第一位：它是默认主题，也是产品定位。
+ */
+const THEME_ORDER: ThemeName[] = ["supertool", "cupcake", "sunset"];
+
+const currentTheme = ref<ThemeName>("supertool");
 
 export function useTheme() {
     const settingsStore = useSettingsStore();
 
     // 应用主题到文档
-    const applyTheme = (theme: "cupcake" | "sunset") => {
+    const applyTheme = (theme: ThemeName) => {
         // 更新 data-theme 属性
         if (typeof document !== "undefined") {
             document.documentElement.setAttribute("data-theme", theme);
@@ -23,15 +29,16 @@ export function useTheme() {
         applyTheme(theme);
     };
 
-    // 切换主题（在两个主题之间切换）
+    // 循环切换主题（键盘快捷键用）：科技风 → 浅色 → 深色 → 科技风
     const toggleTheme = async () => {
-        const newTheme = settingsStore.theme === "cupcake" ? "sunset" : "cupcake";
+        const idx = THEME_ORDER.indexOf(settingsStore.theme);
+        const newTheme = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
         await settingsStore.updateAndSaveSettings({ theme: newTheme });
         applyTheme(newTheme);
     };
 
     // 设置特定主题
-    const setTheme = async (theme: "cupcake" | "sunset") => {
+    const setTheme = async (theme: ThemeName) => {
         await settingsStore.updateAndSaveSettings({ theme });
         applyTheme(theme);
     };

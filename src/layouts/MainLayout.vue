@@ -359,12 +359,13 @@ function onMobileNavClick(viewId: string, path: string) {
   appStore.recordNavClick(viewId)
 }
 const { toggleTheme: toggleThemeSetting, applyTheme } = useTheme()
-// 统一主题系统：settingsStore.theme 为 cupcake/sunset（深色主题即 sunset）
+// 统一主题系统：settingsStore.theme 为 supertool（科技/深色，默认）/ cupcake（浅色）/ sunset（深色）
 // 侧栏文案必须走 i18n —— 硬编码中文会让切到 English 后导航仍是中文
 // （2026-10-15 浏览器实测：正文已英文化，侧栏/分组标题仍为中文）。
 const { t } = useI18n()
 
-const isDark = computed(() => settingsStore.theme === 'sunset')
+// 除浅色 cupcake 外都是深色底（科技风 supertool 也是深色）
+const isDark = computed(() => settingsStore.theme !== 'cupcake')
 const chatPeer = ref<{ id: string; name: string; avatar?: string; version?: string } | null>(null)
 const lanStarted = ref(false)
 

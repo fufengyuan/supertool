@@ -2,14 +2,22 @@ import { defineStore } from "pinia";
 import { Store } from "@tauri-apps/plugin-store";
 import { isTauri } from "./tauri-api";
 
+/** 主题名（与 src/styles.css 中 daisyUI 主题声明必须一致） */
+export type ThemeName = "supertool" | "cupcake" | "sunset";
+
 export interface UserSettings {
-    theme: "cupcake" | "sunset";
+    theme: ThemeName;
+    /** 主题迁移版本：2 = 已切到科技风默认主题（老用户只迁移一次） */
+    themeVersion?: number;
     language: "en-US" | "zh-CN";
     httpProxy: string;
 }
 
+const THEME_VERSION = 2;
+
 const defaultSettings: UserSettings = {
-    theme: "cupcake",
+    theme: "supertool",
+    themeVersion: THEME_VERSION,
     language: "zh-CN",
     httpProxy: "",
 };
@@ -46,6 +54,26 @@ export const useSettingsStore = defineStore("settings", {
             } catch (error) {
                 console.error("Failed to load settings:", error);
             }
+            // 加载完成后做一次性主题迁移（必须在 patch 之后，否则会覆盖磁盘值判断）
+            await this.migrateThemeIfNeeded();
+        },
+
+        /**
+         * 一次性主题迁移（2026-11-12）。
+         *
+         * 老用户的 settings.json 里存的是 `cupcake`（旧默认，浅色薄荷绿）。
+         * 新默认主题换成科技风后，若不做迁移，**只有全新安装**的人才看到新主题 ——
+         * 老用户会一直停留在旧配色。这里只迁移「仍是旧默认 cupcake」的用户；
+         * 显式选过 sunset（深色）的人保留自己的选择。
+         * 迁移完成后 `themeVersion` 落盘，之后用户在设置里怎么切换都不会被覆盖。
+         */
+        async migrateThemeIfNeeded() {
+            if (this.themeVersion === THEME_VERSION) {return;}
+            const nextTheme: ThemeName = this.theme === "cupcake" ? "supertool" : this.theme;
+            await this.updateAndSaveSettings({
+                theme: nextTheme,
+                themeVersion: THEME_VERSION,
+            });
         },
 
         async updateAndSaveSettings(newSettings: Partial<UserSettings>) {

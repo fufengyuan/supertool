@@ -78,12 +78,16 @@
           {{ t('settings.theme') }}
         </h2>
         <div class="flex flex-col gap-3">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-4 flex-wrap">
             <span class="text-sm font-medium text-base-content/70">{{ t('settings.currentTheme') }}</span>
-            <div class="flex items-center gap-2">
-              <span class="text-xs" :class="settingsStore.theme === 'cupcake' ? 'font-semibold text-base-content' : 'text-base-content/50'">{{ t('settings.themes.cupcake') }}</span>
-              <input type="checkbox" class="toggle toggle-primary toggle-sm" :checked="settingsStore.theme === 'sunset'" @change="toggleTheme" />
-              <span class="text-xs" :class="settingsStore.theme === 'sunset' ? 'font-semibold text-base-content' : 'text-base-content/50'">{{ t('settings.themes.sunset') }}</span>
+            <div class="join">
+              <button
+                v-for="opt in themeOptions"
+                :key="opt.value"
+                class="join-item btn btn-sm"
+                :class="settingsStore.theme === opt.value ? 'btn-primary' : 'btn-ghost border border-base-content/10'"
+                @click="setTheme(opt.value)"
+              >{{ t(opt.label) }}</button>
             </div>
           </div>
         </div>
@@ -233,7 +237,7 @@ import DiskCleaner from '@/components/DiskCleaner.vue'
 import AuditView from '@/views/audit/AuditView.vue'
 import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useSettingsStore } from '@/utils/settings'
+import { useSettingsStore, type ThemeName } from '@/utils/settings'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from '@/utils/theme'
 import { useLanguage } from '@/utils/i18n'
@@ -244,7 +248,13 @@ const route = useRoute()
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
-const { toggleTheme } = useTheme()
+const { setTheme } = useTheme()
+// 主题三选一：科技风（默认）/ 浅色 / 深色
+const themeOptions: { value: ThemeName; label: string }[] = [
+  { value: 'supertool', label: 'settings.themes.supertool' },
+  { value: 'cupcake', label: 'settings.themes.cupcake' },
+  { value: 'sunset', label: 'settings.themes.sunset' },
+]
 const { switchLanguage } = useLanguage()
 
 type SettingsTab = 'general' | 'notifications' | 'shortcuts' | 'about' | 'ai' | 'data' | 'remote' | 'accounts'

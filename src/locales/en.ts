@@ -579,8 +579,9 @@ export default {
     currentTheme: 'Current Theme',
     toggleTheme: 'Toggle Theme',
     themes: {
-      cupcake: 'Light (Cupcake)',
-      sunset: 'Dark (Sunset)',
+      supertool: 'Tech',
+      cupcake: 'Light',
+      sunset: 'Dark',
     },
     language: 'Language',
     selectLanguage: 'Select Language',

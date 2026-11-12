@@ -579,8 +579,9 @@ export default {
     currentTheme: '当前主题',
     toggleTheme: '切换主题',
     themes: {
-      cupcake: '浅色 (Cupcake)',
-      sunset: '深色 (Sunset)',
+      supertool: '科技风',
+      cupcake: '浅色',
+      sunset: '深色',
     },
     language: '语言',
     selectLanguage: '选择语言',
