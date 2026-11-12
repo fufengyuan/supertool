@@ -1,9 +1,10 @@
 <template>
   <div class="w-full">
-    <div class="mb-6">
-      <h1 class="text-2xl font-bold">更多功能</h1>
-      <p class="text-sm text-base-content/60 mt-1">{{ isDesktop ? '低频使用的工具与开关，从菜单收进来集中跳转' : '低频使用的工具，从菜单收进来集中跳转' }}</p>
-    </div>
+    <PageHeader
+      title="更多功能"
+      eyebrow="工具箱"
+      :subtitle="isDesktop ? '低频使用的工具与开关，从菜单收进来集中跳转' : '低频使用的工具，从菜单收进来集中跳转'"
+    />
 
     <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4">
       <button
@@ -57,6 +58,7 @@
 defineOptions({ name: 'MoreToolsHub' })
 import { useRouter } from 'vue-router'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useToast } from '@/composables/useToast'
 

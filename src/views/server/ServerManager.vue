@@ -1,30 +1,34 @@
 <template>
   <div>
-    <h2>服务器管理</h2>
-
-    <div class="flex gap-1.5 mb-3 items-center flex-wrap">
-      <button @click="showAddServer = true" class="btn btn-primary btn-sm">+ 添加服务器</button>
-      <button @click="refreshServers" class="btn btn-ghost btn-sm gap-1.5"><SvgIcon name="refresh" size="14" /> 刷新</button>
-      <button @click="showGroupManager = true" class="btn btn-ghost btn-sm gap-1.5"><SvgIcon name="folder" size="14" /> 管理分组</button>
-      <div class="w-px h-6 bg-base-content/10 mx-1"></div>
-      <button @click="viewMode = viewMode === 'card' ? 'list' : 'card'" class="btn btn-ghost btn-sm gap-1.5"
-        :title="viewMode === 'card' ? '切换为列表（更密）' : '切换为卡片'">
-        <SvgIcon :name="viewMode === 'card' ? 'list' : 'grid'" size="14" />
-        {{ viewMode === 'card' ? '列表视图' : '卡片视图' }}
-      </button>
-    </div>
+    <PageHeader
+      title="服务器管理"
+      eyebrow="基础设施"
+      subtitle="服务器、分组与环境筛选；终端 / SFTP / 部署直达"
+    >
+      <template #actions>
+        <button @click="showAddServer = true" class="btn btn-primary btn-sm gap-1.5"><SvgIcon name="plus" size="14" /> 添加服务器</button>
+        <button @click="refreshServers" class="btn btn-ghost btn-sm gap-1.5"><SvgIcon name="refresh" size="14" /> 刷新</button>
+        <button @click="showGroupManager = true" class="btn btn-ghost btn-sm gap-1.5"><SvgIcon name="folder" size="14" /> 管理分组</button>
+        <span class="w-px h-5 bg-base-content/10 mx-0.5"></span>
+        <button @click="viewMode = viewMode === 'card' ? 'list' : 'card'" class="btn btn-ghost btn-sm gap-1.5"
+          :title="viewMode === 'card' ? '切换为列表（更密）' : '切换为卡片'">
+          <SvgIcon :name="viewMode === 'card' ? 'list' : 'grid'" size="14" />
+          {{ viewMode === 'card' ? '列表视图' : '卡片视图' }}
+        </button>
+      </template>
+    </PageHeader>
 
     <!-- 环境（顶层分组）作筛选器 + 搜索 -->
     <div class="flex gap-3 mb-4 items-center flex-wrap">
-      <div class="flex gap-0.5 bg-base-100 border border-base-content/10 rounded-lg p-0.5">
-        <button class="px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors"
-          :class="envFilter === 'all' ? 'bg-base-200 font-semibold text-base-content' : 'text-base-content/55 hover:text-base-content'"
+      <div class="seg">
+        <button class="seg-btn"
+          :class="envFilter === 'all' ? 'seg-btn-active' : ''"
           @click="envFilter = 'all'">
           全部 <span class="text-[10px] opacity-70 tabular-nums">{{ servers.length }}</span>
         </button>
         <button v-for="root in rootGroups" :key="root.id"
-          class="px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors"
-          :class="envFilter === root.id ? 'bg-base-200 font-semibold text-base-content' : 'text-base-content/55 hover:text-base-content'"
+          class="seg-btn"
+          :class="envFilter === root.id ? 'seg-btn-active' : ''"
           @click="envFilter = root.id">
           <span class="w-1.5 h-1.5 rounded-full shrink-0" :style="{ backgroundColor: root.color || '#6b7280' }"></span>
           {{ root.name }} <span class="text-[10px] opacity-70 tabular-nums">{{ countByEnv(root.id) }}</span>
@@ -182,6 +186,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'ServerManager' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { getTauriAPI } from '../../utils/tauri-api'
 // ⚠️ CI/CD 页与本页共用 `useSharedCicdData` 的**模块级缓存**，而两边都是

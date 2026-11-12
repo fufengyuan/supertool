@@ -5,34 +5,31 @@
       <div class="flex-1 overflow-y-auto">
         <div class="w-full">
           <!-- 头部：标题 + 搜索 -->
-          <div class="flex flex-wrap items-end justify-between gap-4 mb-7">
-            <div>
-              <h1 class="m-0 text-xl font-bold text-base-content flex items-center gap-2.5">
-                <span class="w-9 h-9 rounded-xl bg-primary/15 text-primary flex items-center justify-center">
-                  <SvgIcon name="tool" size="18" />
-                </span>
-                开发工具
-              </h1>
-              <p class="text-xs text-base-content/50 mt-1.5">{{ filteredCount }} 个工具 · 全部本地运行 · 即开即用</p>
-            </div>
-            <div class="relative w-full max-w-sm">
-              <SvgIcon name="search" size="15" class="absolute left-3 top-1/2 -translate-y-1/2 text-base-content/50 pointer-events-none" />
-              <input
-                ref="searchInputRef"
-                v-model="searchQuery"
-                placeholder="搜索工具（名称 / 拼音 / 关键词）..."
-                class="w-full py-2.5 pl-9 pr-4 rounded-lg border border-base-content/10 bg-base-100 text-sm text-base-content outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-shadow"
-              />
-              <button
-                v-if="searchQuery"
-                class="absolute right-2 top-1/2 -translate-y-1/2 btn btn-ghost btn-xs btn-circle"
-                title="清空"
-                @click="searchQuery = ''"
-              >
-                <SvgIcon name="close" size="12" />
-              </button>
-            </div>
-          </div>
+          <PageHeader
+            icon="tool"
+            title="开发工具"
+            :subtitle="`${filteredCount} 个工具 · 全部本地运行 · 即开即用`"
+          >
+            <template #actions>
+              <div class="relative w-full sm:w-[320px]">
+                <SvgIcon name="search" size="15" class="absolute left-3 top-1/2 -translate-y-1/2 text-base-content/50 pointer-events-none" />
+                <input
+                  ref="searchInputRef"
+                  v-model="searchQuery"
+                  placeholder="搜索工具（名称 / 拼音 / 关键词）..."
+                  class="input input-bordered w-full pl-9"
+                />
+                <button
+                  v-if="searchQuery"
+                  class="absolute right-2 top-1/2 -translate-y-1/2 btn btn-ghost btn-xs btn-circle"
+                  title="清空"
+                  @click="searchQuery = ''"
+                >
+                  <SvgIcon name="close" size="12" />
+                </button>
+              </div>
+            </template>
+          </PageHeader>
 
           <!-- 空结果 -->
           <div v-if="filteredCategories.length === 0" class="flex flex-col items-center justify-center py-24 text-base-content/40 gap-3">
@@ -90,6 +87,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'DevTools' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ref, computed, defineAsyncComponent, watch, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { DEV_TOOL_REGISTRY } from './DevToolRegistry'

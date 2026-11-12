@@ -206,6 +206,8 @@ git commit -m "chore: update dependencies"       # 版本号不变
   - 玻璃质感：`aside.sidebar-scrollbar` / `.tabbar` 半透明 + `backdrop-filter`；深色主题（`html[data-theme-kind="dark"]`）下带描边的 `base-100` 面板 86% 透明 + 1px 高光边；**浅色主题保持实底**（透明会糊）。
   - 控件 token：`.btn` 高 36/30/25px（btn/sm/xs）、圆角 8px、字重 500；`.input/.select/.textarea` 统一 8-9px 圆角与焦点描边；daisyUI `.tabs-bordered` 改为 pill 分段。
   - 图标纪律（技能 checklist）：**禁止用 emoji 当结构图标**，统一 `SvgIcon`（品牌 logo/启动页曾用 ⚡ 已换 `zap`）；所有可点元素必须有 focus-visible 焦点环；`prefers-reduced-motion` 下关闭动效。
+  - 页面标题统一用 `src/components/ui/PageHeader.vue`（props: title/subtitle/eyebrow/icon，`#actions` 插槽）；禁止各页再手写「h1/h2 + 一排按钮」。已接入：服务器、CICD 一键部署、日志聚合、设置、开发工具、Git、更多功能；新增页面优先套用。
+  - 筛选器/模式切换统一用 `.seg` + `.seg-btn`（激活 `.seg-btn-active`），不要再用 `btn-primary` 当开关（会把主操作和状态混在一起）。已用于：服务器环境筛选、日志查询模式。
   - 侧栏/标签栏：侧栏分「品牌区 + 分组导航 + 底部工具条」，导航项为 `.nav-item`（激活 = primary 13% 底 + 左侧 3px 光线）；标签栏为 `.tab-pill`（激活 = base-100 实底 + 内描边）。改这两处时同步 `src/layouts/__tests__/sidebarI18n.test.ts`。
 - **lint 配置**（.oxlintrc.json）：`eqeqeq` 允许 `!= null` 惯用法（`null: ignore`）、`no-unused-vars` 豁免 `_` 前缀与 catch 参数；全项目 lint 当前 0 错误。
   - **坑（2026-10 已修）**：oxlint 是 ESLint 兼容子集，**不支持 `extends: ["modern"]` 这类 ESLint 共享配置**——写了会导致配置文件解析失败，lint 静默完全不跑（表现为 `pnpm lint` 报 "Unsupported named config"，规则一条都没应用）。正确写法是用 `plugins`（`typescript`/`oxc`/`vue`）+ `rules`。

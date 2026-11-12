@@ -7,6 +7,13 @@
       title="预设列表"
       @mouseenter="sidebarPeek = true"
     ></div>
+    <PageHeader
+      v-if="!isFullscreen"
+      class="shrink-0 px-0.5"
+      title="日志聚合"
+      eyebrow="可观测性"
+      subtitle="实时流式 / 历史检索 / 关键词过滤"
+    />
     <div class="flex gap-4 flex-1 min-h-0 max-md:flex-col">
       <!-- 左侧：预设列表（按分组展示）- 选中预设后自动收起；全屏时隐藏 -->
       <div
@@ -82,7 +89,7 @@
       <!-- 右侧：日志输出 -->
       <div class="flex-1 flex flex-col min-h-0 bg-base-100 rounded-box overflow-hidden relative">
         <!-- 查询模式切换栏 -->
-        <div class="flex items-center gap-3 px-3 py-2 border-b border-base-content/10 bg-base-100 flex-wrap">
+        <div class="flex items-center gap-3 px-3 py-2 border-b border-base-content/10 bg-base-100/80 backdrop-blur-md flex-wrap">
           <!-- 预设栏开关：收起时点此展开；展开时点此收起（选中预设后会自动收起） -->
           <button
             v-if="!isFullscreen"
@@ -93,13 +100,15 @@
             <SvgIcon :name="sidebarVisible ? 'chevronLeft' : 'chevronRight'" size="14" />
             <span class="max-w-[120px] truncate">{{ selectedPreset?.name || '预设列表' }}</span>
           </button>
-          <div class="flex gap-0.5 bg-base-200 rounded-lg p-0.5">
+          <div class="seg">
             <button
-              :class="['btn btn-sm rounded text-xs transition-all', queryMode === 'stream' ? 'btn-primary' : 'btn-ghost text-base-content/60']"
+              class="seg-btn"
+              :class="queryMode === 'stream' ? 'seg-btn-active' : ''"
               @click="switchQueryMode('stream')"
             ><SvgIcon name="send" size="14" /> 流式查询</button>
             <button
-              :class="['btn btn-sm rounded text-xs transition-all', queryMode === 'search' ? 'btn-primary' : 'btn-ghost text-base-content/60']"
+              class="seg-btn"
+              :class="queryMode === 'search' ? 'seg-btn-active' : ''"
               @click="switchQueryMode('search')"
             ><SvgIcon name="search" size="14" /> 日志搜索</button>
           </div>
@@ -739,6 +748,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'LogAggregator' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick, watch } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getTauriAPI } from '../../utils/tauri-api'

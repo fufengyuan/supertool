@@ -1,12 +1,7 @@
 <template>
   <div class="w-full">
     <!-- Header -->
-    <div class="flex items-center justify-between mb-6">
-      <div>
-        <h1 class="text-2xl font-bold">{{ t('settings.title') }}</h1>
-        <p class="text-sm text-base-content/60 mt-1">{{ t('settings.description') }}</p>
-      </div>
-    </div>
+    <PageHeader :title="t('settings.title')" eyebrow="偏好" :subtitle="t('settings.description')" />
 
     <!-- Tabs -->
     <div class="tabs tabs-bordered mb-6">
@@ -235,6 +230,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'SettingsView' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import NotificationSettings from './NotificationSettings.vue'
 import ShortcutSettings from './ShortcutSettings.vue'
 import AiModelSettings from './AiModelSettings.vue'

@@ -12,10 +12,12 @@
 
     <!-- Header -->
     <template v-else>
-    <div class="mb-4 shrink-0">
-      <h2 class="text-xl font-bold m-0 mb-1 text-base-content"><SvgIcon name="rocket" size="16" class="inline-block align-text-bottom" /> 一键部署</h2>
-      <p class="text-sm text-base-content/60 m-0">选择部署配置，快速将项目部署到目标服务器</p>
-    </div>
+    <PageHeader
+      class="mb-4 shrink-0"
+      title="一键部署"
+      eyebrow="CI/CD"
+      subtitle="选择部署配置，快速将项目部署到目标服务器"
+    />
 
     <!-- Main Layout: Left Config + Right Log/History -->
     <div class="grid min-h-0 w-full flex-1 grid-cols-[340px_1fr] grid-rows-1 gap-4 overflow-hidden" v-if="configs.length > 0">
@@ -403,6 +405,7 @@ import { useDeployPreflight } from '../../composables/useDeployPreflight';
 import { useSharedCicdData } from '../../composables/useSharedCicdData';
 import type { CicdConfigEntry } from '../../composables/useSharedCicdData';
 import SvgIcon from '../../components/ui/SvgIcon.vue';
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 interface DeployLog {
   id: string;

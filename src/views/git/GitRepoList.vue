@@ -4,15 +4,14 @@
 
   <!-- Git 仓库列表 -->
   <div v-else class="w-full">
-    <div class="flex justify-between items-center mb-5">
-      <h2 class="m-0 text-2xl font-semibold text-base-content">Git 仓库</h2>
-      <div class="flex gap-2">
+    <PageHeader title="Git 仓库" eyebrow="代码" subtitle="仓库登记、分支与提交浏览；CI/CD 配置的来源">
+      <template #actions>
         <UiButton @click="showScanSection = !showScanSection">
           <SvgIcon name="search" :size="14" class="inline-block align-text-bottom" /> 扫描本地目录
         </UiButton>
         <UiButton @click="openAddModal">+ 添加仓库</UiButton>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <!-- 扫描本地目录面板 -->
     <div v-if="showScanSection" class="mb-4 border border-base-content/10 rounded-lg bg-base-100 overflow-hidden">
@@ -207,6 +206,7 @@
 defineOptions({ name: 'GitRepoList' })
 import { ref, computed, onMounted } from 'vue';
 import UiButton from '@/components/ui/Button.vue';
+import PageHeader from '@/components/ui/PageHeader.vue'
 import UiModal from '@/components/ui/Modal.vue';
 import UiEmptyState from '@/components/ui/EmptyState.vue';
 import SvgIcon from '@/components/ui/SvgIcon.vue';
