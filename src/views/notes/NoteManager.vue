@@ -1,34 +1,31 @@
 <template>
   <div class="flex flex-col h-full overflow-hidden bg-base-200">
     <!-- 顶部栏 -->
-    <header class="shrink-0 flex items-center gap-3 px-4 py-2.5 border-b border-base-content/10 bg-base-100 z-10 flex-wrap">
-      <div class="flex items-center gap-2 shrink-0">
-        <span class="w-8 h-8 rounded-lg bg-primary/15 text-primary flex items-center justify-center">
-          <SvgIcon name="file" size="15" />
-        </span>
-        <h1 class="m-0 text-base font-bold text-base-content">笔记</h1>
-        <span class="text-[11px] text-base-content/40 hidden sm:inline">{{ filteredNotes.length }} 篇</span>
-      </div>
-
-      <div class="flex-1 max-md:hidden"></div>
-
-      <!-- 搜索 -->
-      <div class="relative shrink-0 max-md:flex-1 max-md:min-w-0">
-        <SvgIcon name="search" size="13" class="absolute left-2.5 top-1/2 -translate-y-1/2 text-base-content/40 pointer-events-none" />
-        <input
-          v-model="searchQuery"
-          class="input input-sm w-44 lg:w-56 pl-8 rounded-lg bg-base-200/60 border-base-content/10 max-md:w-full"
-          placeholder="搜索标题或内容..."
-        />
-        <button v-if="searchQuery" class="absolute right-2 top-1/2 -translate-y-1/2 btn btn-ghost btn-xs btn-circle" @click="searchQuery = ''">
-          <SvgIcon name="x" size="11" />
-        </button>
-      </div>
-
-      <!-- 新建笔记 -->
-      <button class="btn btn-primary btn-sm gap-1.5 shrink-0" @click="createNewNote">
-        <SvgIcon name="plus" size="13" /> 新建笔记
-      </button>
+    <header class="shrink-0 px-4 pt-3 pb-2 border-b border-base-content/10 bg-base-100 z-10">
+      <PageHeader
+        icon="file"
+        title="笔记"
+        eyebrow="知识库"
+        :subtitle="`${filteredNotes.length} 篇笔记 · 按分组筛选 / 全文搜索`"
+        class="!mb-2"
+      >
+        <template #actions>
+          <div class="relative shrink-0 max-md:flex-1 max-md:min-w-0">
+            <SvgIcon name="search" size="13" class="absolute left-2.5 top-1/2 -translate-y-1/2 text-base-content/40 pointer-events-none" />
+            <input
+              v-model="searchQuery"
+              class="input input-bordered input-sm w-44 lg:w-56 pl-8 rounded-lg max-md:w-full"
+              placeholder="搜索标题或内容..."
+            />
+            <button v-if="searchQuery" class="absolute right-2 top-1/2 -translate-y-1/2 btn btn-ghost btn-xs btn-circle" @click="searchQuery = ''">
+              <SvgIcon name="x" size="11" />
+            </button>
+          </div>
+          <button class="btn btn-primary btn-sm gap-1.5 shrink-0" @click="createNewNote">
+            <SvgIcon name="plus" size="13" /> 新建笔记
+          </button>
+        </template>
+      </PageHeader>
     </header>
 
     <!-- 分组 Tab 条 -->
@@ -258,6 +255,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'NoteManager' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ref, computed, onMounted, nextTick, onUnmounted } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { marked } from 'marked'

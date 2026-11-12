@@ -1,9 +1,10 @@
 <template>
   <div>
-    <div class="flex justify-between items-center mb-5">
-      <h2 class="m-0 text-2xl text-base-content">{{ $t('project.list') }}</h2>
-      <UiButton @click="openAddModal">+ {{ $t('project.add') }}</UiButton>
-    </div>
+    <PageHeader :title="$t('project.list')" eyebrow="项目" subtitle="项目进度、任务与投入统计">
+      <template #actions>
+        <UiButton @click="openAddModal">+ {{ $t('project.add') }}</UiButton>
+      </template>
+    </PageHeader>
 
     <!-- 搜索和筛选 -->
     <div class="flex gap-3 mb-5 flex-wrap items-center">
@@ -81,6 +82,7 @@ import SvgIcon from '@/components/ui/SvgIcon.vue';
 import ProjectItem from '@/views/projects/ProjectItem.vue';
 import ProjectForm from '@/views/projects/ProjectForm.vue';
 import UiButton from '@/components/ui/Button.vue';
+import PageHeader from '@/components/ui/PageHeader.vue'
 import UiModal from '@/components/ui/Modal.vue';
 import UiEmptyState from '@/components/ui/EmptyState.vue';
 import { useProjects } from '../../composables/useProjects';

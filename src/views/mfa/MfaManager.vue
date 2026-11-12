@@ -1,19 +1,14 @@
 <template>
   <div class="flex flex-col gap-5">
     <!-- 页面头部 -->
-    <div class="flex items-center justify-between px-5 py-4 bg-base-100 border border-base-content/10 rounded-xl">
-      <div class="flex items-center gap-3">
-        <span class="text-2xl"><SvgIcon name="lock" size="14" /></span>
-        <div class="flex flex-col gap-0.5">
-          <h2 class="m-0 text-lg font-bold text-base-content">MFA 验证码</h2>
-          <p class="m-0 text-xs text-base-content/60">双因素身份验证令牌管理器</p>
-        </div>
-      </div>
-      <button class="btn btn-primary btn-sm gap-1.5" @click="showAddDialog = true">
-        <SvgIcon name="plus" size="14" />
-        添加账户
-      </button>
-    </div>
+    <PageHeader title="MFA 验证码" eyebrow="安全" subtitle="双因素身份验证令牌管理器">
+      <template #actions>
+        <button class="btn btn-primary btn-sm gap-1.5" @click="showAddDialog = true">
+          <SvgIcon name="plus" size="14" />
+          添加账户
+        </button>
+      </template>
+    </PageHeader>
 
     <!-- 统计信息栏 -->
     <div v-if="secrets.length > 0" class="flex items-center rounded-xl border border-base-content/10 bg-base-100 px-6 py-4">
@@ -241,6 +236,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'MfaManager' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ref, onMounted, onUnmounted, computed } from 'vue';
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast';

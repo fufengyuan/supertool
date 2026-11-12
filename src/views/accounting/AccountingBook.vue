@@ -1,9 +1,8 @@
 <template>
   <div class="flex flex-col h-full gap-4">
     <!-- Header -->
-    <div class="flex items-center justify-between shrink-0 gap-2 max-md:flex-wrap">
-      <h2 class="text-xl font-bold text-base-content shrink-0 whitespace-nowrap"><SvgIcon name="book" :size="14" class="inline-block align-text-bottom" /> 企业记账</h2>
-      <div class="flex gap-2 max-md:w-full max-md:overflow-x-auto max-md:pb-1">
+    <PageHeader title="企业记账" eyebrow="财务" subtitle="凭证、报表与预算管理">
+      <template #actions>
         <button @click="showTemplates = true" class="btn btn-ghost btn-sm" title="快捷模板">
           <SvgIcon name="zap" :size="14" class="inline-block align-text-bottom" />  快捷记账
         </button>
@@ -21,8 +20,8 @@
         <button @click="showCategoryManager = true" class="btn btn-ghost btn-sm">
           <SvgIcon name="settings" :size="14" class="inline-block align-text-bottom" /> 分类管理
         </button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <!-- Stats Cards -->
     <div class="grid grid-cols-7 gap-3 shrink-0 max-lg:grid-cols-3 max-sm:grid-cols-2">
@@ -693,6 +692,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'AccountingBook' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { useAccountingBook } from '../../composables/useAccountingBook'
 
 const ac = useAccountingBook()

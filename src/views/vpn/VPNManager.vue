@@ -1,13 +1,7 @@
 <template>
   <div class="flex flex-col h-full bg-base-200 overflow-hidden">
     <!-- Header -->
-    <div class="flex items-center justify-between px-5 py-4 bg-base-100 border-b border-base-200">
-      <div class="flex items-center gap-2.5">
-        <span class="text-2xl"><SvgIcon name="lock" size="14" class="inline-block align-text-bottom" /></span>
-        <h2 class="text-lg font-semibold m-0 text-base-content">VPN 管理</h2>
-        <span class="badge badge-sm badge-ghost">WireGuard</span>
-      </div>
-    </div>
+    <PageHeader title="VPN 管理" eyebrow="网络" subtitle="WireGuard 隧道连接与状态" class="px-5 pt-4 mb-3 shrink-0" />
 
     <!-- WireGuard Status Bar（点击展开连接详情） -->
     <div v-if="wgStatus.connected" class="flex items-center justify-between px-5 py-2.5 mx-5 mt-3 rounded-box text-sm bg-success/10 border border-success/30 text-success cursor-pointer select-none hover:bg-success/15 transition-colors" @click="showWgDetails = !showWgDetails">
@@ -251,6 +245,7 @@ import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { getTauriAPI, isTauri } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { readTextFile, readFile } from '@tauri-apps/plugin-fs'
 import jsQR from 'jsqr'

@@ -1,25 +1,26 @@
 <template>
   <div class="w-full max-w-full">
-    <div class="flex justify-between items-center mb-7 flex-wrap gap-5">
-      <h2 class="text-2xl text-base-content m-0"><SvgIcon name="barChart" size="14" class="inline-block align-text-bottom" />  {{ $t('report.title') }}</h2>
-      <div class="flex gap-4 items-end flex-wrap">
-        <ReportConfig
-          ref="reportConfigRef"
-          :initial-range="selectedRange"
-          :initial-start-date="startDate"
-          :initial-end-date="endDate"
-          @range-change="onRangeChange"
-          @date-change="onCustomDateChange"
-        />
-        <ReportActions
-          :generating="generating"
-          :report-data="reportData"
-          @generate="generateReport"
-          @export-markdown="exportMarkdown"
-          @export-word="exportWord"
-        />
-      </div>
-    </div>
+    <PageHeader :title="$t('report.title')" eyebrow="报告" subtitle="按周 / 月 / 自定义区间汇总项目投入">
+      <template #actions>
+        <div class="flex gap-3 items-end flex-wrap">
+          <ReportConfig
+            ref="reportConfigRef"
+            :initial-range="selectedRange"
+            :initial-start-date="startDate"
+            :initial-end-date="endDate"
+            @range-change="onRangeChange"
+            @date-change="onCustomDateChange"
+          />
+          <ReportActions
+            :generating="generating"
+            :report-data="reportData"
+            @generate="generateReport"
+            @export-markdown="exportMarkdown"
+            @export-word="exportWord"
+          />
+        </div>
+      </template>
+    </PageHeader>
 
     <div role="tablist" class="tabs tabs-bordered mb-5">
       <button role="tab" class="tab" :class="{ 'tab-active': activeTab === 'current' }" @click="activeTab = 'current'">当前周报</button>
@@ -73,6 +74,7 @@ import ReportContent from './ReportContent.vue'
 import ReportActions from './ReportActions.vue';
 import type { Project } from '../../types'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const { t } = useI18n()
 const toast = useToast()

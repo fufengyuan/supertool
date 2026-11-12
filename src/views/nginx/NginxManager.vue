@@ -1,5 +1,7 @@
 <template>
   <div>
+    <PageHeader title="Nginx" eyebrow="网关" subtitle="预设、站点、证书与日志管理" />
+
     <div class="flex gap-4 max-md:flex-col">
       <!-- 左侧：预设列表（移动端选中预设后隐藏） -->
       <div class="w-80 shrink-0 max-md:w-full" :class="currentPreset ? 'max-md:hidden' : ''">
@@ -455,6 +457,7 @@ import { getTauriAPI } from '../../utils/tauri-api'
 import { confirmDialog } from '@/utils/confirmDialog'
 import GroupedServerSelector from '@/views/server/GroupedServerSelector.vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import SplitDiffViewer from '@/components/ui/SplitDiffViewer.vue'
 import hljs from 'highlight.js/lib/core'
 import nginxLang from 'highlight.js/lib/languages/nginx'

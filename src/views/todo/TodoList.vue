@@ -1,5 +1,7 @@
 <template>
   <div class="flex flex-col gap-3 w-full outline-none" ref="containerRef" tabindex="0" @keydown="handleKeyboardNav">
+    <PageHeader title="任务" eyebrow="工作台" subtitle="今日待办与任务清单" />
+
     <!-- 快速输入框 -->
     <div class="flex items-center gap-2.5 px-4 py-3 bg-base-100 border border-base-content/10 rounded-xl flex-shrink-0 transition-all duration-200 focus-within:border-primary focus-within:shadow-[0_4px_18px_rgba(136,57,239,0.14)]">
       <SvgIcon name="plus" size="18" class="text-base-content/35 shrink-0 transition-colors duration-200" />
@@ -286,6 +288,7 @@ defineOptions({ name: 'TodoList' })
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import TodoItem from './TodoItem.vue'
 import draggable from 'vuedraggable'
 import { useTodoStore } from '../../stores/todoStore'

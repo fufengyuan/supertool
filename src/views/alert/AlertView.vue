@@ -1,5 +1,12 @@
 <template>
   <div class="flex flex-col h-full min-h-0">
+    <PageHeader
+      class="px-5 pt-4 shrink-0"
+      title="告警"
+      eyebrow="监控"
+      subtitle="服务探测 / 告警记录 / 规则与通知通道"
+    />
+
     <!-- Tabs -->
     <div class="tabs tabs-bordered px-5 border-b border-base-content/10">
       <a
@@ -476,6 +483,7 @@
 defineOptions({ name: 'AlertView' })
 import { ref, onMounted, reactive, computed } from 'vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { useToast } from '@/composables/useToast'
 import { getTauriAPI } from '@/utils/tauri-api'
 

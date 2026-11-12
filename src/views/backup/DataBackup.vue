@@ -1,6 +1,6 @@
 <template>
   <div class="space-y-4">
-    <h3 class="text-lg font-semibold"><SvgIcon name="download" size="14" />  {{ $t('backup.title') }}</h3>
+    <PageHeader :title="$t('backup.title')" eyebrow="数据" subtitle="导出 / 导入 / 自动备份记录" icon="download" />
 
     <div class="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-4">
       <!-- 导出 -->
@@ -285,6 +285,7 @@ defineOptions({ name: 'DataBackup' })
 import * as logger from '../../services/logger'
 import { getTauriAPI, isTauri } from '../../utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { useErrorHandler } from '../../composables/useErrorHandler';
 
