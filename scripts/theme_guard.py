@@ -23,6 +23,23 @@ ROOT = Path(__file__).resolve().parent.parent
 STYLES = ROOT / "src" / "styles.css"
 SETTINGS = ROOT / "src" / "utils" / "settings.ts"
 SETTINGS_VIEW = ROOT / "src" / "views" / "settings" / "SettingsView.vue"
+ROUTER = ROOT / "src" / "router" / "index.ts"
+
+# 浅色专用的 pastel 组合（bg-*-50/100 / text-*-700+）：必须带 dark: 变体
+PASTEL_RE = re.compile(
+    r"\b(?:bg-(?:red|green|blue|yellow|indigo|purple|orange|amber|emerald|sky|rose|gray|slate|teal|cyan)-(?:50|100))\b"
+    r"|\b(?:text-(?:red|green|blue|yellow|indigo|purple|orange|amber|emerald|sky|rose|gray|slate|teal|cyan)-(?:700|800|900))\b"
+)
+
+
+def route_pages():
+    src = ROUTER.read_text(encoding="utf-8")
+    pages = []
+    for rel in re.findall(r"import\('(\.\./views/[^']+\.vue)'\)", src):
+        p = (ROOT / "src" / "router" / rel).resolve()
+        if p.exists() and p not in pages:
+            pages.append(p)
+    return pages
 
 
 def main() -> int:
@@ -59,7 +76,39 @@ def main() -> int:
             problems.append("存在全局 body{background…} 规则 —— 主题背景应限定在 [data-theme] 作用域")
             break
 
-    # 4) 默认主题与设置项（与 vitest 侧互相印证，防止只改一处）
+    # 4) dark: 变体必须跟随 data-theme（否则深色主题里 dark: 不生效）
+    if "@custom-variant dark" not in css:
+        problems.append("styles.css 缺少 @custom-variant dark —— Tailwind 默认按系统偏好，主题会错乱")
+    else:
+        block = css.split("@custom-variant dark", 1)[1][:500]
+        for name in ['[data-theme="supertool"]', '[data-theme="sunset"]']:
+            if name not in block:
+                problems.append(f"dark: 变体未包含 {name}")
+
+    # 5) 页面宽度统一收口（各页不得再自带窄容器居中）
+    if "main > :not(.fixed)" not in css or "max-width: 1440px" not in css:
+        problems.append("styles.css 缺少统一页面宽度规则 `main > :not(.fixed) { max-width: 1440px }`")
+    for page in route_pages():
+        src = page.read_text(encoding="utf-8")
+        m = re.search(r'max-w-[^\s"]+\s+mx-auto', src)
+        if m:
+            problems.append(
+                f"{page.relative_to(ROOT)} 仍有页面级窄容器 `{m.group(0)}` —— 会导致该页与其它页左边缘错位"
+            )
+
+    # 6) 浅色专用 pastel 必须带 dark: 兜底（否则深色主题下是白底浅字）
+    scan_dirs = [ROOT / "src" / "views", ROOT / "src" / "components"]
+    for d in scan_dirs:
+        for f in d.rglob("*.vue"):
+            for lineno, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                if "dark:" in line:
+                    continue
+                if PASTEL_RE.search(line):
+                    problems.append(
+                        f"{f.relative_to(ROOT)}:{lineno} 使用了浅色专用色但缺少 dark: 兜底"
+                    )
+
+    # 7) 默认主题与设置项（与 vitest 侧互相印证，防止只改一处）
     settings = SETTINGS.read_text(encoding="utf-8")
     if not re.search(r'theme:\s*"supertool"', settings):
         problems.append('settings.ts 的默认主题不是 "supertool"')

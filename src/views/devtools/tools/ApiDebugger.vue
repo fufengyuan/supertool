@@ -24,9 +24,9 @@
           :class="{ 'bg-primary/10': currentRequestId === req.id, 'hover:bg-base-200': true }"
           @click="loadRequest(req)"
         >
-          <span class="px-[5px] py-[1px] rounded text-[10px] font-bold shrink-0 min-w-[40px] text-center" :class="req.method === 'GET' ? 'bg-green-100 text-green-800' : req.method === 'POST' ? 'bg-blue-100 text-blue-800' : req.method === 'PUT' ? 'bg-yellow-100 text-yellow-800' : req.method === 'DELETE' ? 'bg-red-100 text-red-700' : req.method === 'PATCH' ? 'bg-indigo-100 text-indigo-800' : req.method === 'HEAD' ? 'bg-gray-100 text-gray-700' : 'bg-gray-50 text-gray-600'">{{ req.method }}</span>
+          <span class="px-[5px] py-[1px] rounded text-[10px] font-bold shrink-0 min-w-[40px] text-center" :class="req.method === 'GET' ? 'bg-success/15 text-success' : req.method === 'POST' ? 'bg-info/15 text-info' : req.method === 'PUT' ? 'bg-warning/15 text-warning' : req.method === 'DELETE' ? 'bg-error/15 text-error' : req.method === 'PATCH' ? 'bg-secondary/15 text-secondary' : req.method === 'HEAD' ? 'bg-base-content/10 text-base-content/70' : 'bg-base-content/5 text-base-content/60'">{{ req.method }}</span>
           <span class="flex-1 whitespace-nowrap overflow-hidden text-ellipsis text-base-content">{{ req.name || '未命名' }}</span>
-          <button class="w-[18px] h-[18px] border-none bg-none text-base-content/60 cursor-pointer text-sm rounded flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-100 hover:bg-red-100 hover:text-red-700" @click.stop="deleteRequest(req.id)" title="删除">×</button>
+          <button class="w-[18px] h-[18px] border-none bg-none text-base-content/60 cursor-pointer text-sm rounded flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-100 hover:bg-error/15 hover:text-error" @click.stop="deleteRequest(req.id)" title="删除">×</button>
         </div>
         <div v-if="filteredRequests.length === 0" class="p-4 text-center text-base-content/60 text-xs">
           {{ searchQuery ? '无匹配结果' : '点击 + 新建接口' }}
@@ -53,7 +53,7 @@
             <button class="btn btn-outline btn-primary btn-xs" @click="parseSmartPaste"><SvgIcon name="search" size="14" class="align-text-bottom" /> 智能解析</button>
             <button class="btn btn-ghost btn-xs" @click="pasteText = ''">清空</button>
           </div>
-          <div v-if="parseResult" class="mt-2 px-2.5 py-1.5 text-xs bg-green-100 text-green-800 rounded">
+          <div v-if="parseResult" class="mt-2 px-2.5 py-1.5 text-xs bg-success/15 text-success rounded">
             <SvgIcon name="check" size="14" class="align-text-bottom" /> 已解析: <strong>{{ parseResult.method }}</strong> {{ parseResult.url }}
             <span v-if="parseResult.headersCount"> ({{ parseResult.headersCount }} 个请求头)</span>
             <span v-if="parseResult.bodyType"> 报文: {{ parseResult.bodyType }}</span>

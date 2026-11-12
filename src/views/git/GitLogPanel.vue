@@ -166,7 +166,7 @@
         </div>
         <div v-if="consoleHistory.length === 0" class="p-5 text-center text-[#8b949e]">
           <p>命令控制台 — 输入任意 git 命令</p>
-          <p class="text-[11px]">例如: <code class="bg-white/10 px-1.5 py-0.5 rounded text-blue-400">status</code>, <code class="bg-white/10 px-1.5 py-0.5 rounded text-blue-400">log --oneline -10</code>, <code class="bg-white/10 px-1.5 py-0.5 rounded text-blue-400">branch -vv</code></p>
+          <p class="text-[11px]">例如: <code class="bg-base-content/10 px-1.5 py-0.5 rounded text-primary">status</code>, <code class="bg-base-content/10 px-1.5 py-0.5 rounded text-primary">log --oneline -10</code>, <code class="bg-base-content/10 px-1.5 py-0.5 rounded text-primary">branch -vv</code></p>
         </div>
       </div>
       <div class="flex items-center gap-2 p-2 px-3 bg-white/5 border-t border-white/10">

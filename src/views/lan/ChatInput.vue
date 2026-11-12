@@ -3,7 +3,7 @@
     <div class="flex items-end gap-1 shrink-0">
       <!-- 表情按钮 -->
       <div class="relative" ref="emojiWrapperRef">
-        <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-white/8 hover:text-base-content" @click="toggleEmojiPicker" title="表情">
+        <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-base-content/10 hover:text-base-content" @click="toggleEmojiPicker" title="表情">
           <SvgIcon name="smile" size="18" />
         </button>
         <!-- 表情面板 -->
@@ -13,7 +13,7 @@
               <button
                 v-for="emoji in emojiList"
                 :key="emoji"
-                class="w-[30px] h-[30px] flex items-center justify-center border-none bg-transparent rounded-md cursor-pointer text-base transition-all duration-100 hover:bg-white/10 hover:scale-110"
+                class="w-[30px] h-[30px] flex items-center justify-center border-none bg-transparent rounded-md cursor-pointer text-base transition-all duration-100 hover:bg-base-content/15 hover:scale-110"
                 @click="selectEmoji(emoji)"
               >
                 {{ emoji }}
@@ -23,15 +23,15 @@
         </Transition>
       </div>
       <!-- 截图按钮 -->
-      <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-white/8 hover:text-base-content" @click="$emit('screenshot')" title="截图">
+      <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-base-content/10 hover:text-base-content" @click="$emit('screenshot')" title="截图">
         <SvgIcon name="camera" size="18" />
       </button>
       <!-- 任务分配按钮 -->
-      <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-white/8 hover:text-base-content" @click="$emit('assign-task')" title="分配任务">
+      <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-base-content/10 hover:text-base-content" @click="$emit('assign-task')" title="分配任务">
         <SvgIcon name="checkCircle" size="18" />
       </button>
       <!-- 文件按钮 -->
-      <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-white/8 hover:text-base-content" @click="$emit('file-select-click')" title="发送文件（最大 500MB）">
+      <button class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg bg-transparent border-none text-base-content/60 cursor-pointer transition-all duration-150 p-0 hover:bg-base-content/10 hover:text-base-content" @click="$emit('file-select-click')" title="发送文件（最大 500MB）">
         <SvgIcon name="paperclip" size="18" />
       </button>
     </div>
@@ -40,7 +40,7 @@
       @keydown="handleKeydown"
       @input="autoResize"
       :placeholder="placeholder"
-      class="flex-1 p-[8px_12px] border border-base-content/10 rounded-xl text-sm bg-white/4 text-base-content resize-none max-h-[120px] min-h-[34px] leading-5 outline-none font-inherit transition-border-color duration-200 focus:border-primary placeholder:text-base-content/60 placeholder:opacity-50"
+      class="flex-1 p-[8px_12px] border border-base-content/10 rounded-xl text-sm bg-base-content/5 text-base-content resize-none max-h-[120px] min-h-[34px] leading-5 outline-none font-inherit transition-border-color duration-200 focus:border-primary placeholder:text-base-content/60 placeholder:opacity-50"
       rows="1"
       ref="inputRef"
     />

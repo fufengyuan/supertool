@@ -37,7 +37,7 @@
     <!-- ===== 内容区 ===== -->
     <div class="flex-1 overflow-auto min-h-0">
       <!-- ---------- 步骤 1：连接与数据库 ---------- -->
-      <div v-if="step === 1" class="p-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 max-w-[1100px] mx-auto">
+      <div v-if="step === 1" class="p-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 w-full">
         <section>
           <h4 class="ng-section-title">源</h4>
           <label class="ng-field">
@@ -99,7 +99,7 @@
       </div>
 
       <!-- ---------- 步骤 2：对象（表）选择 ---------- -->
-      <div v-else-if="step === 2" class="p-4 max-w-[1100px] mx-auto">
+      <div v-else-if="step === 2" class="p-4 w-full">
         <div class="flex items-center gap-2 mb-2">
           <span class="text-xs font-semibold text-base-content/70">选择要同步的对象</span>
           <select v-model="objectScope" class="ng-select ng-select-sm" @change="onScopeChange">

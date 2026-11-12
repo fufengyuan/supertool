@@ -1,5 +1,5 @@
 <template>
-  <div class="max-w-4xl mx-auto">
+  <div class="w-full">
     <!-- Header -->
     <div class="flex items-center justify-between mb-6">
       <div>

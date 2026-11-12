@@ -1,5 +1,5 @@
 <template>
-  <div class="p-6 max-w-2xl mx-auto text-base-content">
+  <div class="text-base-content">
     <h2 class="m-0 mb-2 text-xl font-bold"><SvgIcon name="keyboard" size="14" class="inline-block align-text-bottom" /> 快捷键设置</h2>
     <p class="text-sm text-base-content/60 mb-5">自定义功能快捷键，点击输入框后按下新快捷键即可修改。</p>
     <div class="flex flex-col gap-0.5">

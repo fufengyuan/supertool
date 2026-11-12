@@ -9,7 +9,7 @@
     ]"
   >
     <!-- 接收方头像 -->
-    <div v-if="message.fromUserId !== myUserId" class="w-[34px] h-[34px] rounded-xl bg-white/8 flex items-center justify-center text-[17px] shrink-0 mt-0.5 select-none overflow-hidden">
+    <div v-if="message.fromUserId !== myUserId" class="w-[34px] h-[34px] rounded-xl bg-base-content/10 flex items-center justify-center text-[17px] shrink-0 mt-0.5 select-none overflow-hidden">
       <LanAvatar :avatar="avatar" />
     </div>
 
@@ -85,7 +85,7 @@
         </template>
         <!-- 非图片文件：保持原有文件图标布局 -->
         <template v-else>
-          <div class="text-[30px] shrink-0 w-10 h-10 flex items-center justify-center bg-white/10 rounded-xl">
+          <div class="text-[30px] shrink-0 w-10 h-10 flex items-center justify-center bg-base-content/10 rounded-xl">
             {{ fileIcon }}
           </div>
           <div class="flex-1 min-w-0">

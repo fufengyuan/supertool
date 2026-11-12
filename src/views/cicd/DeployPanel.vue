@@ -234,7 +234,7 @@
                 'border-l-base-content/60': log.status === 'cancelled',
                 'border-l-amber-500': log.status === 'rolled_back'
               }">
-              <div class="flex gap-3 items-center">
+              <div class="flex gap-3 items-center flex-wrap">
                 <span class="text-base">
                   <SvgIcon v-if="log.status === 'success'" name="check" size="14" class="inline-block text-success" />
                   <SvgIcon v-else-if="log.status === 'failed'" name="x" size="14" class="inline-block text-error" />
@@ -243,18 +243,18 @@
                   <SvgIcon v-else-if="log.status === 'rolled_back'" name="undo" size="14" class="inline-block" />
                   <SvgIcon v-else name="clock" size="14" class="inline-block" />
                 </span>
-                <span class="text-primary text-sm font-bold" v-if="log.configName">{{ log.configName }}</span>
+                <span class="text-primary text-sm font-bold truncate max-w-[240px] whitespace-nowrap" :title="log.configName" v-if="log.configName">{{ log.configName }}</span>
                 <span class="text-[10px] font-semibold text-base-content/60 bg-base-content/10 px-1.5 py-0.5 rounded whitespace-nowrap" v-if="log.configGroupName">{{ log.configGroupName }}</span>
                 <span class="text-xs text-base-content/60 opacity-70" v-if="log.projectName">({{ log.projectName }})</span>
-                <span class="text-xs text-base-content/60">{{ formatDate(log.createdAt) }}</span>
-                <span class="text-xs text-base-content/60">触发: {{ log.triggeredBy }}</span>
-                <span class="text-xs text-base-content/60 bg-base-content/10 px-1.5 py-0.5 rounded inline-flex items-center gap-1" v-if="log.deployBranch"><SvgIcon name="gitBranch" size="12" /> {{ log.deployBranch }}</span>
+                <span class="text-xs text-base-content/60 whitespace-nowrap">{{ formatDate(log.createdAt) }}</span>
+                <span class="text-xs text-base-content/60 whitespace-nowrap">触发: {{ log.triggeredBy }}</span>
+                <span class="text-xs text-base-content/60 bg-base-content/10 px-1.5 py-0.5 rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0" v-if="log.deployBranch"><SvgIcon name="gitBranch" size="12" /> {{ log.deployBranch }}</span>
                 <span class="text-xs text-primary bg-primary/10 border border-primary/20 px-1.5 py-0.5 rounded inline-flex items-center gap-1 font-medium" v-if="log.environment" title="部署环境"><SvgIcon name="layers" size="12" /> {{ log.environment }}</span>
                 <button
                   v-if="log.status === 'success'"
                   @click="rollbackDeploy(log)"
                   :disabled="rollingBackId === log.id"
-                  class="ml-auto px-2.5 py-0.5 bg-primary text-white border-0 rounded cursor-pointer text-xs font-medium transition-colors hover:bg-primary/80 disabled:opacity-50 disabled:cursor-not-allowed"
+                  class="ml-auto shrink-0 whitespace-nowrap px-2.5 py-0.5 bg-primary text-primary-content border-0 rounded cursor-pointer text-xs font-medium transition-colors hover:bg-primary/80 disabled:opacity-50 disabled:cursor-not-allowed"
                   title="回滚到此版本"
                 >
                   <template v-if="rollingBackId === log.id"><SvgIcon name="clock" size="14" class="inline-block align-text-bottom" /> 回滚中</template>
@@ -263,7 +263,7 @@
                 <button
                   v-if="log.status === 'running'"
                   @click="cancelRunningDeploy(log)"
-                  class="ml-auto px-2.5 py-0.5 bg-error text-white border-0 rounded cursor-pointer text-xs font-medium transition-colors hover:opacity-85"
+                  class="ml-auto shrink-0 whitespace-nowrap px-2.5 py-0.5 bg-error text-error-content border-0 rounded cursor-pointer text-xs font-medium transition-colors hover:opacity-85"
                   title="取消部署"
                 >
                   <SvgIcon name="stopSquare" size="14" class="inline-block align-text-bottom" /> 取消

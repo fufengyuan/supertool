@@ -12,7 +12,7 @@
                 :class="{
                   'bg-green-500 shadow-[0_0_6px_rgba(34,197,94,0.5)]': currentStatus === 'online',
                   'bg-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]': currentStatus === 'busy',
-                  'bg-gray-500': currentStatus === 'away',
+                  'bg-base-content/40': currentStatus === 'away',
                 }"></span>
         </div>
         <div class="flex-1 min-w-0">
@@ -24,19 +24,19 @@
         </div>
         <div class="flex gap-1 shrink-0" @click.stop>
           <span class="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-all select-none"
-                :class="currentStatus === 'online' ? 'bg-white/12 text-base-content' : 'bg-white/4 text-base-content/60 hover:bg-white/8'"
+                :class="currentStatus === 'online' ? 'bg-base-content/15 text-base-content' : 'bg-base-content/5 text-base-content/60 hover:bg-base-content/10'"
                 @click="setStatus('online')" title="在线">
             <span class="size-1.5 rounded-full bg-green-500" :class="currentStatus === 'online' ? 'opacity-100' : 'opacity-60'"></span>在线
           </span>
           <span class="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-all select-none"
-                :class="currentStatus === 'busy' ? 'bg-white/12 text-base-content' : 'bg-white/4 text-base-content/60 hover:bg-white/8'"
+                :class="currentStatus === 'busy' ? 'bg-base-content/15 text-base-content' : 'bg-base-content/5 text-base-content/60 hover:bg-base-content/10'"
                 @click="setStatus('busy')" title="忙碌">
             <span class="size-1.5 rounded-full bg-amber-500" :class="currentStatus === 'busy' ? 'opacity-100' : 'opacity-60'"></span>忙碌
           </span>
           <span class="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-all select-none"
-                :class="currentStatus === 'away' ? 'bg-white/12 text-base-content' : 'bg-white/4 text-base-content/60 hover:bg-white/8'"
+                :class="currentStatus === 'away' ? 'bg-base-content/15 text-base-content' : 'bg-base-content/5 text-base-content/60 hover:bg-base-content/10'"
                 @click="setStatus('away')" title="离开">
-            <span class="size-1.5 rounded-full bg-gray-500" :class="currentStatus === 'away' ? 'opacity-100' : 'opacity-60'"></span>离开
+            <span class="size-1.5 rounded-full bg-base-content/40" :class="currentStatus === 'away' ? 'opacity-100' : 'opacity-60'"></span>离开
           </span>
         </div>
       </div>
@@ -128,7 +128,7 @@
         @click="openChat(peer)"
         :class="{
           'bg-[#667eea]/10 border-[#667eea]/30 p-[11px]': selectedPeer?.id === peer.id,
-          'border-transparent hover:bg-white/4': selectedPeer?.id !== peer.id,
+          'border-transparent hover:bg-base-content/5': selectedPeer?.id !== peer.id,
           'hasUnread': unreadCounts[peer.id] > 0
         }"
       >
@@ -144,8 +144,8 @@
                 :class="{
                   'bg-green-500 shadow-[0_0_5px_rgba(34,197,94,0.5)]': getStatusClass(peer) === 'online',
                   'bg-amber-500 shadow-[0_0_5px_rgba(245,158,11,0.5)]': getStatusClass(peer) === 'busy',
-                  'bg-gray-500': getStatusClass(peer) === 'away',
-                  'bg-gray-600': getStatusClass(peer) === 'offline',
+                  'bg-base-content/40': getStatusClass(peer) === 'away',
+                  'bg-base-content/25': getStatusClass(peer) === 'offline',
                 }"></span>
         </div>
         <div class="flex-1 min-w-0">
@@ -174,8 +174,8 @@
               <span class="font-medium" :class="{
                 'text-green-500': getStatusClass(peer) === 'online',
                 'text-amber-500': getStatusClass(peer) === 'busy',
-                'text-gray-500': getStatusClass(peer) === 'away',
-                'text-gray-600': getStatusClass(peer) === 'offline',
+                'text-base-content/50': getStatusClass(peer) === 'away',
+                'text-base-content/40': getStatusClass(peer) === 'offline',
               }">{{ getStatusText(peer) }}</span>
               <span class="opacity-40">·</span>
               <span class="font-mono text-[11px] opacity-70">{{ peer.address }}</span>
@@ -209,7 +209,7 @@
       <p class="m-0 mb-4 text-xs text-base-content/60 opacity-70">确保其他设备在同一 WiFi 网络下</p>
       <details class="w-full max-w-[280px]">
         <summary class="text-xs text-base-content/60 cursor-pointer opacity-60 transition-opacity duration-200 hover:opacity-100 py-1">网络信息</summary>
-        <div class="flex flex-col gap-2 mt-2.5 px-4 py-3 bg-white/3 rounded-xl text-xs" v-if="networkInfo">
+        <div class="flex flex-col gap-2 mt-2.5 px-4 py-3 bg-base-content/5 rounded-xl text-xs" v-if="networkInfo">
           <div class="flex justify-between items-center">
             <span class="text-base-content/60 opacity-70">本机 IP</span>
             <span class="text-base-content font-mono text-[11px]">{{ networkInfo.address }}</span>
@@ -227,7 +227,7 @@
     </div>
 
     <!-- 文件接收路径设置 -->
-    <div class="px-3.5 py-3 bg-white/3 rounded-xl border border-base-content/10">
+    <div class="px-3.5 py-3 bg-base-content/5 rounded-xl border border-base-content/10">
       <div class="text-xs font-semibold text-base-content/60 mb-2"><SvgIcon name="folder" size="14" class="inline-block align-text-bottom" /> 文件保存路径</div>
       <div class="flex items-center gap-2">
         <span class="flex-1 text-xs text-base-content font-mono truncate opacity-80" :title="receivePath">{{ receivePath || '默认' }}</span>

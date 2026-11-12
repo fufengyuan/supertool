@@ -31,7 +31,7 @@
 
     <!-- 工具内容区 -->
     <div class="flex-1 min-h-0" :class="noScroll ? 'overflow-hidden' : 'overflow-y-auto px-5 py-4'">
-      <div v-if="!noScroll" class="max-w-[1100px] mx-auto flex flex-col gap-4">
+      <div v-if="!noScroll" class="flex flex-col gap-4">
         <slot />
       </div>
       <slot v-else />

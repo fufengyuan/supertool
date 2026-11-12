@@ -56,18 +56,18 @@
           <!-- Compact tree rows（与一键部署侧边栏对齐：单行紧凑，一屏看更多配置） -->
           <template v-for="[groupName, groupConfigs] in groupedConfigs" :key="groupName">
             <div class="border-b border-base-content/10 last:border-b-0">
-              <div class="flex items-center gap-1.5 px-2.5 py-2 cursor-pointer select-none text-xs font-semibold text-base-content bg-black/5 hover:bg-black/10 transition-colors duration-100" @click="toggleGroup(groupName)">
+              <div class="flex items-center gap-1.5 px-2.5 py-2 cursor-pointer select-none text-xs font-semibold text-base-content bg-base-content/5 hover:bg-base-content/10 transition-colors duration-100" @click="toggleGroup(groupName)">
                 <SvgIcon name="chevronDown" :size="14" class="text-base-content/60 transition-transform duration-200 flex-shrink-0" :class="{ '-rotate-90': !expandedGroups.has(groupName) }" />
                 <span class="flex-1 truncate" :title="groupName">{{ groupName }}</span>
-                <span class="text-xs font-normal text-base-content/60 bg-black/5 px-1.5 py-0.5 rounded-full">{{ groupConfigs.length }}</span>
+                <span class="text-xs font-normal text-base-content/60 bg-base-content/5 px-1.5 py-0.5 rounded-full">{{ groupConfigs.length }}</span>
                 <span class="flex items-center gap-0.5 shrink-0">
                   <button
-                    class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-white/10"
+                    class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-base-content/10"
                     title="在此分组新建配置"
                     @click.stop="createConfigInGroup(groupName)">
                     <SvgIcon name="plus" :size="12" />
                   </button>
-                  <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-white/10" title="重命名分组">
+                  <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-base-content/10" title="重命名分组">
                     <SvgIcon name="pencil" :size="12" />
                   </button>
                   <button v-if="groupName !== '未分组'" @click.stop="removeGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-error/20 hover:text-error" title="删除分组">
@@ -95,7 +95,7 @@
                     {{ cfg.name || getGitRepoName(cfg.gitRepoId) }}
                   </span>
                   <span class="flex items-center gap-1 text-[11px] text-base-content/60 shrink-0">
-                    <span class="font-mono text-[10px] bg-black/5 px-1.5 py-0.5 rounded-sm" :class="{ 'bg-white/20 text-primary': selectedConfigId === cfg.id }">{{ cfg.deployBranch || 'main' }}</span>
+                    <span class="font-mono text-[10px] bg-base-content/5 px-1.5 py-0.5 rounded-sm" :class="{ 'bg-base-content/15 text-primary': selectedConfigId === cfg.id }">{{ cfg.deployBranch || 'main' }}</span>
                     <span class="opacity-40">·</span>
                     <span>{{ getServerCount(cfg) }}台</span>
                   </span>

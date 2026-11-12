@@ -328,7 +328,7 @@
               :key="line.id"
               :data-log-idx="queryMode === 'search' ? i : undefined"
               :data-stream-idx="queryMode === 'stream' ? visibleStart + i : undefined"
-              class="flex gap-2 py-0.5 hover:bg-white/5"
+              class="flex gap-2 py-0.5 hover:bg-base-content/5"
               :class="{
                 'bg-warning/10 border-l-4 border-warning': line.isMatch,
                 'bg-primary/20 border-l-4 border-primary': line.id === currentMatchId
@@ -560,7 +560,7 @@
               v-for="item in fullLogVisibleLines"
               :key="item.lineNo"
               :data-line-no="item.lineNo"
-              class="flex gap-2 py-0.5 hover:bg-white/5 rounded"
+              class="flex gap-2 py-0.5 hover:bg-base-content/5 rounded"
               :class="{ 'bg-yellow-500/20 border-l-2 border-yellow-400': fullLogCurrentMatchLineNo === item.lineNo }"
             >
               <span class="text-white/30 select-none w-[60px] text-right flex-shrink-0">{{ item.lineNo + 1 }}</span>
