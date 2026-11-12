@@ -112,9 +112,15 @@ def main() -> int:
             if f'[data-theme="{name}"]' not in block:
                 problems.append(f"dark: 变体未包含深色主题 {name}")
 
-    # 4) 统一页面宽度；路由页不得自带窄容器
-    if "main > :not(.fixed)" not in css or "max-width: 1440px" not in css:
-        problems.append("styles.css 缺少统一页面宽度规则 main > :not(.fixed) { max-width: 1440px }")
+    # 4) 统一页面左边缘：宽度 100%，禁止再引入 max-width + 居中
+    if "main > :not(.fixed)" not in css:
+        problems.append("styles.css 缺少统一页面宽度规则 main > :not(.fixed)")
+    else:
+        rule = css.split("main > :not(.fixed)", 1)[1].split("}", 1)[0]
+        if "max-width" in rule or "margin-inline: auto" in rule:
+            problems.append(
+                "main > :not(.fixed) 不得使用 max-width + margin:auto —— 宽窗口下会让整页居中、多出左边距"
+            )
     for page in route_pages():
         m = re.search(r'max-w-[^\s"]+\s+mx-auto', page.read_text(encoding="utf-8"))
         if m:
