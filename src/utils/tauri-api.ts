@@ -733,7 +733,12 @@ export function useServersAPI() {
       if (!res.success) {throw new Error(res.error)}
     },
     testConnection: async (server: Partial<Server>): Promise<{ success: boolean; error?: string }> => {
+      // ★ 必须带 `serverId`：编辑既有服务器时密码框是空的（"留空则保留原密码"），
+      //   只传空密码会让后端走"手工配置"分支 → 没有可用认证方式 → 测试连接必失败，
+      //   而终端/SFTP 走按 id 取库中凭据的路径所以正常。
+      //   传了 serverId 且未提供凭据时，后端用库里解密的密码/密钥建连（明文不出后端）。
       const res = await tauriInvoke<boolean>('test_connection', {
+        serverId: server.id ?? null,
         host: server.host ?? '', port: server.port ?? 22,
         username: server.username ?? '', password: server.password ?? null,
         sshKeyPath: server.sshKeyPath ?? null,

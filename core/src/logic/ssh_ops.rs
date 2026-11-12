@@ -2,6 +2,41 @@ use super::ssh;
 use crate::db::servers;
 use serde_json::{Value, json};
 
+/// 把表单里的连接参数（host / port / username）覆盖到「按 id 从库解析出的配置」上。
+///
+/// 为什么需要：编辑既有服务器时前端不持有明文密码（密码框是空的），
+/// 只能传 `serverId` 让后端取库里的凭据；但用户**可能同时改了 host/用户名**
+/// （迁移机器、换账号）。若完全以库中值为准，"测试连接"测的就是旧地址；
+/// 若以表单值为准，又会把空密码当凭据。这里按字段分开：
+///   - host / port / username：表单非空则覆盖（用户输入优先）；
+///   - password / ssh_key_path：**只来自库**，本函数绝不触碰。
+fn apply_form_conn_overrides(
+    cfg: &mut crate::logic::ssh::SshServerConfig,
+    params: &Value,
+) {
+    if let Some(host) = params
+        .get("host")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.host = host.to_string();
+    }
+    if let Some(port) = params
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .filter(|p| *p > 0 && *p <= u16::MAX as u64)
+    {
+        cfg.port = port as u32;
+    }
+    if let Some(username) = params
+        .get("username")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.username = username.to_string();
+    }
+}
+
 impl super::CoreService {
     pub async fn ssh_connect(&self, params: Value) -> Result<Value, String> {
         let server_id = params["id"].as_str().unwrap_or("").to_string();
@@ -130,8 +165,10 @@ impl super::CoreService {
         if use_db_credentials {
             // 复用统一的凭据解析入口（含解密 + 空值过滤 + 缺凭据报错），
             // 不在两处各写一套 —— 那种重复正是上面两个 bug 的温床。
-            let cfg = self.resolve_ssh_config(&server_id)?;
-            // 连接参数（host/port/username）以库中为准；前端若传了 name 仅用于日志
+            let mut cfg = self.resolve_ssh_config(&server_id)?;
+            // 前端表单可能改了连接参数（如迁移机器/换用户），而非空即生效；
+            // **凭据（password / ssh_key_path）永远来自库**，绝不从表单补齐。
+            apply_form_conn_overrides(&mut cfg, &params);
             self.ssh.test_connection(&cfg)?;
             return Ok(json!({"success": true}));
         }
@@ -742,5 +779,80 @@ mod sftp_archive_tests {
         assert!(validate_remote_path("/tmp/../etc/a.zip").is_err());
         // 只作用于文件本身，层级 1 是合法输入（与删除类规则区分）
         assert!(validate_remote_path("/a.zip").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod form_conn_override_tests {
+    use super::*;
+
+    fn cfg(password: Option<&str>, key: Option<&str>) -> ssh::SshServerConfig {
+        ssh::SshServerConfig {
+            id: "s1".to_string(),
+            name: "生产机".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            password: password.map(|s| s.to_string()),
+            ssh_key_path: key.map(|s| s.to_string()),
+        }
+    }
+
+    /// 编辑既有服务器时前端密码框为空：连接参数可用表单新值，**凭据必须仍来自库**。
+    ///
+    /// 回归背景（2026-11-12 GUI 实测）：桌面端 `testConnection` 不传 serverId，
+    /// 后端只能拿空密码当"手工配置"，于是「终端/SFTP 能连，测试连接报
+    /// 没有可用的认证方式」。修复后前端传 serverId，这里锁住后端合并语义。
+    #[test]
+    fn form_overrides_connection_params_but_never_credentials() {
+        let mut c = cfg(Some("stored-secret"), None);
+        apply_form_conn_overrides(
+            &mut c,
+            &json!({
+                "host": "10.0.0.9",
+                "port": 2222,
+                "username": "deploy",
+                // 表单里的空凭据不得覆盖库中值
+                "password": "",
+                "sshKeyPath": "",
+            }),
+        );
+        assert_eq!(c.host, "10.0.0.9", "改了主机要按新主机测");
+        assert_eq!(c.port, 2222);
+        assert_eq!(c.username, "deploy");
+        assert_eq!(
+            c.password.as_deref(),
+            Some("stored-secret"),
+            "密码只能来自库；表单空值覆盖会导致必失败"
+        );
+        assert!(c.ssh_key_path.is_none());
+    }
+
+    #[test]
+    fn empty_or_invalid_form_values_do_not_clobber_db_values() {
+        let mut c = cfg(None, Some("/home/u/.ssh/id_ed25519"));
+        apply_form_conn_overrides(
+            &mut c,
+            &json!({ "host": "   ", "port": 0, "username": "" }),
+        );
+        assert_eq!(c.host, "10.0.0.1");
+        assert_eq!(c.port, 22);
+        assert_eq!(c.username, "root");
+        assert_eq!(c.ssh_key_path.as_deref(), Some("/home/u/.ssh/id_ed25519"));
+
+        // 端口越界/非数字忽略，不能让非法值进入连接配置
+        apply_form_conn_overrides(&mut c, &json!({ "port": 70000 }));
+        assert_eq!(c.port, 22);
+        apply_form_conn_overrides(&mut c, &json!({ "port": "2222" }));
+        assert_eq!(c.port, 22);
+    }
+
+    #[test]
+    fn key_auth_server_keeps_stored_key_when_form_sends_none() {
+        let mut c = cfg(None, Some("/k"));
+        apply_form_conn_overrides(&mut c, &json!({ "host": "h2" }));
+        assert_eq!(c.host, "h2");
+        assert_eq!(c.ssh_key_path.as_deref(), Some("/k"), "密钥路径只能来自库");
+        assert!(c.password.is_none());
     }
 }
