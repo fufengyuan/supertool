@@ -7,13 +7,6 @@
       title="预设列表"
       @mouseenter="sidebarPeek = true"
     ></div>
-    <PageHeader
-      v-if="!isFullscreen"
-      class="shrink-0 px-0.5"
-      title="日志聚合"
-      eyebrow="可观测性"
-      subtitle="实时流式 / 历史检索 / 关键词过滤"
-    />
     <div class="flex gap-4 flex-1 min-h-0 max-md:flex-col">
       <!-- 左侧：预设列表（按分组展示）- 选中预设后自动收起；全屏时隐藏 -->
       <div
@@ -89,7 +82,7 @@
       <!-- 右侧：日志输出 -->
       <div class="flex-1 flex flex-col min-h-0 bg-base-100 rounded-box overflow-hidden relative">
         <!-- 查询模式切换栏 -->
-        <div class="flex items-center gap-3 px-3 py-2 border-b border-base-content/10 bg-base-100/80 backdrop-blur-md flex-wrap">
+        <div class="flex items-center gap-2 px-3 py-1.5 border-b border-base-content/10 bg-base-100/80 backdrop-blur-md flex-wrap">
           <!-- 预设栏开关：收起时点此展开；展开时点此收起（选中预设后会自动收起） -->
           <button
             v-if="!isFullscreen"
@@ -115,7 +108,7 @@
           <button @click="openNewPresetForm" class="btn btn-primary btn-sm">+ 新增预设</button>
 
           <!-- 搜索模式：关键字输入 -->
-          <div v-if="queryMode === 'search'" class="flex items-center gap-2 flex-1 flex-wrap">
+          <div v-if="queryMode === 'search'" class="flex items-center gap-2 w-full basis-full flex-wrap">
             <input
               v-model="searchKeyword"
               :placeholder="searchPlaceholder"
@@ -196,7 +189,7 @@
         </div>
 
         <!-- 状态条：行数 / 匹配导航 / 节点 / 当前预设 用 chip 归组 -->
-        <div class="log-status flex items-center justify-between gap-2 px-3 py-2 border-b border-base-content/10 flex-wrap bg-base-100/60">
+        <div class="log-status flex items-center justify-between gap-2 px-3 py-1 border-b border-base-content/10 flex-wrap bg-base-100/60">
           <div class="flex items-center gap-1.5 flex-wrap">
             <span class="log-chip">
               <SvgIcon name="fileText" size="12" class="opacity-50" />
@@ -275,7 +268,7 @@
           </div>
         </div>
 
-        <div class="flex-1 overflow-y-auto p-2 font-mono text-xs leading-relaxed allow-select" ref="logContainer" @scroll="onScroll" style="overflow-anchor: none">
+        <div class="flex-1 overflow-y-auto px-2 py-1 font-mono text-xs leading-[1.5] allow-select" ref="logContainer" @scroll="onScroll" style="overflow-anchor: none">
           <!-- 「最近N天」按天统计面板：先看每天命中量，再点「查这天」下钻。
                大窗口下带上下文的搜索会被后端单次 1MB 输出上限截断（实测 7 天即撞穿）。 -->
           <div
@@ -357,8 +350,7 @@
               <span class="min-w-[80px] font-medium" :style="{ color: getServerColor(line.serverId) }">[{{ line.serverName }}]</span>
               <span
                 class="log-line-text flex-1 whitespace-pre-wrap break-all"
-                :class="{ 'text-error': line.level === 'error', 'text-warning': line.level === 'warn', 'text-base-content/40': line.level === 'debug' }"
-                v-html="line.html ?? highlightSearchResult(line.content)"
+                v-html="line.html ?? formatLogLine(line.content, searchKeyword)"
               ></span>
             </div>
           </div>
@@ -758,7 +750,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'LogAggregator' })
 import SvgIcon from '@/components/ui/SvgIcon.vue'
-import PageHeader from '@/components/ui/PageHeader.vue'
+import { formatLogLine } from '@/utils/logFormatter'
 import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick, watch } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getTauriAPI } from '../../utils/tauri-api'
@@ -2320,23 +2312,6 @@ function getKeywordsFromPreset(): string {
   return ''
 }
 
-// 搜索结果高亮：缓存正则，仅在关键词变化时重建
-const _highlightRegex = computed<RegExp | null>(() => {
-  const kw = queryMode.value === 'search' ? searchKeyword.value : getKeywordsFromPreset()
-  if (!kw?.trim()) {return null}
-  const escapedKw = kw.trim().replace(/[.*+?^${}()|[\]\\]/g, String.fromCharCode(92) + '&')
-  return new RegExp(`(${escapedKw})`, 'gi')
-})
-
-function highlightSearchResult(content: string): string {
-  if (typeof content !== 'string') {return ''}
-  let result = content.replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  const regex = _highlightRegex.value
-  if (!regex) {return result}
-  result = result.replace(regex, '<mark>$1</mark>')
-  return result
-}
-
 // 搜索模式输入框占位提示
 const searchPlaceholder = computed(() => {
   const preset = selectedPreset.value
@@ -2595,7 +2570,7 @@ async function doSearch() {
             serverName: match.serverName,
             timestamp: parsedTime ?? Date.now(),
             content: m.content,
-            html: highlightSearchResult(m.content),
+            html: formatLogLine(m.content, searchKeyword.value),
             level: detectLevel(m.content),
             isMatch: m.isMatch,
             lineNum: String(m.lineNum),
@@ -3357,8 +3332,8 @@ onActivated(async () => {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  height: 24px;
-  padding: 0 0.5rem;
+  height: 22px;
+  padding: 0 0.45rem;
   border-radius: 6px;
   border: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
   background: color-mix(in oklab, var(--color-base-100) 75%, transparent);
@@ -3372,4 +3347,49 @@ onActivated(async () => {
   background: color-mix(in oklab, var(--color-primary) 10%, transparent);
 }
 .log-chip b { font-weight: 600; color: var(--color-base-content); }
+
+/* ===== 日志 token 着色（v-html 内容，需 :deep） ===== */
+.log-line-text .log-ts {
+  color: color-mix(in oklab, var(--color-base-content) 42%, transparent);
+}
+.log-line-text .log-level {
+  font-weight: 700;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.log-line-text .log-level-info { color: var(--color-info); }
+.log-line-text .log-level-debug,
+.log-line-text .log-level-trace { color: color-mix(in oklab, var(--color-base-content) 45%, transparent); }
+.log-line-text .log-level-warn { color: var(--color-warning); }
+.log-line-text .log-level-error,
+.log-line-text .log-level-fatal { color: var(--color-error); }
+.log-line-text .log-thread {
+  color: color-mix(in oklab, var(--color-secondary) 78%, var(--color-base-content));
+}
+.log-line-text .log-logger {
+  color: color-mix(in oklab, var(--color-info) 72%, var(--color-base-content));
+  opacity: 0.85;
+}
+.log-line-text .log-key {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+.log-line-text .log-id {
+  color: color-mix(in oklab, var(--color-base-content) 35%, transparent);
+}
+.log-line-text .log-url {
+  color: var(--color-primary);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+.log-line-text .log-ip {
+  color: var(--color-success);
+}
+.log-line-text .log-mark {
+  background: color-mix(in oklab, var(--color-warning) 38%, transparent);
+  color: var(--color-base-content);
+  border-radius: 2px;
+  padding: 0 1px;
+}
 </style>
