@@ -6,7 +6,7 @@
         <SvgIcon name="search" size="13" class="absolute left-2.5 text-base-content/35 pointer-events-none" />
         <input
           v-model="searchQuery"
-          class="w-full h-[26px] pl-7 pr-7 text-[12px] bg-base-100 border rounded outline-none transition-colors"
+          class="w-full h-7 pl-7 pr-7 text-[12px] bg-base-100 border border-base-content/15 rounded-md outline-none transition-colors focus:border-primary"
           placeholder="搜索对象..."
           @focus="onSearchFocus"
         />
@@ -32,8 +32,8 @@
     <div v-for="conn in sortedConnections" :key="conn.id">
       <!-- Connection node -->
       <div
-        class="tree-row flex items-center gap-1.5 px-2.5 py-[3px] rounded cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
-        :class="{ 'bg-primary/5 text-primary font-medium': activeConnectionId === conn.id }"
+        class="tree-row flex items-center gap-1.5 px-2.5 py-1 rounded-md cursor-pointer hover:bg-base-200/70 transition-colors group whitespace-nowrap"
+        :class="{ 'bg-primary/10 text-primary font-medium': activeConnectionId === conn.id }"
         @click="$emit('toggle', conn.id); $emit('select', conn.id)"
         @contextmenu.prevent="onConnContext($event, conn)"
       >

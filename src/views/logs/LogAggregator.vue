@@ -195,38 +195,48 @@
           </div>
         </div>
 
-        <div class="flex justify-between items-center px-3 py-2 border-b border-base-content/10 text-xs flex-wrap gap-2">
-          <div class="text-base-content/60 flex gap-1 flex-wrap">
-            <template v-if="queryMode === 'stream' && selectedPreset?.keywords?.length">
-              <span>{{ displayLines.length }} 行</span>
-              <span class="text-base-content/30">/</span>
-              <span class="text-base-content/40">{{ logLines.length }} 行(全部)</span>
-            </template>
-            <template v-else-if="queryMode === 'search' && hasSearched">
-              <span>{{ matchIndices.length }} 个匹配</span>
-              <span class="text-base-content/30">/</span>
-              <span class="text-base-content/40">{{ displayLines.length }} 行</span>
-              <!-- 搜索导航 -->
-              <span class="ml-2 flex items-center gap-1">
-                <button @click="prevMatch" :disabled="matchIndices.length === 0 || currentMatchIndex <= 0"
-                  class="btn btn-ghost btn-xs px-1" title="上一个匹配 (Shift+N)">
-                  <SvgIcon name="chevronUp" size="12" />
-                </button>
-                <span class="text-xs font-mono min-w-[40px] text-center">
-                  {{ matchIndices.length > 0 ? currentMatchIndex + 1 : 0 }}/{{ matchIndices.length }}
-                </span>
-                <button @click="nextMatch" :disabled="matchIndices.length === 0 || currentMatchIndex >= matchIndices.length - 1"
-                  class="btn btn-ghost btn-xs px-1" title="下一个匹配 (N)">
-                  <SvgIcon name="chevronDown" size="12" />
-                </button>
+        <!-- 状态条：行数 / 匹配导航 / 节点 / 当前预设 用 chip 归组 -->
+        <div class="log-status flex items-center justify-between gap-2 px-3 py-2 border-b border-base-content/10 flex-wrap bg-base-100/60">
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <span class="log-chip">
+              <SvgIcon name="fileText" size="12" class="opacity-50" />
+              <template v-if="queryMode === 'stream' && selectedPreset?.keywords?.length">
+                <b class="tabular-nums">{{ displayLines.length }}</b> 行
+                <span class="text-base-content/35">/ {{ logLines.length }} 全部</span>
+              </template>
+              <template v-else-if="queryMode === 'search' && hasSearched">
+                <b class="tabular-nums">{{ matchIndices.length }}</b> 个匹配
+                <span class="text-base-content/35">/ {{ displayLines.length }} 行</span>
+              </template>
+              <template v-else><b class="tabular-nums">{{ displayLines.length }}</b> 行</template>
+            </span>
+
+            <!-- 搜索导航 -->
+            <span v-if="queryMode === 'search' && hasSearched" class="log-chip">
+              <button @click="prevMatch" :disabled="matchIndices.length === 0 || currentMatchIndex <= 0"
+                class="btn btn-ghost btn-xs px-1 min-h-0 h-5" title="上一个匹配 (Shift+N)">
+                <SvgIcon name="chevronUp" size="12" />
+              </button>
+              <span class="font-mono tabular-nums text-base-content/70">
+                {{ matchIndices.length > 0 ? currentMatchIndex + 1 : 0 }}/{{ matchIndices.length }}
               </span>
-            </template>
-            <template v-else>
-              <span>{{ displayLines.length }} 行</span>
-            </template>
-            <span v-if="activeServers.size > 0">· {{ activeServers.size }} 个节点在线</span>
-            <span v-if="selectedPreset" class="text-primary font-medium">· 当前：{{ selectedPreset.name }}</span>
+              <button @click="nextMatch" :disabled="matchIndices.length === 0 || currentMatchIndex >= matchIndices.length - 1"
+                class="btn btn-ghost btn-xs px-1 min-h-0 h-5" title="下一个匹配 (N)">
+                <SvgIcon name="chevronDown" size="12" />
+              </button>
+            </span>
+
+            <span v-if="activeServers.size > 0" class="log-chip">
+              <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
+              {{ activeServers.size }} 个节点在线
+            </span>
+
+            <span v-if="selectedPreset" class="log-chip log-chip-accent">
+              <SvgIcon name="bookmark" size="12" class="opacity-70" />
+              {{ selectedPreset.name }}
+            </span>
           </div>
+
           <div class="flex items-center gap-2">
             <!-- 节点筛选：聚合全部 / 单节点切换 -->
             <select
@@ -3341,4 +3351,25 @@ onActivated(async () => {
   /* 移动端布局是上下堆叠，没有「左边缘」概念，热区关闭 */
   .log-sidebar-hotzone { display: none; }
 }
+
+/* ===== 状态条 chip（行数/节点/预设） ===== */
+.log-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 24px;
+  padding: 0 0.5rem;
+  border-radius: 6px;
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
+  background: color-mix(in oklab, var(--color-base-100) 75%, transparent);
+  font-size: 11px;
+  color: color-mix(in oklab, var(--color-base-content) 62%, transparent);
+  white-space: nowrap;
+}
+.log-chip-accent {
+  color: var(--color-primary);
+  border-color: color-mix(in oklab, var(--color-primary) 28%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
+}
+.log-chip b { font-weight: 600; color: var(--color-base-content); }
 </style>

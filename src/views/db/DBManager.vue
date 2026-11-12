@@ -1498,7 +1498,8 @@ watch(() => db.activeConnection.value, (conn) => {
 <style scoped>
 /* ===== Navicat 风格图标工具条：图标在上、文字在下 ===== */
 .ng-toolbar {
-  background: var(--color-base-200);
+  background: color-mix(in oklab, var(--color-base-200) 72%, transparent);
+  backdrop-filter: blur(12px);
   border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
   box-shadow: inset 0 -1px 0 0 color-mix(in oklab, var(--color-base-100) 60%, transparent);
 }
@@ -1508,10 +1509,10 @@ watch(() => db.activeConnection.value, (conn) => {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  min-width: 56px;
-  padding: 4px 8px;
+  min-width: 60px;
+  padding: 5px 10px;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: 8px;
   background: transparent;
   color: color-mix(in oklab, var(--color-base-content) 75%, transparent);
   font-size: 10.5px;
@@ -1524,15 +1525,17 @@ watch(() => db.activeConnection.value, (conn) => {
   background: color-mix(in oklab, var(--color-primary) 10%, transparent);
   border-color: color-mix(in oklab, var(--color-primary) 25%, transparent);
   color: var(--color-primary);
+  box-shadow: 0 1px 2px color-mix(in oklab, #000 6%, transparent);
 }
 .ng-tool-on {
   background: color-mix(in oklab, var(--color-primary) 14%, transparent);
   border-color: color-mix(in oklab, var(--color-primary) 35%, transparent);
   color: var(--color-primary);
+  box-shadow: inset 0 1px 0 color-mix(in oklab, white 10%, transparent);
 }
 .ng-tool-sep {
   width: 1px;
-  margin: 4px 4px;
+  margin: 6px 6px;
   background: color-mix(in oklab, var(--color-base-content) 14%, transparent);
   flex-shrink: 0;
 }

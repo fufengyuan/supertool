@@ -11,7 +11,7 @@
     </div>
 
     <!-- 项目头部 -->
-    <div class="bg-base-100 p-5 rounded-xl mb-4 shadow-sm shrink-0">
+    <div class="bg-base-100 p-5 rounded-xl border border-base-content/10 mb-4 shadow-sm shrink-0">
       <div class="flex items-start gap-3 mb-4">
         <div class="w-4 h-4 rounded-full shrink-0 mt-1" :style="{ backgroundColor: project.color }"></div>
         <div class="min-w-0 flex-1">
@@ -26,19 +26,19 @@
       <div>
         <div class="flex gap-6 mb-3">
           <div class="flex flex-col items-center">
-            <span class="text-2xl font-bold text-base-content">{{ projectStats.total }}</span>
+            <span class="text-2xl font-bold tabular-nums tracking-tight text-base-content">{{ projectStats.total }}</span>
             <span class="text-xs text-base-content/60">总任务</span>
           </div>
           <div class="flex flex-col items-center">
-            <span class="text-2xl font-bold text-emerald-500">{{ projectStats.completed }}</span>
+            <span class="text-2xl font-bold tabular-nums tracking-tight text-success">{{ projectStats.completed }}</span>
             <span class="text-xs text-base-content/60">已完成</span>
           </div>
           <div class="flex flex-col items-center">
-            <span class="text-2xl font-bold text-amber-500">{{ projectStats.total - projectStats.completed }}</span>
+            <span class="text-2xl font-bold tabular-nums tracking-tight text-warning">{{ projectStats.total - projectStats.completed }}</span>
             <span class="text-xs text-base-content/60">进行中</span>
           </div>
           <div class="flex flex-col items-center">
-            <span class="text-2xl font-bold text-base-content">{{ projectStats.progress }}%</span>
+            <span class="text-2xl font-bold tabular-nums tracking-tight text-base-content">{{ projectStats.progress }}%</span>
             <span class="text-xs text-base-content/60">完成率</span>
           </div>
         </div>

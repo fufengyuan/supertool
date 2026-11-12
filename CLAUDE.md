@@ -208,6 +208,7 @@ git commit -m "chore: update dependencies"       # 版本号不变
   - 图标纪律（技能 checklist）：**禁止用 emoji 当结构图标**，统一 `SvgIcon`（品牌 logo/启动页曾用 ⚡ 已换 `zap`）；所有可点元素必须有 focus-visible 焦点环；`prefers-reduced-motion` 下关闭动效。
   - 页面标题统一用 `src/components/ui/PageHeader.vue`（props: title/subtitle/eyebrow/icon，`#actions` 插槽）；禁止各页再手写「h1/h2 + 一排按钮」。已接入：服务器、CICD 一键部署、日志聚合、设置、开发工具、Git、更多功能、任务、笔记、项目、周报、MFA、VPN、数据备份、告警、Nginx、记账（数据库/项目管理详情保留专用工作台头部）；新增页面优先套用。
   - 筛选器/模式切换统一用 `.seg` + `.seg-btn`（激活 `.seg-btn-active`），不要再用 `btn-primary` 当开关（会把主操作和状态混在一起）。已用于：服务器环境筛选、日志查询模式。
+  - 局部模式：日志状态条用 `.log-chip`（行数/匹配/节点/预设）；数据库工具条 `.ng-tool`（图标在上文字在下、8px 圆角、hover/选中用 primary 混合色）、连接树行 `py-1` + 激活 `bg-primary/10`；`.tabs-boxed` 与 `.tabs-bordered` 一样统一为 pill；项目详情统计用 `tabular-nums` + 语义色（success/warning）。
   - 侧栏/标签栏：侧栏分「品牌区 + 分组导航 + 底部工具条」，导航项为 `.nav-item`（激活 = primary 13% 底 + 左侧 3px 光线）；标签栏为 `.tab-pill`（激活 = base-100 实底 + 内描边）。改这两处时同步 `src/layouts/__tests__/sidebarI18n.test.ts`。
 - **lint 配置**（.oxlintrc.json）：`eqeqeq` 允许 `!= null` 惯用法（`null: ignore`）、`no-unused-vars` 豁免 `_` 前缀与 catch 参数；全项目 lint 当前 0 错误。
   - **坑（2026-10 已修）**：oxlint 是 ESLint 兼容子集，**不支持 `extends: ["modern"]` 这类 ESLint 共享配置**——写了会导致配置文件解析失败，lint 静默完全不跑（表现为 `pnpm lint` 报 "Unsupported named config"，规则一条都没应用）。正确写法是用 `plugins`（`typescript`/`oxc`/`vue`）+ `rules`。
