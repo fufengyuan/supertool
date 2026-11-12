@@ -9,11 +9,14 @@ export type ThemeName =
     | "obsidian"
     | "ocean"
     | "aurora"
+    | "daylight"
+    | "sand"
+    | "mist"
     | "cupcake"
     | "sunset";
 
 /** 浅色主题集合；其余一律按深色处理（侧栏/图标对比度、dark: 变体都依赖它） */
-export const LIGHT_THEMES: readonly ThemeName[] = ["aurora", "cupcake"];
+export const LIGHT_THEMES: readonly ThemeName[] = ["aurora", "daylight", "sand", "mist", "cupcake"];
 
 /** 主题是否为深色底 */
 export function isDarkTheme(theme: ThemeName): boolean {

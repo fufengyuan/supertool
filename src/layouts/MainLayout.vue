@@ -11,111 +11,101 @@
     <!-- 无自定义标题栏 — 使用原生窗口边框 -->
     <div class="flex flex-1 overflow-hidden relative">
       <!-- 左侧导航栏（桌面端显示） -->
-      <aside class="sidebar-scrollbar hidden md:flex flex-none bg-base-100 border-r border-base-300 transition-all duration-200 overflow-y-auto overflow-x-hidden flex-col"
-             :class="[sidebarCollapsed ? 'w-16' : 'w-48']">
-        <!-- 折叠按钮 (侧栏顶部) -->
-        <div class="flex items-center justify-between p-2 border-b border-base-300">
-          <span v-show="!sidebarCollapsed" class="text-sm font-bold text-base-content pl-1 truncate">SuperTool</span>
-          <button class="flex items-center justify-center w-8 h-8 rounded-lg hover:bg-base-200 transition-colors" @click="sidebarCollapsed = !sidebarCollapsed" :title="sidebarCollapsed ? '展开侧栏' : '折叠侧栏'">
-            <SvgIcon name="chevronLeft" :size="18" :class="{ 'rotate-180': sidebarCollapsed }" />
+      <aside
+        class="sidebar-scrollbar hidden md:flex flex-none bg-base-100 border-r border-base-300 transition-[width] duration-200 overflow-y-auto overflow-x-hidden flex-col"
+        :class="sidebarCollapsed ? 'w-[68px]' : 'w-[232px]'"
+      >
+        <!-- 品牌区 -->
+        <div
+          class="flex items-center gap-2.5 h-14 px-2 shrink-0 border-b border-base-300/60"
+          :class="sidebarCollapsed ? 'justify-center' : ''"
+        >
+          <!-- 折叠时品牌图标本身就是展开按钮（68px 宽放不下独立按钮，避免被裁掉） -->
+          <button
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-primary/15 text-primary transition-colors"
+            :class="sidebarCollapsed ? 'hover:bg-primary/25 cursor-pointer' : 'cursor-default'"
+            :title="sidebarCollapsed ? '展开侧栏' : 'SuperTool'"
+            @click="sidebarCollapsed && (sidebarCollapsed = false)"
+          >
+            <SvgIcon name="zap" :size="16" />
+          </button>
+          <div v-show="!sidebarCollapsed" class="min-w-0 flex-1">
+            <div class="text-[13px] font-bold leading-tight truncate text-base-content">SuperTool</div>
+            <div class="text-[10px] leading-tight text-base-content/40">运维工具箱</div>
+          </div>
+          <button
+            v-show="!sidebarCollapsed"
+            class="flex items-center justify-center w-7 h-7 rounded-lg text-base-content/45 hover:text-base-content hover:bg-base-content/5 transition-colors shrink-0"
+            @click="sidebarCollapsed = true"
+            title="折叠侧栏"
+          >
+            <SvgIcon name="chevronLeft" :size="16" />
           </button>
         </div>
 
-        <!-- 导航菜单 -->
-        <nav class="flex-1 overflow-y-auto flex flex-col items-stretch p-2">
-          <!-- 业务 -->
-          <div class="py-1.5 mt-1 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.business }}</span>
+        <!-- 导航菜单：分组标题 + 激活 pill/左侧光线 -->
+        <nav class="flex-1 overflow-y-auto flex flex-col p-2.5 gap-3">
+          <div v-for="group in navGroupList" :key="group.id" class="flex flex-col gap-0.5">
+            <div
+              v-show="!sidebarCollapsed"
+              class="px-2.5 pt-1 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-base-content/35 select-none"
+            >{{ group.label }}</div>
+            <router-link
+              v-for="item in group.items"
+              :key="item.path"
+              :to="item.path"
+              class="nav-item"
+              :class="[
+                $route.path === item.path ? 'nav-item-active' : '',
+                sidebarCollapsed ? 'justify-center !px-0' : '',
+              ]"
+              :title="sidebarCollapsed ? item.label : undefined"
+              @click="onNavClick(item.viewId, item.path)"
+            >
+              <span
+                class="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] transition-transform duration-150"
+                :style="navChipStyle(item.viewId, $route.path === item.path)"
+              >
+                <component :is="iconMap[item.viewId]" size="17" :style="navIconStyle(item.viewId)" stroke-width="2" />
+              </span>
+              <span v-show="!sidebarCollapsed" class="text-[13px] truncate">{{ item.label }}</span>
+              <span
+                v-if="$route.path === item.path && !sidebarCollapsed"
+                class="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
+              ></span>
+            </router-link>
           </div>
-          <router-link v-for="item in navGroups.business" :key="item.path"
-            :to="item.path"
-            class="flex items-center gap-3 py-2 px-3 rounded-lg hover:bg-base-200 transition-colors cursor-pointer"
-            :class="[$route.path === item.path ? 'bg-base-200 font-bold text-base-content' : 'text-base-content', sidebarCollapsed ? 'justify-center' : '']"
-            @click="onNavClick(item.viewId, item.path)">
-            <span
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors"
-              :style="navChipStyle(item.viewId, $route.path === item.path)">
-              <component :is="iconMap[item.viewId]" size="17" :style="navIconStyle(item.viewId)" stroke-width="2" />
-            </span>
-            <span v-show="!sidebarCollapsed" class="text-sm font-medium">{{ item.label }}</span>
-          </router-link>
-
-          <!-- 运维 -->
-          <div class="py-1.5 mt-2 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.ops }}</span>
-          </div>
-          <router-link v-for="item in navGroups.ops" :key="item.path"
-            :to="item.path"
-            class="flex items-center gap-3 py-2 px-3 rounded-lg hover:bg-base-200 transition-colors cursor-pointer"
-            :class="[$route.path === item.path ? 'bg-base-200 font-bold text-base-content' : 'text-base-content', sidebarCollapsed ? 'justify-center' : '']"
-            @click="onNavClick(item.viewId, item.path)">
-            <span
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors"
-              :style="navChipStyle(item.viewId, $route.path === item.path)">
-              <component :is="iconMap[item.viewId]" size="17" :style="navIconStyle(item.viewId)" stroke-width="2" />
-            </span>
-            <span v-show="!sidebarCollapsed" class="text-sm font-medium">{{ item.label }}</span>
-          </router-link>
-
-          <!-- Agent -->
-          <!-- 开发 -->
-          <div class="py-1.5 mt-2 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.dev }}</span>
-          </div>
-          <router-link v-for="item in navGroups.dev" :key="item.path"
-            :to="item.path"
-            class="flex items-center gap-3 py-2 px-3 rounded-lg hover:bg-base-200 transition-colors cursor-pointer"
-            :class="[$route.path === item.path ? 'bg-base-200 font-bold text-base-content' : 'text-base-content', sidebarCollapsed ? 'justify-center' : '']"
-            @click="onNavClick(item.viewId, item.path)">
-            <span
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors"
-              :style="navChipStyle(item.viewId, $route.path === item.path)">
-              <component :is="iconMap[item.viewId]" size="17" :style="navIconStyle(item.viewId)" stroke-width="2" />
-            </span>
-            <span v-show="!sidebarCollapsed" class="text-sm font-medium">{{ item.label }}</span>
-          </router-link>
-
-          <!-- 安全 -->
-          <div class="py-1.5 mt-2 pl-2" v-show="!sidebarCollapsed">
-            <span class="text-xs font-bold text-base-content uppercase tracking-wider">{{ groupLabels.security }}</span>
-          </div>
-          <router-link v-for="item in navGroups.security" :key="item.path"
-            :to="item.path"
-            class="flex items-center gap-3 py-2 px-3 rounded-lg hover:bg-base-200 transition-colors cursor-pointer"
-            :class="[$route.path === item.path ? 'bg-base-200 font-bold text-base-content' : 'text-base-content', sidebarCollapsed ? 'justify-center' : '']"
-            @click="onNavClick(item.viewId, item.path)">
-            <span
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors"
-              :style="navChipStyle(item.viewId, $route.path === item.path)">
-              <component :is="iconMap[item.viewId]" size="17" :style="navIconStyle(item.viewId)" stroke-width="2" />
-            </span>
-            <span v-show="!sidebarCollapsed" class="text-sm font-medium">{{ item.label }}</span>
-          </router-link>
         </nav>
 
-        <!-- 侧栏底部操作区：展开时横排一行图标工具条，折叠时竖排小按钮（高度约为原来一半） -->
-        <div class="border-t border-base-300 px-2 py-1 flex gap-0.5"
-          :class="sidebarCollapsed ? 'flex-col' : 'flex-row'">
-          <!-- 更多功能（低频页面集中跳转 + 设置 + 悬浮待办开关等） -->
-          <button class="flex flex-1 items-center justify-center rounded-lg hover:bg-base-200 transition-colors"
-            :class="sidebarCollapsed ? 'h-6' : 'h-7'" @click="router.push('/more')" title="更多功能（含设置）">
-            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition-colors"
+        <!-- 底部工具条 -->
+        <div
+          class="border-t border-base-300/60 px-2 py-1.5 flex gap-1 shrink-0"
+          :class="sidebarCollapsed ? 'flex-col' : 'flex-row'"
+        >
+          <button
+            class="flex flex-1 items-center justify-center h-8 rounded-lg text-base-content/60 hover:text-base-content hover:bg-base-content/5 transition-colors"
+            @click="router.push('/more')" title="更多功能（含设置）"
+          >
+            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
               :style="navChipStyle('more', $route.path === '/more')">
               <SvgIcon name="grid" :size="14" stroke-width="1.7" :style="navIconStyle('more')" />
             </span>
           </button>
-          <!-- AI 配置助手 -->
-          <button class="flex flex-1 items-center justify-center rounded-lg hover:bg-base-200 transition-colors"
-            :class="sidebarCollapsed ? 'h-6' : 'h-7'" @click="router.push('/assistant')" title="AI 配置助手">
-            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition-colors"
+          <button
+            class="flex flex-1 items-center justify-center h-8 rounded-lg text-base-content/60 hover:text-base-content hover:bg-base-content/5 transition-colors"
+            @click="router.push('/assistant')" title="AI 配置助手"
+          >
+            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
               :style="navChipStyle('assistant', $route.path === '/assistant')">
               <SvgIcon name="bot" :size="14" stroke-width="1.7" :style="navIconStyle('assistant')" />
             </span>
           </button>
-          <!-- 局域网 -->
-          <button class="flex flex-1 items-center justify-center rounded-lg hover:bg-base-200 transition-colors"
-            :class="[sidebarCollapsed ? 'h-6' : 'h-7', showLan ? 'bg-base-200' : '']" @click="toggleLan" title="局域网协作">
-            <span class="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition-colors"
+          <button
+            class="flex flex-1 items-center justify-center h-8 rounded-lg transition-colors"
+            :class="showLan ? 'text-primary bg-primary/10' : 'text-base-content/60 hover:text-base-content hover:bg-base-content/5'"
+            @click="toggleLan" title="局域网协作"
+          >
+            <span class="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
               :style="navChipStyle('lan', showLan)">
               <IconNetwork size="14" stroke-width="1.7" :style="navIconStyle('lan')" />
               <span v-if="lanStore.totalUnread > 0" class="absolute -top-1.5 -right-2 badge badge-error badge-xs min-w-4 h-4 text-[10px] px-1 shadow-[0_2px_8px_rgba(239,68,68,0.4)]">
@@ -130,7 +120,7 @@
       <div class="flex-1 flex flex-col overflow-hidden">
         <!-- Tab 标签栏（至少有2个标签时显示） -->
         <TabBar v-if="tabStore.tabs.length > 0" />
-        <main class="flex-1 overflow-y-auto p-3 md:p-4 lg:p-6 pb-20 md:pb-4">
+        <main class="flex-1 overflow-y-auto p-3 md:p-4 lg:p-5 pb-20 md:pb-4">
           <router-view v-slot="{ Component }">
             <!-- 去掉 mode="out-in"：fragment 根页面会导致 isLeaving 永久卡死，后续所有页面白屏 -->
             <transition name="page">
@@ -354,6 +344,14 @@ const groupLabels = computed<Record<string, string>>(() => ({
   security: t('nav.security'),
 }))
 
+// 侧栏分组（模板单循环渲染，避免四段重复标记）
+const navGroupList = computed(() => [
+  { id: 'business', label: groupLabels.value.business, items: navGroups.value.business },
+  { id: 'ops', label: groupLabels.value.ops, items: navGroups.value.ops },
+  { id: 'dev', label: groupLabels.value.dev, items: navGroups.value.dev },
+  { id: 'security', label: groupLabels.value.security, items: navGroups.value.security },
+])
+
 function onMobileNavClick(viewId: string, path: string) {
   router.push(path)
   appStore.recordNavClick(viewId)
@@ -539,5 +537,34 @@ onUnmounted(async () => {
 
 .sidebar-scrollbar:hover::-webkit-scrollbar-thumb {
   background-color: oklch(0.75 0 0);
+}
+
+/* ===== 侧栏导航项（2026-11-12 重构：激活 pill + 左侧光线） ===== */
+.nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  height: 2.25rem;
+  padding: 0 0.55rem;
+  border-radius: 0.6rem;
+  color: var(--color-base-content);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nav-item:hover {
+  background: color-mix(in oklab, var(--color-base-content) 6%, transparent);
+}
+.nav-item-active {
+  background: color-mix(in oklab, var(--color-primary) 13%, transparent);
+}
+.nav-item-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 26%;
+  bottom: 26%;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--color-primary);
 }
 </style>

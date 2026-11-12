@@ -52,17 +52,25 @@ describe('侧栏导航 i18n', () => {
     }
   })
 
-  it('分组标题不再硬编码，且模板真的用了 groupLabels', () => {
+  it('分组标题不再硬编码，i18n 标签经 navGroupList 进入模板', () => {
     const s = src!
     // 模板里不得再出现 `>业务</span>` 这类硬编码
     for (const zh of ['业务', '运维', '开发', '安全']) {
       expect(
         s.includes(`>${zh}</span>`),
-        `模板分组标题「${zh}」仍是硬编码 —— 应改为 {{ groupLabels.* }}`,
+        `模板分组标题「${zh}」仍是硬编码 —— 应改为 {{ group.label }}`,
       ).toBe(false)
     }
-    // groupLabels 必须被模板使用（否则是死代码，正是修之前的状况）
-    expect(/\{\{\s*groupLabels\./.test(s), 'groupLabels 必须在模板里被使用').toBe(true)
+    // 2026-11-12 侧栏重构：模板改为单循环渲染 navGroupList，
+    // navGroupList 的 label 必须来自 groupLabels（i18n），否则切语言仍是中文
+    expect(
+      /const navGroupList = computed[\s\S]{0,400}groupLabels\.value/.test(s),
+      'navGroupList 必须由 groupLabels（i18n）构建',
+    ).toBe(true)
+    expect(
+      /\{\{\s*group\.label\s*\}\}/.test(s),
+      '模板分组标题必须渲染 group.label',
+    ).toBe(true)
   })
 
   it('所需 nav 键在两种语言里都存在', async () => {

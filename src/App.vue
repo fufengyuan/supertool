@@ -16,7 +16,7 @@
     <!-- 启动过渡页：等 webview 初始化（菜单监听器注册等）完成后淡出 -->
     <Transition name="splash-fade">
       <div v-if="showSplash" class="app-splash">
-        <div class="app-splash__icon">⚡</div>
+        <div class="app-splash__icon"><SvgIcon name="zap" :size="56" /></div>
         <div class="app-splash__title">SuperTool</div>
         <div class="app-splash__loader">
           <span></span><span></span><span></span>
@@ -31,6 +31,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { getTauriAPI } from '@/utils/tauri-api'
 import ToastContainer from '@/components/ui/ToastContainer.vue'
+import SvgIcon from '@/components/ui/SvgIcon.vue'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import AboutDialog from '@/components/AboutDialog.vue'
 import QuickSwitch from '@/components/QuickSwitch.vue'

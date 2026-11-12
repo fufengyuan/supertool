@@ -271,6 +271,9 @@ const themeOptions: {
   { value: 'obsidian', label: 'settings.themes.obsidian', colors: ['#0b0b0d', '#f5b942', '#f97316'] },
   { value: 'ocean', label: 'settings.themes.ocean', colors: ['#0a1a1f', '#2dd4bf', '#38bdf8'] },
   { value: 'aurora', label: 'settings.themes.aurora', colors: ['#f5f8fc', '#0ea5e9', '#7c3aed'] },
+  { value: 'daylight', label: 'settings.themes.daylight', colors: ['#fcfdff', '#4f46e5', '#0ea5e9'] },
+  { value: 'sand', label: 'settings.themes.sand', colors: ['#faf6ee', '#b45309', '#0f766e'] },
+  { value: 'mist', label: 'settings.themes.mist', colors: ['#f6fbf9', '#0f766e', '#2563eb'] },
   { value: 'cupcake', label: 'settings.themes.cupcake', colors: ['#faf7f5', '#65c3c8', '#ef9fbc'] },
   { value: 'sunset', label: 'settings.themes.sunset', colors: ['#1f1a2e', '#ff865b', '#ffd166'] },
 ]

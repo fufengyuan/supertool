@@ -11,6 +11,9 @@ const THEME_ORDER: ThemeName[] = [
     "obsidian",
     "ocean",
     "aurora",
+    "daylight",
+    "sand",
+    "mist",
     "cupcake",
     "sunset",
 ];

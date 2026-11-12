@@ -42,7 +42,7 @@ describe('主题默认值与迁移（settings.ts）', () => {
     expect(SETTINGS).toMatch(/theme:\s*"supertool"/)
     // 主题清单（新增主题时同步本数组；跨文件一致性由 scripts/theme_guard.py 兜底）
     expect(SETTINGS, 'ThemeName 需声明全部风格').toMatch(/type ThemeName\s*=/)
-    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'cupcake', 'sunset']) {
+    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'daylight', 'sand', 'mist', 'cupcake', 'sunset']) {
       expect(SETTINGS, `ThemeName 缺少 ${name}`).toContain(`"${name}"`)
     }
   })
@@ -60,14 +60,14 @@ describe('主题切换与深色判定', () => {
     expect(m, '找不到 THEME_ORDER').toBeTruthy()
     const listed = [...m![1].matchAll(/"([^"]+)"/g)].map(x => x[1])
     expect(listed[0], '默认主题科技风应在首位').toBe('supertool')
-    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'cupcake', 'sunset']) {
+    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'daylight', 'sand', 'mist', 'cupcake', 'sunset']) {
       expect(listed, `THEME_ORDER 缺少 ${name}`).toContain(name)
     }
   })
 
   it('深色判定集中在 isDarkTheme（浅色主题 = aurora / cupcake）', () => {
     expect(SETTINGS, '应提供 isDarkTheme 与 LIGHT_THEMES').toContain('isDarkTheme')
-    expect(SETTINGS).toMatch(/LIGHT_THEMES[^=]*=\s*\["aurora",\s*"cupcake"\]/)
+    expect(SETTINGS).toMatch(/LIGHT_THEMES[^=]*=\s*\["aurora",\s*"daylight",\s*"sand",\s*"mist",\s*"cupcake"\]/)
     expect(LAYOUT, 'MainLayout 应调用 isDarkTheme，而不是硬编码某个主题名').toContain(
       'const isDark = computed(() => isDarkTheme(settingsStore.theme))'
     )
@@ -78,8 +78,8 @@ describe('主题切换与深色判定', () => {
     expect(THEME, '应基于 isDarkTheme 判定明暗').toContain('isDarkTheme')
   })
 
-  it('设置页提供全部 7 套主题（可视化选择器）', () => {
-    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'cupcake', 'sunset']) {
+  it('设置页提供全部 10 套主题（可视化选择器）', () => {
+    for (const name of ['supertool', 'cyber', 'obsidian', 'ocean', 'aurora', 'daylight', 'sand', 'mist', 'cupcake', 'sunset']) {
       expect(SETTINGS_VIEW, `设置页应提供 ${name} 选项`).toContain(`value: '${name}'`)
     }
     expect(SETTINGS_VIEW, '应使用 setTheme 而不是二态 toggle').toContain('setTheme(')

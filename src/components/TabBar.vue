@@ -1,12 +1,10 @@
 <template>
-  <div class="flex items-center bg-base-100 border-b border-base-300 h-9 overflow-x-auto tab-scrollbar select-none">
+  <div class="tabbar flex items-center gap-1 px-2 h-10 bg-base-200/60 border-b border-base-300 overflow-x-auto tab-scrollbar select-none shrink-0">
     <div
       v-for="tab in tabStore.tabs"
       :key="tab.id"
-      class="tab-item group flex items-center gap-1.5 px-3 h-full cursor-pointer border-r border-base-300 transition-colors shrink-0"
-      :class="tab.id === tabStore.activeTabId
-        ? 'tab-active bg-base-200 text-base-content font-medium'
-        : 'text-base-content/60 hover:bg-base-200/50 hover:text-base-content'"
+      class="tab-pill group flex items-center gap-1.5 shrink-0 cursor-pointer"
+      :class="tab.id === tabStore.activeTabId ? 'tab-pill-active' : ''"
       @click="onTabClick(tab)"
       @mousedown.middle.prevent="onCloseTab(tab.id)"
     >
@@ -20,7 +18,7 @@
       />
       <span class="text-xs truncate max-w-[120px]">{{ tab.label }}</span>
       <button
-        class="ml-1 w-4 h-4 flex items-center justify-center rounded hover:bg-base-300 opacity-0 group-hover:opacity-100 transition-opacity"
+        class="tab-close"
         @click.stop="onCloseTab(tab.id)"
         title="关闭"
       >
@@ -106,5 +104,43 @@ function onCloseTab(id: string) {
 
 @media (prefers-reduced-motion: reduce) {
   .tab-item::after { transition: none; }
+}
+
+/* ===== 标签页 pill（2026-11-12 重构） ===== */
+.tab-pill {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: color-mix(in oklab, var(--color-base-content) 58%, transparent);
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.tab-pill:hover {
+  background: color-mix(in oklab, var(--color-base-content) 6%, transparent);
+  color: var(--color-base-content);
+}
+.tab-pill-active {
+  background: var(--color-base-100);
+  color: var(--color-base-content);
+  box-shadow:
+    0 1px 2px color-mix(in oklab, #000 6%, transparent),
+    inset 0 0 0 1px color-mix(in oklab, var(--color-base-content) 10%, transparent);
+}
+.tab-close {
+  margin-left: 2px;
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+.tab-pill:hover .tab-close,
+.tab-pill-active .tab-close {
+  opacity: 1;
+}
+.tab-close:hover {
+  background: color-mix(in oklab, var(--color-base-content) 12%, transparent);
 }
 </style>

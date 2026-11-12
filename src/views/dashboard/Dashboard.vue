@@ -1,5 +1,5 @@
 <template>
-  <div class="flex flex-col gap-4">
+  <div class="flex flex-col gap-3">
     <!-- 顶部欢迎 -->
     <div class="flex items-center justify-between">
       <div>
@@ -12,20 +12,42 @@
       </div>
     </div>
 
+    <!-- 运行状态条：实时运维面板的“新鲜度”提示（状态点 + 最近刷新） -->
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-base-content/10 bg-base-100 px-3.5 py-2.5 text-xs">
+      <span class="inline-flex items-center gap-1.5 font-medium text-success">
+        <span class="relative flex h-2 w-2">
+          <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-60"></span>
+          <span class="relative inline-flex h-2 w-2 rounded-full bg-success"></span>
+        </span>
+        系统运行中
+      </span>
+      <span class="h-3 w-px bg-base-content/10"></span>
+      <span class="text-base-content/55">服务器 <b class="font-semibold tabular-nums text-base-content/85">{{ numServerTotal }}</b> 台</span>
+      <span class="h-3 w-px bg-base-content/10"></span>
+      <span class="text-base-content/55">今日告警 <b class="font-semibold tabular-nums" :class="numAlertToday > 0 ? 'text-error' : 'text-base-content/85'">{{ numAlertToday }}</b></span>
+      <span class="ml-auto flex items-center gap-2 text-base-content/40">
+        <span class="tabular-nums">最近刷新 {{ lastRefreshLabel }}</span>
+        <button class="btn btn-ghost btn-xs gap-1" :disabled="refreshing" @click="refreshAll">
+          <SvgIcon name="refresh" :size="12" :class="{ 'animate-spin': refreshing }" />
+          刷新
+        </button>
+      </span>
+    </div>
+
     <!-- 核心数据卡片 -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
       <!-- 待办统计 -->
       <div 
-        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:bg-base-200/50 transition-all"
+        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:-translate-y-0.5 hover:shadow-lg transition-all duration-200"
         @click="navigateTo('/todo')"
       >
-        <div class="flex items-center gap-2 mb-3">
-          <SvgIcon name="checklist" size="16" class="text-primary" />
-          <span class="text-sm font-medium text-base-content/70">待办事项</span>
+        <div class="flex items-center gap-2.5 mb-4">
+          <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/12 text-primary"><SvgIcon name="checklist" size="16" /></span>
+          <span class="text-[13px] font-medium text-base-content/70">待办事项</span>
         </div>
         <div class="flex items-end justify-between">
           <div>
-            <span class="text-2xl font-bold text-base-content tabular-nums">{{ numTodoActive }}</span>
+            <span class="text-[28px] leading-none font-bold tracking-tight text-base-content tabular-nums">{{ numTodoActive }}</span>
             <span class="text-xs text-base-content/50 ml-1">进行中</span>
           </div>
           <div class="text-right">
@@ -43,16 +65,16 @@
 
       <!-- 服务器状态 -->
       <div 
-        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:bg-base-200/50 transition-all"
+        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:-translate-y-0.5 hover:shadow-lg transition-all duration-200"
         @click="navigateTo('/servers')"
       >
-        <div class="flex items-center gap-2 mb-3">
-          <SvgIcon name="serverRack" size="16" class="text-info" />
-          <span class="text-sm font-medium text-base-content/70">服务器</span>
+        <div class="flex items-center gap-2.5 mb-4">
+          <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-info/12 text-info"><SvgIcon name="serverRack" size="16" /></span>
+          <span class="text-[13px] font-medium text-base-content/70">服务器</span>
         </div>
         <div class="flex items-end justify-between">
           <div>
-            <span class="text-2xl font-bold text-success tabular-nums">{{ numServerTotal }}</span>
+            <span class="text-[28px] leading-none font-bold tracking-tight text-success tabular-nums">{{ numServerTotal }}</span>
             <span class="text-xs text-base-content/50 ml-1">已配置</span>
           </div>
           <div class="text-right">
@@ -66,16 +88,16 @@
 
       <!-- 项目进度 -->
       <div 
-        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:bg-base-200/50 transition-all"
+        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:-translate-y-0.5 hover:shadow-lg transition-all duration-200"
         @click="navigateTo('/projects')"
       >
-        <div class="flex items-center gap-2 mb-3">
-          <SvgIcon name="folder" size="16" class="text-warning" />
-          <span class="text-sm font-medium text-base-content/70">项目</span>
+        <div class="flex items-center gap-2.5 mb-4">
+          <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-warning/12 text-warning"><SvgIcon name="folder" size="16" /></span>
+          <span class="text-[13px] font-medium text-base-content/70">项目</span>
         </div>
         <div class="flex items-end justify-between">
           <div>
-            <span class="text-2xl font-bold text-base-content tabular-nums">{{ numProjectActive }}</span>
+            <span class="text-[28px] leading-none font-bold tracking-tight text-base-content tabular-nums">{{ numProjectActive }}</span>
             <span class="text-xs text-base-content/50 ml-1">活跃</span>
           </div>
         </div>
@@ -94,17 +116,17 @@
 
       <!-- 告警 -->
       <div 
-        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:bg-base-200/50 transition-all"
+        class="dash-card bg-base-100 rounded-xl border border-base-content/10 p-4 cursor-pointer hover:border-primary/50 hover:-translate-y-0.5 hover:shadow-lg transition-all duration-200"
         :class="{ 'border-error/30': alertStats.today > 0 }"
         @click="navigateTo('/alert')"
       >
-        <div class="flex items-center gap-2 mb-3">
-          <SvgIcon name="bell" size="16" :class="alertStats.today > 0 ? 'text-error animate-pulse' : 'text-base-content/50'" />
-          <span class="text-sm font-medium text-base-content/70">告警</span>
+        <div class="flex items-center gap-2.5 mb-4">
+          <span class="flex h-8 w-8 items-center justify-center rounded-lg" :class="alertStats.today > 0 ? 'bg-error/12 text-error' : 'bg-base-content/8 text-base-content/50'"><SvgIcon name="bell" size="16" :class="alertStats.today > 0 ? 'animate-pulse' : ''" /></span>
+          <span class="text-[13px] font-medium text-base-content/70">告警</span>
         </div>
         <div class="flex items-end justify-between">
           <div>
-            <span class="text-2xl font-bold tabular-nums" :class="alertStats.today > 0 ? 'text-error' : 'text-base-content'">{{ numAlertToday }}</span>
+            <span class="text-[28px] leading-none font-bold tracking-tight tabular-nums" :class="alertStats.today > 0 ? 'text-error' : 'text-base-content'">{{ numAlertToday }}</span>
             <span class="text-xs text-base-content/50 ml-1">今日告警</span>
           </div>
         </div>
@@ -145,7 +167,7 @@
     </div>
 
     <!-- 最近活动 -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
       <!-- 最近待办 -->
       <div class="bg-base-100 rounded-xl border border-base-content/10 p-4">
         <div class="flex items-center justify-between mb-3">
@@ -444,6 +466,32 @@ const formatTime = (dateStr: string) => {
   return d.toLocaleDateString('zh-CN');
 };
 
+// ===== 刷新 =====
+const refreshing = ref(false);
+const lastRefreshAt = ref<Date | null>(null);
+const lastRefreshLabel = computed(() =>
+  lastRefreshAt.value
+    ? lastRefreshAt.value.toLocaleTimeString('zh-CN', { hour12: false })
+    : '—',
+);
+
+const refreshAll = async () => {
+  if (refreshing.value) {return;}
+  refreshing.value = true;
+  try {
+    await Promise.all([
+      todoStore.loadTodos(),
+      projectStore.loadProjects(),
+      loadServerStats(),
+      loadAlertStats(),
+      loadRecentDeployments(),
+    ]);
+    lastRefreshAt.value = new Date();
+  } finally {
+    refreshing.value = false;
+  }
+};
+
 // ===== 生命周期 =====
 onMounted(async () => {
   updateTime();
@@ -457,6 +505,7 @@ onMounted(async () => {
     loadAlertStats(),
     loadRecentDeployments(),
   ]);
+  lastRefreshAt.value = new Date();
 });
 
 onUnmounted(() => {

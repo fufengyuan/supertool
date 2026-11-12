@@ -5,6 +5,63 @@
 }
 @plugin "@tailwindcss/typography";
 
+/* Fira Sans / Fira Code（本地打包，离线可用；中文回退 PingFang） */
+@font-face {
+  font-family: "Fira Code";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./assets/fonts/fira-code-400-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Code";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("./assets/fonts/fira-code-500-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Code";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("./assets/fonts/fira-code-600-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./assets/fonts/fira-sans-400-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("./assets/fonts/fira-sans-500-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Sans";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("./assets/fonts/fira-sans-600-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Sans";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./assets/fonts/fira-sans-700-latin.woff2") format("woff2");
+}
+
+/* 技术感排版：Fira Sans（正文）+ Fira Code（数字/代码）；中文回退 PingFang */
+@theme {
+  --font-sans: "Fira Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 /* ============================================================
    dark: 变体跟随 daisyUI 主题（而非操作系统的 prefers-color-scheme）
    ------------------------------------------------------------
@@ -198,6 +255,108 @@
   --color-warning: oklch(75% 0.15 80);
   --color-warning-content: oklch(20% 0.04 80);
   --color-error: oklch(60% 0.2 25);
+  --color-error-content: oklch(98% 0.01 25);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* ===== 日光白（浅色 · 靛蓝 + 天蓝） ===== */
+@plugin "daisyui/theme" {
+  name: "daylight";
+  color-scheme: light;
+  --color-base-100: oklch(99% 0.003 250);
+  --color-base-200: oklch(96.5% 0.006 250);
+  --color-base-300: oklch(92% 0.01 250);
+  --color-base-content: oklch(24% 0.02 255);
+  --color-primary: oklch(55% 0.2 275);
+  --color-primary-content: oklch(98% 0.01 275);
+  --color-secondary: oklch(62% 0.14 230);
+  --color-secondary-content: oklch(98% 0.01 230);
+  --color-accent: oklch(72% 0.16 65);
+  --color-accent-content: oklch(20% 0.04 65);
+  --color-neutral: oklch(30% 0.02 255);
+  --color-neutral-content: oklch(98% 0.01 255);
+  --color-info: oklch(60% 0.12 230);
+  --color-info-content: oklch(98% 0.01 230);
+  --color-success: oklch(58% 0.13 155);
+  --color-success-content: oklch(98% 0.01 155);
+  --color-warning: oklch(74% 0.15 80);
+  --color-warning-content: oklch(20% 0.04 80);
+  --color-error: oklch(58% 0.2 25);
+  --color-error-content: oklch(98% 0.01 25);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* ===== 暖砂纸（浅色 · 陶土 + 深青） ===== */
+@plugin "daisyui/theme" {
+  name: "sand";
+  color-scheme: light;
+  --color-base-100: oklch(97.5% 0.012 85);
+  --color-base-200: oklch(94.5% 0.016 85);
+  --color-base-300: oklch(90% 0.02 85);
+  --color-base-content: oklch(26% 0.025 70);
+  --color-primary: oklch(55% 0.13 55);
+  --color-primary-content: oklch(98% 0.01 55);
+  --color-secondary: oklch(45% 0.07 180);
+  --color-secondary-content: oklch(98% 0.01 180);
+  --color-accent: oklch(72% 0.14 80);
+  --color-accent-content: oklch(20% 0.04 80);
+  --color-neutral: oklch(32% 0.02 70);
+  --color-neutral-content: oklch(98% 0.01 70);
+  --color-info: oklch(58% 0.1 220);
+  --color-info-content: oklch(98% 0.01 220);
+  --color-success: oklch(55% 0.12 155);
+  --color-success-content: oklch(98% 0.01 155);
+  --color-warning: oklch(72% 0.15 75);
+  --color-warning-content: oklch(20% 0.04 75);
+  --color-error: oklch(56% 0.18 28);
+  --color-error-content: oklch(98% 0.01 28);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* ===== 雾青（浅色 · 青绿 + 蓝） ===== */
+@plugin "daisyui/theme" {
+  name: "mist";
+  color-scheme: light;
+  --color-base-100: oklch(98% 0.006 165);
+  --color-base-200: oklch(95% 0.01 165);
+  --color-base-300: oklch(90.5% 0.014 165);
+  --color-base-content: oklch(25% 0.02 190);
+  --color-primary: oklch(52% 0.1 180);
+  --color-primary-content: oklch(98% 0.01 180);
+  --color-secondary: oklch(58% 0.14 250);
+  --color-secondary-content: oklch(98% 0.01 250);
+  --color-accent: oklch(70% 0.15 45);
+  --color-accent-content: oklch(18% 0.04 45);
+  --color-neutral: oklch(30% 0.02 190);
+  --color-neutral-content: oklch(98% 0.01 190);
+  --color-info: oklch(58% 0.12 230);
+  --color-info-content: oklch(98% 0.01 230);
+  --color-success: oklch(55% 0.12 160);
+  --color-success-content: oklch(98% 0.01 160);
+  --color-warning: oklch(73% 0.14 80);
+  --color-warning-content: oklch(20% 0.04 80);
+  --color-error: oklch(57% 0.19 25);
   --color-error-content: oklch(98% 0.01 25);
   --radius-selector: 0.5rem;
   --radius-field: 0.5rem;
@@ -495,5 +654,147 @@ body {
       animation: none !important;
       transition: none !important;
     }
+  }
+}
+
+/* ============================================================
+   设计系统（2026-11-12 组件层重构，非仅换色）
+   ------------------------------------------------------------
+   桌面端密度：控件 34–36px 高、圆角 8–10px、字重 500；面板统一 1px 描边 +
+   极轻投影；标签页/分段控件改为 pill。以下规则对所有主题生效，
+   颜色全部取自主题 token，不写死。
+   ============================================================ */
+
+/* —— 按钮：统一高度/圆角/字重 + 键盘可见焦点环 —— */
+.btn {
+  border-radius: 0.55rem;
+  font-weight: 500;
+  letter-spacing: 0.005em;
+}
+.btn:not(.btn-circle):not(.btn-square) {
+  min-height: 2.25rem;
+  height: 2.25rem;
+}
+.btn-sm:not(.btn-circle):not(.btn-square) {
+  min-height: 1.9rem;
+  height: 1.9rem;
+  border-radius: 0.5rem;
+}
+.btn-xs:not(.btn-circle):not(.btn-square) {
+  min-height: 1.55rem;
+  height: 1.55rem;
+  border-radius: 0.45rem;
+}
+.btn:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--color-primary) 55%, transparent);
+  outline-offset: 2px;
+}
+
+/* —— 输入类：统一描边与焦点环 —— */
+.input,
+.select,
+.textarea {
+  border-radius: 0.55rem;
+  border-color: color-mix(in oklab, var(--color-base-content) 14%, transparent);
+  background-color: var(--color-base-100);
+}
+.input:focus,
+.select:focus,
+.textarea:focus,
+.input:focus-within,
+.select:focus-within {
+  border-color: color-mix(in oklab, var(--color-primary) 60%, transparent);
+}
+
+/* —— 徽章/状态点：更紧凑的字距与圆角 —— */
+.badge {
+  border-radius: 0.4rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* —— daisyUI tabs：改为 pill 分段（设置页等） —— */
+.tabs-bordered {
+  border-bottom: 0;
+  gap: 0.25rem;
+}
+.tabs-bordered > .tab {
+  height: 2rem;
+  min-height: 2rem;
+  border-bottom: 0;
+  border-radius: 0.5rem;
+  padding-inline: 0.75rem;
+  color: color-mix(in oklab, var(--color-base-content) 62%, transparent);
+}
+.tabs-bordered > .tab:hover {
+  background: color-mix(in oklab, var(--color-base-content) 6%, transparent);
+  color: var(--color-base-content);
+}
+.tabs-bordered > .tab-active {
+  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+/* —— 卡片/面板：带描边的 base-100 容器统一极轻投影，增加层次 —— */
+main .bg-base-100.rounded-xl.border,
+main .bg-base-100.rounded-2xl.border,
+main .bg-base-100.rounded-box.border {
+  box-shadow:
+    0 1px 2px color-mix(in oklab, #000 5%, transparent),
+    0 16px 36px -30px color-mix(in oklab, #000 60%, transparent);
+}
+
+/* —— 标题字距（桌面端更紧凑） —— */
+main h1 { letter-spacing: -0.02em; }
+main h2 { letter-spacing: -0.01em; }
+
+/* ============================================================
+   Glassmorphism + 密度（2026-11-12，依据 ui-ux-pro-max 技能
+   --design-system 结果：Glassmorphism / dark tech / dense dashboard）
+   ============================================================ */
+
+/* 侧栏：半透明 + 背景模糊（与主内容滚动形成层次） */
+aside.sidebar-scrollbar {
+  background: color-mix(in oklab, var(--color-base-100) 80%, transparent);
+  backdrop-filter: blur(18px) saturate(1.35);
+}
+/* 标签栏：轻玻璃 */
+.tabbar {
+  background: color-mix(in oklab, var(--color-base-200) 70%, transparent);
+  backdrop-filter: blur(14px) saturate(1.25);
+}
+/* 深色主题下的面板：半透明 + 1px 高光边 + 内阴影（浅色主题保持实底干净） */
+html[data-theme-kind="dark"] main .bg-base-100.rounded-xl.border,
+html[data-theme-kind="dark"] main .bg-base-100.rounded-2xl.border,
+html[data-theme-kind="dark"] main .bg-base-100.rounded-box.border {
+  background: color-mix(in oklab, var(--color-base-100) 86%, transparent);
+  border-color: color-mix(in oklab, white 8%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklab, white 6%, transparent),
+    0 1px 2px color-mix(in oklab, #000 6%, transparent),
+    0 18px 40px -32px color-mix(in oklab, #000 65%, transparent);
+}
+/* 模态遮罩轻模糊 */
+dialog::backdrop,
+.modal-backdrop {
+  backdrop-filter: blur(4px);
+}
+
+/* 键盘焦点：统一可见焦点环（技能 checklist：focus states visible） */
+:where(a, button, [role="button"], summary):focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--color-primary) 65%, transparent);
+  outline-offset: 2px;
+}
+
+/* 尊重 reduced-motion（技能 checklist） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
   }
 }
