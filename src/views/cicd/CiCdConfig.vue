@@ -22,20 +22,35 @@
         'max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:border-r-0',
         (selectedConfigId || isNewConfig) ? 'max-md:hidden' : ''
       ]">
-        <div :class="sidebarCollapsed ? 'flex flex-col items-center px-2 pt-3' : 'flex items-center justify-between px-5 pt-4 pb-3'">
-          <h3 v-show="!sidebarCollapsed" class="m-0 text-base font-bold text-base-content flex items-center gap-1.5"><SvgIcon name="rocket" :size="16" /> 部署配置</h3>
-          <div :class="sidebarCollapsed ? 'flex flex-col items-center gap-2.5 w-full' : 'flex gap-2'">
-            <button @click="createNewConfig" :class="['btn btn-primary', sidebarCollapsed ? 'p-0 w-9 h-9 rounded-xl' : '']" title="新建配置">
-              <SvgIcon name="plus" :size="16" :stroke-width="2.5" />
-              <span v-show="!sidebarCollapsed">新建配置</span>
+        <!-- 收起态：竖排图标 -->
+        <div v-if="sidebarCollapsed" class="flex flex-col items-center px-2 pt-3 gap-2.5">
+          <button @click="createNewConfig" class="btn btn-primary btn-sm btn-square rounded-xl" title="新建配置">
+            <SvgIcon name="plus" :size="16" :stroke-width="2.5" />
+          </button>
+          <button @click="sidebarCollapsed = false" class="btn btn-ghost btn-sm btn-square rounded-xl" title="展开列表">
+            <SvgIcon name="chevronRight" :size="16" />
+          </button>
+        </div>
+
+        <!-- 展开态：标题一行 + 操作一行（300px 宽放不下三按钮同行，避免标题被挤成竖排） -->
+        <div v-else class="flex flex-col gap-2.5 px-4 pt-3 pb-3">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="m-0 text-base font-bold text-base-content flex items-center gap-1.5 whitespace-nowrap min-w-0">
+              <SvgIcon name="rocket" :size="16" class="shrink-0" />
+              <span class="truncate">部署配置</span>
+            </h3>
+            <button @click="sidebarCollapsed = true" class="btn btn-ghost btn-sm btn-square shrink-0" title="收起列表">
+              <SvgIcon name="chevronLeft" :size="16" />
             </button>
-            <button v-if="!sidebarCollapsed" @click="addGroup()" class="btn btn-ghost" title="新建分组">
-              <SvgIcon name="folder" :size="16" />
+          </div>
+          <div class="flex gap-2">
+            <button @click="createNewConfig" class="btn btn-primary btn-sm flex-1 whitespace-nowrap" title="新建配置">
+              <SvgIcon name="plus" :size="15" :stroke-width="2.5" />
+              <span>新建配置</span>
+            </button>
+            <button @click="addGroup()" class="btn btn-ghost btn-sm flex-1 whitespace-nowrap" title="新建分组">
+              <SvgIcon name="folder" :size="15" />
               <span>新建分组</span>
-            </button>
-            <button @click="sidebarCollapsed = !sidebarCollapsed" :class="['btn btn-ghost', sidebarCollapsed ? 'p-0 w-9 h-9 rounded-xl' : '']" :title="sidebarCollapsed ? '展开列表' : '收起列表'">
-              <SvgIcon :name="sidebarCollapsed ? 'chevronRight' : 'chevronLeft'" :size="16" />
-              <span v-show="!sidebarCollapsed">收起</span>
             </button>
           </div>
         </div>

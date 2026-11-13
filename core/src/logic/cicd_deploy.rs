@@ -3866,7 +3866,7 @@ mod single_deploy_tests {
         assert_eq!(m.artifact_type.as_deref(), Some("jar"));
         // 非 maven 模块保留 buildPath/buildCommand
         assert_eq!(m.build_path.as_deref(), Some("SRC/mall"));
-        // maven 模块则清空 buildPath/buildCommand
+        // maven 模块：buildCommand 清空；buildPath 保留（2026-11-13 修复：模块构建目录可编辑）
         let mut m2 = crate::db::cicd::DeployModule {
             build_tool: Some("maven".into()),
             build_path: Some("SRC/mall".into()),
@@ -3875,7 +3875,7 @@ mod single_deploy_tests {
             ..m
         };
         sanitize_deploy_module_from_snapshot(&mut m2, &snap);
-        assert_eq!(m2.build_path, None);
+        assert_eq!(m2.build_path.as_deref(), Some("SRC/mall"));
         assert_eq!(m2.build_command, None);
         assert_eq!(m2.lib_filter_rules, None);
     }

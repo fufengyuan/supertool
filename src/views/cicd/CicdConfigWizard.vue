@@ -96,7 +96,7 @@
             <div>
               <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">本地代码目录</label>
               <div class="flex gap-1.5">
-                <input :value="draft.localPath" readonly class="input input-bordered w-full bg-base-200 font-mono min-w-0" placeholder="用于扫描构建工具与模块（默认取 Git 仓库根目录）" />
+                <input v-model="draft.localPath" @change="onLocalPathEdited" class="input input-bordered w-full bg-base-200 font-mono min-w-0" placeholder="用于扫描构建工具与模块（默认取 Git 仓库根目录，可直接填/粘贴路径）" />
                 <button class="btn btn-ghost btn-sm whitespace-nowrap shrink-0" @click="pickLocalDir" title="选择实际代码目录（如 src/xxx，不在仓库根目录时）">
                   <SvgIcon name="folderOpen" :size="14" /> 选择目录
                 </button>
@@ -200,17 +200,20 @@
                     <div class="flex items-center gap-2.5">
                       <input v-model="m.checked" type="checkbox" class="checkbox checkbox-primary checkbox-sm" />
                       <span class="text-sm font-medium text-base-content">{{ m.moduleName }}</span>
-                      <span class="ml-auto text-xs text-base-content/40 font-mono">{{ m.modulePath }}</span>
+                      <span class="ml-auto text-xs text-base-content/40 font-mono truncate max-w-[45%]" :title="moduleEffectiveDir(m)">
+                        {{ m.modulePath }}<template v-if="m.buildPath"> · 构建 {{ m.buildPath }}</template>
+                      </span>
                       <button @click="toggleModuleExpand(idx)" class="btn btn-ghost btn-xs text-base-content/50" title="模块配置（路径/产物/过滤）">
                         <SvgIcon name="settings" size="12" />
                       </button>
                     </div>
                     <div v-show="expandedModuleIdx === idx" class="mt-2 pl-8 pr-2 pb-1 flex flex-col gap-2">
                       <div class="wizard-grid grid grid-cols-2 gap-2">
-                        <!-- maven 多模块：构建路径统一在模块目录，仅产物路径不同，故隐藏构建目录/构建命令 -->
-                        <div v-if="!isMavenModule(m)">
-                          <label class="block mb-1 text-[11px] font-medium text-base-content/50 uppercase tracking-wider">构建目录（留空=模块路径）</label>
-                          <input v-model="m.buildPath" class="input input-bordered w-full bg-base-200 text-xs font-mono" placeholder="如 ./mall-server 或 ." />
+                        <!-- 构建目录：maven 模块同样可编辑（父聚合根 / 子目录都可能与模块目录不同） -->
+                        <div>
+                          <label class="block mb-1 text-[11px] font-medium text-base-content/50 uppercase tracking-wider">构建目录（留空=模块目录）</label>
+                          <input v-model="m.buildPath" class="input input-bordered w-full bg-base-200 text-xs font-mono" :placeholder="m.modulePath ? `留空=./${m.modulePath}` : '如 ./mall-server 或 .'" />
+                          <p class="mt-1 text-[10px] text-base-content/35 font-mono break-all leading-snug">实际：{{ moduleEffectiveDir(m) }}</p>
                         </div>
                         <div>
                           <label class="block mb-1 text-[11px] font-medium text-base-content/50 uppercase tracking-wider">产物目录</label>
@@ -466,6 +469,7 @@ import GroupedServerSelector from '../server/GroupedServerSelector.vue'
 import DeployModeSelector from './DeployModeSelector.vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
+import { normalizeModuleList, pathBase, stripLocalPrefix } from './moduleNormalize'
 import type { Server } from '../../types'
 
 interface GitRepoEntry { id: string; name: string; path?: string; branch?: string }
@@ -784,6 +788,7 @@ function prefillFromInitial() {
       libFilterRules: (m as { libFilterRules?: string }).libFilterRules || '',
       buildTool: (m as { buildTool?: string }).buildTool || '',
     }))
+    normalizeModuleRows()
   }
   // 编辑旧配置：lib 分离已关闭但模块残留 jar-plus-lib 时同步降级，与 watch(libSeparate) 行为一致
   if (!libSeparate.value) {
@@ -1025,6 +1030,28 @@ async function loadBranches() {
  * @param opts.force true=强制用扫描结果重建模块列表（用户主动换仓库/换目录时），
  *   false/省略=编辑模式下已有模块时保留（避免打开配置就被扫描结果覆盖掉用户配置）
  */
+/** 规范化模块行（名字/路径前缀/重复行/父构建目录），实现见 moduleNormalize.ts */
+function normalizeModuleRows(): void {
+  modules.value = normalizeModuleList(modules.value, draft.localPath)
+}
+
+/** 模块实际构建目录（展示用）：绝对路径原样，相对路径拼 localPath */
+function moduleEffectiveDir(m: ModuleItem): string {
+  const base = String(m.buildPath || m.modulePath || '').replace(/^(\.\/)+/, '').trim()
+  const local = String(draft.localPath || '').replace(/\/+$/, '')
+  if (!base) {return local || '（代码目录）'}
+  if (base.startsWith('/') || /^[A-Za-z]:\//.test(base)) {return base}
+  return local ? `${local}/${base}` : base
+}
+
+/** 本地代码目录改为可编辑后，失焦/回车时重新扫描 */
+async function onLocalPathEdited(): Promise<void> {
+  const path = String(draft.localPath || '').trim()
+  if (!path) {return}
+  userPickedLocalDir.value = true
+  await scanProject(path, { force: true })
+}
+
 async function scanProject(path: string, opts: { force?: boolean } = {}) {
   if (!path) {return;}
   scanningProj.value = true;
@@ -1044,19 +1071,30 @@ async function scanProject(path: string, opts: { force?: boolean } = {}) {
       suggestDeployModeOnce(false);
       return;
     }
-    const names = (r.moduleNames as string[]).filter(Boolean);
+    const names = ((r.moduleNames as string[]) || []).filter(Boolean);
+    const details = Array.isArray(r.modules)
+      ? (r.modules as Array<{ name?: string; path?: string }>).filter(d => d && (d.path || d.name))
+      : [];
     // 编辑模式且已回填已有模块时：保留已保存模块（含 src 元数据与勾选态），避免扫描覆盖；
     // 但用户主动换仓库时模块语义已变，必须重建
     if (editing.value && modules.value.length && !opts.force) {
       scanned.value.isMultiModule = true;
     } else {
-      modules.value = names.map(n => ({
-        moduleName: n, modulePath: n, checked: true, deployPath: n,
-        buildPath: '', outputPath: '', buildCommand: '', artifactName: '',
-        artifactType: '', libFilterRules: '', buildTool: '',
-      }));
+      modules.value = (details.length ? details : names.map(n => ({ name: n, path: n }))).map(d => {
+        const modulePath = stripLocalPrefix(d.path || d.name || '', draft.localPath);
+        const moduleName = d.name || pathBase(modulePath);
+        return {
+          moduleName,
+          modulePath,
+          checked: true,
+          deployPath: moduleName,
+          buildPath: '', outputPath: '', buildCommand: '', artifactName: '',
+          artifactType: '', libFilterRules: '', buildTool: '',
+        };
+      });
       scanned.value.isMultiModule = true;
     }
+    normalizeModuleRows();
     suggestDeployModeOnce(isMulti);
   } finally { scanningProj.value = false; }
 }
@@ -1136,6 +1174,7 @@ function goStep(i: number) {
 
 async function finish() {
   if (!allValid.value || creating.value) {return;}
+  normalizeModuleRows();
   creating.value = true;
   try {
     const serverEntries = selectedServerIds.value.map(id => {

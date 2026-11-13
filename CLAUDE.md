@@ -197,6 +197,13 @@ git commit -m "chore: update dependencies"       # 版本号不变
   3. 固定深色终端（DeployPanel 实时日志、GitLogPanel 控制台、VPN 日志、全屏日志查看器）保持写死的深底浅字，不要换成主题 token（浅色主题下会变成白底浅字）。
   4. 列表行对齐约定：名称 `truncate`、时间/分支 `whitespace-nowrap`、操作按钮 `ml-auto shrink-0 whitespace-nowrap`（CICD 部署历史曾因挤压把「回滚」拆成两行）。
   5. 视觉防线：`scripts/theme_guard.py`（CSS/宽度/浅色残留）+ `src/views/__tests__/themeConsistencySources.test.ts`（组件级）；改主题/布局后固定跑这两个。
+- **CICD Maven 多模块与构建目录（2026-11-13 实修）**：
+  1. **模块名不能取第一个 `<artifactId>`**：子模块 pom 的 `<parent><artifactId>` 在前，直接取会让所有模块变成父模块名（真实 yudao 项目全部显示 `yudao`）。统一走 `cicd_tools::extract_own_artifact_id`（先剥 XML 注释与 `<parent>` 块）；扫描 API 额外返回 `modules: [{name,path,artifactId,type}]`，前端优先用它建模块行。
+  2. **modulePath 必须相对 localPath**：历史数据出现 `localPath=…/SRC/yudao` + `modulePath=SRC/yudao/yudao-server`，join 会拼出重复目录。保存/部署两侧都用 `strip_local_path_prefix`（Rust）与 `stripLocalPrefix`（前端 `views/cicd/moduleNormalize.ts`）剥前缀；`buildPath` 归一为 `.` 且模块不是 `.` 时视为旧父构建路径，清空。
+  3. **maven 模块的 buildPath 必须保留**：`sanitize_deploy_module_from_snapshot` 以前会清空 maven 的 build_path（导致编辑页永远看不到/改不了构建目录），现在只清 build_command；模块卡片对 maven 也展示构建目录并给出「实际：localPath/buildPath」。
+  4. **本地代码目录可编辑**：向导里 `localPath` 不再是 readonly，失焦/回车触发重新扫描；用于修正落在 `~/supertool` 等错误路径的历史配置。
+  5. **模块行去重**：历史保存会重复插入同一 (name,path,buildPath)；保存、`build_deploy_config` 部署前都按 key 去重（保留勾选态），前端加载时合并并纠正父模块名。
+  6. 回归测试：`cicd_tools` 的 `own_artifact_id_*` / `scan_maven_modules_uses_child_artifact_names`、`db::cicd::module_sanitize_tests::maven_module_keeps_build_path`、前端 `__tests__/moduleNormalize.test.ts`（7 项）。
 - **UI 设计系统（ui-ux-pro-max，2026-11-12）**：设计决策不再靠拍脑袋，统一走技能检索。
   - 技能位置：`~/.dsh/skills/ui-ux-pro-max`（自 WorkBuddy 的 `uidesign__skillhub` 复制而来）；调用：
     `python3 ~/.dsh/skills/ui-ux-pro-max/scripts/search.py "<query>" --design-system [-p 项目] [--variance/--motion/--density]`，

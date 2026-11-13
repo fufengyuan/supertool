@@ -536,6 +536,23 @@ fn contains_type_declaration(line: &str) -> bool {
 /// 2. 若根目录没有 pom.xml，向下扫描 2 层子目录里第一个 pom.xml
 /// 3. 若仍无 Maven 模块，回退到子目录里的 package.json
 /// 4. 再退一步：根目录 package.json 作为单模块
+/// 从 pom.xml 提取**项目自身**的 artifactId。
+///
+/// 多模块子模块的 pom 通常是 `<parent><artifactId>父模块</artifactId></parent>`
+/// 在前、自身 `<artifactId>` 在后。直接取第一个会全部变成父模块名
+/// （2026-11-13 实测 yudao 项目：所有模块名都成了 `yudao`）。
+pub fn extract_own_artifact_id(pom: &str) -> Option<String> {
+    let comments = regex::Regex::new("(?s)<!--.*?-->").ok()?;
+    let without_comments = comments.replace_all(pom, "");
+    let parent = regex::Regex::new("(?s)<parent>.*?</parent>").ok()?;
+    let cleaned = parent.replace_all(&without_comments, "");
+    let artifact = regex::Regex::new(r"<artifactId>\s*([^<]+?)\s*</artifactId>").ok()?;
+    artifact
+        .captures(&cleaned)
+        .map(|c| c[1].trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn scan_project_modules(project_path: &str) -> serde_json::Value {
     use std::fs;
     let path = Path::new(project_path);
@@ -644,12 +661,9 @@ fn scan_maven_modules_recursive(root_path: &Path, base_path: &Path, depth: u8) -
                 };
                 let mod_abs_path = base_path.join(mod_name);
                 let artifact_id = if mod_abs_path.join("pom.xml").exists() {
-                    if let Ok(child_pom) = fs::read_to_string(mod_abs_path.join("pom.xml")) {
-                        regex::Regex::new(r"<artifactId>\s*([^<]+?)\s*</artifactId>")
-                            .ok()
-                            .and_then(|re| re.captures(&child_pom))
-                            .map(|c| c[1].trim().to_string())
-                    } else { None }
+                    fs::read_to_string(mod_abs_path.join("pom.xml"))
+                        .ok()
+                        .and_then(|child_pom| extract_own_artifact_id(&child_pom))
                 } else { None };
 
                 let children = scan_maven_modules_recursive(root_path, &mod_abs_path, depth + 1);
@@ -669,15 +683,12 @@ fn scan_maven_modules_recursive(root_path: &Path, base_path: &Path, depth: u8) -
 
     // 单模块工程：depth == 0 时兜底
     if modules.is_empty() && depth == 0 {
-        if let Some(cap) = regex::Regex::new(r"<artifactId>\s*([^<]+?)\s*</artifactId>")
-            .ok()
-            .and_then(|re| re.captures(&pom))
-        {
+        if let Some(artifact_id) = extract_own_artifact_id(&pom) {
             modules.push(serde_json::json!({
-                "name": &cap[1],
+                "name": artifact_id,
                 "path": ".",
                 "type": "maven",
-                "artifactId": &cap[1],
+                "artifactId": artifact_id,
                 "children": []
             }));
         }
@@ -985,6 +996,51 @@ mod spring_boot_detection_tests {
         assert!(contains_type_declaration("public interface Foo {"));
         assert!(contains_type_declaration("enum Color { RED }"));
         assert!(contains_type_declaration("public record Point(int x, int y) {}"));
+    }
+
+    #[test]
+    fn own_artifact_id_ignores_parent_block() {
+        let pom = r#"<project>
+          <parent>
+            <groupId>cn.example</groupId>
+            <artifactId>mall-parent</artifactId>
+          </parent>
+          <artifactId>seller-api</artifactId>
+        </project>"#;
+        assert_eq!(extract_own_artifact_id(pom).as_deref(), Some("seller-api"));
+    }
+
+    #[test]
+    fn own_artifact_id_ignores_comments() {
+        let pom = "<project><!-- <artifactId>old</artifactId> --><artifactId>real</artifactId></project>";
+        assert_eq!(extract_own_artifact_id(pom).as_deref(), Some("real"));
+    }
+
+    #[test]
+    fn scan_maven_modules_uses_child_artifact_names() {
+        let root = tmp("scan_artifact");
+        fs::write(
+            root.join("pom.xml"),
+            "<project><modules><module>a</module><module>b</module></modules></project>",
+        ).unwrap();
+        for (dir, artifact) in [("a", "a-service"), ("b", "b-service")] {
+            let d = root.join(dir);
+            fs::create_dir_all(d.join("src/main/java/com/x")).unwrap();
+            fs::write(
+                d.join("pom.xml"),
+                format!(
+                    "<project><parent><artifactId>root-parent</artifactId></parent><artifactId>{}</artifactId></project>",
+                    artifact
+                ),
+            ).unwrap();
+            write_java(&d, "com/x/App.java", "package com.x;\n@SpringBootApplication\npublic class App {}\n");
+        }
+        let mods = scan_maven_modules_recursive(&root, &root, 0);
+        let names: Vec<&str> = mods.iter().filter_map(|m| m["name"].as_str()).collect();
+        assert!(names.contains(&"a-service"), "names={:?}", names);
+        assert!(names.contains(&"b-service"), "names={:?}", names);
+        assert!(!names.contains(&"root-parent"), "不能再用父模块名: {:?}", names);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

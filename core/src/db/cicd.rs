@@ -151,7 +151,7 @@ pub fn sanitize_snapshot(config: &CicdConfig) -> SanitizeSnapshot {
 }
 
 /// 按构建工具 / lib 开关清理模块行条件字段（保存前兜底，使用预取快照）：
-/// - maven 模块：构建路径统一在聚合根，模块行 buildPath/buildCommand 无入口（已隐藏），清空
+/// - maven 模块：构建命令固定，清空 buildCommand；构建目录保留（可由用户在模块配置里修改）
 /// - 非 maven 或未开启 lib 分离：libFilterRules 不适用，清空
 /// - 产物类型 jar-plus-lib 仅 maven && libSeparate 时有效，否则降级为 jar
 pub fn sanitize_deploy_module_from_snapshot(m: &mut DeployModule, snap: &SanitizeSnapshot) {
@@ -163,7 +163,8 @@ pub fn sanitize_deploy_module_from_snapshot(m: &mut DeployModule, snap: &Sanitiz
     let lib_ok = is_maven && snap.lib_separate;
 
     if is_maven {
-        m.build_path = None;
+        // maven 模块仍可能配置「模块构建目录」（如聚合根/子目录），
+        // 2026-11-13 起保留 build_path；仅构建命令由 maven 固定生成。
         m.build_command = None;
     }
     if !lib_ok {
@@ -839,5 +840,45 @@ mod step_log_tests {
             .query_row("SELECT COUNT(*) FROM deploy_step_logs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(before, after, "重复 id 应被 INSERT OR IGNORE 拦下");
+    }
+}
+
+#[cfg(test)]
+mod module_sanitize_tests {
+    use super::*;
+
+    fn sample_module() -> DeployModule {
+        DeployModule {
+            id: "m1".into(),
+            config_id: "c1".into(),
+            module_name: "seller-api".into(),
+            module_path: "SRC/b2b2c/seller-api".into(),
+            build_path: Some("SRC/b2b2c".into()),
+            build_command: Some("mvn package".into()),
+            build_tool: Some("maven".into()),
+            output_path: None,
+            artifact_name: "seller-api.jar".into(),
+            artifact_type: None,
+            lib_filter_rules: None,
+            deploy_order: 0,
+            deploy_path: None,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// 回归（2026-11-13）：maven 模块的构建目录在保存时被清空，
+    /// 导致编辑页永远显示不出/改不了构建目录。build_path 必须保留。
+    #[test]
+    fn maven_module_keeps_build_path() {
+        let mut m = sample_module();
+        let snap = SanitizeSnapshot {
+            global_build_tool: Some("maven".into()),
+            lib_separate: false,
+        };
+        sanitize_deploy_module_from_snapshot(&mut m, &snap);
+        assert_eq!(m.build_path.as_deref(), Some("SRC/b2b2c"));
+        assert!(m.build_command.is_none(), "maven 构建命令仍应清空（固定生成）");
     }
 }

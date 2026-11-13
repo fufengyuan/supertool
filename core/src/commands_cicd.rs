@@ -263,6 +263,16 @@ pub fn parse_environments(environments: Option<&str>) -> Vec<EnvEntry> {
 // =================== Types ===================
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProjectModuleInfo {
+    pub name: String,
+    pub path: String,
+    #[serde(rename = "artifactId")]
+    pub artifact_id: String,
+    #[serde(rename = "type")]
+    pub module_type: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ProjectScanResult {
     #[serde(rename = "buildTool")]
     pub build_tool: Option<String>,
@@ -286,6 +296,10 @@ pub struct ProjectScanResult {
     pub is_multi_module: Option<bool>,
     #[serde(rename = "moduleNames")]
     pub module_names: Option<Vec<String>>,
+    /// 模块详情（name=自身 artifactId，path=相对 localPath 的模块目录）。
+    /// 前端优先用这个建立模块行，避免 moduleNames 只有名字、丢失目录。
+    #[serde(rename = "modules")]
+    pub modules: Option<Vec<ProjectModuleInfo>>,
     #[serde(rename = "hasParent")]
     pub has_parent: Option<bool>,
     #[serde(rename = "suggestedDeployPath")]
@@ -356,6 +370,7 @@ pub fn scan_project_impl(local_path: &str) -> ProjectScanResult {
         recommended_profile: None,
         is_multi_module: None,
         module_names: None,
+        modules: None,
         has_parent: None,
         suggested_deploy_path: None,
     };
@@ -416,11 +431,8 @@ pub fn scan_project_impl(local_path: &str) -> ProjectScanResult {
     // Parse pom.xml
     if has_pom {
         if let Ok(pom) = fs::read_to_string(Path::new(local_path).join("pom.xml")) {
-            if let Some(cap) = regex::Regex::new(r"<artifactId>([^<]+)</artifactId>")
-                .ok()
-                .and_then(|re| re.captures(&pom))
-            {
-                result.project_name = Some(cap[1].to_string());
+            if let Some(name) = crate::logic::cicd_tools::extract_own_artifact_id(&pom) {
+                result.project_name = Some(name);
             }
             if let Ok(re) = regex::Regex::new(r"<profile>\s*<id>([^<]+)</id>") {
                 let profiles: Vec<String> = re
@@ -452,17 +464,30 @@ pub fn scan_project_impl(local_path: &str) -> ProjectScanResult {
                         // 只保留 Spring Boot 可部署模块（含 @SpringBootApplication 启动类）；
                         // 纯依赖模块（framework/common 等）不作为部署单元
                         let base = Path::new(local_path);
-                        let deployable: Vec<String> = modules
-                            .iter()
-                            .filter(|m| {
-                                // <module> 可能是 "../common" 这类相对路径：
-                                // 先规范化再拼，避免拼出不存在的位置导致启动类被漏判
-                                let dir = normalize_module_dir(base, m);
-                                crate::logic::cicd_tools::has_spring_boot_main(&dir)
-                            })
-                            .cloned()
-                            .collect();
-                        result.module_names = Some(deployable);
+                        let mut details: Vec<ProjectModuleInfo> = Vec::new();
+                        for m in &modules {
+                            // <module> 可能是 "../common" 这类相对路径：
+                            // 先规范化再拼，避免拼出不存在的位置导致启动类被漏判
+                            let dir = normalize_module_dir(base, m);
+                            if !crate::logic::cicd_tools::has_spring_boot_main(&dir) {
+                                continue;
+                            }
+                            let artifact = fs::read_to_string(dir.join("pom.xml"))
+                                .ok()
+                                .and_then(|pom| crate::logic::cicd_tools::extract_own_artifact_id(&pom))
+                                .unwrap_or_else(|| {
+                                    m.trim_start_matches("./").rsplit('/').next().unwrap_or(m).to_string()
+                                });
+                            let rel_path = m.trim_start_matches("./").to_string();
+                            details.push(ProjectModuleInfo {
+                                name: artifact.clone(),
+                                path: rel_path,
+                                artifact_id: artifact,
+                                module_type: "maven".to_string(),
+                            });
+                        }
+                        result.module_names = Some(details.iter().map(|d| d.name.clone()).collect());
+                        result.modules = Some(details);
                     }
                 }
             }
@@ -556,6 +581,10 @@ pub async fn save_cicd_config_core(
                     &e.to_string(),
                 ));
             }
+            // 同一模块可能被历史保存重复写入：按 (name, path, buildPath) 去重，
+            // 否则每次保存都会把重复行重新插一遍（2026-11-13 真实库里出现过 2-12 行重复）。
+            let mut seen_modules: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for m in &mods {
                 let mut module: DeployModule = match serde_json::from_value(m.clone()) {
                     Ok(v) => v,
@@ -567,6 +596,15 @@ pub async fn save_cicd_config_core(
                 module.config_id = cicd_config.id.clone();
                 module.created_at = now.clone();
                 module.updated_at = now.clone();
+                let dedupe_key = format!(
+                    "{}|{}|{}",
+                    module.module_name,
+                    module.module_path,
+                    module.build_path.clone().unwrap_or_default()
+                );
+                if !seen_modules.insert(dedupe_key) {
+                    continue;
+                }
                 if let Err(e) = cicd_add_module(conn, &module) {
                     return Err(crate::logic::log_sanitizer::sanitize_string(
                         &e.to_string(),
@@ -1740,6 +1778,51 @@ pub(crate) fn apply_deploy_overrides(
     Ok(())
 }
 
+/// 去掉模块/构建路径里误带的 localPath 前缀（历史配置 localPath=…/SRC/yudao，
+/// modulePath 却是 SRC/yudao/yudao-server，直接 join 会拼出重复目录）。
+fn strip_local_path_prefix(path: &str, local_path: Option<&str>) -> String {
+    let p = path.trim().trim_start_matches("./").replace('\\', "/");
+    if p.is_empty() || p.starts_with('/') {
+        return p;
+    }
+    let Some(local) = local_path else { return p };
+    let local = local.trim_end_matches('/');
+    let mut segs: Vec<&str> = local.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return p;
+    }
+    while segs.len() > 8 {
+        segs.remove(0);
+    }
+    for k in (1..=segs.len()).rev() {
+        let tail = segs[segs.len() - k..].join("/");
+        if p == tail {
+            return ".".to_string();
+        }
+        if let Some(rest) = p.strip_prefix(&(tail + "/")) {
+            return rest.to_string();
+        }
+    }
+    p
+}
+
+/// 历史数据里模块名可能取了父模块 artifactId（与模块目录的父目录同名），
+/// 用模块目录末段纠正，避免「所有模块同名」。
+fn fix_module_name(name: &str, original_path: &str, normalized_path: &str) -> String {
+    let leaf = normalized_path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let parent = original_path
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map(|(p, _)| p.rsplit('/').next().unwrap_or(""))
+        .unwrap_or("");
+    if name.is_empty() || (name == parent && !leaf.is_empty() && leaf != name) {
+        leaf.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 pub(crate) fn build_deploy_config(
     core: &CoreService,
     cicd_config: &CicdConfig,
@@ -1766,12 +1849,39 @@ pub(crate) fn build_deploy_config(
     } else {
         vec![]
     };
-    let module_configs: Vec<DeployModuleConfig> = modules
-        .iter()
-        .map(|m| DeployModuleConfig {
-            name: Some(m.module_name.clone()),
-            path: Some(m.module_path.clone()),
-            build_path: m.build_path.clone(),
+    let resolved_local_path: Option<String> = match cicd_config.local_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => Some(p.trim().to_string()),
+        _ => cicd_config
+            .git_repo_id
+            .as_ref()
+            .and_then(|id| {
+                core.db_read(|conn| crate::db::git_repo::get_by_id(conn, id).ok().flatten())
+                    .ok()
+                    .flatten()
+            })
+            .map(|r| r.path),
+    };
+    // 历史库里有重复模块行（同一 path/build_path 保存多次），部署侧同样去重，
+    // 避免一次部署把同一模块构建/上传两遍。
+    let mut module_configs: Vec<DeployModuleConfig> = Vec::new();
+    let mut seen_module_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for m in modules {
+        let path = strip_local_path_prefix(&m.module_path, resolved_local_path.as_deref());
+        let name = fix_module_name(&m.module_name, &m.module_path, &path);
+        let build_path = m
+            .build_path
+            .as_deref()
+            .map(|bp| strip_local_path_prefix(bp, resolved_local_path.as_deref()))
+            .filter(|bp| !bp.is_empty() && !(bp == "." && path != "."));
+        let key = format!("{}|{}", path, build_path.clone().unwrap_or_default());
+        if !seen_module_keys.insert(key) {
+            continue;
+        }
+        module_configs.push(DeployModuleConfig {
+            name: Some(name),
+            path: Some(path),
+            build_path,
             build_command: m.build_command.clone(),
             build_tool: m.build_tool.clone(),
             output_path: m.output_path.clone(),
@@ -1781,8 +1891,8 @@ pub(crate) fn build_deploy_config(
             deploy_order: m.deploy_order,
             deploy_path: m.deploy_path.clone(),
             enabled: m.enabled,
-        })
-        .collect();
+        });
+    }
     Ok(DeployConfig {
         repo_url: cicd_config
             .git_repo_id
@@ -1801,22 +1911,7 @@ pub(crate) fn build_deploy_config(
         branch: cicd_config.deploy_branch.clone(),
         // 代码实际目录优先：localPath 可能指向仓库子目录（如 SRC/front/mall-h5），
         // gitRepo.path 只是 git 仓库根；与 core/mod.rs 的 execute_deploy 保持同一规则
-        local_path: match cicd_config.local_path.as_deref() {
-            Some(p) if !p.trim().is_empty() => Some(p.trim().to_string()),
-            _ => cicd_config
-                .git_repo_id
-                .as_ref()
-                .and_then(|id| {
-                    core.db_read(|conn| {
-                        crate::db::git_repo::get_by_id(conn, id)
-                            .ok()
-                            .flatten()
-                    })
-                    .ok()
-                    .flatten()
-                })
-                .map(|r| r.path),
-        },
+        local_path: resolved_local_path.clone(),
         build_tool: cicd_config.build_tool.clone(),
         build_command: cicd_config.build_command.clone(),
         build_path: cicd_config.build_path.clone(),

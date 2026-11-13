@@ -1,6 +1,7 @@
 import { getTauriAPI } from '../../../utils/tauri-api'
 import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue';
-import { useToast } from '../../../composables/useToast';
+import { useToast } from '../../../composables/useToast'
+import { normalizeModuleList } from '../moduleNormalize';
 import { useErrorHandler } from '../../../composables/useErrorHandler';
 import { useSharedCicdData } from '../../../composables/useSharedCicdData';
 import type { Project, Server } from '../../../types';
@@ -926,6 +927,9 @@ export function useCicdConfig() {
   async function saveConfig() {
     try {
       if (!deployServers.value.some(s => s.serverId)) { toast.error('请选择服务器'); return; }
+      // 模块行兜底规范化 + 去重：历史上同一模块可能被保存多行（勾选态合并），
+      // 也会残留父聚合根 buildPath 或带 localPath 前缀的 modulePath。
+      modules.value = normalizeModuleList(modules.value, config.value.localPath || '');
       const now = new Date().toISOString();
       const serversJson = deployServers.value.length > 0 ? JSON.stringify(deployServers.value.map(s => ({ serverId: s.serverId, label: s.label, deployDir: s.deployDir }))) : null;
       const plainConfig = { ...JSON.parse(JSON.stringify(config.value)), servers: serversJson };
@@ -1150,8 +1154,6 @@ export function useCicdConfig() {
     }
   });
 
-  let _cleanupDataChanged: (() => void) | undefined;
-
   // ─── Init ───
   // 页面立即渲染，不做任何阻塞式加载
   const pageLoading = ref(false);
@@ -1202,7 +1204,6 @@ export function useCicdConfig() {
   });
 
   onBeforeUnmount(() => {
-    _cleanupDataChanged?.();
     // 清理 watch 停止句柄
     _stopWatchLocalPath();
     _stopWatchBuildTool();

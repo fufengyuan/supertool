@@ -136,7 +136,7 @@ describe('CicdConfigWizard 切换 Git 仓库数据刷新', () => {
   it('切换到另一仓库后：本地代码目录必须指向新仓库路径', async () => {
     const wrapper = createWizard()
     await selectRepo(wrapper, 'repo-a')
-    const pathInput = () => (wrapper.find('input[readonly]').element as HTMLInputElement).value
+    const pathInput = () => (wrapper.find('input[placeholder*="用于扫描"]').element as HTMLInputElement).value
 
     expect(pathInput()).toBe('/work/alpha')
 
