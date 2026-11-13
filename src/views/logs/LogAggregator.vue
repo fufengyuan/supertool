@@ -3392,4 +3392,26 @@ onActivated(async () => {
   border-radius: 2px;
   padding: 0 1px;
 }
+
+/* ===== JSON / XML / SQL 载荷着色 ===== */
+.log-line-text .log-json-key { color: var(--color-primary); }
+.log-line-text .log-json-string { color: var(--color-success); }
+.log-line-text .log-json-number { color: var(--color-warning); }
+.log-line-text .log-json-literal { color: var(--color-secondary); font-weight: 600; }
+.log-line-text .log-json-punct { color: color-mix(in oklab, var(--color-base-content) 45%, transparent); }
+.log-line-text .log-xml-tag { color: var(--color-primary); font-weight: 600; }
+.log-line-text .log-xml-attr { color: var(--color-warning); }
+.log-line-text .log-xml-string { color: var(--color-success); }
+.log-line-text .log-xml-punct { color: color-mix(in oklab, var(--color-base-content) 45%, transparent); }
+.log-line-text .log-xml-comment {
+  color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  font-style: italic;
+}
+.log-line-text .log-sql-keyword { color: var(--color-primary); font-weight: 700; }
+.log-line-text .log-sql-string { color: var(--color-success); }
+.log-line-text .log-sql-number { color: var(--color-warning); }
+.log-line-text .log-sql-comment {
+  color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  font-style: italic;
+}
 </style>

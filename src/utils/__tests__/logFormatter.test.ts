@@ -43,6 +43,50 @@ describe('日志行着色', () => {
     expect(html).toMatch(/style="color:/)
   })
 
+  it('识别 JSON 载荷并区分 key/string/number/boolean', () => {
+    const html = formatLogLine('2026-11-06 10:11:37 INFO response {"code":0,"ok":true,"msg":"done"}')
+    expect(html).toContain('log-level-info')
+    expect(html).toContain('<span class="log-json-key">&quot;code&quot;</span>')
+    expect(html).toContain('<span class="log-json-number">0</span>')
+    expect(html).toContain('<span class="log-json-literal">true</span>')
+    expect(html).toContain('<span class="log-json-string">&quot;done&quot;</span>')
+    expect(html).toContain('log-json-punct')
+  })
+
+  it('纯 JSON 数组也能识别', () => {
+    const html = formatLogLine('[{"id":1},{"id":2}]')
+    expect(html).toContain('log-json-key')
+    expect(html).toContain('log-json-number')
+  })
+
+  it('非法 JSON 不误判', () => {
+    const html = formatLogLine('payload {not json} end')
+    expect(html).not.toContain('log-json-')
+  })
+
+  it('识别 XML 标签/属性/属性值', () => {
+    const html = formatLogLine('INFO <bean id="x"><property name="p" value="v"/></bean>')
+    expect(html).toContain('<span class="log-xml-tag">bean</span>')
+    expect(html).toContain('<span class="log-xml-attr">id</span>')
+    expect(html).toContain('<span class="log-xml-string">&quot;x&quot;</span>')
+    expect(html).toContain('<span class="log-xml-tag">property</span>')
+    expect(html).toContain('log-level-info')
+  })
+
+  it('识别 SQL 关键字/字符串/数字/注释', () => {
+    const html = formatLogLine("SELECT id, name FROM users WHERE id = 1 AND name = 'a' -- note")
+    expect(html).toContain('<span class="log-sql-keyword">SELECT</span>')
+    expect(html).toContain('<span class="log-sql-keyword">FROM</span>')
+    expect(html).toContain('<span class="log-sql-string">&#39;a&#39;</span>')
+    expect(html).toContain('<span class="log-sql-number">1</span>')
+    expect(html).toContain('<span class="log-sql-comment">-- note</span>')
+  })
+
+  it('普通英文句子不被误判为 SQL', () => {
+    const html = formatLogLine('INFO message from remote server about update')
+    expect(html).not.toContain('log-sql-')
+  })
+
   it('相同输入命中缓存（返回同一字符串）', () => {
     const a = formatLogLine('INFO cached line')
     const b = formatLogLine('INFO cached line')
