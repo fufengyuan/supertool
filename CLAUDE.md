@@ -212,6 +212,12 @@ git commit -m "chore: update dependencies"       # 版本号不变
   4. **本地代码目录可编辑**：向导里 `localPath` 不再是 readonly，失焦/回车触发重新扫描；用于修正落在 `~/supertool` 等错误路径的历史配置。
   5. **模块行去重**：历史保存会重复插入同一 (name,path,buildPath)；保存、`build_deploy_config` 部署前都按 key 去重（保留勾选态），前端加载时合并并纠正父模块名。
   6. 回归测试：`cicd_tools` 的 `own_artifact_id_*` / `scan_maven_modules_uses_child_artifact_names`、`db::cicd::module_sanitize_tests::maven_module_keeps_build_path`、前端 `__tests__/moduleNormalize.test.ts`（7 项）。
+- **CICD 配置列表树形展示（2026-11-25）**：配置列表从「分组 → 配置」两级改为任意层级树，**不改库结构**——`cicd_configs.groupName` 仍是字符串，用 `/` 表示层级（如 `示例项目/测试环境/后端`）。
+  1. 纯函数在 `src/views/cicd/groupTree.ts`：`buildGroupTree`（从 `Map<完整路径, 配置[]>` 派生中间节点）、`flattenGroupTree`（按展开态拍平成可直接 `v-for` 的行）、`replaceGroupPrefix` / `isInGroupSubtree`（严格按 `/` 段边界，避免 `A` 误伤 `AB`）。
+  2. 中间层级由子路径派生，不单独存空父分组；`initExpandedGroups` 展开所有派生节点。
+  3. 重命名 / 删除作用于整棵子树；删除时子树内配置移到「未分组」，不删配置本身。
+  4. 新建分组对话框支持输入完整路径；分组行 `folderPlus` 按钮可建子分组（只需输入叶子名，父路径自动拼接）。
+  5. 回归测试 `src/views/cicd/__tests__/groupTree.test.ts`（9 项：规范化/多级派生/折叠/空节点/前缀边界/去重）。
 - **UI 设计系统（ui-ux-pro-max，2026-11-12）**：设计决策不再靠拍脑袋，统一走技能检索。
   - 技能位置：`~/.dsh/skills/ui-ux-pro-max`（自 WorkBuddy 的 `uidesign__skillhub` 复制而来）；调用：
     `python3 ~/.dsh/skills/ui-ux-pro-max/scripts/search.py "<query>" --design-system [-p 项目] [--variance/--motion/--density]`，

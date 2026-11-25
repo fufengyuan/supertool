@@ -2,6 +2,17 @@ import { getTauriAPI } from '../../../utils/tauri-api'
 import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue';
 import { useToast } from '../../../composables/useToast'
 import { normalizeModuleList } from '../moduleNormalize';
+import {
+  UNGROUPED,
+  buildGroupTree,
+  collectGroupPaths,
+  dedupeGroupPaths,
+  flattenGroupTree,
+  groupPathWithAncestors,
+  isInGroupSubtree,
+  normalizeGroupPath,
+  replaceGroupPrefix,
+} from '../groupTree';
 import { useErrorHandler } from '../../../composables/useErrorHandler';
 import { useSharedCicdData } from '../../../composables/useSharedCicdData';
 import type { Project, Server } from '../../../types';
@@ -172,11 +183,14 @@ export function useCicdConfig() {
   const groupNameInput = ref('');
   const groupDialogMode = ref<'add' | 'rename'>('add');
   const groupDialogOldName = ref('');
+  /** 新建子分组时展示的父路径（仅用于对话框提示） */
+  const groupDialogParent = ref('');
   const groupDialogResolve = ref<((value: string | null) => void) | null>(null);
 
-  function openGroupDialog(mode: 'add' | 'rename', oldName?: string): Promise<string | null> {
+  function openGroupDialog(mode: 'add' | 'rename', oldName?: string, parentPath?: string): Promise<string | null> {
     groupDialogMode.value = mode;
     groupDialogOldName.value = oldName || '';
+    groupDialogParent.value = parentPath ? normalizeGroupPath(parentPath) : '';
     groupNameInput.value = mode === 'rename' ? (oldName || '') : '';
     showGroupDialog.value = true;
     return new Promise((resolve) => { groupDialogResolve.value = resolve; });
@@ -198,7 +212,10 @@ export function useCicdConfig() {
   const showGroupEditor = ref(false);
   const newGroupName = ref('');
 
-  function initExpandedGroups() { expandedGroups.value = new Set(groups.value); }
+  function initExpandedGroups() {
+    // 展开所有真实节点 + 由子路径派生的中间节点（否则 `A/B` 的父节点 A 默认折叠）
+    expandedGroups.value = new Set(collectGroupPaths(buildGroupTree(groupedConfigs.value)));
+  }
 
   function makeDefaultServer(): DeployServerEntry { return { serverId: '', label: '', deployDir: '' }; }
 
@@ -374,10 +391,12 @@ export function useCicdConfig() {
     const map = new Map<string, CicdConfigEntry[]>();
     // 先把本地新建的空分组铺进去，保证它们即使没有配置也能显示出来
     for (const g of localGroups.value) {
-      if (!map.has(g)) {map.set(g, []);}
+      const key = normalizeGroupPath(g);
+      if (!map.has(key)) {map.set(key, []);}
     }
     for (const cfg of filtered) {
-      const group = cfg.groupName || '未分组';
+      // groupName 支持用 `/` 表示层级（如 `示例项目/测试环境`），统一规范化后再分组
+      const group = normalizeGroupPath(cfg.groupName || UNGROUPED);
       if (!map.has(group)) {map.set(group, []);}
       map.get(group)!.push(cfg);
     }
@@ -389,6 +408,13 @@ export function useCicdConfig() {
     }
     return map;
   });
+
+  /** 分组树：由 groupName 的 `/` 层级派生，纯前端，不改库结构 */
+  const groupTree = computed(() => buildGroupTree(groupedConfigs.value));
+  /** 按展开态拍平的树行，模板直接 v-for（分组/空提示/配置叶子） */
+  const treeRows = computed(() =>
+    flattenGroupTree(groupTree.value, expandedGroups.value, cfg => cfg.id || cfg.name || '')
+  );
 
   const hasAnyGitSource = computed(() => selectedGitRepo.value && (selectedGitRepo.value.gitUrl1 || selectedGitRepo.value.gitUrl2 || selectedGitRepo.value.repoPath || selectedGitRepo.value.repoPath2));
   const gitSources = computed(() => {
@@ -447,79 +473,120 @@ export function useCicdConfig() {
   // ─── Group Management ───
   function toggleGroup(name: string) { if (expandedGroups.value.has(name)) {expandedGroups.value.delete(name);} else {expandedGroups.value.add(name);} }
 
-  async function renameGroup(oldName: string) {
-    const newName = (await openGroupDialog('rename', oldName))?.trim();
-    if (!newName || newName === oldName) {return;}
-    if (newName === '未分组') { toast.error('「未分组」是内置分组，请换一个名称'); return; }
-    if (groups.value.includes(newName)) { toast.error(`分组 "${newName}" 已存在`); return; }
-    // 同步本地空分组列表，否则重命名后旧名会以空分组形式残留
-    const li = localGroups.value.indexOf(oldName);
-    if (li >= 0) { localGroups.value.splice(li, 1, newName); }
-    const gi = groups.value.indexOf(oldName);
-    if (gi >= 0) { groups.value.splice(gi, 1, newName); }
-    const updated = configs.value.filter(c => c.groupName === oldName);
+  /**
+   * 重命名/移动分组。
+   * 分组名支持 `/` 层级：重命名父节点会同步改所有子分组与子配置的前缀。
+   */
+  async function renameGroup(oldPath: string) {
+    const oldName = normalizeGroupPath(oldPath);
+    const newRaw = (await openGroupDialog('rename', oldName))?.trim();
+    if (!newRaw) {return;}
+    const newName = normalizeGroupPath(newRaw);
+    if (newName === oldName) {return;}
+    if (newName === UNGROUPED) { toast.error(`「${UNGROUPED}」是内置分组，请换一个名称`); return; }
+    // 不允许把节点移动到自己子树下（会形成 A → A/B 的自我嵌套）
+    if (isInGroupSubtree(newName, oldName)) { toast.error('不能把分组移动到它自己的子分组下'); return; }
+    if (groups.value.some(g => normalizeGroupPath(g) === newName)) { toast.error(`分组 "${newName}" 已存在`); return; }
+
+    // 1) 所有分组路径（含本地空分组）做前缀替换并去重
+    localGroups.value = dedupeGroupPaths(localGroups.value.map(g => replaceGroupPrefix(g, oldName, newName)));
+    groups.value = dedupeGroupPaths(groups.value.map(g => replaceGroupPrefix(g, oldName, newName)));
+
+    // 2) 展开态跟着迁移，并确保新路径的祖先都展开
+    const nextExpanded = new Set<string>();
+    for (const p of expandedGroups.value) {nextExpanded.add(replaceGroupPrefix(p, oldName, newName));}
+    expandedGroups.value = nextExpanded;
+    for (const p of groupPathWithAncestors(newName)) {expandedGroups.value.add(p);}
+
+    // 3) 正在编辑的草稿若在子树内，同步改名（否则保存会把旧分组「复活」）
+    if (isInGroupSubtree(config.value.groupName || '', oldName)) {
+      config.value.groupName = replaceGroupPrefix(config.value.groupName || '', oldName, newName);
+    }
+
+    // 4) 子树内所有配置改 groupName 并落库
+    const updated = configs.value.filter(c => isInGroupSubtree(c.groupName || '', oldName));
     if (updated.length === 0) {
       toast.success(`分组已重命名为 "${newName}"`);
       return;
     }
-    for (const cfg of updated) {cfg.groupName = newName;}
+    for (const cfg of updated) {cfg.groupName = replaceGroupPrefix(cfg.groupName || '', oldName, newName);}
     Promise.all(updated.map(cfg => getTauriAPI().updateCicdConfig({ ...cfg, updatedAt: new Date().toISOString() })))
       .then(() => { loadConfigs(); toast.success(`分组已重命名为 "${newName}"`); })
       .catch(err => handleError(err, { context: '重命名分组' }));
   }
 
   /**
-   * 新建分组。传 name 时直接用该名称（向导内联输入已校验过），
-   * 不传则弹对话框让用户输入。
+   * 新建分组。支持两种入口：
+   * - 全局「新建分组」：输入完整路径（`项目/环境/服务`）；
+   * - 分组行「新建子分组」：传 parentPath，输入叶子名即可。
    */
-  async function addGroup(name?: string) {
-    let groupName = name?.trim();
-    if (!groupName) {
-      groupName = (await openGroupDialog('add'))?.trim();
+  async function addGroup(name?: string, parentPath?: string) {
+    const parent = parentPath ? normalizeGroupPath(parentPath) : '';
+    let raw = name?.trim();
+    if (!raw) {
+      raw = (await openGroupDialog('add', undefined, parent || undefined))?.trim();
     }
-    if (!groupName) {return;}
-    if (groupName === '未分组') { toast.error('「未分组」是内置分组，请换一个名称'); return; }
-    if (groups.value.includes(groupName)) { toast.error(`分组 "${groupName}" 已存在`); return; }
+    if (!raw) {return;}
+
+    const inputPath = normalizeGroupPath(raw);
+    let groupName = inputPath;
+    if (parent) {
+      // 相对父分组输入；若用户直接贴了完整路径则保持完整路径
+      groupName = inputPath === parent || inputPath.startsWith(`${parent}/`)
+        ? inputPath
+        : `${parent}/${inputPath}`;
+    }
+
+    if (groupName === UNGROUPED) { toast.error(`「${UNGROUPED}」是内置分组，请换一个名称`); return; }
+    if (groups.value.some(g => normalizeGroupPath(g) === groupName)) { toast.error(`分组 "${groupName}" 已存在`); return; }
+
     // 同时写入本地列表与下拉框数据源
     localGroups.value.push(groupName);
     groups.value.push(groupName);
     // 从向导内联输入调用时，向导自己已把 draft.groupName 设好，这里只在非向导场景回填
     if (!name) { config.value.groupName = groupName; }
-    expandedGroups.value.add(groupName);
+    for (const p of groupPathWithAncestors(groupName)) {expandedGroups.value.add(p);}
     toast.success(`分组 "${groupName}" 已创建`);
   }
 
   /**
-   * 删除分组：把组内配置移到「未分组」，不删配置本身。
+   * 删除分组（含子分组）：把子树内配置移到「未分组」，不删配置本身。
    * 本地空分组直接从本地列表移除。
    */
-  async function removeGroup(name: string) {
-    if (name === '未分组') { toast.error('「未分组」是内置分组，不能删除'); return; }
-    const affected = configs.value.filter(c => c.groupName === name);
-    const confirmed = window.confirm(
+  async function removeGroup(path: string) {
+    const name = normalizeGroupPath(path);
+    if (name === UNGROUPED) { toast.error(`「${UNGROUPED}」是内置分组，不能删除`); return; }
+    const affected = configs.value.filter(c => isInGroupSubtree(c.groupName || '', name));
+    // 必须用跨端 confirmDialog：桌面端 WKWebView 屏蔽 window.confirm，
+    // 用它会导致点「删除分组」毫无反应（项目既有约定，见 CLAUDE.md）。
+    const confirmed = await confirmDialog(
       affected.length === 0
-        ? `确定删除空分组「${name}」吗？`
-        : `分组「${name}」下有 ${affected.length} 个配置，删除分组后这些配置会移到「未分组」，配置本身不会被删除。\n\n确定继续吗？`
+        ? `确定删除分组「${name}」及其子分组吗？`
+        : `分组「${name}」及其子分组下有 ${affected.length} 个配置，删除后这些配置会移到「${UNGROUPED}」，配置本身不会被删除。`,
+      { title: '删除分组', kind: 'warning' }
     );
     if (!confirmed) {return;}
-    // 从本地列表与下拉框移除
-    localGroups.value = localGroups.value.filter(g => g !== name);
-    groups.value = groups.value.filter(g => g !== name);
-    expandedGroups.value.delete(name);
-    // 当前正在编辑的配置若挂在该分组下，同步改到「未分组」——
+
+    // 从本地列表与下拉框移除整棵子树
+    localGroups.value = localGroups.value.filter(g => !isInGroupSubtree(g, name));
+    groups.value = groups.value.filter(g => !isInGroupSubtree(g, name));
+    for (const p of [...expandedGroups.value]) {
+      if (isInGroupSubtree(p, name)) {expandedGroups.value.delete(p);}
+    }
+    // 当前正在编辑的配置若挂在该子树下，同步改到「未分组」——
     // 否则用户保存后会把已删除的分组「复活」
-    if (config.value.groupName === name) {config.value.groupName = '未分组';}
+    if (isInGroupSubtree(config.value.groupName || '', name)) {config.value.groupName = UNGROUPED;}
     if (affected.length === 0) {
       toast.success(`分组「${name}」已删除`);
       return;
     }
-    for (const cfg of affected) {cfg.groupName = '未分组';}
+    for (const cfg of affected) {cfg.groupName = UNGROUPED;}
     try {
       await Promise.all(affected.map(cfg =>
         getTauriAPI().updateCicdConfig({ ...cfg, updatedAt: new Date().toISOString() })
       ));
       await loadConfigs();
-      toast.success(`分组「${name}」已删除，${affected.length} 个配置已移到「未分组」`);
+      toast.success(`分组「${name}」已删除，${affected.length} 个配置已移到「${UNGROUPED}」`);
     } catch (err) {
       handleError(err, { context: '删除分组' });
       await loadConfigs();
@@ -1269,14 +1336,14 @@ export function useCicdConfig() {
     // State
     configs, projects, gitRepos, servers, serverGroups, selectedConfigId, isNewConfig, searchQuery, sidebarCollapsed,
     selectedServerId, deployServers, activeServerIdx, groups, localGroups, expandedGroups,
-    showGroupDialog, groupNameInput, groupDialogMode, groupDialogOldName,
+    showGroupDialog, groupNameInput, groupDialogMode, groupDialogOldName, groupDialogParent,
     showGroupEditor, newGroupName,
     config, modules, testResult, detectedTools, availableBranches, loadingBranches,
     expandedModules, scannedModules, scanningModules, showModuleTree, expandedTreeNodes,
     defaultPaths, sdkVersions, selectedJavaVersion, selectedNodeVersion, detectingPaths,
     sdkmanInstallGuide, nvmInstallGuide,
     // Computed
-    filteredConfigs, groupedConfigs, hasAnyGitSource, gitSources,
+    filteredConfigs, groupedConfigs, groupTree, treeRows, hasAnyGitSource, gitSources,
     projectShortName, availableBuildTools, addedModulePaths, buildToolDefs,
     parentBuildAutoDetected, parentBuildDetectedPath, selectedGitRepo,
     // Functions

@@ -68,64 +68,82 @@
             <button @click="createNewConfig" class="btn btn-primary btn-sm">创建第一个</button>
           </div>
 
-          <!-- Compact tree rows（与一键部署侧边栏对齐：单行紧凑，一屏看更多配置） -->
-          <template v-for="[groupName, groupConfigs] in groupedConfigs" :key="groupName">
-            <div class="border-b border-base-content/10 last:border-b-0">
-              <div class="flex items-center gap-1.5 px-2.5 py-2 cursor-pointer select-none text-xs font-semibold text-base-content bg-base-content/5 hover:bg-base-content/10 transition-colors duration-100" @click="toggleGroup(groupName)">
-                <SvgIcon name="chevronDown" :size="14" class="text-base-content/60 transition-transform duration-200 flex-shrink-0" :class="{ '-rotate-90': !expandedGroups.has(groupName) }" />
-                <span class="flex-1 truncate" :title="groupName">{{ groupName }}</span>
-                <span class="text-xs font-normal text-base-content/60 bg-base-content/5 px-1.5 py-0.5 rounded-full">{{ groupConfigs.length }}</span>
+          <!-- 树形配置列表：groupName 用 `/` 表示层级，配置是叶子节点 -->
+          <template v-for="row in treeRows" :key="row.key">
+            <!-- 分组节点 -->
+            <div v-if="row.kind === 'group'" class="border-b border-base-content/10 last:border-b-0">
+              <div
+                class="flex items-center gap-1.5 pr-2.5 py-2 cursor-pointer select-none text-xs font-semibold text-base-content bg-base-content/5 hover:bg-base-content/10 transition-colors duration-100"
+                :style="{ paddingLeft: `${10 + row.depth * 14}px` }"
+                :title="row.path"
+                @click="toggleGroup(row.path)"
+              >
+                <SvgIcon name="chevronDown" :size="14" class="text-base-content/60 transition-transform duration-200 flex-shrink-0" :class="{ '-rotate-90': !row.expanded }" />
+                <span class="flex-1 truncate">{{ row.name }}</span>
+                <span class="text-xs font-normal text-base-content/60 bg-base-content/5 px-1.5 py-0.5 rounded-full">{{ row.count }}</span>
                 <span class="flex items-center gap-0.5 shrink-0">
                   <button
                     class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-base-content/10"
                     title="在此分组新建配置"
-                    @click.stop="createConfigInGroup(groupName)">
+                    @click.stop="createConfigInGroup(row.path)">
                     <SvgIcon name="plus" :size="12" />
                   </button>
-                  <button v-if="groupName !== '未分组'" @click.stop="renameGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-base-content/10" title="重命名分组">
+                  <button
+                    v-if="row.path !== '未分组'"
+                    class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-base-content/10"
+                    title="在此分组下新建子分组"
+                    @click.stop="addGroup(undefined, row.path)">
+                    <SvgIcon name="folderPlus" :size="12" />
+                  </button>
+                  <button v-if="row.path !== '未分组'" @click.stop="renameGroup(row.path)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-base-content/10" title="重命名分组（含子分组）">
                     <SvgIcon name="pencil" :size="12" />
                   </button>
-                  <button v-if="groupName !== '未分组'" @click.stop="removeGroup(groupName)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-error/20 hover:text-error" title="删除分组">
+                  <button v-if="row.path !== '未分组'" @click.stop="removeGroup(row.path)" class="btn btn-ghost btn-xs px-0.5 py-0 min-h-0 h-auto opacity-0 hover:opacity-100 hover:bg-error/20 hover:text-error" title="删除分组（含子分组）">
                     <SvgIcon name="trash" :size="12" />
                   </button>
                 </span>
               </div>
-              <div v-show="expandedGroups.has(groupName)">
-                <!-- 空分组提示：本地新建的分组还没有配置 -->
-                <div v-if="groupConfigs.length === 0" class="flex items-center gap-2 px-2.5 py-2 pl-7 text-xs text-base-content/50">
-                  <span class="flex-1 italic">暂无配置</span>
-                  <button class="btn btn-ghost btn-xs min-h-0 h-auto py-0.5 px-1.5" @click.stop="createConfigInGroup(groupName)">
-                    新建配置
-                  </button>
-                </div>
-                <div
-                  v-for="cfg in groupConfigs"
-                  :key="cfg.id"
-                  class="group/row flex items-center gap-2 px-2.5 py-1.5 pl-7 cursor-pointer transition-colors duration-100 text-xs hover:bg-primary/5"
-                  :class="{ 'bg-primary/10 text-primary': selectedConfigId === cfg.id }"
-                  :title="`${cfg.name || getGitRepoName(cfg.gitRepoId)} · ${getServerLabel(cfg)}`"
-                  @click="openEditWizard(cfg.id)"
-                >
-                  <span class="flex-1 font-medium truncate min-w-0">
-                    {{ cfg.name || getGitRepoName(cfg.gitRepoId) }}
-                  </span>
-                  <span class="flex items-center gap-1 text-[11px] text-base-content/60 shrink-0">
-                    <span class="font-mono text-[10px] bg-base-content/5 px-1.5 py-0.5 rounded-sm" :class="{ 'bg-base-content/15 text-primary': selectedConfigId === cfg.id }">{{ cfg.deployBranch || 'main' }}</span>
-                    <span class="opacity-40">·</span>
-                    <span>{{ getServerCount(cfg) }}台</span>
-                  </span>
-                  <span v-if="cfg.lastDeployedAt" class="text-xs text-success font-bold shrink-0" title="最近部署过">✓</span>
-                  <span v-if="cfg.requiresApproval" class="shrink-0" title="需要审核确认"><SvgIcon name="lock" :size="12" class="inline-block align-text-bottom" /></span>
-                  <span class="hidden group-hover/row:flex items-center gap-0.5 shrink-0">
-                    <button @click.stop="copyConfig(cfg.id)" class="bg-transparent border-none cursor-pointer p-0.5 rounded text-base-content/60 hover:text-primary hover:bg-primary/10" title="复制配置">
-                      <SvgIcon name="copy" :size="12" />
-                    </button>
-                    <button @click.stop="deleteConfig(cfg.id)" class="bg-transparent border-none cursor-pointer p-0.5 rounded text-base-content/60 hover:text-error hover:bg-error/10" title="删除">
-                      <SvgIcon name="trash" :size="12" />
-                    </button>
-                  </span>
-                </div>
-              </div>
+            </div>
+
+            <!-- 空分组提示：本地新建的分组还没有配置 -->
+            <div
+              v-else-if="row.kind === 'empty'"
+              class="flex items-center gap-2 pr-2.5 py-2 text-xs text-base-content/50 border-b border-base-content/5 last:border-b-0"
+              :style="{ paddingLeft: `${24 + row.depth * 14}px` }"
+            >
+              <span class="flex-1 italic">暂无配置</span>
+              <button class="btn btn-ghost btn-xs min-h-0 h-auto py-0.5 px-1.5" @click.stop="createConfigInGroup(row.path)">
+                新建配置
+              </button>
+            </div>
+
+            <!-- 配置叶子 -->
+            <div
+              v-else
+              class="group/row flex items-center gap-2 pr-2.5 py-1.5 cursor-pointer transition-colors duration-100 text-xs border-b border-base-content/5 last:border-b-0 hover:bg-primary/5"
+              :class="{ 'bg-primary/10 text-primary': selectedConfigId === row.config.id }"
+              :style="{ paddingLeft: `${10 + row.depth * 14}px` }"
+              :title="`${row.config.name || getGitRepoName(row.config.gitRepoId)} · ${getServerLabel(row.config)}`"
+              @click="openEditWizard(row.config.id)"
+            >
+              <span class="flex-1 font-medium truncate min-w-0">
+                {{ row.config.name || getGitRepoName(row.config.gitRepoId) }}
+              </span>
+              <span class="flex items-center gap-1 text-[11px] text-base-content/60 shrink-0">
+                <span class="font-mono text-[10px] bg-base-content/5 px-1.5 py-0.5 rounded-sm" :class="{ 'bg-base-content/15 text-primary': selectedConfigId === row.config.id }">{{ row.config.deployBranch || 'main' }}</span>
+                <span class="opacity-40">·</span>
+                <span>{{ getServerCount(row.config) }}台</span>
+              </span>
+              <span v-if="row.config.lastDeployedAt" class="text-xs text-success font-bold shrink-0" title="最近部署过">✓</span>
+              <span v-if="row.config.requiresApproval" class="shrink-0" title="需要审核确认"><SvgIcon name="lock" :size="12" class="inline-block align-text-bottom" /></span>
+              <span class="hidden group-hover/row:flex items-center gap-0.5 shrink-0">
+                <button @click.stop="copyConfig(row.config.id)" class="bg-transparent border-none cursor-pointer p-0.5 rounded text-base-content/60 hover:text-primary hover:bg-primary/10" title="复制配置">
+                  <SvgIcon name="copy" :size="12" />
+                </button>
+                <button @click.stop="deleteConfig(row.config.id)" class="bg-transparent border-none cursor-pointer p-0.5 rounded text-base-content/60 hover:text-error hover:bg-error/10" title="删除">
+                  <SvgIcon name="trash" :size="12" />
+                </button>
+              </span>
             </div>
           </template>
         </div>
@@ -177,11 +195,17 @@
           <input
             v-model="groupNameInput"
             ref="groupNameInputRef"
-            class="input input-bordered w-full bg-base-200 text-sm mb-4"
-            placeholder="输入分组名称"
+            class="input input-bordered w-full bg-base-200 text-sm mb-2"
+            placeholder="输入分组名称，可用 / 分层"
             @keydown.enter="confirmGroupDialog"
             autofocus
           />
+          <p v-if="groupDialogParent" class="text-xs text-base-content/50 mb-4">
+            父分组：{{ groupDialogParent }}
+          </p>
+          <p v-else class="text-xs text-base-content/50 mb-4">
+            用 / 表示层级，例如：示例项目/测试环境/后端
+          </p>
           <div class="flex justify-end gap-2">
             <button class="btn btn-ghost" @click="cancelGroupDialog">取消</button>
             <button class="btn btn-primary" @click="confirmGroupDialog" :disabled="!groupNameInput.trim()">确定</button>
@@ -384,13 +408,13 @@ function getDefaultPathFor(tool: string): string {
 const {
   configs, projects, gitRepos, servers, serverGroups, selectedConfigId, isNewConfig, searchQuery, sidebarCollapsed,
   selectedServerId, deployServers, activeServerIdx, groups, expandedGroups,
-  showGroupDialog, groupNameInput, groupDialogMode, groupDialogOldName,
+  showGroupDialog, groupNameInput, groupDialogMode, groupDialogOldName, groupDialogParent,
   showGroupEditor, newGroupName,
   config, modules, testResult, detectedTools, availableBranches, loadingBranches,
   scannedModules, scanningModules, showModuleTree, expandedTreeNodes,
   defaultPaths, sdkVersions, selectedJavaVersion, selectedNodeVersion, detectingPaths,
   sdkmanInstallGuide, nvmInstallGuide,
-  filteredConfigs, groupedConfigs, hasAnyGitSource, gitSources,
+  filteredConfigs, groupedConfigs, treeRows, hasAnyGitSource, gitSources,
   projectShortName, availableBuildTools, addedModulePaths, buildToolDefs,
   parentBuildAutoDetected, parentBuildDetectedPath, selectedGitRepo,
   openGroupDialog, confirmGroupDialog, cancelGroupDialog, initExpandedGroups,
