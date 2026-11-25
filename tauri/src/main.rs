@@ -568,8 +568,8 @@ fn main() {
                         "toggle_locale" => "toggle-locale",
                         "toggle_theme" => "toggle-theme",
                         "open_floating_todo" => {
-                            // 直接调后端方法，不 emit 到前端
-                            let _ = crate::commands::floating_todo::ensure_floating_todo(&handle_clone);
+                            // 直接调后端方法，不 emit 到前端；用户主动打开 → 聚焦
+                            let _ = crate::commands::floating_todo::ensure_floating_todo(&handle_clone, true);
                             return;
                         }
                         _ => id,
@@ -581,9 +581,18 @@ fn main() {
 
             log::info!("[Main] === SuperTool Tauri ready ===");
 
-            // 启动时默认显示悬浮待办窗
-            if let Err(e) = crate::commands::floating_todo::ensure_floating_todo(app.handle()) {
+            // 启动时默认显示悬浮待办窗。
+            // 注意传 false：创建悬浮窗时不能让它抢焦点，否则主窗口启动后
+            // 不是 key window，第一次点击只用于聚焦、点不到按钮。
+            if let Err(e) =
+                crate::commands::floating_todo::ensure_floating_todo(app.handle(), false)
+            {
                 log::warn!("[FloatingTodo] failed to create: {}", e);
+            }
+            // 双保险：显式把主窗口设为 key window（平台差异下 set_focus 幂等）。
+            if let Some(main_window) = app.get_webview_window("main") {
+                let _ = main_window.show();
+                let _ = main_window.set_focus();
             }
 
             // 启动后台通知检查定时器（每 5 分钟检查到期任务）

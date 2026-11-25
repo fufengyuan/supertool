@@ -2,8 +2,20 @@ use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 /// Create the floating todo window if it doesn't exist yet.
 /// Shared between the `open_floating_todo` command and startup auto-show.
-pub fn ensure_floating_todo<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
-    if app.get_webview_window("floating-todo").is_some() {
+///
+/// `focus` 决定创建后是否把焦点给它：
+/// - **启动自动显示必须传 false**。新建窗口默认会抢走 key window 状态，
+///   导致主窗口启动后第一次点击只用于聚焦、点不到按钮（2026-11-25 实测）。
+/// - 用户主动打开（菜单 / `open_floating_todo` / `toggle`）传 true。
+pub fn ensure_floating_todo<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    focus: bool,
+) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("floating-todo") {
+        if focus {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
         return Ok(());
     }
     // 带 transparent=1 让 index.html 在首帧前就把底色置空，避免圆角外露出白色方块
@@ -27,6 +39,9 @@ pub fn ensure_floating_todo<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
     .accept_first_mouse(true)
     .skip_taskbar(true)
     .resizable(true)
+    // 创建时永不抢焦点：悬浮窗随应用启动自动创建，若默认聚焦会夺走主窗口
+    // 的 key 状态 → 启动后第一次点击只聚焦、点不到按钮。需要焦点时显式 set_focus。
+    .focused(false)
     .build()?;
 
     // Position at bottom-right corner (logical coords, handles Retina/Dock correctly)
@@ -62,6 +77,12 @@ pub fn ensure_floating_todo<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
     #[cfg(target_os = "macos")]
     let _ = window.set_visible_on_all_workspaces(true);
 
+    // 用户主动打开时才聚焦；启动自动显示（focus=false）保持主窗口 key 状态
+    if focus {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+
     Ok(())
 }
 
@@ -73,7 +94,7 @@ pub async fn open_floating_todo(app: AppHandle) -> Result<serde_json::Value, Str
         window.show().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;
     } else {
-        ensure_floating_todo(&app).map_err(|e| e.to_string())?;
+        ensure_floating_todo(&app, true).map_err(|e| e.to_string())?;
     }
     Ok(serde_json::json!({ "success": true }))
 }
@@ -98,7 +119,7 @@ pub async fn toggle_floating_todo(app: AppHandle) -> Result<serde_json::Value, S
             window.set_focus().map_err(|e| e.to_string())?;
         }
     } else {
-        ensure_floating_todo(&app).map_err(|e| e.to_string())?;
+        ensure_floating_todo(&app, true).map_err(|e| e.to_string())?;
     }
     Ok(serde_json::json!({ "success": true }))
 }
