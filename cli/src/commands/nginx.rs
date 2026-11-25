@@ -161,9 +161,8 @@ pub async fn cmd_nginx(
                 ));
             }
 
-            // 服务器级审批（servers.requiresApproval）：与上面的模块级开关是两个独立层次。
-            // 只查模块级会让「已标记为生产」的服务器仍被 CLI 写入（2026-10 实际发生过）。
-            crate::commands::server::check_server_approval(runtime, server_id).await?;
+            // 审批只拦一层：这里只认 Nginx 自己的 nginx_requires_approval；
+            // 服务器级 requiresApproval 只约束 server 类命令，不穿透到 Nginx。
             let resp = runtime
                 .core
                 .deploy_nginx_config(server_id, config_path, content, None)
@@ -212,18 +211,8 @@ pub async fn cmd_nginx(
                 ));
             }
 
-            // 服务器级审批：sync 会写入**多台**服务器，必须先把所有目标逐个检查完，
-            // 任一台需审批就整体拒绝——否则会出现「部署了一半」的中间状态。
-            // 用 core 的 resolve_sync_targets 取目标，确保与实际部署的集合一致。
-            {
-                let targets = runtime
-                    .core
-                    .resolve_sync_targets(preset_id)
-                    .map_err(|e| anyhow!(e))?;
-                for (sid, _path) in &targets {
-                    crate::commands::server::check_server_approval(runtime, sid).await?;
-                }
-            }
+            // 审批只拦一层：同步只看 Nginx 自己的 nginx_requires_approval，
+            // 不逐台检查服务器的 requiresApproval。
 
             // 未显式传内容时，用该预设的最新版本内容（与 GUI「生成并同步」语义对齐）
             let body = match content {
@@ -342,25 +331,8 @@ pub async fn cmd_nginx(
         }
         NginxCommands::Issue { cert_id, json } => {
             runtime.set_json(*json);
-            // 服务器级审批门禁（与 Deploy 同源，见 cli/src/commands/server.rs）。
-            //
-            // 签发会在目标机上执行 acme.sh 并写入证书文件 —— 属**远程写操作**。
-            // 此前只有 Deploy/Sync 有这道检查，Issue/Renew 连服务器级都没查，
-            // 于是「已标记为生产」的服务器仍可被 CLI 操作（与 2026-10 那次
-            // 生产事故同型）。
-            //
-            // 刻意**不查**模块级 `nginx_requires_approval`：那个开关的语义是
-            // 「部署审批」，证书签发是另一类操作；把两者绑死会让用户无法在
-            // 允许 CLI 签名的同时限制部署。
-            //
-            // 也**不影响自动续签**：定时任务在 Tauri 进程内直调 core
-            // （tauri/src/acme_renew.rs），不经 CLI 层。
-            let target = runtime
-                .core
-                .cert_target_server_id(cert_id)
-                .await
-                .map_err(|e| anyhow!(e))?;
-            crate::commands::server::check_server_approval(runtime, &target).await?;
+            // 审批只拦一层：证书签发是 Nginx 的独立操作，不查服务器级
+            // requiresApproval（那只约束 server 类命令），也不查部署审批开关。
             let resp = runtime
                 .core
                 .issue_nginx_cert(cert_id)
@@ -387,15 +359,8 @@ pub async fn cmd_nginx(
         }
         NginxCommands::Renew { cert_id, json } => {
             runtime.set_json(*json);
-            // 同 Issue：手动续签也是远程写（执行 acme.sh --renew 并落盘证书）。
-            // 自动续签走 Tauri 内的定时循环，不经过这里，因此证书过期风险
-            // 不受本门禁影响。
-            let target = runtime
-                .core
-                .cert_target_server_id(cert_id)
-                .await
-                .map_err(|e| anyhow!(e))?;
-            crate::commands::server::check_server_approval(runtime, &target).await?;
+            // 同 Issue：审批只拦一层，不查服务器级 requiresApproval。
+            // 自动续签走 Tauri 内的定时循环，不经过这里。
             let resp = runtime
                 .core
                 .renew_nginx_cert(cert_id)

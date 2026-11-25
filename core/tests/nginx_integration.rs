@@ -3221,14 +3221,16 @@ fn test_sftp_delete_path_guard_blocks_dangerous_paths() {
     );
 }
 
-/// 审批门禁必须在 **core 层**强制——这是「不可绕过」的保证。
+/// 审批只拦一层：Nginx 部署只认 `nginx_requires_approval`。
 ///
-/// 背景：生产环境护栏原先分散在 CLI / Tauri 命令 / webserver 三个调用方各自实现，
-/// 结果**每个都只查了模块级 `nginx_requires_approval`、漏了服务器级
-/// `servers.requiresApproval`**——对已标记生产的机器仍能写入（2026-10 实际发生）。
-/// 本测试直调 core（不经过任何调用方），确保门禁不可能被绕过。
+/// `servers.requiresApproval` 的语义是「这台机器禁止 server 类直连操作」，
+/// **不得**穿透到 Nginx 部署（2026-11-25 用户明确要求；同类穿透此前导致
+/// 「服务器开了审批、CICD 没开审批却无法部署」）。本测试直调 core 双向锁定：
+/// 1. 只有服务器级标记 → 放行（错误只能来自后续 SSH 阶段）；
+/// 2. 模块级开关打开 → 仍然拦截（一层之内不能失效）；
+/// 3. 模块级开关 + confirmed=true → 放行。
 #[tokio::test]
-async fn test_nginx_deploy_gate_enforced_in_core() {
+async fn test_nginx_deploy_gate_only_checks_module_switch() {
     use supertool_core::logic::CoreService;
 
     let db_path = std::env::temp_dir().join(format!("ng_gate_{}.db", uuid::Uuid::new_v4()));
@@ -3255,53 +3257,52 @@ async fn test_nginx_deploy_gate_enforced_in_core() {
     .expect("db_write")
     .expect("insert");
 
-    // 1) 服务器级标记：生产机必须被拒，且错误信息要指明是哪台
+    // 1) 服务器级标记不得穿透：模块开关关闭时，生产机也必须放行。
+    //    放行后会尝试 SSH（127.0.0.1 通常连不上），错误不得是审批相关。
+    let prod = svc
+        .deploy_nginx_config("srv-prod", "/etc/nginx/nginx.conf", "x", None)
+        .await;
+    if let Err(e) = prod {
+        assert!(
+            !e.contains("审批"),
+            "服务器级 requiresApproval 不得穿透到 Nginx 部署，实际: {}",
+            e
+        );
+    }
+
+    // 2) 模块级开关打开：必须拦截，且错误来自 Nginx 自己的开关
+    svc.set_setting("nginx_requires_approval", "true")
+        .await
+        .expect("set setting");
     let err = svc
         .deploy_nginx_config("srv-prod", "/etc/nginx/nginx.conf", "x", None)
         .await
-        .expect_err("生产机应被 core 门禁拒绝");
+        .expect_err("Nginx 开启部署审批后必须拒绝");
     assert!(
-        err.contains("生产机") && err.contains("服务器"),
-        "错误应指明服务器级审批命中，实际: {}",
+        err.contains("Nginx") && err.contains("部署审批"),
+        "错误应指明 Nginx 模块级审批，实际: {}",
         err
     );
 
-    // 1b) 交互路径（GUI，interactive=true）**不应**被服务器级门禁拦下。
-    //     该标记拦的是自动化；若连 GUI 也拦，用户会看到「请去 GUI 确认」而 GUI
-    //     同样拒绝，形成无法部署的死循环——2026-10 在 CICD 路径上引入过该回归，
-    //     nginx 此处一并锁定。
-    let gui = svc
-        .deploy_nginx_config_ex("srv-prod", "/etc/nginx/nginx.conf", "x", None, true)
-        .await;
-    if let Err(e) = gui {
-        assert!(
-            !e.contains("服务器") && !e.contains("生产环境需审批"),
-            "交互路径（GUI）不应被服务器级审批拦下（否则用户无法部署），实际: {}",
-            e
-        );
-    }
+    // 2b) 模块级开关对全部目标一致生效（与服务器是否标记生产无关）
+    let dev = svc
+        .deploy_nginx_config("srv-dev", "/etc/nginx/nginx.conf", "x", None)
+        .await
+        .expect_err("模块级开关应对所有目标生效");
+    assert!(
+        dev.contains("Nginx") && dev.contains("部署审批"),
+        "未标记生产的服务器同样受模块级开关约束，实际: {}",
+        dev
+    );
 
-    // 2) confirmed=true（GUI 二次确认）应放行——放行后会因 SSH 连不上而失败，
-    //    但错误不应再是审批相关（证明门禁已通过）
-    let later = svc
+    // 3) confirmed=true（GUI 二次确认）放行——错误不应再是审批相关
+    let confirmed = svc
         .deploy_nginx_config("srv-prod", "/etc/nginx/nginx.conf", "x", Some(true))
         .await;
-    if let Err(e) = later {
+    if let Err(e) = confirmed {
         assert!(
             !e.contains("审批"),
             "confirmed=true 时不应再被审批拦截，实际: {}",
-            e
-        );
-    }
-
-    // 3) 未标记审批的服务器不应被门禁拦（错误来自后续 SSH 阶段）
-    let dev = svc
-        .deploy_nginx_config("srv-dev", "/etc/nginx/nginx.conf", "x", None)
-        .await;
-    if let Err(e) = dev {
-        assert!(
-            !e.contains("审批"),
-            "未标记审批的服务器不应被审批拦，实际: {}",
             e
         );
     }

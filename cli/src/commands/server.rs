@@ -90,10 +90,10 @@ fn warn_if_timeout_ineffective(requested: u64) {
 /// ⚠️ 原文写「读写都不行」与实现不符（曾误导排查），已按实际行为更正。
 /// 若将来决定改为「读写全禁」，需同时给上述 4 个只读命令加检查。
 ///
-/// 与 nginx 模块级的 `nginx_requires_approval` 是**两个独立层次**：
-/// 前者按服务器标记（用户显式声明"这台是生产"），后者按模块总开关。
-/// 所有会**写入远端**的 CLI 命令都应过本检查——nginx 的 deploy/sync 曾只查
-/// 模块级开关，导致对已标记审批的生产机依然写入成功（2026-10 实际发生过）。
+/// 与 nginx 模块级的 `nginx_requires_approval`、CICD 配置级的
+/// `cicd_configs.requiresApproval` 是**相互独立的一层**：审批只拦一层，
+/// 服务器标记只管 server 类直连命令，不穿透到 CICD / Nginx 等其他功能
+/// （2026-11-25 用户明确要求；此前穿透导致「CICD 没开审批却无法部署」）。
 /// 检查放在 CLI 层而非 core：GUI 有交互式审批流程，core 硬拦会破坏它。
 pub(crate) async fn check_server_approval(rt: &mut CliRuntime, id: &str) -> Result<()> {
     let servers: serde_json::Value = rt

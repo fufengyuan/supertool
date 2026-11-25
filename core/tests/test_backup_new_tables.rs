@@ -442,17 +442,20 @@ async fn test_new_nginx_tables_survive_backup_round_trip() {
     let _ = std::fs::remove_file(&db_path);
 }
 
-/// 服务器级审批：CICD 配置的**目标服务器**标记 requiresApproval 时，
-/// deploy_core 必须拒绝启动部署——即使配置自身的 requires_approval=0。
+/// 审批只拦一层（2026-11-25 用户明确要求）：目标服务器标记 requiresApproval
+/// **不得**穿透到 CICD 部署。
 ///
-/// 这是「服务器是生产」与「本次部署要不要人工确认」两个独立维度；
-/// 原先只查了配置级，导致被标记为生产的机器只要没用在开启审批的配置里
-/// 仍可被自动部署（2026-10 在 nginx 路径上实际发生过同类缺口）。
+/// 语义边界必须分清：
+/// - `servers.requiresApproval` = 这台机器禁止 `stool server ...` 等直连操作；
+/// - `cicd_configs.requiresApproval` = 这次部署要不要人工确认。
 ///
-/// 断言的是 core 返回的**原始消息**（不经 CLI 文案覆盖），因此能区分
-/// 命中的是「配置级」还是「服务器级」检查。
+/// 历史缺陷：CICD 部署也会查服务器级标记，于是「服务器开了审批、CICD 没开」
+/// 时 CLI 部署被拒（返回 requiresApproval 包络），用户无法部署。
+/// 本测试双向锁定：
+/// 1. 只有服务器级标记 → **必须放行**；
+/// 2. 配置级开关打开 → 仍然拦截（一层之内不能失效）。
 #[tokio::test]
-async fn test_cicd_deploy_gate_blocks_server_level_approval() {
+async fn test_cicd_deploy_ignores_server_level_approval() {
     use supertool_core::logic::CoreService;
 
     let db_path = std::env::temp_dir().join(format!("cicd_gate_{}.db", uuid::Uuid::new_v4()));
@@ -461,7 +464,7 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
     std::fs::create_dir_all(&dir).unwrap();
     let svc = CoreService::new(db, dir.clone());
 
-    // 一台标记为生产的服务器
+    // 一台标记为生产的服务器；配置自身**未**开审批，只引用该服务器
     svc.db_write(|conn| -> Result<(), String> {
         conn.execute(
             "INSERT INTO servers (id,name,host,port,username,requiresApproval,createdAt,updatedAt)
@@ -469,7 +472,6 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
             [],
         )
         .map_err(|e| e.to_string())?;
-        // 配置自身**未**开审批，只引用生产服务器
         conn.execute(
             "INSERT INTO cicd_configs (id,name,requiresApproval,servers,createdAt,updatedAt)
              VALUES ('cfg-1','测试配置',0,'[{\"serverId\":\"srv-prod\",\"deployDir\":\"/opt/app\"}]','n','n')",
@@ -481,7 +483,7 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
     .expect("db_write")
     .expect("insert");
 
-    // 前提：配置级审批为关（只靠服务器级生效）
+    // 前提：配置级审批为关
     let cfg_appr: i64 = svc
         .db_read(|conn| {
             conn.query_row(
@@ -494,7 +496,7 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
         .expect("query");
     assert_eq!(cfg_appr, 0, "前提：配置级审批应为关");
 
-    // 1) 非交互路径（CLI / MCP / 自动化）：必须被服务器级门禁拒绝
+    // 1) 仅服务器级标记：CICD 部署必须放行（不得返回审批包络）
     let resp = supertool_core::commands_cicd::deploy_core(
         &svc,
         "cfg-1".to_string(),
@@ -506,39 +508,53 @@ async fn test_cicd_deploy_gate_blocks_server_level_approval() {
     .await
     .expect("deploy_core 应返回结果而非 panic");
 
-    assert_eq!(
+    assert_ne!(
         resp.get("requiresApproval").and_then(|v| v.as_bool()),
         Some(true),
-        "非交互路径下，目标是生产机时必须要求审批，实际: {}",
+        "服务器级审批不得穿透到 CICD：配置未开审批时应放行，实际: {}",
         resp
     );
     let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
-        msg.contains("目标服务器") && msg.contains("生产机"),
-        "应命中**服务器级**检查并指出是哪台机（而非配置级），实际消息: {:?}",
+        !msg.contains("目标服务器"),
+        "不应再命中服务器级检查，实际消息: {:?}",
         msg
     );
 
-    // 2) 交互路径（GUI，人在操作）：**不应**被服务器级门禁拦下。
-    //    该标记拦的是自动化；若连 GUI 也拦，用户会看到「请去 GUI 确认」而 GUI
-    //    同样拒绝，形成死循环——2026-10 曾引入过这个回归，此处专门锁定。
-    let gui = supertool_core::commands_cicd::deploy_core_ex(
+    // 2) 配置级开关打开后仍然拦截（一层之内不能失效）
+    svc.db_write(|conn| -> Result<(), String> {
+        conn.execute(
+            "UPDATE cicd_configs SET requiresApproval=1 WHERE id='cfg-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .expect("db_write")
+    .expect("update");
+
+    let gated = supertool_core::commands_cicd::deploy_core(
         &svc,
         "cfg-1".to_string(),
         None,
         None,
         None,
         supertool_core::commands_cicd::DeploySink::default(),
-        true, // interactive
     )
     .await
-    .expect("deploy_core_ex 应返回结果而非 panic");
+    .expect("deploy_core 应返回结果而非 panic");
 
-    assert_ne!(
-        gui.get("requiresApproval").and_then(|v| v.as_bool()),
+    assert_eq!(
+        gated.get("requiresApproval").and_then(|v| v.as_bool()),
         Some(true),
-        "交互路径（GUI）不应被服务器级审批拦下（否则用户无法部署），实际: {}",
-        gui
+        "配置级审批必须仍然生效，实际: {}",
+        gated
+    );
+    let gate_msg = gated.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        gate_msg.contains("审核确认"),
+        "应命中**配置级**审批文案（而非服务器级），实际: {:?}",
+        gate_msg
     );
 
     let _ = std::fs::remove_dir_all(&dir);

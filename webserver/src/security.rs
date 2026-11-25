@@ -1093,7 +1093,7 @@ mod tests {
     fn audited_boundaries_are_stable() {
         // ① 服务器操作类**刻意不门禁**：归类注释里没有这一类。
         //    这类能力由「该服务器是否已配置凭据」约束（非 admin 角色），
-        //    与 nginx 配置类不同 —— 后者走模块级/服务器级审批。
+        //    与 nginx 配置类不同 —— 后者走模块级审批（审批只拦一层）。
         for cmd in [
             "server_exec",
             "exec_ssh_command",

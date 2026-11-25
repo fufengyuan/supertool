@@ -208,45 +208,19 @@ impl NginxCmdConfig {
 }
 
 impl CoreService {
-    /// Nginx 写入类操作的统一审批门禁（**执行前**强制，无法被调用方绕过）。
+    /// Nginx 写入类操作的审批门禁（**执行前**强制，无法被调用方绕过）。
     ///
-    /// 两个独立维度，任一命中且未显式确认即拒绝：
-    ///   1. 模块级 `nginx_requires_approval`——Nginx 页面「部署需审批」总开关；
-    ///   2. 服务器级 `servers.requiresApproval`——用户按服务器标记「这是生产」。
-    ///
-    /// 为什么放在 core 而不是各调用方（CLI / GUI / MCP）：
-    /// 这两层检查原先分散在 CLI 与 Tauri 命令里各自实现，结果 CLI 只查了第 1 层、
-    /// 漏了第 2 层，对已标记生产的机器仍能写入（2026-10 实际发生）。
-    /// 「每个调用方各自记得检查」是不可靠的——放这里，新增调用方自动被覆盖。
+    /// 只看 `nginx_requires_approval`（Nginx 页面「部署需审批」总开关）。
+    /// **不查** `servers.requiresApproval`：审批只拦一层，服务器级开关只约束
+    /// `stool server ...` 等直连命令，不穿透到 Nginx / CICD 等其他功能
+    /// （2026-11-25 用户明确要求，此前穿透导致「CICD 没开审批却无法部署」）。
     ///
     /// `confirmed = Some(true)` 表示调用方已获用户明确确认（GUI 的二次确认弹窗），
     /// 此时放行；CLI 无交互入口，恒传 None。
-    async fn ensure_nginx_write_allowed(
-        &self,
-        server_ids: &[String],
-        confirmed: Option<bool>,
-        interactive: bool,
-    ) -> Result<(), String> {
+    async fn ensure_nginx_write_allowed(&self, confirmed: Option<bool>) -> Result<(), String> {
         if confirmed == Some(true) {
             return Ok(());
         }
-        // 交互路径（GUI，人在操作）只受模块级开关约束，不受服务器级标记约束——
-        // 后者语义是「禁止**自动化**碰生产机」。若连 GUI 一起拦，用户会看到
-        // 「请在 GUI 中确认」而 GUI 同样拒绝，形成无法部署的死循环
-        // （2026-10 在 CICD 路径上引入过该回归，此处一并规避）。
-        if interactive {
-            let module_on = self
-                .get_setting("nginx_requires_approval")
-                .await
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s == "true"))
-                .unwrap_or(false);
-            if module_on {
-                return Err("Nginx 已开启部署审批（生产环境），请确认后重试。".to_string());
-            }
-            return Ok(());
-        }
-        // 第 1 层：模块级总开关
         let module_on = self
             .get_setting("nginx_requires_approval")
             .await
@@ -255,23 +229,6 @@ impl CoreService {
             .unwrap_or(false);
         if module_on {
             return Err("Nginx 已开启部署审批（生产环境），请确认后重试。".to_string());
-        }
-        // 第 2 层：服务器级标记
-        for id in server_ids {
-            let found: Option<(String, bool)> = self.db_read(|conn| {
-                conn.query_row(
-                    "SELECT name, requiresApproval FROM servers WHERE id = ?1",
-                    rusqlite::params![id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
-                )
-                .ok()
-            })?;
-            if let Some((name, true)) = found {
-                return Err(format!(
-                    "服务器「{}」已标记为生产环境需审批，CLI/自动写入禁止操作。请在 GUI 中确认后重试。",
-                    name
-                ));
-            }
         }
         Ok(())
     }
@@ -434,23 +391,9 @@ impl CoreService {
         content: &str,
         confirmed: Option<bool>,
     ) -> Result<ApiResponse<NginxDeployResult>, String> {
-        self.deploy_nginx_config_ex(server_id, config_path, content, confirmed, false)
-            .await
-    }
-
-    /// `deploy_nginx_config` 的完整版，`interactive` 表示「调用方是人工交互路径」
-    /// （GUI）。服务器级审批只拦非交互调用方，详见 `ensure_nginx_write_allowed`。
-    pub async fn deploy_nginx_config_ex(
-        &self,
-        server_id: &str,
-        config_path: &str,
-        content: &str,
-        confirmed: Option<bool>,
-        interactive: bool,
-    ) -> Result<ApiResponse<NginxDeployResult>, String> {
-        // 审批门禁必须在任何写入之前（校验不过不产生任何副作用）
-        self.ensure_nginx_write_allowed(&[server_id.to_string()], confirmed, interactive)
-            .await?;
+        // 审批门禁必须在任何写入之前（校验不过不产生任何副作用）；
+        // 只查 Nginx 自己的开关，不查服务器的 requiresApproval（审批只拦一层）
+        self.ensure_nginx_write_allowed(confirmed).await?;
         // Ensure SSH connection before operation
         self.ensure_ssh_connected(server_id).await?;
 
@@ -1447,8 +1390,8 @@ impl CoreService {
     ///
     /// 主目标排在最前，保证默认先更新原目标机；主目标为空（未绑定）时跳过。
     ///
-    /// `pub`：CLI 需在真正执行前拿到**与实际部署完全相同**的目标列表来逐个做
-    /// 服务器级审批检查——自行重复解析会与执行路径漂移（漏检某台即形同虚设）。
+    /// `pub`：CLI / 调用方需要拿到**与实际部署完全相同**的目标列表用于展示与结果汇总，
+    /// 自行重复解析会与执行路径漂移。
     pub fn resolve_sync_targets(
         &self,
         preset_id: &str,
@@ -1513,22 +1456,9 @@ impl CoreService {
         content: &str,
         confirmed: Option<bool>,
     ) -> Result<ApiResponse<serde_json::Value>, String> {
-        self.sync_nginx_preset_to_servers_ex(preset_id, content, confirmed, false)
-            .await
-    }
-
-    /// `sync_nginx_preset_to_servers` 的完整版（含 `interactive` 语义）。
-    pub async fn sync_nginx_preset_to_servers_ex(
-        &self,
-        preset_id: &str,
-        content: &str,
-        confirmed: Option<bool>,
-        interactive: bool,
-    ) -> Result<ApiResponse<serde_json::Value>, String> {
         let targets = self.resolve_sync_targets(preset_id)?;
-        // 全部目标逐个过门禁：任一需审批即整体拒绝，避免「部署了一半」
-        let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-        self.ensure_nginx_write_allowed(&ids, confirmed, interactive).await?;
+        // 只查 Nginx 自己的总开关：审批只拦一层，不看目标服务器的 requiresApproval
+        self.ensure_nginx_write_allowed(confirmed).await?;
         if targets.is_empty() {
             return Ok(ApiResponse::err(
                 "没有可同步的目标服务器（请先绑定服务器或添加同步目标）".to_string(),

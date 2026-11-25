@@ -165,16 +165,15 @@ pub async fn deploy(
     environment: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] deploy() called");
-    // interactive=true：GUI 是人在操作，服务器级审批（拦自动化）不适用；
-    // 配置级审批仍由 confirmed 决定（GUI 会弹确认后带 confirmed=true 重试）。
-    core_cicd::deploy_core_ex(
+    // 审批只拦一层：配置级审批由 confirmed 决定（GUI 弹确认后带 confirmed=true 重试）；
+    // 目标服务器的 requiresApproval 只约束 server 类命令，不影响 CICD 部署。
+    core_cicd::deploy_core(
         &core,
         config_id,
         confirmed,
         branch,
         environment,
         make_deploy_sink(&app),
-        true,
     )
     .await
 }

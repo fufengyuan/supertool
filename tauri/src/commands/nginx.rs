@@ -101,9 +101,9 @@ pub async fn deploy_nginx_config(
         }));
     }
     let result = core
-        // interactive=true：GUI 是人在操作，服务器级审批（拦自动化）不适用；
-        // 模块级审批仍由 confirmed 决定（前端已弹二次确认）。
-        .deploy_nginx_config_ex(&server_id, &config_path, &content, confirmed, true)
+        // 审批只拦一层：模块级开关由 confirmed 决定（前端已弹二次确认），
+        // 不查服务器的 requiresApproval。
+        .deploy_nginx_config(&server_id, &config_path, &content, confirmed)
         .await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
@@ -812,7 +812,7 @@ pub async fn sync_nginx_preset_to_servers(
             "message": "Nginx 已开启部署审批，请确认后再同步"
         }));
     }
-    let result = core.sync_nginx_preset_to_servers_ex(&preset_id, &content, confirmed, true).await?;
+    let result = core.sync_nginx_preset_to_servers(&preset_id, &content, confirmed).await?;
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
 

@@ -911,7 +911,7 @@ pub async fn dispatch_verbatim(
                 "message": "Nginx 已开启部署审批，请确认后再同步"
             }));
         }
-        let result = state.core.sync_nginx_preset_to_servers_ex(&preset_id, &content, confirmed, true).await?;
+        let result = state.core.sync_nginx_preset_to_servers(&preset_id, &content, confirmed).await?;
         Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 
         },
