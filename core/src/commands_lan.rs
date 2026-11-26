@@ -491,8 +491,14 @@ pub fn lan_upload_avatar(file_path: String) -> Result<serde_json::Value, String>
         fs::create_dir_all(&avatars_dir).map_err(|e| e.to_string())?;
     }
 
-    // 读取源文件
-    let source_path = Path::new(&file_path);
+    // 读取源文件。先过路径护栏：该命令同样注册在 Web dispatch 且不在
+    // requires_admin 名单里，无护栏时可将宿主任意文件（如 SSH 私钥）
+    // 复制进 avatars 目录再经头像接口取回（2026-11-26 审查 H3 同类）。
+    let safe_source = match crate::lan::validate_local_file_path(&file_path) {
+        Ok(p) => p,
+        Err(e) => return Ok(serde_json::json!({ "success": false, "error": e })),
+    };
+    let source_path = Path::new(&safe_source);
     if !source_path.exists() {
         return Err("文件不存在".to_string());
     }
@@ -1000,8 +1006,14 @@ pub fn lan_read_image_file(file_path: String) -> Result<serde_json::Value, Strin
         .map(|(_, v)| *v)
         .unwrap_or("image/jpeg");
     
-    // 读取文件
-    let data = match fs::read(&file_path) {
+    // 读取文件。必须先过路径护栏：该命令注册在 Web dispatch 且不在
+    // requires_admin 名单里，无护栏时任一登录用户可读宿主任意文件
+    // （`~/.ssh/id_rsa`、`supertool.db` 都会被 base64 返回）。2026-11-26 审查 H3。
+    let safe = match crate::lan::validate_local_file_path(&file_path) {
+        Ok(p) => p,
+        Err(e) => return Ok(serde_json::json!({ "success": false, "error": e })),
+    };
+    let data = match fs::read(&safe) {
         Ok(d) => d,
         Err(e) => return Ok(serde_json::json!({ "success": false, "error": e.to_string() })),
     };

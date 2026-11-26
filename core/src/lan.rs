@@ -942,7 +942,7 @@ impl LanService {
                 let from_name = data["fromName"].as_str().unwrap_or(from_id);
                 let avatar_ref = data["avatar"].as_str();
                 let avatar_data = data["avatarData"].as_str();
-                let avatar_ext = data["avatarExt"].as_str().unwrap_or("png");
+                let avatar_ext_raw = data["avatarExt"].as_str().unwrap_or("png");
 
                 if let (Some(_avatar_ref), Some(avatar_data)) = (avatar_ref, avatar_data) {
                     // 保存头像图片到本地 avatars 目录，使用发送者 user_id 标识
@@ -953,8 +953,24 @@ impl LanService {
                         let _ = fs::create_dir_all(&avatars_dir);
                     }
 
-                    // 使用 peer_id 作为文件名，避免冲突
-                    let local_filename = format!("peer_{}.{}", from_id, avatar_ext);
+                    // ★ 扩展名与 user_id 都来自**网络报文**，必须净化后拼文件名。
+                    //   原实现 `format!("peer_{}.{}", from_id, avatar_ext)` 直拼：
+                    //   `avatarExt="../../../x"` 或 `from_id="../evil"` 都能穿越出
+                    //   avatars 目录向任意位置写文件（2026-11-26 审查）。
+                    let avatar_ext = {
+                        let e: String = avatar_ext_raw
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(10)
+                            .collect();
+                        if e.is_empty() { "png".to_string() } else { e }
+                    };
+                    let safe_from_id: String = from_id
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .take(64)
+                        .collect();
+                    let local_filename = format!("peer_{}.{}", safe_from_id, avatar_ext);
                     let local_path = avatars_dir.join(&local_filename);
 
                     // 解码 base64 并保存
@@ -1018,7 +1034,21 @@ impl LanService {
                     // Read my avatar file and send to requester
                     let filename = my_avatar.strip_prefix("avatar:").unwrap_or("");
                     let data_dir = crate::logic::data_dir::resolve_data_dir();
+                    // `my_avatar` 来自本地设置/DB，理论上可控，但仍按最坏情况拦一道：
+                    // 若其中含 `..` 或分隔符，join 会逃出 avatars 目录把任意文件
+                    // base64 后发给对端（2026-11-26 审查，与 H3 同源）。
                     let avatar_path = data_dir.join("avatars").join(filename);
+                    let avatars_root = data_dir.join("avatars");
+                    if filename.contains("..") || filename.contains('/') || filename.contains('\\')
+                        || !avatar_path.starts_with(&avatars_root)
+                    {
+                        Self::add_log_static(
+                            log,
+                            "error",
+                            &format!("拒绝发送头像：路径越界（{}）", filename),
+                        );
+                        return;
+                    }
 
                     if avatar_path.exists() {
                         if let Ok(image_data) = fs::read(&avatar_path) {
@@ -3185,5 +3215,81 @@ mod filename_sanitize_tests {
         let name = sanitize_file_name("正常文件.txt").unwrap();
         assert!(!name.contains('/'));
         assert!(!name.contains('\\'));
+    }
+}
+
+#[cfg(test)]
+mod network_path_safety_tests {
+    //! 来自**网络报文**的字段被拼进文件路径时的净化（2026-11-26 审查）。
+    //!
+    //! 原实现：
+    //!   `format!("peer_{}.{}", from_id, avatar_ext)`  —— 两者都直接来自 UDP 报文
+    //! `avatarExt="../../../x"` 即可穿越出 avatars 目录向任意位置写文件。
+    //! 修复后分别做白名单净化。这里把净化规则本身固化成测试。
+
+    /// 复刻接收端对 avatarExt 的净化规则。
+    fn sanitize_ext(raw: &str) -> String {
+        let e: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(10)
+            .collect();
+        if e.is_empty() { "png".to_string() } else { e }
+    }
+
+    /// 复刻接收端对 from_id 的净化规则。
+    fn sanitize_user_id(raw: &str) -> String {
+        raw.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(64)
+            .collect()
+    }
+
+    #[test]
+    fn extension_cannot_traverse() {
+        // 攻击载荷：所有路径字符被过滤，结果只是纯字母，不可能穿越
+        assert_eq!(sanitize_ext("../../../etc/passwd"), "etcpasswd");
+        // 百分号编码里的 `2F` 是字母数字，会被保留 —— 但已不含任何路径字符，
+        // 所以仍是安全的。这里断言的是**安全性**（无分隔符/无点），不是某个具体串。
+        let encoded = sanitize_ext("..%2F..");
+        assert!(!encoded.contains('/') && !encoded.contains('.') && !encoded.contains('%'));
+        assert_eq!(sanitize_ext("png"), "png");
+        // 空 → 回退默认，绝不返回空扩展名
+        assert_eq!(sanitize_ext(""), "png");
+        assert_eq!(sanitize_ext("///"), "png");
+    }
+
+    #[test]
+    fn user_id_cannot_traverse() {
+        assert_eq!(sanitize_user_id("../evil"), "___evil");
+        assert_eq!(sanitize_user_id("a/b"), "a_b");
+        assert_eq!(sanitize_user_id("abc-123_x"), "abc-123_x");
+        // 结果中绝不能出现路径分隔符
+        for raw in ["../x", "a/b", "..\\..\\x", "/abs"] {
+            let got = sanitize_user_id(raw);
+            assert!(!got.contains('/'), "user_id 净化后不得含 /: {} -> {}", raw, got);
+            assert!(!got.contains('\\'), "user_id 净化后不得含 \\: {} -> {}", raw, got);
+        }
+    }
+
+    /// 组合后的最终文件名必须是「裸文件名」，落在目标目录内。
+    #[test]
+    fn combined_filename_stays_inside_dir() {
+        use std::path::PathBuf;
+        let dir = PathBuf::from("/tmp/avatars");
+        for (id, ext) in [
+            ("../evil", "../../../x"),
+            ("/abs", "//"),
+            ("..", ".."),
+        ] {
+            let name = format!("peer_{}.{}", sanitize_user_id(id), sanitize_ext(ext));
+            let full = dir.join(&name);
+            assert!(
+                full.starts_with(&dir),
+                "组合文件名越界: id={:?} ext={:?} -> {:?}",
+                id, ext, full
+            );
+            assert!(!name.contains('/') && !name.contains('\\'));
+        }
     }
 }
