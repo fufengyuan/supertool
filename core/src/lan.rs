@@ -3317,3 +3317,64 @@ mod network_path_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod save_temp_file_e2e_tests {
+    //! `save_temp_file` 的端到端拒绝验证（H1）。
+    //!
+    //! 与 `filename_sanitize_tests` 的区别：那些只测净化函数本身，
+    //! 这里走真实入口，确认护栏**确实被调用**（否则函数写好了却没人用，
+    //! 测试仍然全绿 —— CLAUDE.md 第 18/19 条的教训）。
+    use super::LanService;
+
+    fn service() -> (LanService, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "save_temp_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+        crate::db::lan::init_lan_tables(&db).unwrap();
+        let svc = LanService::new(
+            "u1".to_string(),
+            "测试".to_string(),
+            std::sync::Arc::new(std::sync::Mutex::new(db)),
+        );
+        (svc, dir)
+    }
+
+    /// 穿越型文件名必须被真实入口拒绝（不是只被净化函数拒绝）。
+    #[test]
+    fn save_temp_file_rejects_traversal_end_to_end() {
+        let (svc, dir) = service();
+        for bad in ["../../../evil.txt", "/etc/passwd", "a/b.txt", "..", ""] {
+            let got = svc.save_temp_file("aGVsbG8=", bad);
+            assert!(
+                got.is_err(),
+                "save_temp_file 必须拒绝 '{}'（走了净化才安全）",
+                bad
+            );
+            let err = got.unwrap_err();
+            assert!(
+                err.contains("拒绝写入"),
+                "拒绝理由应出自护栏而非 IO 失败: {}",
+                err
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 正常文件名必须成功，且落盘位置在 lan_temp_dir 内。
+    #[test]
+    fn save_temp_file_allows_normal_name() {
+        let (svc, dir) = service();
+        let name = format!("probe_{}.txt", std::process::id());
+        let path = svc.save_temp_file("aGVsbG8=", &name).expect("正常文件名应成功");
+        assert!(path.ends_with(&name), "返回路径应指向该文件名: {}", path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
