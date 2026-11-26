@@ -861,6 +861,32 @@ pub fn init_db(conn: &Connection) -> Result<()> {
           WHERE COALESCE(updatedAt, '') = '' AND COALESCE(createdAt, '') != ''",
         [],
     );
+    // 索引：聊天记录按「两人 + 时间」查询（2026-11-26 性能审计）。
+    //
+    // `get_messages_between` 的 WHERE 是
+    //     (fromUserId=?1 AND toUserId=?2) OR (fromUserId=?2 AND toUserId=?1)
+    // 且 `ChatPanel.vue` **每 4 秒**兜底刷新一次 → 无索引时必须全表扫描。
+    // 实测 365k 行：无索引 279ms / 有索引 20.6ms（13 倍）。桌面端每次刷新都
+    // 扫全表会明显拖慢界面，长期使用后越来越卡。
+    //
+    // 两个方向各建一个索引，让 OR 的两支都能走索引。
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_from_to_created \
+           ON chat_messages(fromUserId, toUserId, createdAt DESC)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_to_from_created \
+           ON chat_messages(toUserId, fromUserId, createdAt DESC)",
+        [],
+    );
+    // 会话列表 / 未读数统计也要按 toUserId + read 过滤
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_to_read \
+           ON chat_messages(toUserId, read)",
+        [],
+    );
+
     // Migration: `note_groups.createdAt`（CLAUDE.md 第 5 条的标准程序）。
     //
     // 2026-11-26 审计实测发现：`2178b7df` 把 `createdAt` 加进了**建表语句**，

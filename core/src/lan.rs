@@ -208,10 +208,20 @@ impl LanService {
         }
         log::info!("[LAN] Starting LAN service...");
 
-        // Setup receive path
-        let receive_path = crate::logic::data_dir::received_files_dir()
-            .to_string_lossy()
-            .to_string();
+        // Setup receive path —— **只在用户没设过时**用默认值。
+        //
+        // 原实现每次都无条件覆盖成 `received_files_dir()`，于是：
+        //   ① 用户在设置里选的接收目录（含外接硬盘）每次重启服务就被重置；
+        //   ② 我新加的「外接卷放行」护栏直接形同虚设
+        //   （2026-11-26 回归审计 A2）。
+        let existing = self.receive_path.lock().unwrap().clone();
+        let receive_path = if existing.trim().is_empty() {
+            crate::logic::data_dir::received_files_dir()
+                .to_string_lossy()
+                .to_string()
+        } else {
+            existing
+        };
         *self.receive_path.lock().unwrap() = receive_path.clone();
         fs::create_dir_all(&receive_path).map_err(|e| format!("创建接收目录失败: {}", e))?;
         log::info!("[LAN] Receive path: {}", receive_path);
@@ -617,23 +627,31 @@ impl LanService {
         Ok(())
     }
 
-    pub fn stop(&self) {
-        self.is_running.store(false, Ordering::SeqCst);
-        self.stop_flag.store(true, Ordering::SeqCst);
-
-        // Close UDP socket to unblock recv thread
+    /// 释放所有监听 socket，解除后台线程的阻塞并**归还端口**。
+    ///
+    /// 为什么单独抽出来：`stop()` 与 `ensure_running()` 的复活路径**必须**做同一件事。
+    /// 原实现只在 `stop()` 里关 listener，复活路径只复位 `is_running` 标志 →
+    /// 旧 accept 线程仍握着 49154，新线程 bind 失败静默 return，文件接收永久失效
+    /// 而界面照旧显示"运行中"（2026-11-26 回归审计 A1）。
+    fn release_sockets(&self) {
+        // UDP：connect 到空地址可让阻塞中的 recv_from 立刻返回错误
         if let Some(udp) = self.udp_socket.lock().unwrap().take() {
             let _ = udp.connect("127.0.0.1:1");
             drop(udp);
         }
-        // ★ 关闭 TCP 监听器：解除 accept 线程在 `incoming()` 上的阻塞，
-        //   并**释放 49154 端口**（不关的话下次 start() 的 bind 会 os error 48，
-        //   文件接收永久失效而界面仍显示运行中）。
+        // TCP 监听器：关掉它才能释放 49154 并让 accept 线程退出
         if let Some(l) = self.tcp_listener.lock().unwrap().take() {
             let _ = l.set_nonblocking(true);
             drop(l);
         }
-        // 给 accept 线程一点时间感知 stop 标志并退出，避免与新线程争同一端口
+    }
+
+    pub fn stop(&self) {
+        self.is_running.store(false, Ordering::SeqCst);
+        self.stop_flag.store(true, Ordering::SeqCst);
+
+        self.release_sockets();
+        // 给后台线程一点时间感知 stop 标志并退出
         std::thread::sleep(Duration::from_millis(150));
         self.peers.lock().unwrap().clear();
         self.add_log("info", "LAN service stopped");
@@ -683,8 +701,14 @@ impl LanService {
             log::error!("[LAN] 接收线程已停止但 is_running 仍为 true，复位后重启");
             self.is_running.store(false, Ordering::SeqCst);
             self.stop_flag.store(true, Ordering::SeqCst);
+            // ★ 必须走与 stop() **相同**的资源释放：只复位标志是不够的。
+            //   旧 accept 线程仍阻塞在 `incoming()` 上握着 49154，新线程 bind 会
+            //   失败（os error 48）并直接 return，且不留可观测标志 →
+            //   表现为「能聊天但文件永远收不到、界面仍显示运行中」
+            //   （2026-11-26 回归审计 A1，实测复现）。
+            self.release_sockets();
             // 给旧线程一点时间退出，避免与新线程争用同一 UDP 端口
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(250));
             self.stop_flag.store(false, Ordering::SeqCst);
         }
         self.start()
@@ -1385,6 +1409,12 @@ impl LanService {
             return;
         }
 
+        // ★ 必须设读超时：原实现的 180s 空闲检查写在**阻塞读之前**，
+        //   而阻塞 `read` 在 TCP 层没有超时会一直等 → 半开连接下检查永远不执行，
+        //   线程与文件句柄（fd）永久泄漏（2026-11-26 回归审计 A4）。
+        //   设 30s 读超时后，阻塞读会定期返回 WouldBlock/TimedOut，
+        //   循环得以回到顶部执行空闲判定。
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
         let mut reader = BufReader::new(stream.try_clone().unwrap());
 
         // Read sender identity handshake: LAN-SEND <user_id>\n
@@ -1499,7 +1529,24 @@ impl LanService {
 
         const MAX_FILE_SIZE: u64 = 500 * 1024 * 1024;
         let raw_file_name = parts[1];
-        let file_size: u64 = parts[2].parse().unwrap_or(0);
+        // ★ 解析失败必须拒绝连接，**不能** `unwrap_or(0)`。
+        //   file_size=0 会同时旁路三处防护：按大小截断、进度计算、完成判定
+        //   → 畸形头可无限写盘且最终被标"已完成"（2026-11-26 回归审计 A5）。
+        let file_size: u64 = match parts[2].parse() {
+            Ok(v) => v,
+            Err(_) => {
+                Self::add_log_static(
+                    log,
+                    "error",
+                    &format!("拒绝接收：文件大小字段非法（'{}'）", parts[2]),
+                );
+                return;
+            }
+        };
+        if file_size == 0 {
+            Self::add_log_static(log, "error", "拒绝接收：声明文件大小为 0");
+            return;
+        }
         let file_id = parts[3];
         
         log::info!(
@@ -1659,7 +1706,18 @@ impl LanService {
                         }
                     }
                 }
-                Err(_) => break,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // 读超时（30s 无数据）→ 回到循环顶部让 180s 空闲判定生效，
+                    // **不要**直接 break（那会让 180s 检查永远没机会执行）。
+                    continue;
+                }
+                Err(e) => {
+                    Self::add_log_static(log, "error", &format!("读取失败: {}", e));
+                    break;
+                }
             }
         }
 

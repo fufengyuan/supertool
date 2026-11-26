@@ -40,7 +40,7 @@
           <SvgIcon name="alertTriangle" size="32" class="text-warning opacity-80" />
           <p class="text-xs m-0 text-base-content/70">聊天记录加载失败</p>
           <p class="text-[11px] m-0 text-base-content/45 break-all">{{ loadError }}</p>
-          <button class="btn btn-xs btn-outline mt-1" @click="loadMessages(peer.id)">重试</button>
+          <button class="btn btn-xs btn-outline mt-1" @click="retryLoad()">重试</button>
         </div>
       </template>
 
@@ -208,28 +208,38 @@ async function loadMessages(convId: string) {
   if (last) emit('mark-read', convId, last.id)
 }
 
+/** 重试加载当前会话消息。`peer` 可能为 null（会话被关闭/切换中），必须守卫，
+ *  否则 `peer.id` 抛 TypeError（2026-11-26 回归审计 A7）。 */
+function retryLoad() {
+  const id = props.peer?.id
+  if (!id) { loadError.value = ''; return }
+  void loadMessages(id)
+}
+
 async function loadMore() {
   if (loadingMore.value || noMore.value || !props.peer || !beforeId.value) return
   loadingMore.value = true
   const prevHeight = messagesRef.value?.scrollHeight ?? 0
-  let res: any
+  // ★ 必须用 finally 复位 loadingMore：原实现在 catch 里直接 `return`，
+  //   于是失败一次后 loadingMore 永久为 true → 上滑加载**彻底失效**
+  //   （2026-11-26 回归审计 A6）。
   try {
-    res = await api.imGetMessages(props.peer.id, beforeId.value, 50)
+    const res: any = await api.imGetMessages(props.peer.id, beforeId.value, 50)
+    const older = res?.messages ?? []
+    messages.value = [...older, ...messages.value]
+    if (res?.hasMore && older.length) beforeId.value = older[0].id
+    else noMore.value = true
+    nextTick(() => {
+      if (messagesRef.value) {
+        messagesRef.value.scrollTop = messagesRef.value.scrollHeight - prevHeight
+      }
+    })
   } catch (e: any) {
     console.error('[IM] loadMore failed', e)
     loadError.value = e?.message || String(e)
-    return
+  } finally {
+    loadingMore.value = false
   }
-  const older = res?.messages ?? []
-  messages.value = [...older, ...messages.value]
-  if (res?.hasMore && older.length) beforeId.value = older[0].id
-  else noMore.value = true
-  nextTick(() => {
-    if (messagesRef.value) {
-      messagesRef.value.scrollTop = messagesRef.value.scrollHeight - prevHeight
-    }
-  })
-  loadingMore.value = false
 }
 
 function onScroll() {
@@ -447,7 +457,8 @@ onMounted(async () => {
 // 切换会话
 watch(() => props.peer?.id, (nid) => {
   if (nid) { loadMessages(nid); scrollToBottom() }
-  else { messages.value = []; beforeId.value = undefined; noMore.value = false }
+  // 切换会话/关闭时也要清掉上一次的错误，否则新会话会显示旧错误
+  else { messages.value = []; beforeId.value = undefined; noMore.value = false; loadError.value = '' }
 })
 
 onUnmounted(() => { unsubs.forEach(u => u()) })
