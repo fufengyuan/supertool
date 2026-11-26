@@ -149,6 +149,25 @@ async function ensureImToken(): Promise<string | null> {
 
 /** IM 专用 invoke：桌面端走本机服务 HTTP，Web 端走同源 */
 async function imInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<TauriResponse> {
+  // ★ 桌面端必须先解析出真实端口再发请求。
+  //   历史实现直接 `getImHttpBase()` → 恒等于硬编码的 14200：
+  //   ① 14200 被别的程序/另一个 SuperTool 实例占用时，IM 会连到**错误的服务器**；
+  //   ② 冷启动时内置 Web 还在异步 bind，请求直接失败（只 console.error）。
+  //   表现为「同事机器 IM 对话框空白 / 时好时坏」（2026-11-26 审查 P0）。
+  if (isTauri() && !imBaseResolved) {
+    const resolved = await resolveImBase()
+    if (!resolved) {
+      // 内置服务可能还在启动：做一次短退避重试，仍失败则明确报错而不是静默
+      await new Promise((r) => setTimeout(r, 600))
+      const retried = await resolveImBase()
+      if (!retried) {
+        return {
+          success: false,
+          error: '无法连接本机内置服务（端口 14200/14999-15002 均不可用）。请确认 SuperTool 已正常启动，且没有其他程序占用该端口。',
+        }
+      }
+    }
+  }
   const base = getImHttpBase()
   const token = await ensureImToken()
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
@@ -179,8 +198,17 @@ function imWsUrl(): string {
   const base = httpBase || `${location.protocol}//${location.host}`
   return `${base.replace(/^http/, 'ws')}/ws?token=${encodeURIComponent(getImToken() || '')}`
 }
-function imConnect() {
+async function imConnect() {
   if (imWs && (imWs.readyState === WebSocket.OPEN || imWs.readyState === WebSocket.CONNECTING)) return
+  // 桌面端必须先把端口解析出来，否则 WS 会连到硬编码的 14200 并且永不纠正
+  // （连接失败后 3s 重试仍用同一个错误地址 → 事件永远收不到）。
+  if (isTauri() && !imBaseResolved) {
+    if (!(await resolveImBase())) {
+      if (imWsRetryTimer) clearTimeout(imWsRetryTimer)
+      imWsRetryTimer = setTimeout(() => { void imConnect() }, 3000)
+      return
+    }
+  }
   imWs = new WebSocket(imWsUrl())
   imWs.onmessage = (ev) => {
     try {
@@ -191,7 +219,7 @@ function imConnect() {
   }
   imWs.onclose = () => {
     if (imWsRetryTimer) clearTimeout(imWsRetryTimer)
-    imWsRetryTimer = setTimeout(imConnect, 3000)
+    imWsRetryTimer = setTimeout(() => { void imConnect() }, 3000)
   }
 }
 /** IM 事件监听：桌面端连本机 WS，Web 端连同源 /ws（定向推送 im:message 等） */
@@ -199,7 +227,7 @@ async function imListen(event: string, handler: (payload: any) => void): Promise
   if (isTauri()) {
     const token = await ensureImToken()
     if (!token) { console.warn('[IM] 桌面端无本机 token，无法监听', event); return () => {} }
-    imConnect()
+    await imConnect()
     if (!imWsHandlers.has(event)) imWsHandlers.set(event, new Set())
     imWsHandlers.get(event)!.add(handler)
     return () => { imWsHandlers.get(event)?.delete(handler) }
@@ -570,10 +598,21 @@ async function tauriCall<T>(command: string, args: Record<string, unknown> = {},
 // 桌面端（Tauri）：本机 webview 的 origin 是 tauri://localhost，直接 fetch
 // 内置服务 http://127.0.0.1:14200 属跨域，CORS 已放行（见 webserver/src/lib.rs）。
 
-/** 远程访问管理面的基址（桌面端指向内置服务；Web 端同源）。 */
+/** 远程访问管理面的基址（桌面端指向内置服务；Web 端同源）。
+ *
+ * 桌面端必须先 `await ensureRemoteBase()` 解析端口再用，否则会连到硬编码的 14200。
+ * 这里保留同步形态仅为兼容既有调用点，解析逻辑收口在 `ensureRemoteBase`。
+ */
 function remoteBase(): string {
   if (isTauri()) return imBaseResolved || EMBEDDED_WEB_CANDIDATES[0]
   return API_BASE || ''
+}
+
+/** 桌面端解析内置服务端口（幂等；失败返回 false，由调用方给出明确错误）。 */
+async function ensureRemoteBase(): Promise<boolean> {
+  if (!isTauri()) return Boolean(API_BASE || '')
+  if (imBaseResolved) return true
+  return Boolean(await resolveImBase())
 }
 
 /** 调用 /api/remote/* 管理端点，返回统一 { success, data, error } 结构。 */
@@ -583,6 +622,12 @@ export async function remoteApi<T = unknown>(
 ): Promise<{ success: boolean; data?: T; error?: string; code?: string }> {
   const method = init?.method || 'GET'
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (isTauri() && !(await ensureRemoteBase())) {
+    return {
+      success: false,
+      error: '无法连接本机内置服务（端口 14200/14999-15002 均不可用）',
+    }
+  }
   try {
     const res = await fetch(`${remoteBase()}/api/remote/${path}`, {
       method,
@@ -1470,7 +1515,10 @@ export function useImAPI() {
       if (res.success && res.data) {
         return Array.isArray(res.data) ? res.data : (res.data.data ?? [])
       }
-      return []
+      // ★ 失败必须抛错，不能 return []。
+      //   "读取失败"伪装成"没有会话"会让界面显示空白且无任何提示
+      //   （2026-11-26：与 LAN 的 lanGetMessagesBetween 同一类缺陷）。
+      throw new Error(res.error || '读取会话列表失败')
     },
     imGetMessages: async (conversationId: string, beforeId?: string, limit = 50): Promise<any> => {
       const res = await imInvoke<any>('im_get_messages', { conversationId, beforeId: beforeId ?? null, limit })
@@ -1478,7 +1526,8 @@ export function useImAPI() {
       if (res.success && res.data) {
         return { messages: res.data.data ?? [], hasMore: res.data.hasMore ?? false }
       }
-      return { messages: [], hasMore: false }
+      // 同上：失败不能伪装成"没有消息"
+      throw new Error(res.error || '读取聊天记录失败')
     },
     imSendMessage: async (toUserId: string, content: string): Promise<any> => {
       // 返回 { success, data: { success, message:{...}, receiverId,... } } → 展开 message
@@ -1490,7 +1539,8 @@ export function useImAPI() {
     },
     imGetOnlineUsers: async (): Promise<string[]> => {
       const res = await imInvoke<any>('im_get_online_users')
-      return res.success ? (res.data?.data ?? []) : []
+      if (!res.success) throw new Error(res.error || '读取在线用户失败')
+      return res.data?.data ?? []
     },
     imSendFileStart: async (toUserId: string, fileName: string, fileSize: number, mime?: string): Promise<any> => {
       return imCall('im_send_file_start', { toUserId, fileName, fileSize, mime: mime ?? '' })

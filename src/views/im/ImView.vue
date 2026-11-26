@@ -43,6 +43,12 @@
       class="w-64 md:w-72 shrink-0 max-md:w-full max-md:h-full"
       :class="activeConversation ? 'max-md:hidden' : ''"
     >
+      <!-- 列表加载失败：显示原因 + 重试，不伪装成「没有会话」 -->
+      <div v-if="listError" class="mx-2 mt-2 rounded-lg border border-warning/40 bg-warning/10 px-2.5 py-2">
+        <p class="text-[11px] m-0 text-warning font-medium">会话列表加载失败</p>
+        <p class="text-[10px] m-0 text-base-content/50 break-all mt-0.5">{{ listError }}</p>
+        <button class="btn btn-xs btn-ghost mt-1" @click="loadConversations()">重试</button>
+      </div>
       <ConversationList
         :conversations="conversations"
         :active-id="activeConversation?.id ?? ''"
@@ -163,7 +169,10 @@ async function submitIdentity() {
 }
 
 // ===== 数据加载 =====
+/** 会话列表加载失败原因（非空时在列表顶部提示） */
+const listError = ref('')
 async function loadConversations() {
+  listError.value = ''
   try {
     const list = await api.imGetConversations()
     conversations.value = (list ?? []).map(c => enrichConversation(c))
@@ -175,7 +184,10 @@ async function loadConversations() {
       if (found) activeConversation.value = found
     }
   } catch (e: any) {
+    // 不能只 console.error：用户看到的是「空白会话列表」，无法区分
+    // 「连接失败」和「确实没有会话」。用列表顶部的提示条显示原因。
     console.error('[IM] loadConversations failed', e)
+    listError.value = e?.message || String(e)
   }
 }
 

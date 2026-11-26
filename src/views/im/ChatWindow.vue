@@ -34,7 +34,17 @@
       </div>
       <div v-if="noMore" class="text-center py-1 text-[11px] text-base-content/30">没有更多消息了</div>
 
-      <template v-if="messages.length === 0 && !loadingMore">
+      <!-- 读取失败：必须显示原因，不能伪装成「还没有消息」 -->
+      <template v-if="loadError && messages.length === 0">
+        <div class="flex-1 flex flex-col items-center justify-center gap-2 py-16 px-6 text-center">
+          <SvgIcon name="alertTriangle" size="32" class="text-warning opacity-80" />
+          <p class="text-xs m-0 text-base-content/70">聊天记录加载失败</p>
+          <p class="text-[11px] m-0 text-base-content/45 break-all">{{ loadError }}</p>
+          <button class="btn btn-xs btn-outline mt-1" @click="loadMessages(peer.id)">重试</button>
+        </div>
+      </template>
+
+      <template v-else-if="messages.length === 0 && !loadingMore">
         <div class="flex-1 flex flex-col items-center justify-center text-base-content/35 gap-2 py-16">
           <SvgIcon name="message" size="32" class="opacity-40" />
           <p class="text-xs m-0">发送第一条消息开始聊天</p>
@@ -145,6 +155,8 @@ const emit = defineEmits<{ (e: 'refresh-conversations'): void; (e: 'mark-read', 
 
 const api = getTauriAPI()
 const messages = ref<any[]>([])
+/** 消息读取失败原因。非空时界面显示错误而不是「发送第一条消息开始聊天」。 */
+const loadError = ref('')
 const draft = ref('')
 const loadingMore = ref(false)
 const noMore = ref(false)
@@ -167,7 +179,18 @@ async function loadMessages(convId: string) {
   beforeId.value = undefined
   noMore.value = false
   messages.value = []
-  const res = await api.imGetMessages(convId, undefined, 50)
+  // ★ 读取失败必须让用户看见，不能表现为「空白对话」。
+  //   历史实现直接 await，抛错后界面停在空白且无提示
+  //   （2026-11-26：与 LAN 对话框空白是同一类问题的两面）。
+  let res: any
+  try {
+    res = await api.imGetMessages(convId, undefined, 50)
+  } catch (e: any) {
+    console.error('[IM] loadMessages failed', e)
+    loadError.value = e?.message || String(e)
+    return
+  }
+  loadError.value = ''
   messages.value = res?.messages ?? []
   if (res?.hasMore) beforeId.value = messages.value.length ? messages.value[messages.value.length - 1].id : undefined
   else noMore.value = true
@@ -189,7 +212,14 @@ async function loadMore() {
   if (loadingMore.value || noMore.value || !props.peer || !beforeId.value) return
   loadingMore.value = true
   const prevHeight = messagesRef.value?.scrollHeight ?? 0
-  const res = await api.imGetMessages(props.peer.id, beforeId.value, 50)
+  let res: any
+  try {
+    res = await api.imGetMessages(props.peer.id, beforeId.value, 50)
+  } catch (e: any) {
+    console.error('[IM] loadMore failed', e)
+    loadError.value = e?.message || String(e)
+    return
+  }
   const older = res?.messages ?? []
   messages.value = [...older, ...messages.value]
   if (res?.hasMore && older.length) beforeId.value = older[0].id

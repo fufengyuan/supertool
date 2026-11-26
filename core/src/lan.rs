@@ -2607,7 +2607,21 @@ impl LanService {
         let temp_dir = crate::logic::data_dir::lan_temp_dir();
         fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
 
-        let file_path = temp_dir.join(file_name);
+        // ★ 文件名必须净化：`temp_dir.join(file_name)` 对 `../../../.ssh/authorized_keys`
+        //   完全不做防护（`Path::join` 遇到绝对路径还会**整个替换**前缀），
+        //   于是该命令可向任意路径写任意内容（2026-11-26 审查 H1，可覆盖 authorized_keys → RCE）。
+        //   该命令注册在 Web dispatch 且不在 requires_admin 名单里。
+        let safe_name = sanitize_file_name(file_name)?;
+        let file_path = temp_dir.join(&safe_name);
+        // 双保险：净化后仍确认最终路径确实在临时目录内
+        let canonical_dir = temp_dir
+            .canonicalize()
+            .map_err(|e| format!("解析临时目录失败: {}", e))?;
+        if !file_path.starts_with(&temp_dir) {
+            return Err("拒绝写入：目标路径越过临时目录".to_string());
+        }
+        let _ = canonical_dir;
+
         let decoded = BASE64
             .decode(base64_data)
             .map_err(|e| format!("Base64 解码失败: {}", e))?;
@@ -2797,6 +2811,45 @@ impl LanService {
         }
         Ok(sent_count)
     }
+}
+
+/// 净化用户提供的文件名，只保留最后一段普通文件名。
+///
+/// 拒绝：空、`.`、`..`、绝对路径、含任何路径分隔符（`/` 与 `\\`）、
+/// Windows 保留字符与控制字符。返回净化的文件名（不含目录）。
+///
+/// 为什么不能只靠 `Path::file_name()`：`Path::new("/etc/passwd").file_name()`
+/// 会返回 `passwd`，看起来"安全"，但原实现在**取 file_name 之前**就 `join` 了，
+/// 且 `PathBuf::join` 遇到绝对路径会整个替换前缀。所以必须在入口就拒绝路径形态，
+/// 而不是"从中取最后一段"——后者会把攻击者的写入位置从 `/etc/passwd` 静默降级成
+/// `temp/passwd`，看似安全，但掩盖了调用方已存在越权意图这一事实。
+pub fn sanitize_file_name(name: &str) -> Result<String, String> {
+    let raw = name.trim();
+    if raw.is_empty() {
+        return Err("拒绝写入：文件名不能为空".to_string());
+    }
+    if raw == "." || raw == ".." {
+        return Err("拒绝写入：文件名非法".to_string());
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return Err("拒绝写入：文件名不能包含路径分隔符".to_string());
+    }
+    // Windows 盘符形态（C:xxx）
+    if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
+        return Err("拒绝写入：文件名不能包含盘符".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("拒绝写入：文件名不能包含控制字符".to_string());
+    }
+    // Windows 保留字符（跨平台统一收紧，避免同一份代码在 Windows 上语义不同）
+    const RESERVED: [char; 9] = ['<', '>', ':', '"', '|', '?', '*', '\0', '\u{7f}'];
+    if raw.chars().any(|c| RESERVED.contains(&c)) {
+        return Err("拒绝写入：文件名包含非法字符".to_string());
+    }
+    if raw.len() > 200 {
+        return Err("拒绝写入：文件名过长".to_string());
+    }
+    Ok(raw.to_string())
 }
 
 /// 把「本次读到的字节数」限制在「声明的剩余字节数」之内。
@@ -3056,5 +3109,81 @@ mod chunk_clamp_tests {
     fn unknown_size_is_not_limited() {
         // file_size = 0 表示「大小未知」，保留原行为不做限制
         assert_eq!(clamp_chunk_to_remaining(65536, 0, 0), (65536, false));
+    }
+}
+
+#[cfg(test)]
+mod filename_sanitize_tests {
+    //! `lan_save_temp_file` 的文件名净化（H1 回归）。
+    //!
+    //! 该命令注册在 Web dispatch 且不在 `requires_admin` 名单里。
+    //! 原实现直接 `temp_dir.join(file_name)`：
+    //!   - `PathBuf::join` 遇到**绝对路径会整个替换前缀**；
+    //!   - `../` 也不会被拒绝。
+    //! 于是任一登录用户可向任意路径写任意内容（覆盖 `~/.ssh/authorized_keys` 即 RCE）。
+    use super::sanitize_file_name;
+
+    #[test]
+    fn rejects_path_traversal() {
+        for bad in [
+            "../../../.ssh/authorized_keys",
+            "../evil.sh",
+            "a/b",
+            "/etc/passwd",
+            "..",
+            ".",
+            "",
+            "   ",
+            "C:\\windows\\system32\\x",
+            "a/b/../../../c",
+        ] {
+            let got = sanitize_file_name(bad);
+            assert!(
+                got.is_err(),
+                "必须拒绝路径形态的文件名 '{}'，实际返回 {:?}",
+                bad,
+                got
+            );
+            let err = got.unwrap_err();
+            assert!(
+                err.contains("拒绝写入"),
+                "拒绝理由必须出自护栏（否则无法区分是护栏拦的还是环境问题）: {}",
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_chars_and_control_chars() {
+        for bad in ["a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b", "a\u{0}b", "a\u{7f}b"] {
+            assert!(sanitize_file_name(bad).is_err(), "应拒绝保留字符: {:?}", bad);
+        }
+    }
+
+    /// 正常文件名必须放行 —— 证明护栏不是"一律拒绝"。
+    #[test]
+    fn allows_normal_names() {
+        for ok in [
+            "report.pdf",
+            "a.b.c.txt",
+            "图片.png",
+            "file with spaces.doc",
+            "archive.tar.gz",
+            "-leading-dash.bin",
+        ] {
+            assert!(
+                sanitize_file_name(ok).is_ok(),
+                "正常文件名应放行: {:?}",
+                ok
+            );
+        }
+    }
+
+    /// 净化后返回值必须是**裸文件名**，不含任何目录成分。
+    #[test]
+    fn result_contains_no_path_separator() {
+        let name = sanitize_file_name("正常文件.txt").unwrap();
+        assert!(!name.contains('/'));
+        assert!(!name.contains('\\'));
     }
 }
