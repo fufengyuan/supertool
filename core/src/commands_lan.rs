@@ -40,7 +40,9 @@ pub fn init_lan_node_from_db(
         Ok(Some(id)) => id,
         Ok(None) => {
             let id = format!("user_{}", uuid::Uuid::new_v4().simple());
-            let _ = lan::save_lan_setting(&conn, "my_user_id", &id);
+            if let Err(e) = lan::save_lan_setting(&conn, "my_user_id", &id) {
+                log::warn!("[LAN] 保存 my_user_id 失败: {}", e);
+            }
             id
         }
         Err(e) => return Err(format!("读取 my_user_id 失败: {}", e)),
@@ -55,7 +57,9 @@ pub fn init_lan_node_from_db(
                         .map(|h| h.to_string_lossy().to_string())
                         .unwrap_or_else(|_| "User".to_string())
                 });
-            let _ = lan::save_lan_setting(&conn, "my_user_name", &name);
+            if let Err(e) = lan::save_lan_setting(&conn, "my_user_name", &name) {
+                log::warn!("[LAN] 保存 my_user_name 失败: {}", e);
+            }
             name
         }
         Err(e) => return Err(format!("读取 my_user_name 失败: {}", e)),
@@ -718,7 +722,13 @@ pub fn lan_get_messages_between(
                 Ok(msgs) => {
                     let data: Vec<serde_json::Value> = msgs
                         .into_iter()
-                        .map(|m| serde_json::to_value(m).unwrap_or_default())
+                        .filter_map(|m| match serde_json::to_value(&m) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                log::error!("[LAN] 消息序列化失败（{}）: {}", m.id, e);
+                                None
+                            }
+                        })
                         .collect();
                     serde_json::json!({ "success": true, "data": data })
                 }
@@ -909,7 +919,13 @@ pub fn lan_get_file_transfer_history(
                         .into_iter()
                         .skip(offset)
                         .take(limit)
-                        .map(|t| serde_json::to_value(t).unwrap_or_default())
+                        .filter_map(|t| match serde_json::to_value(&t) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            log::error!("[LAN] 传输记录序列化失败: {}", e);
+                            None
+                        }
+                    })
                         .collect();
                     serde_json::json!({ "success": true, "data": page })
                 }
@@ -919,7 +935,13 @@ pub fn lan_get_file_transfer_history(
             let transfers = lan.get_file_transfer_history(limit + offset, offset);
             let data: Vec<serde_json::Value> = transfers
                 .into_iter()
-                .map(|t| serde_json::to_value(t).unwrap_or_default())
+                .filter_map(|t| match serde_json::to_value(&t) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            log::error!("[LAN] 传输记录序列化失败: {}", e);
+                            None
+                        }
+                    })
                 .collect();
             serde_json::json!({ "success": true, "data": data })
         }
@@ -941,7 +963,13 @@ pub fn lan_get_logs(
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|e| serde_json::to_value(e).unwrap_or_default())
+            .filter_map(|e| match serde_json::to_value(&e) {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    log::error!("[LAN] 序列化失败: {}", err);
+                    None
+                }
+            })
             .collect();
         serde_json::json!({ "success": true, "data": page })
     });
@@ -1045,7 +1073,9 @@ pub fn lan_set_peer_remark(peer_id: String, remark: String) -> Result<serde_json
                 // 空备注 = 删除
                 let _ = conn.execute("DELETE FROM lan_settings WHERE key = ?1", rusqlite::params![key]);
             } else {
-                let _ = lan::save_lan_setting(&conn, &key, trimmed);
+                if let Err(e) = lan::save_lan_setting(&conn, &key, trimmed) {
+                    log::warn!("[LAN] 保存设置 {} 失败: {}", key, e);
+                }
             }
             serde_json::json!({ "success": true })
         } else {

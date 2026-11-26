@@ -744,7 +744,7 @@ impl LanService {
 
                 // Save peer to DB for persistence across restarts
                 if let Ok(conn) = db_conn.lock() {
-                    let _ = lan::insert_user(
+                    if let Err(e) = lan::insert_user(
                         &conn,
                         &crate::db::lan::LanUser {
                             id: peer_id.to_string(),
@@ -756,7 +756,11 @@ impl LanService {
                                 .to_string(),
                             is_online: true,
                         },
-                    );
+                    ) {
+                        // 持久化失败不影响本次发现，但要留痕：否则「重启后好友没了」
+                        // 这类问题完全无迹可循。
+                        log::warn!("[LAN] 保存发现的主机失败（{}）: {}", peer_id, e);
+                    }
                 }
 
                 // Get peer reference for further use
@@ -1145,7 +1149,9 @@ impl LanService {
                             completed_at: None,
                             local_user_id: Some(my_user_id.to_string()),
                         };
-                        let _ = lan::insert_file_transfer(&conn, &db_ft);
+                        if let Err(e) = lan::insert_file_transfer(&conn, &db_ft) {
+                            log::error!("[LAN] 保存文件传输记录失败（{}）: {}", db_ft.id, e);
+                        }
                     }
 
                     // Also write a chat_message entry for the file — content stores JSON metadata
@@ -1565,14 +1571,16 @@ impl LanService {
                             }
                             // Update DB
                             if let Ok(conn) = db_conn.lock() {
-                                let _ = lan::update_file_transfer(
+                                if let Err(e) = lan::update_file_transfer(
                                     &conn,
                                     file_id,
                                     "receiving",
                                     progress_pct,
                                     None,
                                     None,
-                                );
+                                ) {
+                                    log::error!("[LAN] 更新文件传输状态失败: {}", e);
+                                }
                             }
                             if let Some(em) = emitter {
                                 let _ = em.emit(
@@ -1638,14 +1646,16 @@ impl LanService {
         // Update DB
         if let Ok(conn) = db_conn.lock() {
             let completed_at = chrono::Utc::now().to_rfc3339();
-            let _ = lan::update_file_transfer(
+            if let Err(e) = lan::update_file_transfer(
                 &conn,
                 file_id,
                 "completed",
                 100,
                 Some(&save_path_str),
                 Some(&completed_at),
-            );
+            ) {
+                log::error!("[LAN] 更新文件传输状态失败: {}", e);
+            }
             // Also update the chat_message for this file — update content JSON with status+filePath
             let content_json = serde_json::json!({
                 "fileName": file_name,
@@ -1721,7 +1731,9 @@ impl LanService {
                 Self::add_log_static(log, "info", &format!("Peer offline: {0}", peer.id));
                 // Update DB
                 if let Ok(conn) = db_conn.lock() {
-                    let _ = lan::update_user_online_status(&conn, &peer.id, false);
+                    if let Err(e) = lan::update_user_online_status(&conn, &peer.id, false) {
+                        log::warn!("[LAN] 更新离线状态失败（{}）: {}", peer.id, e);
+                    }
                 }
                 // Emit lan-peer-lost event for frontend (with online=false so frontend keeps it)
                 if let Some(em) = emitter {
@@ -2075,14 +2087,18 @@ impl LanService {
     pub fn set_nickname(&self, name: String) {
         *self.nick_name.lock().unwrap() = name.clone();
         if let Ok(conn) = self.db_conn.lock() {
-            let _ = lan::save_lan_setting(&conn, &format!("nick_name:{}", self.user_id), &name);
+            if let Err(e) = lan::save_lan_setting(&conn, &format!("nick_name:{}", self.user_id), &name) {
+                log::warn!("[LAN] 保存昵称失败: {}", e);
+            }
         }
     }
 
     pub fn set_avatar(&self, avatar: String) {
         *self.avatar.lock().unwrap() = avatar.clone();
         if let Ok(conn) = self.db_conn.lock() {
-            let _ = lan::save_lan_setting(&conn, &format!("avatar:{}", self.user_id), &avatar);
+            if let Err(e) = lan::save_lan_setting(&conn, &format!("avatar:{}", self.user_id), &avatar) {
+                log::warn!("[LAN] 保存头像设置失败: {}", e);
+            }
         }
 
         // 如果是图片头像，广播给其他用户
@@ -2268,7 +2284,9 @@ impl LanService {
             local_user_id: Some(self.user_id.clone()),
         };
         if let Ok(conn) = self.db_conn.lock() {
-            let _ = lan::insert_file_transfer(&conn, &db_ft);
+            if let Err(e) = lan::insert_file_transfer(&conn, &db_ft) {
+                            log::error!("[LAN] 保存文件传输记录失败（{}）: {}", db_ft.id, e);
+                        }
         }
 
         // Also write a chat_message for this file — content stores JSON metadata like Electron
@@ -2382,7 +2400,9 @@ impl LanService {
                     }
                 }
                 if let Ok(conn) = db_conn.lock() {
-                    let _ = lan::update_file_transfer(&conn, &fid, "error", 0, None, None);
+                    if let Err(e) = lan::update_file_transfer(&conn, &fid, "error", 0, None, None) {
+                        log::error!("[LAN] 标记传输失败状态失败（{}）: {}", fid, e);
+                    }
                 }
                 if let Some(em) = send_emitter {
                     let _ = em.emit(
@@ -2481,14 +2501,16 @@ impl LanService {
                     }
                 }
                 if let Ok(conn) = db_conn.lock() {
-                    let _ = lan::update_file_transfer(
+                    if let Err(e) = lan::update_file_transfer(
                         &conn,
                         file_id,
                         "sending",
                         progress_pct,
                         None,
                         None,
-                    );
+                    ) {
+                        log::error!("[LAN] 更新文件传输状态失败: {}", e);
+                    }
                 }
                 if let Some(em) = emitter {
                     let _ = em.emit(
@@ -2517,14 +2539,16 @@ impl LanService {
 
         if let Ok(conn) = db_conn.lock() {
             let completed_at = chrono::Utc::now().to_rfc3339();
-            let _ = lan::update_file_transfer(
+            if let Err(e) = lan::update_file_transfer(
                 &conn,
                 file_id,
                 "completed",
                 100,
                 Some(file_path),
                 Some(&completed_at),
-            );
+            ) {
+                log::error!("[LAN] 更新文件传输状态失败: {}", e);
+            }
             // Update chat_message for this file — update content JSON with status
             let content_json = serde_json::json!({
                 "fileName": file_name,
