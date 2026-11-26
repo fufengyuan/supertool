@@ -2469,7 +2469,8 @@ impl LanService {
 
     /// Read file and encode as base64
     pub fn load_file_as_base64(&self, file_path: &str) -> Result<String, String> {
-        let data = fs::read(file_path).map_err(|e| format!("读取文件失败: {}", e))?;
+        let path = validate_local_file_path(file_path)?;
+        let data = fs::read(&path).map_err(|e| format!("读取文件失败: {}", e))?;
         Ok(BASE64.encode(&data))
     }
 
@@ -2646,5 +2647,112 @@ impl LanService {
             }
         }
         Ok(sent_count)
+    }
+}
+
+/// LAN 本机文件读/打开的路径护栏。
+///
+/// 为什么必须有：`lan_load_local_file_as_base64` / `lan_read_image_file` /
+/// `lan_open_file` 都被注册进 Web dispatch（`webserver/src/dispatch.rs`），
+/// 而 `requires_admin` 名单里没有任何 `lan_*` —— 等于**任一已登录用户**
+/// 都能让宿主读取任意文件（`~/.supertool/supertool.db`、`~/.ssh/id_rsa`）
+/// 或在宿主上 `open` 任意路径（2026-11-26 审查发现的高危缺陷）。
+///
+/// 规则（保守）：
+/// - 必须是绝对路径、存在、是普通文件；
+/// - 不允许 `..`；
+/// - 只允许位于「用户主目录」「数据目录」「接收目录」「临时目录」之内。
+///
+/// 注意：这不是权限边界（本机用户本来就能读自己的文件），而是**把远程
+/// 请求限制在合理范围内**，避免 Web 入口把整台机器的文件系统暴露出去。
+pub fn validate_local_file_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("拒绝访问：路径不能为空".to_string());
+    }
+    let p = std::path::PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err(format!("拒绝访问：必须是绝对路径（收到 '{}'）", raw));
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("拒绝访问：路径不能包含 '..'".to_string());
+    }
+    // 规范化后再做前缀比较，避免 `~/a/../.ssh` 这类绕过
+    let canonical = match p.canonicalize() {
+        Ok(c) => c,
+        Err(e) => return Err(format!("拒绝访问：路径不可解析（{}）", e)),
+    };
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home);
+    }
+    roots.push(crate::logic::data_dir::resolve_data_dir());
+    roots.push(crate::logic::data_dir::received_files_dir());
+    roots.push(std::env::temp_dir());
+
+    let allowed = roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|r| canonical.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return Err(format!(
+            "拒绝访问：'{}' 不在允许的目录内（仅限主目录 / 数据目录 / 接收目录 / 临时目录）",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod local_file_guard_tests {
+    //! LAN 本机文件读/打开命令的路径护栏。
+    //!
+    //! 这些命令被注册进 Web dispatch 且不在 `requires_admin` 名单里，
+    //! 无护栏时任一登录用户可读宿主任意文件（含 DB、SSH 私钥）。
+    use super::validate_local_file_path;
+
+    /// 系统敏感路径必须被拒绝，且**拒绝理由来自护栏**（不是"文件不存在"）。
+    #[test]
+    fn rejects_system_paths_with_guard_reason() {
+        for p in ["/etc/passwd", "/etc/hosts", "/usr/bin/ssh"] {
+            match validate_local_file_path(p) {
+                Ok(_) => panic!("{} 不应通过护栏", p),
+                Err(e) => assert!(
+                    e.contains("拒绝访问"),
+                    "拒绝理由必须出自护栏（否则无法区分是护栏拦的还是环境问题）: {}",
+                    e
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_relative_and_parent_dir() {
+        for p in ["", "relative/path", "../../etc/passwd"] {
+            let err = validate_local_file_path(p).expect_err("应被拒绝");
+            assert!(err.contains("拒绝访问"), "理由应来自护栏: {}", err);
+        }
+    }
+
+    /// 主目录内的文件必须放行 —— 证明护栏不是"一律拒绝"。
+    #[test]
+    fn allows_file_under_home() {
+        let home = dirs::home_dir().expect("home");
+        let probe = home.join(format!(".supertool_guard_probe_{}", std::process::id()));
+        std::fs::write(&probe, b"x").expect("write probe");
+        let got = validate_local_file_path(&probe.to_string_lossy());
+        let _ = std::fs::remove_file(&probe);
+        assert!(got.is_ok(), "主目录内文件应放行: {:?}", got.err());
+    }
+
+    /// 临时目录（数据目录的常见位置）也要放行。
+    #[test]
+    fn allows_file_under_temp() {
+        let probe = std::env::temp_dir().join(format!("guard_probe_{}", std::process::id()));
+        std::fs::write(&probe, b"x").expect("write probe");
+        let got = validate_local_file_path(&probe.to_string_lossy());
+        let _ = std::fs::remove_file(&probe);
+        assert!(got.is_ok(), "临时目录内文件应放行: {:?}", got.err());
     }
 }

@@ -650,10 +650,16 @@ pub fn lan_load_local_file_as_base64(file_path: String) -> Result<serde_json::Va
 
 pub fn lan_open_file(file_path: String) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] lan_open_file() called, path={}", file_path);
+    // 路径护栏：该命令在 Web dispatch 也注册，无护栏时任一登录用户可让宿主
+    // 打开任意路径（恶意文件 / 记事本炸弹）。2026-11-26 审查发现。
+    let safe = match crate::lan::validate_local_file_path(&file_path) {
+        Ok(p) => p,
+        Err(e) => return Ok(serde_json::json!({ "success": false, "error": e })),
+    };
     let result = if cfg!(target_os = "macos") {
-        Command::new("open").arg(&file_path).spawn()
+        Command::new("open").arg(&safe).spawn()
     } else {
-        Command::new("xdg-open").arg(&file_path).spawn()
+        Command::new("xdg-open").arg(&safe).spawn()
     };
     match result {
         Ok(_) => Ok(serde_json::json!({ "success": true })),
@@ -666,6 +672,9 @@ pub fn lan_open_file_folder(file_path: String) -> Result<serde_json::Value, Stri
         "[Tauri CMD] lan_open_file_folder() called, path={}",
         file_path
     );
+    if let Err(e) = crate::lan::validate_local_file_path(&file_path) {
+        return Ok(serde_json::json!({ "success": false, "error": e }));
+    }
     let folder_path = std::path::Path::new(&file_path)
         .parent()
         .map(|p| p.to_string_lossy().to_string())
