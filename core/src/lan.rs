@@ -1504,14 +1504,11 @@ impl LanService {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    // 读取量不得超过剩余应接收字节数
-                    let remain = file_size.saturating_sub(received);
-                    let take = if file_size > 0 && (n as u64) > remain {
+                    // 读取量不得超过剩余应接收字节数（纯函数，便于单测）
+                    let (take, over) = clamp_chunk_to_remaining(n, received, file_size);
+                    if over {
                         truncated = true;
-                        remain as usize
-                    } else {
-                        n
-                    };
+                    }
                     if let Err(e) = file.write_all(&buf[..take]) {
                         Self::add_log_static(log, "error", &format!("写入失败: {}", e));
                         break;
@@ -2802,6 +2799,26 @@ impl LanService {
     }
 }
 
+/// 把「本次读到的字节数」限制在「声明的剩余字节数」之内。
+///
+/// 返回 `(实际应写入的字节数, 是否发生越界截断)`。
+///
+/// 为什么需要它（2026-11-26 审查 H6）：接收循环原先只在 `read` 返回 0 或出错时退出，
+/// 对端可以谎报 `file_size=1` 然后持续发送数据，把接收目录所在的磁盘写满。
+/// 抽成纯函数是为了能直接单测边界（见 `chunk_clamp_tests`）。
+pub fn clamp_chunk_to_remaining(n: usize, received: u64, file_size: u64) -> (usize, bool) {
+    // file_size 未知（0）时不做限制——保留「大小未知的长消息」这条历史路径
+    if file_size == 0 {
+        return (n, false);
+    }
+    let remain = file_size.saturating_sub(received);
+    if (n as u64) > remain {
+        (remain as usize, true)
+    } else {
+        (n, false)
+    }
+}
+
 /// LAN 本机文件读/打开的路径护栏。
 ///
 /// 为什么必须有：`lan_load_local_file_as_base64` / `lan_read_image_file` /
@@ -3011,5 +3028,33 @@ mod receive_guard_tests {
         let got = validate_local_dir_path(&target.to_string_lossy());
         let _ = std::fs::remove_dir_all(&target);
         assert!(got.is_ok(), "临时目录应放行: {:?}", got.err());
+    }
+}
+
+#[cfg(test)]
+mod chunk_clamp_tests {
+    //! 接收文件时的「按声明大小截断」边界（H6 回归）。
+    use super::clamp_chunk_to_remaining;
+
+    #[test]
+    fn passes_through_when_within_declared_size() {
+        assert_eq!(clamp_chunk_to_remaining(100, 0, 1000), (100, false));
+        assert_eq!(clamp_chunk_to_remaining(100, 900, 1000), (100, false));
+    }
+
+    #[test]
+    fn clamps_when_exceeding_remaining() {
+        // 只剩 50 字节，却读到 100 → 只写 50，并标记越界
+        assert_eq!(clamp_chunk_to_remaining(100, 950, 1000), (50, true));
+        // 已收满：任何后续数据都截断为 0
+        assert_eq!(clamp_chunk_to_remaining(100, 1000, 1000), (0, true));
+        // 已超出（异常路径）：saturating 保证为 0 而不是下溢 panic
+        assert_eq!(clamp_chunk_to_remaining(10, 2000, 1000), (0, true));
+    }
+
+    #[test]
+    fn unknown_size_is_not_limited() {
+        // file_size = 0 表示「大小未知」，保留原行为不做限制
+        assert_eq!(clamp_chunk_to_remaining(65536, 0, 0), (65536, false));
     }
 }
