@@ -217,7 +217,7 @@ pub fn insert_message(conn: &Connection, msg: &LanMessage) -> Result<(), rusqlit
 
 // --- Chat Messages ---
 pub fn get_all_chat_messages(conn: &Connection) -> Result<Vec<ChatMessage>, rusqlite::Error> {
-    let mut stmt = conn.prepare("SELECT * FROM chat_messages ORDER BY createdAt DESC")?;
+    let mut stmt = conn.prepare("SELECT * FROM chat_messages ORDER BY createdAt DESC, rowid DESC")?;
     let rows = stmt.query_map([], |row| {
         Ok(ChatMessage {
             id: row.get("id")?,
@@ -306,7 +306,7 @@ pub fn get_messages_between(
     let mut stmt = conn.prepare(
         "SELECT * FROM chat_messages \
          WHERE (fromUserId = ?1 AND toUserId = ?2) OR (fromUserId = ?2 AND toUserId = ?1) \
-         ORDER BY createdAt DESC \
+         ORDER BY createdAt DESC, rowid DESC \
          LIMIT ?3 OFFSET ?4",
     )?;
     let rows = stmt.query_map(params![user1, user2, limit as i64, offset as i64], |row| {

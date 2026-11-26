@@ -554,8 +554,11 @@ pub fn lan_get_avatar_path(avatar: String) -> Result<serde_json::Value, String> 
 pub fn lan_set_receive_path(path: String) -> Result<serde_json::Value, String> {
     log::info!("[Tauri CMD] lan_set_receive_path() called");
     require_lan()?;
-    with_lan(|lan| lan.set_receive_path(path));
-    Ok(serde_json::json!({ "success": true }))
+    let result = with_lan(|lan| match lan.set_receive_path(path) {
+        Ok(()) => serde_json::json!({ "success": true }),
+        Err(e) => serde_json::json!({ "success": false, "error": e }),
+    });
+    Ok(result.unwrap_or(serde_json::json!({ "success": false, "error": "LAN 服务未启动" })))
 }
 
 pub fn lan_show_open_dialog_for_dirs() -> Result<serde_json::Value, String> {

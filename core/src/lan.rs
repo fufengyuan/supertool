@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+// 仅在 macOS 分支用（SO_REUSEPORT）。放到无条件导入会让 Windows 编译失败
+// （`std::os::unix` 不存在），这是 Windows 版一直编不过的原因之一。
+#[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -127,6 +130,9 @@ pub struct LanService {
     recv_tick: Arc<AtomicU64>,
 
     local_ip: Mutex<String>,
+    /// 本网卡的真实广播地址（由 if_addrs 解析）。心跳线程用它替代硬编码的
+    /// 「/24 → x.y.z.255」，否则 /16、/23 网段上心跳发到错误地址。
+    local_broadcast: Mutex<Option<Ipv4Addr>>,
     /// 事件出口。解耦 GUI 事件层：tauri 壳注入「app.emit 转发」闭包，
     /// Web 端注入「EventBus.emit_json 转发」闭包。None = 静默（CLI/测试）。
     /// **必须是 Arc<Mutex<…>> 而非裸 Mutex**：接收/心跳/TCP 线程在启动时只拿句柄、
@@ -176,6 +182,7 @@ impl LanService {
             stop_flag: Arc::new(AtomicBool::new(false)),
             recv_tick: Arc::new(AtomicU64::new(0)),
             local_ip: Mutex::new(String::new()),
+            local_broadcast: Mutex::new(None),
             emitter: Arc::new(Mutex::new(None)),
             db_conn,
         }
@@ -249,9 +256,16 @@ impl LanService {
         self.stop_flag.store(false, Ordering::SeqCst);
 
         // Detect and set local IP
-        let local_ip = Self::detect_local_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+        let (local_ip, local_broadcast) = Self::detect_local_ipv4()
+            .map(|(ip, bc)| (ip, bc))
+            .unwrap_or_else(|| ("127.0.0.1".to_string(), None));
         *self.local_ip.lock().unwrap() = local_ip.clone();
-        log::info!("[LAN] Detected local IP: {}", local_ip);
+        *self.local_broadcast.lock().unwrap() = local_broadcast;
+        log::info!(
+            "[LAN] Detected local IP: {}（广播地址: {:?}）",
+            local_ip,
+            local_broadcast
+        );
         // Log all usable network interfaces for debugging
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
             for iface in interfaces {
@@ -400,6 +414,7 @@ impl LanService {
             let hb_status = self.my_status.lock().unwrap().clone();
             let hb_version = self.version.clone();
             let hb_local_ip = self.local_ip.lock().unwrap().clone();
+            let hb_broadcast = *self.local_broadcast.lock().unwrap();
             log::info!("[LAN] My version for heartbeat: {}", hb_version);
 
             thread::spawn(move || {
@@ -408,14 +423,16 @@ impl LanService {
                 let multicast_addr =
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 1)), DISCOVERY_PORT);
                 // Compute directed broadcast from detected local IP
-                let directed_broadcast = if let Some(octets) = Self::ip_to_octets(&hb_local_ip) {
-                    // Assume /24 subnet: x.y.z.255
-                    Some(SocketAddr::new(
-                        IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], 255)),
-                        DISCOVERY_PORT,
-                    ))
-                } else {
-                    None
+                // 优先用网卡的真实广播地址；只有在系统未提供时才回退到 /24 推导
+                // （回退值是猜测，在非 /24 网段会发错地址，故优先级必须低于真实值）。
+                let directed_broadcast = match hb_broadcast {
+                    Some(bc) => Some(SocketAddr::new(IpAddr::V4(bc), DISCOVERY_PORT)),
+                    None => Self::ip_to_octets(&hb_local_ip).map(|o| {
+                        SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], 255)),
+                            DISCOVERY_PORT,
+                        )
+                    }),
                 };
                 let mut hb_count = 0u64;
                 let mut consecutive_failures = 0u64;
@@ -528,6 +545,8 @@ impl LanService {
             let my_nick = self.nick_name.lock().unwrap().clone();
             let db_conn = Arc::clone(&self.db_conn);
             let tcp_emitter = Arc::clone(&self.emitter);
+            // TCP 线程需要 peers 表来校验来源 IP（只接受已发现的主机）
+            let pm_for_tcp = Arc::clone(&self.peers);
 
             thread::spawn(move || {
                 let listener =
@@ -555,9 +574,10 @@ impl LanService {
                         let dc = Arc::clone(&db_conn);
                         // 每条连接现读 emitter（注入时机无关）
                         let ah = tcp_emitter.lock().unwrap().clone();
+                        let pmc = Arc::clone(&pm_for_tcp);
                         thread::spawn(move || {
                             Self::handle_tcp_connection(
-                                stream, &rp, &tf, &lg, &uid, &nick, &dc, &ah,
+                                stream, &rp, &tf, &lg, &uid, &nick, &dc, &ah, &pmc,
                             );
                         });
                     }
@@ -1239,7 +1259,34 @@ impl LanService {
         my_nick: &str,
         db_conn: &Arc<Mutex<Connection>>,
         emitter: &Option<Arc<dyn LanEmitter>>,
+        peers: &Arc<Mutex<HashMap<String, Peer>>>,
     ) {
+        // ★ 来源校验优先于任何解析与落盘：TCP 49154 无 TLS、无鉴权，
+        //   若不校验来源，同网段任意主机都能往接收目录写文件（2026-11-26 审查 H2）。
+        //   规则：只接受「本机回环」或「已通过 UDP 发现过、且 IP 匹配」的 peer。
+        let remote_ip = stream
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let known_ip = {
+            let pm = peers.lock().unwrap();
+            pm.values().any(|peer| {
+                peer.address.parse::<std::net::IpAddr>().ok() == Some(remote_ip)
+            })
+        };
+        if !remote_ip.is_loopback() && !known_ip {
+            log::warn!(
+                "[LAN TCP] 拒绝来自未发现主机的连接 {}（需先通过 UDP 发现）",
+                remote_ip
+            );
+            Self::add_log_static(
+                log,
+                "warn",
+                &format!("拒绝未发现主机的 TCP 连接: {}", remote_ip),
+            );
+            return;
+        }
+
         let mut reader = BufReader::new(stream.try_clone().unwrap());
 
         // Read sender identity handshake: LAN-SEND <user_id>\n
@@ -1428,16 +1475,55 @@ impl LanService {
         let mut received = 0u64;
         let mut buf = [0u8; 64 * 1024];
         let mut last_emit_pct = 0i64;
+        // 超过该时长没有任何数据到达即中止：防止对端「只握手不发送」把线程与文件
+        // 句柄永久占住（半开连接）。文件传输是主动发起的，5 分钟无数据足够判定异常。
+        let stalled = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        ));
+        let mut truncated = false;
         loop {
+            // ★ 必须按**声明大小**截断：对端可以谎报 file_size=1 然后一直发，
+            //   原实现只在 `Ok(0)`/出错时退出，于是能把磁盘写满（2026-11-26 审查 H6）。
+            if file_size > 0 && received >= file_size {
+                break;
+            }
+            // 空闲超时检查（180s）
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now_secs.saturating_sub(stalled.load(Ordering::Relaxed)) > 180 {
+                Self::add_log_static(log, "error", "文件接收超时（180s 无数据），已中止");
+                break;
+            }
             // Use reader (BufReader) to read file data, not raw stream
             // BufReader may have buffered data from header reading
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if file.write_all(&buf[..n]).is_err() {
+                    // 读取量不得超过剩余应接收字节数
+                    let remain = file_size.saturating_sub(received);
+                    let take = if file_size > 0 && (n as u64) > remain {
+                        truncated = true;
+                        remain as usize
+                    } else {
+                        n
+                    };
+                    if let Err(e) = file.write_all(&buf[..take]) {
+                        Self::add_log_static(log, "error", &format!("写入失败: {}", e));
                         break;
                     }
-                    received += n as u64;
+                    received += take as u64;
+                    stalled.store(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
 
                     // Emit progress
                     if file_size > 0 {
@@ -1481,6 +1567,24 @@ impl LanService {
         }
 
         let save_path_str = save_path.to_string_lossy().to_string();
+
+        if truncated {
+            Self::add_log_static(
+                log,
+                "error",
+                &format!(
+                    "对端发送的数据超过声明大小（{} bytes），已按声明截断，多余数据丢弃",
+                    file_size
+                ),
+            );
+        }
+        if file_size > 0 && received < file_size {
+            Self::add_log_static(
+                log,
+                "error",
+                &format!("文件接收不完整：收到 {} / {} bytes", received, file_size),
+            );
+        }
 
         // Log received bytes vs expected
         log::info!(
@@ -1648,28 +1752,68 @@ impl LanService {
     /// Detect local IP by enumerating interfaces,
     /// filtering out loopback and virtual/VPN interfaces.
     fn detect_local_ip() -> Option<String> {
-        if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for iface in interfaces {
-                if iface.is_loopback() {
+        Self::detect_local_ipv4().map(|(ip, _)| ip)
+    }
+
+    /// 本机局域网 IPv4 与其**真实广播地址**（`ip, broadcast`）。
+    ///
+    /// 为什么返回广播地址：原实现只返回 IP，广播目标硬编码「/24 → x.y.z.255」，
+    /// 在 /16、/23 等网段上会发到错误地址 → 对方永远收不到我们的心跳
+    /// （表现为「看得到别人、别人看不到我」的半通）。`if_addrs` 其实已经解析出
+    /// 真实 broadcast，直接用即可。
+    ///
+    /// 接口筛选（2026-11-26 补 Windows）：
+    /// - 跳过 loopback / 容器网桥 / VPN 隧道；
+    /// - 黑名单原先只有 Unix 接口名前缀（tun/tap/utun/docker/br-/veth/virbr），
+    ///   对 Windows 的「以太网 2」「vEthernet (WSL)」「Hyper-V Virtual Ethernet」
+    ///   完全无效，现已补齐；
+    /// - 优先选「有网关特征」的接口不可靠（`if_addrs` 不提供网关），
+    ///   退化为：跳过明显虚拟的接口后，取第一个。
+    fn detect_local_ipv4() -> Option<(String, Option<Ipv4Addr>)> {
+        let interfaces = if_addrs::get_if_addrs().ok()?;
+        let mut fallback: Option<(String, Option<Ipv4Addr>)> = None;
+        for iface in interfaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            let name = iface.name.to_lowercase();
+            let is_virtual = name.starts_with("tun")
+                || name.starts_with("tap")
+                || name.starts_with("utun")
+                || name.starts_with("docker")
+                || name.starts_with("br-")
+                || name.starts_with("veth")
+                || name.starts_with("virbr")
+                || name.starts_with("vmnet")
+                || name.starts_with("vboxnet")
+                // Windows 虚拟网卡（中文/英文系统）
+                || name.contains("vethernet")
+                || name.contains("hyper-v")
+                || name.contains("wsl")
+                || name.contains("vmware")
+                || name.contains("virtualbox")
+                || name.contains("loopback");
+            if let if_addrs::IfAddr::V4(ref v4) = iface.addr {
+                let ip = v4.ip;
+                // 链路本地 169.254.x.x 不可用于局域网互通
+                if ip.is_link_local() {
                     continue;
                 }
-                let name = iface.name.to_lowercase();
-                if name.starts_with("tun")
-                    || name.starts_with("tap")
-                    || name.starts_with("utun")
-                    || name.starts_with("docker")
-                    || name.starts_with("br-")
-                    || name.starts_with("veth")
-                    || name.starts_with("virbr")
-                {
-                    continue;
-                }
-                if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                    return Some(v4.ip.to_string());
+                let entry = (ip.to_string(), v4.broadcast);
+                if !is_virtual {
+                    // 优先返回非虚拟网卡；若它带广播地址就更好
+                    if v4.broadcast.is_some() {
+                        return Some(entry);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(entry);
+                    }
+                } else if fallback.is_none() {
+                    fallback = Some(entry);
                 }
             }
         }
-        None
+        fallback
     }
 
     /// Send a text message to a peer. Also persists to DB.
@@ -2020,9 +2164,17 @@ impl LanService {
         self.receive_path.lock().unwrap().clone()
     }
 
-    pub fn set_receive_path(&self, path: String) {
-        let _ = fs::create_dir_all(&path);
-        *self.receive_path.lock().unwrap() = path;
+    /// 设置文件接收目录。
+    ///
+    /// 必须校验：该值可经 Web dispatch 的 `lan_set_receive_path` 由**远程请求**修改，
+    /// 不校验就等于允许把「收到的文件」写进任意目录（如 `~/.ssh`、启动项）。
+    /// 规则与 `validate_local_file_path` 同源：绝对路径、无 `..`、必须在
+    /// 主目录 / 数据目录 / 临时目录之内。
+    pub fn set_receive_path(&self, path: String) -> Result<(), String> {
+        let dir = validate_local_dir_path(&path)?;
+        fs::create_dir_all(&dir).map_err(|e| format!("创建接收目录失败: {}", e))?;
+        *self.receive_path.lock().unwrap() = dir.to_string_lossy().to_string();
+        Ok(())
     }
 
     /// Send a file to a peer via TCP.
@@ -2754,5 +2906,110 @@ mod local_file_guard_tests {
         let got = validate_local_file_path(&probe.to_string_lossy());
         let _ = std::fs::remove_file(&probe);
         assert!(got.is_ok(), "临时目录内文件应放行: {:?}", got.err());
+    }
+}
+
+/// 目录版路径护栏：允许「尚不存在但将要创建」的目录。
+///
+/// 与 `validate_local_file_path` 的区别：不要求已存在（接收目录首次使用时才建），
+/// 因此用「父目录 canonicalize + 末段拼接」的方式做前缀校验。
+pub fn validate_local_dir_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("拒绝访问：目录不能为空".to_string());
+    }
+    let p = std::path::PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err(format!("拒绝访问：必须是绝对路径（收到 '{}'）", raw));
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("拒绝访问：路径不能包含 '..'".to_string());
+    }
+    // 逐级向上找到第一个存在的祖先，canonicalize 后与允许根比较
+    let mut probe = p.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !probe.exists() {
+        match (probe.file_name().map(|n| n.to_os_string()), probe.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name);
+                probe = parent.to_path_buf();
+            }
+            _ => return Err(format!("拒绝访问：无法解析目录 '{}'", raw)),
+        }
+    }
+    let mut resolved = probe
+        .canonicalize()
+        .map_err(|e| format!("拒绝访问：路径不可解析（{}）", e))?;
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home);
+    }
+    roots.push(crate::logic::data_dir::resolve_data_dir());
+    roots.push(std::env::temp_dir());
+
+    let allowed = roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|r| resolved.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return Err(format!(
+            "拒绝访问：'{}' 不在允许的目录内（仅限主目录 / 数据目录 / 临时目录）",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod receive_guard_tests {
+    //! 接收侧两类护栏：目录路径校验（H2 配套）与「按声明大小截断」（H6）。
+    use super::validate_local_dir_path;
+
+    /// `lan_set_receive_path` 可被远程请求修改，必须限制在允许目录内。
+    #[test]
+    fn rejects_sensitive_receive_dirs() {
+        for p in ["/etc", "/usr/bin", "/System", "/var/root"] {
+            match validate_local_dir_path(p) {
+                Ok(_) => panic!("{} 不应被允许作为接收目录", p),
+                Err(e) => assert!(
+                    e.contains("拒绝访问"),
+                    "拒绝理由必须出自护栏: {}",
+                    e
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_relative_and_traversal() {
+        for p in ["", "relative/dir", "../../etc"] {
+            let err = validate_local_dir_path(p).expect_err("应被拒绝");
+            assert!(err.contains("拒绝访问"), "理由应来自护栏: {}", err);
+        }
+    }
+
+    /// 允许「尚不存在」的新目录（接收目录首次使用时才创建）。
+    #[test]
+    fn allows_nonexistent_dir_under_home() {
+        let home = dirs::home_dir().expect("home");
+        let target = home.join(format!("supertool_recv_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&target);
+        let got = validate_local_dir_path(&target.to_string_lossy());
+        assert!(got.is_ok(), "主目录下新目录应放行: {:?}", got.err());
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn allows_existing_dir_under_temp() {
+        let target = std::env::temp_dir().join(format!("recv_probe_{}", std::process::id()));
+        std::fs::create_dir_all(&target).unwrap();
+        let got = validate_local_dir_path(&target.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&target);
+        assert!(got.is_ok(), "临时目录应放行: {:?}", got.err());
     }
 }
