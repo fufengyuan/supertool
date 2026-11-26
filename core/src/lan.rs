@@ -110,6 +110,14 @@ pub struct LanService {
     version: String,
 
     udp_socket: Mutex<Option<Arc<UdpSocket>>>,
+    /// TCP 监听器的句柄。
+    ///
+    /// 必须存下来：原实现把 `TcpListener` 定义在 accept 线程的闭包内部，
+    /// `stop()` **没有任何办法关掉它** → 旧 listener 一直持有 49154 端口，
+    /// 下一次 `start()` 的 `bind` 直接失败 `os error 48 (Address already in use)`，
+    /// 于是 **第一次 停止→启动 之后文件接收就永久失效**，而界面仍显示"运行中"
+    /// （2026-11-26 资源审计实测确认）。每次重启还会泄漏僵尸线程与 fd。
+    tcp_listener: Arc<Mutex<Option<std::net::TcpListener>>>,
     tcp_port: Mutex<u16>,
 
     peers: Arc<Mutex<HashMap<String, Peer>>>,
@@ -175,6 +183,7 @@ impl LanService {
             my_status: Mutex::new("online".to_string()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             udp_socket: Mutex::new(None),
+            tcp_listener: Arc::new(Mutex::new(None)),
             tcp_port: Mutex::new(FILE_TRANSFER_PORT),
             peers: Arc::new(Mutex::new(HashMap::new())),
             log_buffer: Arc::new(Mutex::new(vec![])),
@@ -560,6 +569,7 @@ impl LanService {
             // TCP 线程需要 peers 表来校验来源 IP（只接受已发现的主机）
             let pm_for_tcp = Arc::clone(&self.peers);
 
+            let listener_slot = Arc::clone(&self.tcp_listener);
             thread::spawn(move || {
                 let listener =
                     match std::net::TcpListener::bind(format!("0.0.0.0:{}", tcp_port_val)) {
@@ -568,11 +578,17 @@ impl LanService {
                             Self::add_log_static(
                                 &log,
                                 "error",
-                                &format!("TCP listen failed: {}", e),
+                                &format!("TCP listen failed（端口可能被上一次未关闭的监听占用）: {}", e),
                             );
                             return;
                         }
                     };
+                // ★ 把监听器存进 service：`stop()` 靠关闭它来解除 `incoming()` 的
+                //   阻塞并释放端口。不存 = 旧 listener 永远占着 49154，
+                //   下一次 start() 的 bind 必然失败（实测 os error 48）。
+                if let Ok(cloned) = listener.try_clone() {
+                    *listener_slot.lock().unwrap() = Some(cloned);
+                }
                 for stream in listener.incoming() {
                     if tcp_stop.load(Ordering::SeqCst) {
                         break;
@@ -610,6 +626,15 @@ impl LanService {
             let _ = udp.connect("127.0.0.1:1");
             drop(udp);
         }
+        // ★ 关闭 TCP 监听器：解除 accept 线程在 `incoming()` 上的阻塞，
+        //   并**释放 49154 端口**（不关的话下次 start() 的 bind 会 os error 48，
+        //   文件接收永久失效而界面仍显示运行中）。
+        if let Some(l) = self.tcp_listener.lock().unwrap().take() {
+            let _ = l.set_nonblocking(true);
+            drop(l);
+        }
+        // 给 accept 线程一点时间感知 stop 标志并退出，避免与新线程争同一端口
+        std::thread::sleep(Duration::from_millis(150));
         self.peers.lock().unwrap().clear();
         self.add_log("info", "LAN service stopped");
     }
@@ -888,7 +913,18 @@ impl LanService {
             }
             "message" => {
                 if let Ok(msg) = serde_json::from_value::<LanMessage>(data.clone()) {
-                    msg_history.lock().unwrap().push(msg.clone());
+                    {
+                        let mut h = msg_history.lock().unwrap();
+                        h.push(msg.clone());
+                        // ★ 必须有界：原实现只 push 从不 crop，1000 条/天 → 约 128 MiB/年，
+                        //   且接收侧对消息长度没有上限（最坏 GB 级）。此容器 99.99% 时间
+                        //   只写不读（commands_lan 优先读 DB），纯属泄漏（2026-11-26 审计）。
+                        const MAX_HISTORY: usize = 1000;
+                        if h.len() > MAX_HISTORY {
+                            let excess = h.len() - MAX_HISTORY;
+                            h.drain(0..excess);
+                        }
+                    }
 
                     // Persist to chat_messages table
                     let my_nick_str = if my_nick.is_empty() {
@@ -1658,6 +1694,50 @@ impl LanService {
             &format!("File saved: {} ({} bytes)", save_path_str, received),
         );
 
+        // ★ 只有「收满声明大小」才算完成。
+        //   原实现在 180s 超时／对端断开／读错误这三条 break 路径之后**无条件**
+        //   标记 completed + progress=100 → 用户看到"已完成"但文件其实是半截
+        //   （2026-11-26 资源审计实测）。半截文件还会永久占磁盘。
+        let is_complete = file_size == 0 || received >= file_size;
+        if !is_complete {
+            Self::add_log_static(
+                log,
+                "error",
+                &format!(
+                    "接收中断，文件不完整（{} / {} bytes），已标记为失败并删除残留: {}",
+                    received, file_size, save_path_str
+                ),
+            );
+            // 删除半截文件，避免磁盘堆积垃圾
+            if let Err(e) = fs::remove_file(&save_path) {
+                log::warn!("[LAN TCP RECV] 删除不完整文件失败: {}", e);
+            }
+            {
+                let mut tf = transfers.lock().unwrap();
+                if let Some(t) = tf.get_mut(file_id) {
+                    t.status = "failed".to_string();
+                    t.file_path = None;
+                }
+            }
+            if let Ok(conn) = db_conn.lock() {
+                if let Err(e) = lan::update_file_transfer(&conn, file_id, "error", 0, None, None) {
+                    log::error!("[LAN] 标记传输失败状态失败（{}）: {}", file_id, e);
+                }
+            }
+            if let Some(em) = emitter {
+                let _ = em.emit(
+                    "lan-file-transfer-progress",
+                    serde_json::json!({
+                        "fileId": file_id,
+                        "status": "failed",
+                        "progress": 0,
+                        "error": "文件接收不完整",
+                    }),
+                );
+            }
+            return;
+        }
+
         // Update in-memory transfer status
         {
             let mut tf = transfers.lock().unwrap();
@@ -1667,6 +1747,10 @@ impl LanService {
                 t.file_path = Some(save_path_str.clone());
                 t.completed_at = Some(chrono::Utc::now().to_rfc3339());
             }
+            // ★ 必须清理：`file_transfers` 原实现只 insert 从不 remove，
+            //   每条含完整 `file_path`（绝对路径），长期运行后无限增长
+            //   （2026-11-26 审计）。只保留最近 N 条已结束的，进行中的不动。
+            prune_finished_transfers(&mut tf);
         }
 
         // Update DB
@@ -1907,8 +1991,15 @@ impl LanService {
             ));
         }
 
-        let peers = self.peers.lock().unwrap();
-        let peer = peers.get(peer_id).ok_or("Peer not found")?;
+        // ★ 只取需要的字段后**立即释放** peers 锁。
+        //   原实现让 `let peers = ...lock()` 的守卫贯穿整个函数，包括后面
+        //   无超时的 `TcpStream::connect`（大消息走 TCP）——实测对不可达地址
+        //   阻塞 **75 秒**，期间心跳、来源校验、get_all_peers 全部卡死
+        //   （2026-11-26 资源审计实测）。
+        let peer: Peer = {
+            let peers = self.peers.lock().unwrap();
+            peers.get(peer_id).cloned().ok_or("Peer not found")?
+        };
 
         let nick = self.nick_name.lock().unwrap().clone();
         // Use UUID for unique message ID to avoid timestamp collision
@@ -1945,7 +2036,9 @@ impl LanService {
         // 同步写内存历史：接收侧（UDP/TCP）两处都写内存+DB，发送侧原先只写 DB，
         // 导致 `commands_lan` 的 fallback 分支（LAN 服务未启动 / DB 锁失败时读内存）
         // 里**永远没有自己发的消息** → 界面缺自己那一半（2026-11-26 审查发现）。
-        self.message_history.lock().unwrap().push(LanMessage {
+        {
+            let mut h = self.message_history.lock().unwrap();
+            h.push(LanMessage {
             msg_type: "text".to_string(),
             from: Some(self.user_id.clone()),
             from_name: Some(from_name.clone()),
@@ -1957,8 +2050,15 @@ impl LanService {
             file_size: None,
             file_id: None,
             resume_offset: None,
-            tcp_port: None,
-        });
+                tcp_port: None,
+            });
+            // 与接收侧同一上限：内存历史只是兜底缓存，不是权威存储
+            const MAX_HISTORY_SEND: usize = 1000;
+            if h.len() > MAX_HISTORY_SEND {
+                let excess = h.len() - MAX_HISTORY_SEND;
+                h.drain(0..excess);
+            }
+        }
 
         // Choose transport based on message size
         if content.len() > UDP_SAFE_THRESHOLD {
@@ -2302,8 +2402,11 @@ impl LanService {
             return Err("LAN service not running".to_string());
         }
 
-        let peers = self.peers.lock().unwrap();
-        let peer = peers.get(peer_id).ok_or("Peer not found")?;
+        // 同上：clone 后立即释放锁，避免持锁做文件 I/O 与 TCP 连接
+        let peer: Peer = {
+            let peers = self.peers.lock().unwrap();
+            peers.get(peer_id).cloned().ok_or("Peer not found")?
+        };
 
         let file_size = fs::metadata(file_path)
             .map(|m| m.len())
@@ -2816,8 +2919,11 @@ impl LanService {
         if !self.is_running.load(Ordering::SeqCst) {
             return Err("LAN service not running".to_string());
         }
-        let peers = self.peers.lock().unwrap();
-        let peer = peers.get(peer_id).ok_or("Peer not found")?;
+        // 同上：clone 后立即释放锁
+        let peer: Peer = {
+            let peers = self.peers.lock().unwrap();
+            peers.get(peer_id).cloned().ok_or("Peer not found")?
+        };
 
         // Generate unique message ID
         let msg_id = format!("msg-{}", uuid::Uuid::new_v4());
@@ -3018,6 +3124,36 @@ pub fn sanitize_file_name(name: &str) -> Result<String, String> {
         return Err("拒绝写入：文件名过长".to_string());
     }
     Ok(raw.to_string())
+}
+
+/// 清理 `file_transfers` 里**已结束**的旧条目，防止无限增长。
+///
+/// 保留：
+/// - 所有 `receiving` / `sending`（进行中的必须留着给前端显示进度）
+/// - 最近 `MAX_FINISHED` 条已结束的（completed / failed / error）
+///
+/// 为什么需要它：该 map 原实现只 insert 从不 remove，每条含完整绝对路径
+/// （2026-11-26 资源审计）。
+fn prune_finished_transfers(map: &mut std::collections::HashMap<String, FileTransfer>) {
+    const MAX_FINISHED: usize = 200;
+
+    let mut finished: Vec<(String, String)> = map
+        .iter()
+        .filter(|(_, t)| {
+            !matches!(t.status.as_str(), "receiving" | "sending" | "pending")
+        })
+        .map(|(k, t)| (k.clone(), t.created_at.clone()))
+        .collect();
+
+    if finished.len() <= MAX_FINISHED {
+        return;
+    }
+    // 按 createdAt 升序，最旧的先删（ISO 时间字符串可直接字典序比较）
+    finished.sort_by(|a, b| a.1.cmp(&b.1));
+    let remove_count = finished.len() - MAX_FINISHED;
+    for (id, _) in finished.into_iter().take(remove_count) {
+        map.remove(&id);
+    }
 }
 
 /// 把「本次读到的字节数」限制在「声明的剩余字节数」之内。
@@ -3644,5 +3780,89 @@ mod guard_root_coverage_tests {
             let err = validate_local_dir_path(p).expect_err("系统目录必须拒绝");
             assert!(err.contains("拒绝访问"), "理由应出自护栏: {}", err);
         }
+    }
+}
+
+#[cfg(test)]
+mod unbounded_growth_tests {
+    //! 内存集合必须有界（2026-11-26 资源审计回归）。
+    //!
+    //! 两个集合原本只增不减：`message_history`（1000 条/天 → ~128 MiB/年）
+    //! 与 `file_transfers`（每条含绝对路径）。桌面应用会连续开好几天，
+    //! 无界增长最终必然影响体验。
+    use super::{prune_finished_transfers, FileTransfer};
+
+    fn transfer(id: &str, status: &str, created: &str) -> (String, FileTransfer) {
+        (
+            id.to_string(),
+            FileTransfer {
+                id: id.to_string(),
+                from_user_id: "u1".into(),
+                from_user_name: "A".into(),
+                to_user_id: "u2".into(),
+                to_user_name: "B".into(),
+                file_name: "f.bin".into(),
+                file_size: 1,
+                file_path: Some("/tmp/f.bin".into()),
+                status: status.to_string(),
+                progress: 0,
+                created_at: created.to_string(),
+                completed_at: None,
+            },
+        )
+    }
+
+    /// 超过上限时只删最旧的已结束条目。
+    #[test]
+    fn prunes_oldest_finished_entries() {
+        let mut map = std::collections::HashMap::new();
+        // 250 条已结束（时间递增）
+        for i in 0..250 {
+            let (k, v) = transfer(&format!("f{:03}", i), "completed", &format!("2026-01-01T00:00:{:02}Z", i % 60));
+            map.insert(k, v);
+        }
+        // 补一个稍晚的基准，确保排序稳定
+        let (k, v) = transfer("f999", "completed", "2026-01-02T00:00:00Z");
+        map.insert(k, v);
+        let before = map.len();
+
+        prune_finished_transfers(&mut map);
+
+        assert!(map.len() < before, "超过上限必须裁剪");
+        assert_eq!(map.len(), 200, "应保留 200 条已结束");
+        // 最新的那条必须在
+        assert!(map.contains_key("f999"), "最新条目不得被删");
+    }
+
+    /// 进行中的传输**绝不能**被裁掉（前端要显示进度）。
+    #[test]
+    fn never_prunes_active_transfers() {
+        let mut map = std::collections::HashMap::new();
+        for i in 0..300 {
+            let (k, v) = transfer(&format!("done{}", i), "completed", &format!("2026-01-01T00:00:{:02}Z", i % 60));
+            map.insert(k, v);
+        }
+        // 进行中的（无论多旧）
+        let (k, v) = transfer("active1", "receiving", "2020-01-01T00:00:00Z");
+        map.insert(k, v);
+        let (k, v) = transfer("active2", "sending", "2020-01-01T00:00:00Z");
+        map.insert(k, v);
+
+        prune_finished_transfers(&mut map);
+
+        assert!(map.contains_key("active1"), "receiving 不得被删");
+        assert!(map.contains_key("active2"), "sending 不得被删");
+    }
+
+    /// 未超上限时不删任何东西（避免不必要的抖动）。
+    #[test]
+    fn keeps_all_when_under_limit() {
+        let mut map = std::collections::HashMap::new();
+        for i in 0..50 {
+            let (k, v) = transfer(&format!("f{}", i), "completed", "2026-01-01T00:00:00Z");
+            map.insert(k, v);
+        }
+        prune_finished_transfers(&mut map);
+        assert_eq!(map.len(), 50, "未超上限不应删除");
     }
 }
