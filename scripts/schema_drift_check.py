@@ -80,7 +80,12 @@ def main() -> int:
             return 1
 
         fresh = sqlite3.connect(fresh_path)
-        real = sqlite3.connect(real_path)
+        # ★ 必须以只读方式打开真实库：
+        #   默认 connect() 是读写模式，即使只 SELECT 也会创建 -journal/-wal 并在
+        #   异常退出时可能留下锁文件；审计脚本绝不该有写真实数据的可能
+        #   （2026-11-26 审查发现）。用 URI + mode=ro 显式只读。
+        real_uri = f"file:{real_path}?mode=ro"
+        real = sqlite3.connect(real_uri, uri=True)
         ft, rt = tables(fresh), tables(real)
 
         print(f"新建库表数 {len(ft)}   真库表数 {len(rt)}")
