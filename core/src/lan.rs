@@ -128,6 +128,9 @@ pub struct LanService {
     /// （2026-11-26 真实故障：一条中文消息触发字节切片 panic，接收线程死亡后再不复活）。
     /// 有了这个计数，`ensure_running()` 才能识别「线程已死但标志还在」，进而真正重启。
     recv_tick: Arc<AtomicU64>,
+    /// 接收线程**最后一次**完成循环轮次的时间戳（Unix 秒）。
+    /// 配合 `recv_tick` 实现**非阻塞**的线程存活判定（见 `receive_thread_alive`）。
+    recv_tick_ts: Arc<AtomicU64>,
 
     local_ip: Mutex<String>,
     /// 本网卡的真实广播地址（由 if_addrs 解析）。心跳线程用它替代硬编码的
@@ -181,6 +184,7 @@ impl LanService {
             is_running: AtomicBool::new(false),
             stop_flag: Arc::new(AtomicBool::new(false)),
             recv_tick: Arc::new(AtomicU64::new(0)),
+            recv_tick_ts: Arc::new(AtomicU64::new(0)),
             local_ip: Mutex::new(String::new()),
             local_broadcast: Mutex::new(None),
             emitter: Arc::new(Mutex::new(None)),
@@ -299,6 +303,7 @@ impl LanService {
         let recv_udp = Arc::clone(&udp);
         let recv_local_ip = local_ip.clone();
         let recv_tick = Arc::clone(&self.recv_tick);
+        let recv_tick_ts = Arc::clone(&self.recv_tick_ts);
         thread::spawn(move || {
             let mut buf = [0u8; 65536];
             let mut recv_count = 0u64;
@@ -399,8 +404,15 @@ impl LanService {
                     log::error!("[UDP RECV] 循环体 panic 已隔离，接收线程继续运行");
                     thread::sleep(Duration::from_millis(50));
                 }
-                // 心跳递增：让 ensure_running() 能判断「线程还活着」
+                // 心跳：让 ensure_running() 能**无阻塞**判断「线程还活着」
                 recv_tick.fetch_add(1, Ordering::Relaxed);
+                recv_tick_ts.store(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    Ordering::Relaxed,
+                );
             }
         });
 
@@ -606,15 +618,29 @@ impl LanService {
         self.is_running.load(Ordering::SeqCst)
     }
 
-    /// 接收线程是否还活着：`recv_tick` 在观察窗口内是否增长。
+    /// 接收线程是否还活着。
     ///
-    /// 接收循环即使没收到包也会每轮递增（一次 recv 超时约 100ms），
-    /// 因此 1.2 秒内不增长即可判定线程已死。窗口取 1.2s 是为了容纳
-    /// 调度抖动与 `thread::sleep(100ms)` 的累加误差。
+    /// **必须是非阻塞的**：`ensure_running()` 会被 `commands_lan` 在**持有全局
+    /// LAN 锁**的情况下调用（`with_lan(|lan| lan.ensure_running())`），若这里
+    /// sleep 600ms 取样，所有其他 LAN 命令都会被连带阻塞——界面点一下就会卡住
+    /// （2026-11-26 自查发现，属修复时引入的新问题）。
+    ///
+    /// 改为记录「上次 tick 变化的时间戳」：接收循环每轮都会 `recv_tick += 1`
+    /// 并刷新该时间戳（无需外部轮询）。这里只读两个原子量做算术判断，零等待。
+    ///
+    /// 判定阈值取 3 秒：接收循环每轮约 100ms（recv 超时），3 秒 = 30 轮，
+    /// 足以容纳调度抖动，又能在真正卡死后 3 秒内被发现。
     pub fn receive_thread_alive(&self) -> bool {
-        let before = self.recv_tick.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(600));
-        (self.recv_tick.load(Ordering::Relaxed) - before) >= 3
+        // 从未启动过（tick 为 0 且没有心跳时间戳）→ 视为不存活，交给 start()
+        let last = self.recv_tick_ts.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now.saturating_sub(last) <= 3
     }
 
     /// 确保服务在运行：未启动或启动后异常停止时重新拉起（重连保障）。
@@ -2036,24 +2062,64 @@ impl LanService {
                 let in_memory_ids: std::collections::HashSet<String> =
                     result.iter().map(|p| p.id.clone()).collect();
                 for user in db_users {
-                    if !in_memory_ids.contains(&user.id) {
-                        result.push(Peer {
-                            id: user.id,
-                            name: user.name,
-                            avatar: None,
-                            address: user.ip,
-                            message_port: user.port as u16,
-                            version: None,
-                            last_seen: 0,
-                            online: false,
-                            status: None,
-                        });
+                    if in_memory_ids.contains(&user.id) {
+                        continue;
                     }
+                    // ★ 过滤「陈旧的历史主机」。
+                    //   原实现把 DB 里**所有**曾发现过的用户都塞进返回列表，且
+                    //   `last_seen: 0` 恒为离线 —— 长期使用后列表会堆满几十台早已
+                    //   不存在的机器（实测 40 台：换过 IP、重装过系统、临时来过的
+                    //   同事设备），既难用，也导致界面永远显示「自动重连中」。
+                    //   规则：超过 STALE_PEER_DAYS 天没出现过的，不再展示（DB 记录保留）。
+                    if Self::is_stale_user(&user) {
+                        continue;
+                    }
+                    result.push(Peer {
+                        id: user.id,
+                        name: user.name,
+                        avatar: None,
+                        address: user.ip,
+                        message_port: user.port as u16,
+                        version: None,
+                        last_seen: 0,
+                        online: false,
+                        status: None,
+                    });
                 }
             }
         }
 
         result
+    }
+
+    /// 历史用户是否已「陈旧」到不值得继续展示。
+    ///
+    /// `last_seen` 由 `insert_user` 写成 `%Y-%m-%dT%H:%M:%S%.3fZ`（UTC）。
+    /// 解析失败时**保守地保留**（宁可多显示一台，也不要误删正在用的主机）。
+    fn is_stale_user(user: &crate::db::lan::LanUser) -> bool {
+        /// 超过这么多天没出现过的历史主机就不再展示。
+        /// 30 天：既能清掉换 IP / 重装 / 临时设备的残留，又不会误伤长期休假同事的机器。
+        const STALE_PEER_DAYS: i64 = 30;
+
+        let parsed = chrono::NaiveDateTime::parse_from_str(
+            user.last_seen.trim_end_matches('Z'),
+            "%Y-%m-%dT%H:%M:%S%.3f",
+        )
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(
+                user.last_seen.trim_end_matches('Z'),
+                "%Y-%m-%dT%H:%M:%S",
+            )
+        });
+        match parsed {
+            Ok(ts) => {
+                let seen = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ts, chrono::Utc);
+                let age_days = (chrono::Utc::now() - seen).num_days();
+                age_days > STALE_PEER_DAYS
+            }
+            // 解析不了就保留：宁可多显示，不要误藏正在用的机器
+            Err(_) => false,
+        }
     }
 
     pub fn get_logs(&self, limit: usize) -> Vec<LanLogEntry> {
@@ -3376,5 +3442,130 @@ mod save_temp_file_e2e_tests {
         let path = svc.save_temp_file("aGVsbG8=", &name).expect("正常文件名应成功");
         assert!(path.ends_with(&name), "返回路径应指向该文件名: {}", path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod liveness_nonblocking_tests {
+    //! `receive_thread_alive()` **必须是非阻塞**的（2026-11-26 自查回归）。
+    //!
+    //! 它被 `ensure_running()` 调用，而后者在 `commands_lan::with_lan` 里是
+    //! **持有全局 LAN 锁**执行的。原实现内部 `sleep(600ms)` 取样 → 任何一次
+    //! ensure_running 都会把所有其他 LAN 命令一起阻塞 600ms（界面卡顿）。
+    //! 现在改为读两个原子量，零等待。
+
+    fn service() -> (super::LanService, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "lv_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+        crate::db::lan::init_lan_tables(&db).unwrap();
+        let svc = super::LanService::new(
+            "u1".into(),
+            "测试".into(),
+            std::sync::Arc::new(std::sync::Mutex::new(db)),
+        );
+        (svc, dir)
+    }
+
+    /// 核心断言：整个判定必须在极短时间内完成（远小于原来的 600ms）。
+    #[test]
+    fn liveness_check_does_not_block() {
+        let (svc, dir) = service();
+        let start = std::time::Instant::now();
+        let _ = svc.receive_thread_alive();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "receive_thread_alive 必须非阻塞，实测耗时 {:?}（>50ms 说明又 sleep 了）",
+            elapsed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未启动过（从未有 tick 心跳）时必须返回 false，让 ensure_running 去 start()。
+    #[test]
+    fn not_alive_before_start() {
+        let (svc, dir) = service();
+        assert!(!svc.receive_thread_alive(), "从未启动时应判定为不存活");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stale_peer_tests {
+    //! 「陈旧历史主机」过滤的边界（2026-11-26）。
+    //!
+    //! 原实现把 DB 里所有曾发现过的用户都返回，长期使用后列表堆满几十台早已
+    //! 不存在的机器（实测 40 台），并让界面永远误显「自动重连中」。
+    use super::LanService;
+    use crate::db::lan::LanUser;
+
+    fn user_with(last_seen: &str) -> LanUser {
+        LanUser {
+            id: "u1".into(),
+            name: "某人".into(),
+            ip: "192.0.2.10".into(),
+            port: 49154,
+            last_seen: last_seen.into(),
+            is_online: false,
+        }
+    }
+
+    fn days_ago(days: i64) -> String {
+        let t = chrono::Utc::now() - chrono::Duration::days(days);
+        t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    }
+
+    /// 近期的机器必须保留（不能误藏正在用的人）。
+    #[test]
+    fn keeps_recent_user() {
+        for d in [0, 1, 7, 29] {
+            assert!(
+                !LanService::is_stale_user(&user_with(&days_ago(d))),
+                "{} 天前出现过的主机不应被判为陈旧",
+                d
+            );
+        }
+    }
+
+    /// 超过 30 天没出现的机器应被过滤。
+    #[test]
+    fn filters_stale_user() {
+        for d in [31, 60, 365] {
+            assert!(
+                LanService::is_stale_user(&user_with(&days_ago(d))),
+                "{} 天前的主机应被判为陈旧",
+                d
+            );
+        }
+    }
+
+    /// 时间格式解析失败时必须**保守保留**（宁可多显示，不要误藏）。
+    #[test]
+    fn keeps_unparseable_timestamp() {
+        for bad in ["", "not-a-date", "2026/11/26", "abc"] {
+            assert!(
+                !LanService::is_stale_user(&user_with(bad)),
+                "无法解析的时间戳 '{}' 应保守保留",
+                bad
+            );
+        }
+    }
+
+    /// 两种时间格式都要能解析（带毫秒 / 不带毫秒）。
+    #[test]
+    fn parses_both_timestamp_formats() {
+        let t = chrono::Utc::now() - chrono::Duration::days(100);
+        let with_ms = t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let no_ms = t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        assert!(LanService::is_stale_user(&user_with(&with_ms)), "带毫秒格式应能解析");
+        assert!(LanService::is_stale_user(&user_with(&no_ms)), "无毫秒格式应能解析");
     }
 }

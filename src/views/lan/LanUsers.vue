@@ -271,7 +271,19 @@ const scanning = ref(false);
 const networkInfo = ref<{ address: string; ports: string; version: string } | null>(null);
 const receivePath = ref<string>('');
 /** 存在离线节点且列表非空 → 显示"自动重连中" */
+/**
+ * 是否真的处于「重连中」。
+ *
+ * ★ 2026-11-26 修：原实现 `peers.length > 0 && hasOfflinePeer()` 会在**任何**
+ *   离线节点存在时永久为 true —— 而离线节点是常态（同事关机、历史保存的主机
+ *   记录、旧 IP 变更），于是徽标永远显示「自动重连中」，与实际网络状态无关
+ *   （截图里在线 2 台、消息正常，却仍显示重连中）。
+ *
+ * 现在只反映**真实的连接层故障**：系统网络离线事件，或 LAN 服务未运行。
+ */
 const reconnecting = ref(false);
+/** LAN 服务当前是否在运行（后端确认）。false 时才是真的需要重连。 */
+const serviceRunning = ref(true);
 
 import { useLanStore } from '@/stores/lanStore'
 const lanStore = useLanStore()
@@ -497,11 +509,20 @@ async function ensureLanRunningAndProbe() {
   } catch (e) {
     console.warn('[LAN][auto-reconnect] startIfStopped failed:', e)
   }
+  // 查后端真实运行状态（唯一可信来源），不要用"有没有离线节点"去推断
+  try {
+    const st = await getTauriAPI().lanGetStatus()
+    serviceRunning.value = st?.running !== false
+  } catch {
+    // 查询本身就失败 → 说明服务确实不可用
+    serviceRunning.value = false
+  }
   if (hasOfflinePeer() || peers.value.length === 0) {
     await silentProbe()
   }
-  // 更新"自动重连中"徽标状态：空列表时保持"正在搜索"空态，仅在已有离线节点时提示
-  reconnecting.value = peers.value.length > 0 && hasOfflinePeer()
+  // 只在「服务确实没在运行」时提示重连中。
+  // 有离线节点 ≠ 需要重连：那只是对方没开机（正常状态），不该一直闪警示色。
+  reconnecting.value = !serviceRunning.value
 }
 
 function handleNetworkOnline() {
@@ -512,7 +533,8 @@ function handleNetworkOnline() {
 
 function handleNetworkOffline() {
   console.log('[LAN] network offline — entering reconnect wait')
-  reconnecting.value = peers.value.length > 0
+  // 系统网络确实断开 → 这才是「重连中」的正当理由
+  reconnecting.value = true
 }
 
 // 未读消息计数刷新（模块级，供 onMounted / onUnmounted 共用）

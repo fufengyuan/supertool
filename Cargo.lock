@@ -82,9 +82,9 @@ dependencies = [
 
 [[package]]
 name = "allocator-api2"
-version = "0.2.21"
+version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
@@ -5458,7 +5458,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "stool"
-version = "7.94.0"
+version = "7.94.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5557,7 +5557,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supertool"
-version = "7.94.0"
+version = "7.94.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5620,7 +5620,7 @@ dependencies = [
 
 [[package]]
 name = "supertool-core"
-version = "7.94.0"
+version = "7.94.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
