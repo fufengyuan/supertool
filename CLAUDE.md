@@ -208,7 +208,10 @@ git commit -m "chore: update dependencies"       # 版本号不变
   12. **`unwrap_or_default()` 用于 `serde_json::to_value` 是危险的**：失败会变成 JSON `null`，前端把它当一条消息渲染会崩。改用 `filter_map` + `log::error!`。同理 `imGetConversations` / `imGetMessages` 等原实现在失败时 `return []` / `{messages:[]}`，把"连接失败"伪装成"没有数据"——必须 `throw`，由 UI 显示原因（ChatWindow 已有 `loadError` 状态 + 重试按钮，ImView 有 `listError` 提示条）。
   13. **IM/远程管理面的端口必须"先探测再请求"**：`imInvoke` / `imConnect` / `remoteApi` 原先直接用 `getImHttpBase()`，而它回退到**硬编码 14200**，且从不主动触发 `resolveImBase()` → 14200 被占用时连到错误服务器、冷启动时首屏必失败（只 `console.error`）。现在三者都先 `await resolveImBase()`（失败再做一次退避重试），探测失败返回可读错误而不是静默。回归测试 `src/utils/__tests__/imBaseResolution.test.ts`（3 项，含"回退实现必须让测试红"的有效性验证）。
   14. **审计脚本禁止写真实库**：`scripts/schema_drift_check.py` 原用 `sqlite3.connect(real_path)`（读写模式），只做 SELECT 也会创建 journal、异常退出可能留下锁。改为 `connect(f"file:{p}?mode=ro", uri=True)`；实测写入被拒（`attempt to write a readonly database`）。
-  15. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层）。
+  15. **必须有单实例保护**（2026-11-26 R1 实测）：双击多开时两个实例各自 `bind` UDP 49152（`SO_REUSEADDR` + macOS `SO_REUSEPORT`），**两个 socket 都能绑定成功，但全部包只投给其中一个，另一个收到 0 条** —— 后启动的实例看起来"离线"、消息时好时坏。修复：`tauri-plugin-single-instance`，且**必须最先注册**（否则第二实例会先把其他插件/窗口/LAN 服务初始化一遍才退出）。回调里 `get_webview_window("main") + minimize/show + set_focus`，让用户知道"程序本来就在运行"而不是双击没反应。
+      验证方式（不启动 GUI，也不抢真实实例端口）：在 `/tmp/<identifier>_si.sock` 起一个假监听 → 启动真实二进制 → 应完成握手并以 0 退出且不输出任何日志。配置回归测试 `tauri/tests/single_instance_guard.rs`（3 项：依赖存在 / 注册顺序早于所有其他插件 / 回调聚焦窗口），已实测"把插件挪到 store 之后"会立即失败。
+      ⚠️ 升级边界：**只有升级后的第一个实例才有保护**。老版本（无该插件）运行中时不会创建 socket，此时再启新实例会被老实例抢端口——升级后请先退出旧实例再启动。
+  16. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
