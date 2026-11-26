@@ -215,7 +215,14 @@ git commit -m "chore: update dependencies"       # 版本号不变
   15. **必须有单实例保护**（2026-11-26 R1 实测）：双击多开时两个实例各自 `bind` UDP 49152（`SO_REUSEADDR` + macOS `SO_REUSEPORT`），**两个 socket 都能绑定成功，但全部包只投给其中一个，另一个收到 0 条** —— 后启动的实例看起来"离线"、消息时好时坏。修复：`tauri-plugin-single-instance`，且**必须最先注册**（否则第二实例会先把其他插件/窗口/LAN 服务初始化一遍才退出）。回调里 `get_webview_window("main") + minimize/show + set_focus`，让用户知道"程序本来就在运行"而不是双击没反应。
       验证方式（不启动 GUI，也不抢真实实例端口）：在 `/tmp/<identifier>_si.sock` 起一个假监听 → 启动真实二进制 → 应完成握手并以 0 退出且不输出任何日志。配置回归测试 `tauri/tests/single_instance_guard.rs`（3 项：依赖存在 / 注册顺序早于所有其他插件 / 回调聚焦窗口），已实测"把插件挪到 store 之后"会立即失败。
       ⚠️ 升级边界：**只有升级后的第一个实例才有保护**。老版本（无该插件）运行中时不会创建 socket，此时再启新实例会被老实例抢端口——升级后请先退出旧实例再启动。
-  16. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层）。
+  16. **磁盘清理必须区分「用户内容」与「程序临时文件」**（2026-11-26 实做）：`core/src/logic/lan_storage.rs`。
+      - 实测用户 `lan_temp` 里有他传过的 `微信图片_*.jpg`、`received_files` 里有笔记文档与截图 —— 这些是**用户内容、可能唯一副本**。
+      - 因此 `received_files` / `lan_temp` / `im_received` **永不自动删除**（只统计占用、界面标注"用户内容·不自动删"）；只有 `tmp`（按 mtime）与**未被 `avatar:` 引用**的旧头像可清。
+      - 清理只删**普通文件**，跳过符号链接/目录，且删除前 `canonicalize` 后二次确认在目标目录内；`clean_old_files` **不递归**（有意保守）。
+      - `avatar_*` 是自己换头像的残留（时间戳命名，每换一次新增）；`peer_*` 是按 userId 覆盖的**有界**，不清理。构造 keep 白名单必须从 `lan_settings` 的 `avatar:` 前缀**精确**读出（`get_lan_settings_with_prefix`，LIKE 已转义 `%`/`_`），不做模糊匹配。
+      - 安全不变量：`lan_cleanup_storage` / `lan_get_storage_usage` **刻意不注册进 Web dispatch**（远程请求不得触发本机文件删除），由 `webserver/src/security.rs::lan_storage_commands_stay_unreachable_from_web` 反向断言锁住。盘点脚本若报成"缺口"**不要补注册**。
+      - 测试红线：`user_content_dirs_marked_not_auto_cleanable` 断言"用户文件即便超龄也绝不能被自动删"；已实测注入"顺手清用户目录"后该用例立即失败。改动清理逻辑前，先在真实数据的**副本**上演练并比对文件指纹。
+  17. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
