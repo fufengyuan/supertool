@@ -308,6 +308,18 @@ fn main() {
     }
 
     tauri::Builder::default()
+        // ★ 必须**第一个**注册：第二个实例启动时由它检测到已有实例、把参数转发过去
+        //   然后直接退出，避免后续插件/窗口/后台服务被初始化第二次
+        //   （双开会各自绑定 UDP 49152，实测包只投给其中一个 → 局域网消息时好时坏）。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            log::info!("[Main] 检测到已有实例，聚焦现有主窗口并退出本次启动");
+            // 把已存在实例的主窗口拉到前台，让用户明确看到「程序本来就在运行」
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())

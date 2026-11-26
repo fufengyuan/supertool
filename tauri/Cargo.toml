@@ -1,6 +1,6 @@
 [package]
 name = "supertool"
-version = "7.93.7"
+version = "7.94.0"
 description = "SuperTool - Tauri 2.0 Migration"
 authors = ["fufengyuan"]
 edition = "2024"
@@ -17,6 +17,9 @@ tauri-plugin-fs = "=2.6.0"
 tauri-plugin-shell = "=2.4.0"
 tauri-plugin-opener = "=2.6.0"
 tauri-plugin-store = "=2.3.0"
+# 单实例保护：防止双击多开造成「两个实例各自绑定 UDP 49152，包只投给其中一个」，
+# 表现为局域网消息时好时坏（2026-11-26 LAN 审查 R1 实测确认）。
+tauri-plugin-single-instance = "=2.5.5"
 
 # Database
 supertool-core = { path = "../core" }
