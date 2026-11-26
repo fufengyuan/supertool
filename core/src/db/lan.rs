@@ -44,7 +44,7 @@ pub fn init_lan_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
             fileSize INTEGER,
             filePath TEXT,
             status TEXT DEFAULT 'sent',
-            progress INTEGER DEFAULT 0,
+            progress REAL DEFAULT 0,
             createdAt TEXT NOT NULL,
             read INTEGER DEFAULT 0
         );
@@ -122,7 +122,11 @@ pub struct ChatMessage {
     #[serde(rename = "filePath")]
     pub file_path: Option<String>,
     pub status: String,
-    pub progress: i64,
+    /// SQLite 亲和性为 REAL（见 db/mod.rs 的 DDL）。
+    /// 用 f64 而不是 i64：rusqlite 的 `row.get::<_, i64>()` 遇到 Real 存储类会
+    /// **直接报错**（Invalid column type Real），而不会自动转换 —— 这会让
+    /// 「新装库」的整行消息读取全部失败、对话框空白（2026-11-26 实修）。
+    pub progress: f64,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     pub read: bool,
@@ -146,7 +150,8 @@ pub struct FileTransfer {
     #[serde(rename = "filePath")]
     pub file_path: Option<String>,
     pub status: String,
-    pub progress: i64,
+    /// 同 ChatMessage::progress：列亲和性为 REAL，必须用 f64 读
+    pub progress: f64,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     #[serde(rename = "completedAt")]
@@ -580,7 +585,7 @@ mod file_transfer_schema_tests {
             file_size: 10,
             file_path: Some("/tmp/a.bin".into()),
             status: "pending".into(),
-            progress: 0,
+            progress: 0.0,
             created_at: "2026-01-01".into(),
             completed_at: None,
             local_user_id: Some("u1".into()),
@@ -596,5 +601,79 @@ mod file_transfer_schema_tests {
             )
             .ok();
         assert_eq!(got.as_deref(), Some("u1"), "写入的 localUserId 应能读回");
+    }
+
+    /// ★ 回归：新装库的 `progress` 列亲和性是 REAL（由 db/mod.rs 的 DDL 决定），
+    /// Rust 侧若按 i64 读取，rusqlite 会直接报 `Invalid column type Real`，
+    /// 导致整行消息解码失败 → 前端 `get_messages_between` 拿到 Err →
+    /// 对话框**永久空白**（2026-11-26 真实故障，仅新装机器复现）。
+    ///
+    /// 为什么这个缺陷能潜伏很久：原测试只做 `SELECT localUserId`（单列），
+    /// 绕过了整行解码。所以本测试**必须走完整的 `get_messages_between`**，
+    /// 不能用单列查询代替。
+    #[test]
+    fn fresh_db_message_round_trip_uses_full_row_decode() {
+        let (_keep, conn) = fresh_db();
+
+        // 前提断言：新装库的列确实是 REAL（否则本测试失去意义）
+        let affinity: String = conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('chat_messages') WHERE name = 'progress'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("chat_messages.progress 列必须存在");
+        assert_eq!(
+            affinity.to_uppercase(),
+            "REAL",
+            "前提：新装库 progress 应为 REAL（若改为 INTEGER 需同步调整本测试与结构体类型）"
+        );
+
+        // 写入一条「自己发出的」消息
+        conn.execute(
+            "INSERT INTO chat_messages \
+             (id, fromUserId, fromUserName, toUserId, toUserName, content, type, createdAt, read) \
+             VALUES ('m-self','u1','我','u2','对方','你好','text','2026-01-01T00:00:00Z',0)",
+            [],
+        )
+        .expect("插入自己发送的消息");
+
+        // 走前端真实路径的完整解码（双向）
+        let msgs = get_messages_between(&conn, "u1", "u2", 50, 0)
+            .expect("整行解码不得失败：progress 是 REAL，结构体必须用 f64 读");
+        assert_eq!(msgs.len(), 1, "必须能读回自己发的消息（否则对话空白）");
+        assert_eq!(msgs[0].id, "m-self");
+        assert_eq!(msgs[0].progress, 0.0);
+
+        // 反向也要能读到（对端视角）
+        let back = get_messages_between(&conn, "u2", "u1", 50, 0).expect("对端视角整行解码");
+        assert_eq!(back.len(), 1);
+    }
+
+    /// file_transfers 与 chat_messages 同型（都是 REAL），必须一起守住。
+    #[test]
+    fn fresh_db_file_transfer_full_row_decode() {
+        let (_keep, conn) = fresh_db();
+        let affinity: String = conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('file_transfers') WHERE name = 'progress'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("file_transfers.progress 列必须存在");
+        assert_eq!(affinity.to_uppercase(), "REAL");
+
+        conn.execute(
+            "INSERT INTO file_transfers \
+             (id, fromUserId, fromUserName, toUserId, toUserName, fileName, fileSize, status, createdAt) \
+             VALUES ('ft-2','u1','我','u2','对方','a.bin',10,'pending','2026-01-01')",
+            [],
+        )
+        .expect("插入文件传输记录");
+
+        let all = get_all_file_transfers(&conn)
+            .expect("整行解码不得失败：file_transfers.progress 也是 REAL");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].progress, 0.0);
     }
 }

@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -119,6 +119,13 @@ pub struct LanService {
     is_running: AtomicBool,
     stop_flag: Arc<AtomicBool>,
 
+    /// 接收线程心跳：每完成一轮 recv 递增。
+    /// 用途：`is_running` 是**独立**的 AtomicBool，不会因线程 panic/退出而复位，
+    /// 于是 `start()` 与 `ensure_running()` 都会以为「还在运行」→ 永久静默离线
+    /// （2026-11-26 真实故障：一条中文消息触发字节切片 panic，接收线程死亡后再不复活）。
+    /// 有了这个计数，`ensure_running()` 才能识别「线程已死但标志还在」，进而真正重启。
+    recv_tick: Arc<AtomicU64>,
+
     local_ip: Mutex<String>,
     /// 事件出口。解耦 GUI 事件层：tauri 壳注入「app.emit 转发」闭包，
     /// Web 端注入「EventBus.emit_json 转发」闭包。None = 静默（CLI/测试）。
@@ -167,6 +174,7 @@ impl LanService {
             message_history: Arc::new(Mutex::new(vec![])),
             is_running: AtomicBool::new(false),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            recv_tick: Arc::new(AtomicU64::new(0)),
             local_ip: Mutex::new(String::new()),
             emitter: Arc::new(Mutex::new(None)),
             db_conn,
@@ -276,95 +284,109 @@ impl LanService {
 
         let recv_udp = Arc::clone(&udp);
         let recv_local_ip = local_ip.clone();
+        let recv_tick = Arc::clone(&self.recv_tick);
         thread::spawn(move || {
             let mut buf = [0u8; 65536];
             let mut recv_count = 0u64;
             let mut external_recv_count = 0u64;
             let mut last_external_recv_time = std::time::Instant::now();
             while !stop.load(Ordering::SeqCst) {
-                match recv_udp.recv_from(&mut buf) {
-                    Ok((len, addr)) => {
-                        recv_count += 1;
-                        let is_local = addr.ip().to_string() == recv_local_ip
-                            || addr.ip().is_loopback();
-                        if !is_local {
-                            external_recv_count += 1;
-                            last_external_recv_time = std::time::Instant::now();
-                            // 每包一条 INFO 会在多机局域网里刷屏（实测 2-3 秒数条），
-                            // 降到 debug；只在头几条给 INFO 以便首次连通时可观测。
-                            if external_recv_count <= 3 || external_recv_count % 100 == 0 {
-                                log::info!(
-                                    "[UDP RECV] EXTERNAL packet #{} from {}:{} len={}",
-                                    external_recv_count, addr.ip(), addr.port(), len
-                                );
-                            } else {
-                                log::debug!(
-                                    "[UDP RECV] EXTERNAL packet #{} from {}:{} len={}",
-                                    external_recv_count, addr.ip(), addr.port(), len
-                                );
+                // 循环体整体隔离 panic：接收线程是 LAN 的**唯一**入站通道。
+                // 一次 panic 线程即永久死亡，而 is_running 是独立 AtomicBool 不复位，
+                // start()/ensure_running() 仍以为在运行 → 永久静默离线（历史事故）。
+                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match recv_udp.recv_from(&mut buf) {
+                        Ok((len, addr)) => {
+                            recv_count += 1;
+                            let is_local = addr.ip().to_string() == recv_local_ip
+                                || addr.ip().is_loopback();
+                            if !is_local {
+                                external_recv_count += 1;
+                                last_external_recv_time = std::time::Instant::now();
+                                // 每包一条 INFO 会在多机局域网里刷屏（实测 2-3 秒数条），
+                                // 降到 debug；只在头几条给 INFO 以便首次连通时可观测。
+                                if external_recv_count <= 3 || external_recv_count % 100 == 0 {
+                                    log::info!(
+                                        "[UDP RECV] EXTERNAL packet #{} from {}:{} len={}",
+                                        external_recv_count, addr.ip(), addr.port(), len
+                                    );
+                                } else {
+                                    log::debug!(
+                                        "[UDP RECV] EXTERNAL packet #{} from {}:{} len={}",
+                                        external_recv_count, addr.ip(), addr.port(), len
+                                    );
+                                }
                             }
-                        }
-                        if recv_count <= 5 || recv_count % 50 == 0 {
-                            Self::add_log_static(
-                                &log,
-                                "info",
-                                &format!(
-                                    "[UDP RECV] #{} from {}:{} len={} {}",
-                                    recv_count,
-                                    addr.ip(),
-                                    addr.port(),
-                                    len,
-                                    if is_local { "(local)" } else { "*** EXTERNAL ***" }
-                                ),
-                            );
-                        }
-                        if let Ok(text) = std::str::from_utf8(&buf[..len]) {
-                            if let Ok(data) = serde_json::from_str::<serde_json::Value>(text) {
-                                // 每包现读 emitter：注入晚于线程启动也能生效（不再快照 None）
-                                let cur_emitter = recv_emitter.lock().unwrap().clone();
-                                Self::handle_udp_message(
-                                    &data,
-                                    &addr,
-                                    &user_id,
-                                    &nick_name,
-                                    &avatar,
-                                    &my_status,
-                                    &version,
-                                    &peers,
+                            if recv_count <= 5 || recv_count % 50 == 0 {
+                                Self::add_log_static(
                                     &log,
-                                    &msg_history,
-                                    &file_transfers,
-                                    &receive_path,
-                                    tcp_p,
-                                    &cur_emitter,
-                                    &db_conn,
-                                );
-                            } else {
-                                log::warn!(
-                                    "[UDP RECV] JSON parse failed from {} (len={}): {}",
-                                    addr.ip(), len,
-                                    &text[..len.min(100)]
+                                    "info",
+                                    &format!(
+                                        "[UDP RECV] #{} from {}:{} len={} {}",
+                                        recv_count,
+                                        addr.ip(),
+                                        addr.port(),
+                                        len,
+                                        if is_local { "(local)" } else { "*** EXTERNAL ***" }
+                                    ),
                                 );
                             }
-                        } else {
-                            log::warn!("[UDP RECV] Non-UTF8 data from {} (len={})", addr.ip(), len);
+                            if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                                if let Ok(data) = serde_json::from_str::<serde_json::Value>(text) {
+                                    // 每包现读 emitter：注入晚于线程启动也能生效（不再快照 None）
+                                    let cur_emitter = recv_emitter.lock().unwrap().clone();
+                                    Self::handle_udp_message(
+                                        &data,
+                                        &addr,
+                                        &user_id,
+                                        &nick_name,
+                                        &avatar,
+                                        &my_status,
+                                        &version,
+                                        &peers,
+                                        &log,
+                                        &msg_history,
+                                        &file_transfers,
+                                        &receive_path,
+                                        tcp_p,
+                                        &cur_emitter,
+                                        &db_conn,
+                                    );
+                                } else {
+                                    log::warn!(
+                                        "[UDP RECV] JSON parse failed from {} (len={}): {}",
+                                        addr.ip(), len,
+                                        // 按字符截断：字节下标落在 UTF-8 多字节边界会 panic
+                                        // （中文 3 字节），而 panic 会杀死唯一的接收线程
+                                        text.chars().take(100).collect::<String>()
+                                    );
+                                }
+                            } else {
+                                log::warn!("[UDP RECV] Non-UTF8 data from {} (len={})", addr.ip(), len);
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            let ext_idle = last_external_recv_time.elapsed();
+                            if external_recv_count == 0 && ext_idle.as_secs() >= 30 && ext_idle.as_secs() % 30 == 0 {
+                                log::info!(
+                                    "[UDP RECV] idle {}s, no EXTERNAL packets (own packets received={})",
+                                    ext_idle.as_secs(), recv_count
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        Err(e) => {
+                            log::warn!("[UDP RECV] recv_from error: {} (kind={:?})", e, e.kind());
+                            thread::sleep(Duration::from_millis(100));
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let ext_idle = last_external_recv_time.elapsed();
-                        if external_recv_count == 0 && ext_idle.as_secs() >= 30 && ext_idle.as_secs() % 30 == 0 {
-                            log::info!(
-                                "[UDP RECV] idle {}s, no EXTERNAL packets (own packets received={})",
-                                ext_idle.as_secs(), recv_count
-                            );
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(e) => {
-                        log::warn!("[UDP RECV] recv_from error: {} (kind={:?})", e, e.kind());
-                        thread::sleep(Duration::from_millis(100));
-                    }
+                }));
+                if tick.is_err() {
+                    log::error!("[UDP RECV] 循环体 panic 已隔离，接收线程继续运行");
+                    thread::sleep(Duration::from_millis(50));
                 }
+                // 心跳递增：让 ensure_running() 能判断「线程还活着」
+                recv_tick.fetch_add(1, Ordering::Relaxed);
             }
         });
 
@@ -564,11 +586,35 @@ impl LanService {
         self.is_running.load(Ordering::SeqCst)
     }
 
+    /// 接收线程是否还活着：`recv_tick` 在观察窗口内是否增长。
+    ///
+    /// 接收循环即使没收到包也会每轮递增（一次 recv 超时约 100ms），
+    /// 因此 1.2 秒内不增长即可判定线程已死。窗口取 1.2s 是为了容纳
+    /// 调度抖动与 `thread::sleep(100ms)` 的累加误差。
+    pub fn receive_thread_alive(&self) -> bool {
+        let before = self.recv_tick.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(600));
+        (self.recv_tick.load(Ordering::Relaxed) - before) >= 3
+    }
+
     /// 确保服务在运行：未启动或启动后异常停止时重新拉起（重连保障）。
     /// start() 内部已有 is_running 守卫（已在运行直接跳过），可安全反复调用。
+    ///
+    /// **还要识别「标志说在跑、线程其实已死」**：`is_running` 是独立的 AtomicBool，
+    /// 线程 panic 退出时不会复位它。历史故障（2026-11-26）正因此让接收线程死后
+    /// 永不重启，表现为「能发不能收、对端全部离线」。这里用 `recv_tick` 的停滞
+    /// 判断线程是否还活着（连续两次采样不变视为死亡），并复位标志以便真正重启。
     pub fn ensure_running(&self) -> Result<(), String> {
         if self.is_running.load(Ordering::SeqCst) {
-            return Ok(());
+            if self.receive_thread_alive() {
+                return Ok(());
+            }
+            log::error!("[LAN] 接收线程已停止但 is_running 仍为 true，复位后重启");
+            self.is_running.store(false, Ordering::SeqCst);
+            self.stop_flag.store(true, Ordering::SeqCst);
+            // 给旧线程一点时间退出，避免与新线程争用同一 UDP 端口
+            std::thread::sleep(Duration::from_millis(200));
+            self.stop_flag.store(false, Ordering::SeqCst);
         }
         self.start()
     }
@@ -814,12 +860,27 @@ impl LanService {
                         file_size: None,
                         file_path: None,
                         status: "received".to_string(),
-                        progress: 0,
+                        progress: 0.0,
                         created_at: chrono::Utc::now().to_rfc3339(),
                         read: false,
                     };
                     if let Ok(conn) = db_conn.lock() {
-                        let _ = lan::insert_chat_message(&conn, &chat_msg);
+                        // 不能吞错：落库失败会让「自己/对方界面看不到这条消息」，
+                        // 而历史故障原因是列类型不匹配（progress REAL vs i64），
+                        // 必须留日志才能在无界面时定位。
+                        if let Err(e) = lan::insert_chat_message(&conn, &chat_msg) {
+                            log::error!("[LAN] 保存收到的消息失败（{}）: {}", chat_msg.id, e);
+                        }
+                    }
+
+                    // 收到消息即证明对端在线：刷新 last_seen 与 online 标志。
+                    // 只靠心跳刷新会让「明明在聊天却显示离线」——心跳丢一个包就翻离线。
+                    if let Some(from_id) = msg.from.as_deref() {
+                        let mut pm = peers.lock().unwrap();
+                        if let Some(peer) = pm.get_mut(from_id) {
+                            peer.last_seen = chrono::Utc::now().timestamp_millis();
+                            peer.online = true;
+                        }
                     }
 
                     Self::add_log_static(
@@ -841,8 +902,8 @@ impl LanService {
                     let content_preview = msg
                         .content
                         .as_deref()
-                        .map(|c| if c.len() > 100 { &c[..100] } else { c })
-                        .unwrap_or("");
+                        .map(|c| c.chars().take(100).collect::<String>())
+                        .unwrap_or_default();
                     // 系统通知由 UI 层（tauri 托盘 / Web 浏览器通知）负责；core 只记日志
                     log::info!("[LAN] message notification: {}: {}", from_name, content_preview);
 
@@ -1029,7 +1090,7 @@ impl LanService {
                             file_size: file_size as i64,
                             file_path: None,
                             status: "receiving".to_string(),
-                            progress: 0,
+                            progress: 0.0,
                             created_at: chrono::Utc::now().to_rfc3339(),
                             completed_at: None,
                             local_user_id: Some(my_user_id.to_string()),
@@ -1062,7 +1123,7 @@ impl LanService {
                             file_size: Some(file_size as i64),
                             file_path: None,
                             status: "receiving".to_string(),
-                            progress: 0,
+                            progress: 0.0,
                             created_at: chrono::Utc::now().to_rfc3339(),
                             read: false,
                         };
@@ -1139,7 +1200,7 @@ impl LanService {
                         file_size: None,
                         file_path: None,
                         status: "received".to_string(),
-                        progress: 0,
+                        progress: 0.0,
                         created_at: chrono::Utc::now().to_rfc3339(),
                         read: false,
                     };
@@ -1250,12 +1311,15 @@ impl LanService {
                 file_size: None,
                 file_path: None,
                 status: "received".to_string(),
-                progress: 0,
+                progress: 0.0,
                 created_at: chrono::Utc::now().to_rfc3339(),
                 read: false,
             };
             if let Ok(conn) = db_conn.lock() {
-                let _ = lan::insert_chat_message(&conn, &chat_msg);
+                // 同 UDP 分支：落库失败必须留日志，否则界面缺消息且无从排查
+                if let Err(e) = lan::insert_chat_message(&conn, &chat_msg) {
+                    log::error!("[LAN] 保存 TCP 收到的消息失败（{}）: {}", chat_msg.id, e);
+                }
             }
 
             // Emit event to frontend (same format as UDP)
@@ -1656,7 +1720,7 @@ impl LanService {
             file_size: None,
             file_path: None,
             status: "sent".to_string(),
-            progress: 0,
+            progress: 0.0,
             created_at: chrono::Utc::now().to_rfc3339(),
             read: false,
         };
@@ -1996,7 +2060,7 @@ impl LanService {
             file_size: file_size as i64,
             file_path: Some(file_path.to_string()),
             status: "sending".to_string(),
-            progress: 0,
+            progress: 0.0,
             created_at: chrono::Utc::now().to_rfc3339(),
             completed_at: None,
             local_user_id: Some(self.user_id.clone()),
@@ -2025,7 +2089,7 @@ impl LanService {
             file_size: Some(file_size as i64),
             file_path: Some(file_path.to_string()),
             status: "sending".to_string(),
-            progress: 0,
+            progress: 0.0,
             created_at: chrono::Utc::now().to_rfc3339(),
             read: false,
         };
