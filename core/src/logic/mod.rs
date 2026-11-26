@@ -15,6 +15,12 @@ pub mod nginx_generator;
 pub mod nginx_parser;
 
 pub mod ssh;
+// WireGuard 依赖 Unix 的 TUN 设备与 SCM_RIGHTS fd 传递，Windows 上不可移植。
+// 非 Unix 平台用 stub 提供同名 API（编译可用、功能明确报错）。
+#[cfg(unix)]
+pub mod wireguard;
+#[cfg(not(unix))]
+#[path = "wireguard_stub.rs"]
 pub mod wireguard;
 // WireGuard 隧道依赖 SCM_RIGHTS 传 fd、libc::read/fcntl、boringtun 的 Unix TUN，
 // 在 Windows 上不可移植（Windows 版一直因此编不过）。这里按平台门控：
