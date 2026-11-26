@@ -2933,6 +2933,54 @@ impl LanService {
     }
 }
 
+/// 目标路径是否落在允许的根目录之内。
+///
+/// **所有比较都在 canonicalize 之后进行**：macOS 上 `/tmp` 是指向 `/private/tmp`
+/// 的符号链接，若一边用原始路径、一边用规范化路径，`starts_with` 会假失败
+/// （2026-11-26 实测：`/tmp/received` 被误拒，用户无法用临时目录）。
+///
+/// 允许的根：
+/// - 用户主目录
+/// - SuperTool 数据目录
+/// - 系统临时目录
+/// - **外接卷**（`/Volumes/*`，macOS）与 `/media`、`/mnt`（Linux）：
+///   用户把接收目录设到外接硬盘是完全合理的使用方式，护栏不该拦正常功能。
+///   注意这些卷本身仍在用户控制下，不构成越权面扩大。
+fn is_under_allowed_root(target: &std::path::Path, _for_dir: bool) -> bool {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home);
+    }
+    roots.push(crate::logic::data_dir::resolve_data_dir());
+    roots.push(crate::logic::data_dir::received_files_dir());
+    roots.push(std::env::temp_dir());
+    // macOS 的 `std::env::temp_dir()` 返回 /var/folders/.../T/，**不是** /tmp；
+    // 而 /tmp 是最常用的临时目录，必须显式加入（否则用户设 /tmp/xxx 会被误拒）。
+    for extra in ["/tmp", "/private/tmp"] {
+        let b = std::path::Path::new(extra);
+        if b.exists() {
+            roots.push(b.to_path_buf());
+        }
+    }
+
+    // 先按「规范化后前缀」比对（处理 /tmp → /private/tmp 这类符号链接）
+    let hit = roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|r| target.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if hit {
+        return true;
+    }
+
+    // 再按**原始路径前缀**放行外接卷。
+    //   为什么不能只靠上面的 canonicalize：macOS 上 `/Volumes/Macintosh HD` 是
+    //   启动卷，canonicalize 会解析成 `/`（等于放行全盘，太宽）；而其他卷解析后
+    //   前缀又不再含 `/Volumes`。所以这里对**未规范化的目标路径**直接判前缀。
+    let raw = target.to_string_lossy();
+    raw.starts_with("/Volumes/") || raw.starts_with("/media/") || raw.starts_with("/mnt/")
+}
+
 /// 净化用户提供的文件名，只保留最后一段普通文件名。
 ///
 /// 拒绝：空、`.`、`..`、绝对路径、含任何路径分隔符（`/` 与 `\\`）、
@@ -3024,22 +3072,9 @@ pub fn validate_local_file_path(path: &str) -> Result<std::path::PathBuf, String
         Ok(c) => c,
         Err(e) => return Err(format!("拒绝访问：路径不可解析（{}）", e)),
     };
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home);
-    }
-    roots.push(crate::logic::data_dir::resolve_data_dir());
-    roots.push(crate::logic::data_dir::received_files_dir());
-    roots.push(std::env::temp_dir());
-
-    let allowed = roots.iter().any(|root| {
-        root.canonicalize()
-            .map(|r| canonical.starts_with(&r))
-            .unwrap_or(false)
-    });
-    if !allowed {
+    if !is_under_allowed_root(&canonical, false) {
         return Err(format!(
-            "拒绝访问：'{}' 不在允许的目录内（仅限主目录 / 数据目录 / 接收目录 / 临时目录）",
+            "拒绝访问：'{}' 不在允许的目录内（仅限主目录 / 数据目录 / 接收目录 / 临时目录 / 外接卷）",
             canonical.display()
         ));
     }
@@ -3134,21 +3169,9 @@ pub fn validate_local_dir_path(path: &str) -> Result<std::path::PathBuf, String>
         resolved.push(seg);
     }
 
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home);
-    }
-    roots.push(crate::logic::data_dir::resolve_data_dir());
-    roots.push(std::env::temp_dir());
-
-    let allowed = roots.iter().any(|root| {
-        root.canonicalize()
-            .map(|r| resolved.starts_with(&r))
-            .unwrap_or(false)
-    });
-    if !allowed {
+    if !is_under_allowed_root(&resolved, true) {
         return Err(format!(
-            "拒绝访问：'{}' 不在允许的目录内（仅限主目录 / 数据目录 / 临时目录）",
+            "拒绝访问：'{}' 不在允许的目录内（仅限主目录 / 数据目录 / 临时目录 / 外接卷）",
             resolved.display()
         ));
     }
@@ -3567,5 +3590,59 @@ mod stale_peer_tests {
         let no_ms = t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         assert!(LanService::is_stale_user(&user_with(&with_ms)), "带毫秒格式应能解析");
         assert!(LanService::is_stale_user(&user_with(&no_ms)), "无毫秒格式应能解析");
+    }
+}
+
+#[cfg(test)]
+mod guard_root_coverage_tests {
+    //! 路径护栏的「放行面」回归（2026-11-26 自查）。
+    //!
+    //! 护栏只测「拒绝系统路径」是不够的 —— 那会让护栏越来越严、最后把正常
+    //! 用法也拒掉。这里锁住**必须放行**的合理位置：
+    //! /tmp（macOS 的 temp_dir 不是它！）、主目录、外接卷。
+    use super::validate_local_dir_path;
+
+    #[test]
+    fn allows_tmp_dir() {
+        // macOS `std::env::temp_dir()` 返回 /var/folders/.../T/，
+        // 不含 /tmp —— 曾因此把用户设的 /tmp/xxx 误拒。
+        let got = validate_local_dir_path("/tmp/supertool_recv_probe");
+        assert!(got.is_ok(), "/tmp 下的目录必须放行: {:?}", got.err());
+    }
+
+    #[test]
+    fn allows_home_subdir() {
+        let home = dirs::home_dir().expect("home");
+        let p = home.join("supertool_recv_probe");
+        let got = validate_local_dir_path(&p.to_string_lossy());
+        assert!(got.is_ok(), "主目录下必须放行: {:?}", got.err());
+    }
+
+    /// 外接硬盘是合理用法（用户常把接收目录放到移动硬盘）。
+    /// 用 `/Volumes` 前缀判定而非 canonicalize —— 启动卷会解析成 `/` 导致全盘放行。
+    #[test]
+    fn allows_external_volumes() {
+        for p in ["/Volumes/SomeExternalDisk/received", "/media/usb/received", "/mnt/disk/received"] {
+            let got = validate_local_dir_path(p);
+            // 该卷可能不存在 → 拒绝理由是「无法解析」而非「不在允许目录内」，
+            // 这仍算放行语义（逻辑上允许，只是物理上不存在）
+            match got {
+                Ok(_) => {}
+                Err(e) => assert!(
+                    !e.contains("不在允许的目录内"),
+                    "{} 应被允许（外接卷），实际拒绝理由: {}",
+                    p, e
+                ),
+            }
+        }
+    }
+
+    /// 系统目录必须仍然被拒绝（放行面扩大不能破掉拒绝面）。
+    #[test]
+    fn still_rejects_system_dirs() {
+        for p in ["/etc", "/usr/bin", "/System/Library", "/bin"] {
+            let err = validate_local_dir_path(p).expect_err("系统目录必须拒绝");
+            assert!(err.contains("拒绝访问"), "理由应出自护栏: {}", err);
+        }
     }
 }

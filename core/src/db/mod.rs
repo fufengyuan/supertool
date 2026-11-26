@@ -861,6 +861,37 @@ pub fn init_db(conn: &Connection) -> Result<()> {
           WHERE COALESCE(updatedAt, '') = '' AND COALESCE(createdAt, '') != ''",
         [],
     );
+    // Migration: `note_groups.createdAt`（CLAUDE.md 第 5 条的标准程序）。
+    //
+    // 2026-11-26 审计实测发现：`2178b7df` 把 `createdAt` 加进了**建表语句**，
+    // 但迁移区只加了 `updatedAt` —— 老库 `note_groups` 没有 `createdAt` 列，
+    // 于是 `add_note_group` 的
+    //     INSERT INTO note_groups (id, name, createdAt, updatedAt) …
+    // 在老库上直接报 `table note_groups has no column named createdAt`，
+    // **新建笔记分组每次必失败**。
+    //
+    // 为什么现有测试抓不到：`note_group_legacy_migration.rs` 的夹具恰好带了
+    // `createdAt`，正好绕过了这个缺口（夹具比真实老库更"新"）。
+    let _ = conn.execute(
+        "ALTER TABLE note_groups ADD COLUMN createdAt TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // 回填存量分组：用 updatedAt 兜底，再退到当前时间，保证非空。
+    let _ = conn.execute(
+        "UPDATE note_groups SET createdAt = COALESCE(NULLIF(updatedAt, ''), datetime('now')) \
+          WHERE COALESCE(createdAt, '') = ''",
+        [],
+    );
+
+    // Migration: `nginx_locations.descr`（2026-11-26 审计实测发现）。
+    //
+    // `9aa70018` 把 `descr` 加进了建表语句，但该表**一条 ALTER 都没有**，
+    // 老库上 `add_nginx_location` 的真实 SQL 报 `no column named descr`。
+    let _ = conn.execute(
+        "ALTER TABLE nginx_locations ADD COLUMN descr TEXT DEFAULT ''",
+        [],
+    );
+
     // Migration: `subtasks.description`（CLAUDE.md 第 5 条的标准程序）。
     //
     // 老库的 `subtasks` 是 `id, todoId, text, completed, orderNum, createdAt, updatedAt`
