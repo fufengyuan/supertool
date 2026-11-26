@@ -1340,6 +1340,25 @@ mod account_commands_not_web_reachable_tests {
         })
     }
 
+    /// **安全不变量**：文件清理命令对 Web / 公网**结构性不可达**。
+    ///
+    /// `lan_cleanup_storage` 会**删除本机文件**。虽然它只清 tmp 与未引用的旧头像
+    /// （绝不碰用户收到的文件），但"远程请求能触发本机文件删除"这件事本身
+    /// 就应该保持不可达 —— 这是结构性保证，不是靠运行时判断。
+    ///
+    /// 同理 `lan_get_storage_usage` 会暴露本机目录结构与占用，也不开放。
+    /// 盘点脚本可能把它们报成"未注册缺口"，**不要照单补注册**。
+    #[test]
+    fn lan_storage_commands_stay_unreachable_from_web() {
+        for cmd in ["lan_get_storage_usage", "lan_cleanup_storage"] {
+            assert!(
+                !web_registered(cmd),
+                "{} 会读写/删除本机文件，必须保持对 Web 不可达（不要补注册）",
+                cmd
+            );
+        }
+    }
+
     #[test]
     fn account_management_commands_stay_unreachable_from_web() {
         let forbidden = [

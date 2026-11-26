@@ -516,6 +516,28 @@ pub fn get_lan_setting(conn: &Connection, key: &str) -> Result<Option<String>, r
     .optional()
 }
 
+/// 读取所有以 `prefix` 开头的设置值。
+///
+/// 用途：清理旧头像前需要知道「当前还在引用哪些头像文件」——
+/// 头像引用存在 `avatar:<userId>`，必须全部读出来当白名单，
+/// 否则会把正在用的头像删掉。
+pub fn get_lan_settings_with_prefix(
+    conn: &Connection,
+    prefix: &str,
+) -> Result<Vec<String>, rusqlite::Error> {
+    // 用 LIKE 做前缀匹配。注意转义 LIKE 的通配符（% _），否则 key 里含这些字符会误匹配。
+    let escaped = prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("{}%", escaped);
+    let mut stmt = conn.prepare(
+        "SELECT value FROM lan_settings WHERE key LIKE ?1 ESCAPE '\\'",
+    )?;
+    let rows = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 #[cfg(test)]
 mod file_transfer_schema_tests {
     //! `file_transfers` 的 **schema 与 INSERT 必须一致**。

@@ -170,6 +170,15 @@
              delete_sftp_file / clean_nginx_www_dir 刻意不拦，避免过度拦截）。
              **UI 隐藏 ≠ 访问控制** —— 非管理员仍可直接 POST /api/invoke，
              所以不要靠 `v-if` 当安全手段。 -->
+      <!-- 局域网/消息文件占用：同样**只在桌面端**展示。
+           理由与下面 DiskCleaner 一致：操作的是「这台机器」的磁盘。
+           而且这两个命令（lan_get_storage_usage / lan_cleanup_storage）
+           **刻意没有注册进 Web dispatch**（见 webserver/src/security.rs 的
+           `lan_storage_commands_stay_unreachable_from_web` 反向断言）——
+           远程请求不能触发本机文件删除。 -->
+      <div v-if="isDesktop" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
+        <LanStorageSettings />
+      </div>
       <div v-if="isDesktop" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
         <DiskCleaner />
       </div>
@@ -240,6 +249,7 @@ import RemoteAccessCard from './RemoteAccessCard.vue'
 import TotpCard from './TotpCard.vue'
 import AccountManagementCard from './AccountManagementCard.vue'
 import DiskCleaner from '@/components/DiskCleaner.vue'
+import LanStorageSettings from '@/views/settings/LanStorageSettings.vue'
 import AuditView from '@/views/audit/AuditView.vue'
 import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'

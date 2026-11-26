@@ -1107,3 +1107,105 @@ pub fn lan_get_peer_remarks() -> Result<serde_json::Value, String> {
     });
     Ok(result.unwrap_or(serde_json::json!({ "success": true, "data": { "remarks": {} } })))
 }
+
+// =================== 存储占用与清理 ===================
+
+/// 查看局域网/IM 相关目录的占用情况（**只统计，不删除任何东西**）。
+///
+/// 为什么要区分 auto_cleanable：`received_files` / `lan_temp` / `im_received` 里
+/// 放的是用户真实收发的文件（实测有用户传的微信图片、笔记文档），
+/// **绝不能自动删**；只有 `tmp` 与未引用的旧头像是可以安全清理的。
+pub fn lan_get_storage_usage() -> Result<serde_json::Value, String> {
+    use crate::logic::lan_storage as store;
+
+    let dirs = store::managed_dirs();
+    let usages: Vec<store::DirUsage> = dirs
+        .iter()
+        .map(|(name, path)| {
+            let (auto, note) = match *name {
+                "received_files" => (false, "局域网收到的文件（用户内容，不会自动删除）"),
+                "lan_temp" => (false, "发送文件时的中转副本（可能是唯一副本，不会自动删除）"),
+                "im_received" => (false, "IM 收到的文件（用户内容，不会自动删除）"),
+                "avatars" => (true, "头像（自动清理未被引用的旧头像）"),
+                "tmp" => (true, "程序临时文件（按时间自动清理）"),
+                _ => (false, "未知目录"),
+            };
+            store::dir_usage(name, path, auto, note)
+        })
+        .collect();
+
+    let total: u64 = usages.iter().map(|u| u.total_bytes).sum();
+    let total_files: u64 = usages.iter().map(|u| u.file_count).sum();
+
+    Ok(serde_json::json!({
+        "success": true,
+        "data": {
+            "dirs": usages,
+            "totalBytes": total,
+            "totalBytesText": store::format_bytes(total),
+            "totalFiles": total_files,
+        }
+    }))
+}
+
+/// 执行清理：清 `tmp` 下超龄临时文件 + 未被引用的旧头像。
+///
+/// **不碰用户内容目录**（received_files / lan_temp / im_received）。
+/// `tmp_max_age_hours` 为 0 时表示「全部清理 tmp」（仅对 tmp 生效，仍不碰用户文件）。
+pub fn lan_cleanup_storage(tmp_max_age_hours: u64) -> Result<serde_json::Value, String> {
+    use crate::logic::lan_storage as store;
+
+    // 收集「仍在引用」的头像文件名：avatar:<userId> → avatar_xxx.jpg
+    let keep: Vec<String> = with_lan(|lan| {
+        let conn = lan.get_db_conn();
+        let Ok(guard) = conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(vals) = crate::db::lan::get_lan_settings_with_prefix(&guard, "avatar:") else {
+            return Vec::new();
+        };
+        // 设置值形如 "avatar:avatar_111.jpg"，取出文件名部分
+        vals.into_iter()
+            .filter_map(|v| v.strip_prefix("avatar:").map(|s| s.to_string()))
+            .collect::<Vec<String>>()
+    })
+    .unwrap_or_default();
+
+    let dirs = store::managed_dirs();
+    let get = |name: &str| {
+        dirs.iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default()
+    };
+
+    let outcome = store::run_managed_cleanup(
+        &get("received_files"),
+        &get("lan_temp"),
+        &get("im_received"),
+        &get("avatars"),
+        &get("tmp"),
+        &keep,
+        tmp_max_age_hours.saturating_mul(3600),
+    );
+
+    log::info!(
+        "[LAN] 存储清理完成：释放 {}，删除 {} 个文件（tmp {} / 头像 {}）",
+        store::format_bytes(outcome.total_freed_bytes),
+        outcome.tmp_cleanup.removed_files + outcome.avatar_cleanup.removed_files,
+        outcome.tmp_cleanup.removed_files,
+        outcome.avatar_cleanup.removed_files
+    );
+
+    Ok(serde_json::json!({
+        "success": true,
+        "data": {
+            "freedBytes": outcome.total_freed_bytes,
+            "freedText": store::format_bytes(outcome.total_freed_bytes),
+            "removedFiles": outcome.tmp_cleanup.removed_files + outcome.avatar_cleanup.removed_files,
+            "tmp": outcome.tmp_cleanup,
+            "avatars": outcome.avatar_cleanup,
+            "usages": outcome.usages,
+        }
+    }))
+}

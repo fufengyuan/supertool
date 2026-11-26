@@ -1276,6 +1276,18 @@ export function useLanAPI() {
       const res = await tauriInvoke<any>('lan_get_peer_remarks')
       return !!res.success && res.data ? (res.data.remarks ?? {}) : {}
     },
+    /** 查看局域网/IM 相关目录占用（只统计，不删除） */
+    lanGetStorageUsage: async (): Promise<any> => {
+      const res = await tauriInvoke<any>('lan_get_storage_usage')
+      if (!res.success) throw new Error(res.error || '读取存储占用失败')
+      return res.data ?? {}
+    },
+    /** 清理 tmp 与未引用的旧头像（**不会碰用户收到的文件**） */
+    lanCleanupStorage: async (tmpMaxAgeHours: number): Promise<any> => {
+      const res = await tauriInvoke<any>('lan_cleanup_storage', { tmpMaxAgeHours })
+      if (!res.success) throw new Error(res.error || '清理失败')
+      return res.data ?? {}
+    },
     lanUploadAvatar: async (filePath: string): Promise<{ path: string; fullPath: string }> => {
       const res = await tauriInvoke<any>('lan_upload_avatar', { filePath })
       // ★ 双层信封（core 返回 `{success,data:{path,fullPath}}`，Web 再包一层）：
@@ -2711,6 +2723,8 @@ export interface TauriAPI {
   lanSetAvatar: (avatar: string) => Promise<void>
   lanSetPeerRemark: (peerId: string, remark: string) => Promise<void>
   lanGetPeerRemarks: () => Promise<Record<string, string>>
+  lanGetStorageUsage: () => Promise<any>
+  lanCleanupStorage: (tmpMaxAgeHours: number) => Promise<any>
   lanUploadAvatar: (filePath: string) => Promise<{ path: string; fullPath: string }>
   lanGetAvatarPath: (avatar: string) => Promise<{ isEmoji: boolean; path: string }>
   lanShowOpenDialogForDirs: () => Promise<{ filePaths: string[]; canceled: boolean }>

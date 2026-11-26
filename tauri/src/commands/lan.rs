@@ -313,3 +313,14 @@ pub fn lan_set_peer_remark(peer_id: String, remark: String) -> Result<serde_json
 pub fn lan_get_peer_remarks() -> Result<serde_json::Value, String> {
     core_lan::lan_get_peer_remarks()
 }
+/// 查看局域网/IM 相关目录的占用（只统计，不删除）
+#[tauri::command(rename_all = "camelCase")]
+pub fn lan_get_storage_usage() -> Result<serde_json::Value, String> {
+    core_lan::lan_get_storage_usage()
+}
+
+/// 清理 tmp 临时文件与未引用的旧头像（**不碰用户收到的文件**）
+#[tauri::command(rename_all = "camelCase")]
+pub fn lan_cleanup_storage(tmp_max_age_hours: u64) -> Result<serde_json::Value, String> {
+    core_lan::lan_cleanup_storage(tmp_max_age_hours)
+}
