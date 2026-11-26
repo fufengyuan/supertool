@@ -1290,7 +1290,12 @@ export function useLanAPI() {
       if (res.success && res.data) {
         return res.data as any[]
       }
-      return []
+      // ★ 不要把「读取失败」伪装成「没有消息」。
+      //   历史教训（2026-11-26）：新装库的 chat_messages.progress 是 REAL、
+      //   Rust 侧按 i64 解码报错，这里直接 `return []` 吞掉 → 对话框永久空白，
+      //   而且调用方的 catch 成了死代码，缺陷潜伏数月无人发现。
+      //   现在：抛错让调用方显示错误并保留原有列表，而不是清空成空对话。
+      throw new Error(res.error || '读取聊天记录失败')
     },
     lanSendMessage: async (peerId: string, content: string): Promise<any> => {
       const res = await tauriInvoke<any>('lan_send_message', { peerId, content })

@@ -840,7 +840,15 @@ pub fn lan_get_message_history(
                         .into_iter()
                         .skip(offset)
                         .take(limit)
-                        .map(|m| serde_json::to_value(m).unwrap_or_default())
+                        // 不能 `unwrap_or_default()`：序列化失败会变成 JSON `null`，
+                        // 前端把它当一条消息渲染会直接崩。宁可跳过并留日志。
+                        .filter_map(|m| match serde_json::to_value(&m) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                log::error!("[LAN] 消息序列化失败（{}）: {}", m.id, e);
+                                None
+                            }
+                        })
                         .collect();
                     serde_json::json!({ "success": true, "data": page })
                 }
@@ -852,7 +860,13 @@ pub fn lan_get_message_history(
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|m| serde_json::to_value(m).unwrap_or_default())
+                .filter_map(|m| match serde_json::to_value(&m) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        log::error!("[LAN] 内存消息序列化失败: {}", e);
+                        None
+                    }
+                })
                 .collect();
             serde_json::json!({ "success": true, "data": page })
         }

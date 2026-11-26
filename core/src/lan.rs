@@ -1127,7 +1127,9 @@ impl LanService {
                             created_at: chrono::Utc::now().to_rfc3339(),
                             read: false,
                         };
-                        let _ = lan::insert_chat_message(&conn, &chat_msg);
+                        if let Err(e) = lan::insert_chat_message(&conn, &chat_msg) {
+                            log::error!("[LAN] 保存消息失败（{}）: {}", chat_msg.id, e);
+                        }
                     }
 
                     Self::add_log_static(
@@ -1205,7 +1207,9 @@ impl LanService {
                         read: false,
                     };
                     if let Ok(conn) = db_conn.lock() {
-                        let _ = lan::insert_chat_message(&conn, &chat_msg);
+                        if let Err(e) = lan::insert_chat_message(&conn, &chat_msg) {
+                            log::error!("[LAN] 保存消息失败（{}）: {}", chat_msg.id, e);
+                        }
                     }
                 }
                 if let Some(em) = emitter {
@@ -1725,8 +1729,27 @@ impl LanService {
             read: false,
         };
         if let Ok(conn) = self.db_conn.lock() {
-            let _ = lan::insert_chat_message(&conn, &chat_msg);
+            if let Err(e) = lan::insert_chat_message(&conn, &chat_msg) {
+                log::error!("[LAN] 保存消息失败（{}）: {}", chat_msg.id, e);
+            }
         }
+        // 同步写内存历史：接收侧（UDP/TCP）两处都写内存+DB，发送侧原先只写 DB，
+        // 导致 `commands_lan` 的 fallback 分支（LAN 服务未启动 / DB 锁失败时读内存）
+        // 里**永远没有自己发的消息** → 界面缺自己那一半（2026-11-26 审查发现）。
+        self.message_history.lock().unwrap().push(LanMessage {
+            msg_type: "text".to_string(),
+            from: Some(self.user_id.clone()),
+            from_name: Some(from_name.clone()),
+            to: Some(peer_id.to_string()),
+            content: Some(content.to_string()),
+            timestamp: Some(chrono::Utc::now().timestamp_millis()),
+            message_id: Some(msg_id.clone()),
+            file_name: None,
+            file_size: None,
+            file_id: None,
+            resume_offset: None,
+            tcp_port: None,
+        });
 
         // Choose transport based on message size
         if content.len() > UDP_SAFE_THRESHOLD {
@@ -2094,7 +2117,9 @@ impl LanService {
             read: false,
         };
         if let Ok(conn) = self.db_conn.lock() {
-            let _ = lan::insert_chat_message(&conn, &chat_msg);
+            if let Err(e) = lan::insert_chat_message(&conn, &chat_msg) {
+                log::error!("[LAN] 保存消息失败（{}）: {}", chat_msg.id, e);
+            }
         }
 
         // Emit file transfer start event
