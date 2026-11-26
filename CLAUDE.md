@@ -198,7 +198,13 @@ git commit -m "chore: update dependencies"       # 版本号不变
   5. **前端不得把「读取失败」伪装成「没有消息」**：`lanGetMessagesBetween` 原实现失败时 `return []`，于是"读取报错"和"确实没消息"不可区分，界面永远空白还不报错（调用方 catch 成死代码）。现在失败必须 `throw`，由调用方 `handleError` 显示。
   6. **本机文件读写命令必须有路径护栏**：`lan_load_local_file_as_base64` / `lan_read_image_file` / `lan_upload_avatar` / `lan_open_file` / `lan_open_file_folder` 都注册进 Web dispatch 且**不在 `requires_admin` 名单**——无护栏时任一登录用户可读宿主任意文件（`supertool.db`、`~/.ssh/id_rsa`）或让宿主 `open` 任意路径。统一走 `lan::validate_local_file_path`（绝对路径 / 无 `..` / 必须在主目录·数据目录·接收目录·临时目录内）。护栏测试必须能区分"护栏拦的"与"环境碰巧失败的"：`rejects_system_paths_with_guard_reason` 断言拒绝理由含「拒绝访问」，并实测禁用护栏后该用例必须失败。
   7. **在线状态不能只靠心跳**：`last_seen` 原先只在心跳分支刷新，心跳丢一个包就翻离线（"明明在聊天却显示离线"）。收到消息（UDP `message` 分支与 TCP MESSAGE 分支）也要刷新对端 `last_seen` 且置 `online`。
-  8. 完整审查报告在 `docs/lan-audit/`（01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层，共 3134 行），含尚未修的项：无鉴权 TCP 49154 收文件（H2）、收文件不按 `file_size` 截断（H6）、多网卡选择与 Windows 编译问题（R2/R4）、分页语义（S-6）。
+  8. **接收文件必须按声明大小截断 + 校验来源**（2026-11-26 第二轮修复）：TCP 49154 无 TLS 无鉴权，
+     - `handle_tcp_connection` 先校验 `peer_addr()`：只接受「回环」或「已在 peers 表中、IP 匹配」的主机，否则直接断开（否则同网段任意主机可往接收目录写文件）；
+     - 接收循环每轮检查 `received >= file_size` 即停，单次读取也按剩余字节截断（否则对端谎报小 size 后一直发可写满磁盘）；另加 180s 空闲超时防半开连接；
+     - `set_receive_path` 走 `validate_local_dir_path`（可创建尚不存在的目录，但必须在主目录/数据目录/临时目录内）——它能被 Web dispatch 的远程请求调用，不校验等于允许把收到的文件写进 `~/.ssh`。
+  9. **心跳广播用网卡真实广播地址**：原实现硬编码「/24 → x.y.z.255」，在 /16、/23 网段会发到错误地址（症状：能看到别人、别人看不到我）。`if_addrs` 已提供真实 broadcast，`detect_local_ipv4()` 返回 `(ip, broadcast)` 并缓存在 `local_broadcast`。接口黑名单补了 Windows 虚拟网卡（`vethernet`/`hyper-v`/`wsl`/`vmware`/`virtualbox`）与链路本地 169.254。
+  10. **Windows 可编译**：`wireguard_tunnel` 整个模块按 `#[cfg(unix)]` 门控，非 Unix 用 `wireguard_tunnel_stub.rs` 提供同名 API（编译可用、功能明确报错）。`lan.rs` 的 `std::os::unix::io::AsRawFd` 已被 `#[cfg(target_os = "macos")]` 限定（它只在 SO_REUSEPORT 分支用）。注意 `core/src/logic/wireguard.rs` 里仍有 Unix fd 传递（`UnixListener` / `recv_fd`），Windows 版 WireGuard 连接会在运行期失败——**若要认真支持 Windows WG，需要改用 WinTun/`wintun.dll`，这是独立工程**。
+  11. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
