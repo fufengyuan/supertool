@@ -430,6 +430,8 @@ pub fn lan_get_status() -> Result<serde_json::Value, String> {
         serde_json::json!({
             "running": lan.is_running(),
             "status": lan.get_status(),
+            // 待重发队列：让界面能显示「还有 N 个在后台重试」
+            "retryQueue": lan.get_retry_queue_summary(),
         })
     });
     Ok(result.unwrap_or(serde_json::json!({

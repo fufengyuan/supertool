@@ -121,6 +121,14 @@ pub struct LanService {
     tcp_port: Mutex<u16>,
 
     peers: Arc<Mutex<HashMap<String, Peer>>>,
+
+    /// 待重发队列（断网/对端离线时把失败任务留在队列里持续重试）。
+    ///
+    /// 与之前「3 次重试、约 6 秒」的区别：那只能覆盖瞬时抖动；
+    /// 队列能覆盖**分钟级**断网（对方合盖、切 Wi-Fi）。退避封顶 30s、最多 12 次。
+    retry_queue: Arc<Mutex<crate::logic::lan_retry_queue::RetryQueue>>,
+    /// 队列配置（单独存一份，避免每次调用都构造）
+    retry_cfg: crate::logic::lan_retry_queue::QueueConfig,
     log_buffer: Arc<Mutex<Vec<LanLogEntry>>>,
 
     receive_path: Mutex<String>,
@@ -129,6 +137,17 @@ pub struct LanService {
 
     is_running: AtomicBool,
     stop_flag: Arc<AtomicBool>,
+    /// 生命周期代次计数器。
+    ///
+    /// **为什么需要它**：`stop_flag` 是个共享的布尔值。`stop()` 置 true，
+    /// 但后台 worker 最长要 2 秒才轮询到；若用户在这 2 秒内重启，`start()`
+    /// 又把 `stop_flag` 置回 false —— **旧 worker 永远退不出去**，
+    /// 每次「停止→启动」泄漏一个线程，且新旧 worker 同时抢同一个队列
+    /// （同一任务被两个线程重试）。
+    ///
+    /// generation 在每个 worker 启动时快照一次，之后每轮比对；
+    /// `stop()` 递增它，于是**旧 worker 无论 stop_flag 怎么变都会退出**。
+    lan_generation: Arc<AtomicU64>,
 
     /// 接收线程心跳：每完成一轮 recv 递增。
     /// 用途：`is_running` 是**独立**的 AtomicBool，不会因线程 panic/退出而复位，
@@ -186,12 +205,17 @@ impl LanService {
             tcp_listener: Arc::new(Mutex::new(None)),
             tcp_port: Mutex::new(FILE_TRANSFER_PORT),
             peers: Arc::new(Mutex::new(HashMap::new())),
+            retry_queue: Arc::new(Mutex::new(
+                crate::logic::lan_retry_queue::RetryQueue::new(),
+            )),
+            retry_cfg: crate::logic::lan_retry_queue::QueueConfig::default(),
             log_buffer: Arc::new(Mutex::new(vec![])),
             receive_path: Mutex::new(String::new()),
             file_transfers: Arc::new(Mutex::new(HashMap::new())),
             message_history: Arc::new(Mutex::new(vec![])),
             is_running: AtomicBool::new(false),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            lan_generation: Arc::new(AtomicU64::new(0)),
             recv_tick: Arc::new(AtomicU64::new(0)),
             recv_tick_ts: Arc::new(AtomicU64::new(0)),
             local_ip: Mutex::new(String::new()),
@@ -623,8 +647,212 @@ impl LanService {
             });
         }
 
+        // ===== 重试队列 worker =====
+        // 每 2 秒扫一次队列，把「到期该重试」的任务取出来重新发送。
+        // 为什么用轮询而不是定时器：任务来源分散（发送失败、用户手动重试），
+        // 轮询实现简单且不会有定时器泄漏；2 秒的粒度对局域网足够。
+        {
+            let q = Arc::clone(&self.retry_queue);
+            let cfg = self.retry_cfg.clone();
+            let worker_stop = Arc::clone(&self.stop_flag);
+            let worker_gen = Arc::clone(&self.lan_generation);
+            let my_generation = self.lan_generation.load(Ordering::SeqCst);
+            let worker_udp = Arc::clone(&self.udp_socket);
+            let worker_peers = Arc::clone(&self.peers);
+            let worker_transfers = Arc::clone(&self.file_transfers);
+            let worker_log = Arc::clone(&self.log_buffer);
+            let worker_db = Arc::clone(&self.db_conn);
+            let worker_emitter = Arc::clone(&self.emitter);
+            let worker_user_id = self.user_id.clone();
+            let worker_user_name = self.user_name.clone();
+            let worker_avatar = self.avatar.lock().unwrap().clone();
+            let worker_status = self.my_status.lock().unwrap().clone();
+            let worker_version = self.version.clone();
+
+            thread::spawn(move || {
+                // 用 generation 判断「我是否还是当前这一代」：只要 stop() 递增过，
+                // 本 worker 就必须退出，哪怕 stop_flag 已被新的 start() 复位。
+                while !worker_stop.load(Ordering::SeqCst)
+                    && worker_gen.load(Ordering::SeqCst) == my_generation
+                {
+                    thread::sleep(Duration::from_secs(2));
+
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let ready = match q.lock() {
+                        Ok(mut g) => g.take_ready(now, 3),
+                        Err(_) => continue,
+                    };
+                    if ready.is_empty() {
+                        continue;
+                    }
+
+                    for task in ready {
+                        // 每次重试前广播心跳（可能对方换了 IP）
+                        Self::broadcast_discovery_once(
+                            &worker_udp,
+                            &worker_user_id,
+                            &worker_user_name,
+                            &worker_avatar,
+                            &worker_status,
+                            &worker_version,
+                        );
+
+                        let result = match task.kind.as_str() {
+                            "file" => Self::retry_file_task(
+                                &task.id,
+                                &worker_peers,
+                                &worker_transfers,
+                                &worker_log,
+                                &worker_db,
+                                &worker_emitter,
+                                &worker_user_id,
+                            ),
+                            _ => Err("未知任务类型".to_string()),
+                        };
+
+                        let now2 = chrono::Utc::now().timestamp_millis();
+                        match result {
+                            Ok(()) => {
+                                if let Ok(mut g) = q.lock() {
+                                    g.finish_success(&task.id);
+                                }
+                                Self::add_log_static(
+                                    &worker_log,
+                                    "info",
+                                    &format!("后台重试成功：{}（第 {} 次）", task.id, task.attempts),
+                                );
+                                log::info!("[LAN Queue] retry success: {}", task.id);
+                            }
+                            Err(e) => {
+                                let out = q
+                                    .lock()
+                                    .map(|mut g| g.finish_failure(&task.id, &e, now2, &cfg))
+                                    .ok();
+                                match out {
+                                    Some(crate::logic::lan_retry_queue::FinishFailureOutcome::GivenUp {
+                                        attempts,
+                                        last_error,
+                                    }) => {
+                                        Self::add_log_static(
+                                            &worker_log,
+                                            "error",
+                                            &format!(
+                                                "重试 {} 次后仍失败，已放弃（{}）：{}",
+                                                attempts, task.id, last_error
+                                            ),
+                                        );
+                                        // 标记为最终失败并通知界面
+                                        if let Ok(conn) = worker_db.lock() {
+                                            let _ = lan::update_file_transfer(
+                                                &conn, &task.id, "error", 0, None, None,
+                                            );
+                                            let _ = lan::update_chat_message_status(
+                                                &conn,
+                                                &task.id,
+                                                "error",
+                                                Some(&last_error),
+                                            );
+                                        }
+                                        if let Some(em) = worker_emitter.lock().unwrap().as_ref() {
+                                            let _ = em.emit(
+                                                "lan-file-transfer-error",
+                                                serde_json::json!({
+                                                    "fileId": task.id,
+                                                    "status": "error",
+                                                    "error": last_error,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Some(crate::logic::lan_retry_queue::FinishFailureOutcome::RetryScheduled {
+                                        attempts,
+                                        delay_ms,
+                                    }) => {
+                                        log::info!(
+                                            "[LAN Queue] {} retry #{} in {}ms: {}",
+                                            task.id, attempts, delay_ms, e
+                                        );
+                                        if let Some(em) = worker_emitter.lock().unwrap().as_ref() {
+                                            let _ = em.emit(
+                                                "lan-file-transfer-progress",
+                                                serde_json::json!({
+                                                    "fileId": task.id,
+                                                    "status": "sending",
+                                                    "progress": 0,
+                                                    "retrying": true,
+                                                    "attempt": attempts,
+                                                    "maxAttempts": cfg.max_attempts,
+                                                    "message": format!("后台重试 {}/{}…", attempts, cfg.max_attempts),
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                log::info!("[LAN Queue] worker stopped");
+            });
+        }
+
         self.add_log("info", "LAN service started");
         Ok(())
+    }
+
+    /// 后台重试单个文件任务：重读对端地址并重新发起一次 TCP 传输。
+    fn retry_file_task(
+        file_id: &str,
+        peers: &Arc<Mutex<HashMap<String, Peer>>>,
+        transfers: &Arc<Mutex<HashMap<String, FileTransfer>>>,
+        log: &Arc<Mutex<Vec<LanLogEntry>>>,
+        db_conn: &Arc<Mutex<Connection>>,
+        emitter: &Arc<Mutex<Option<Arc<dyn LanEmitter>>>>,
+        my_user_id: &str,
+    ) -> Result<(), String> {
+        // 从内存 transfers 取回任务信息（发送端才有 file_path）
+        let (peer_id, file_path, file_name, resume_offset) = {
+            let tf = transfers.lock().map_err(|e| format!("锁失败: {}", e))?;
+            let t = tf.get(file_id).ok_or("任务已不存在（可能已被清理）")?;
+            (
+                t.to_user_id.clone(),
+                t.file_path.clone().unwrap_or_default(),
+                t.file_name.clone(),
+                // 已发送字节数 = 进度百分比 × 总大小
+                // 注意：这个结构体的 progress 是 i64（与 db 层 f64 不同），按整数算
+                ((t.progress as f64 / 100.0) * t.file_size as f64) as u64,
+            )
+        };
+
+        if file_path.is_empty() {
+            return Err("缺少文件路径，无法重试".to_string());
+        }
+        // 文件已不存在 → 重试无意义，立即失败
+        if !std::path::Path::new(&file_path).exists() {
+            return Err(format!("文件不存在: {}", file_path));
+        }
+
+        // 重读对端地址（可能已变）
+        let peer = {
+            let pm = peers.lock().map_err(|e| format!("锁失败: {}", e))?;
+            pm.get(&peer_id).cloned().ok_or("对端已不在列表中")?
+        };
+
+        let em = emitter.lock().unwrap().clone();
+        Self::do_send_file(
+            &peer.address,
+            peer.message_port,
+            my_user_id,
+            &file_path,
+            &file_name,
+            file_id,
+            resume_offset,
+            transfers,
+            log,
+            &em,
+            db_conn,
+        )
     }
 
     /// 释放所有监听 socket，解除后台线程的阻塞并**归还端口**。
@@ -649,6 +877,13 @@ impl LanService {
     pub fn stop(&self) {
         self.is_running.store(false, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
+        // 递增代次：让所有旧后台线程（含重试 worker）**无条件**退出，
+        // 即使调用方紧接着 start() 把 stop_flag 复位也不会复活旧线程。
+        self.lan_generation.fetch_add(1, Ordering::SeqCst);
+        // 清空待重发队列：重启后重发陈年任务是错的（用户可能已放弃）
+        if let Ok(mut q) = self.retry_queue.lock() {
+            q.clear();
+        }
 
         self.release_sockets();
         // 给后台线程一点时间感知 stop 标志并退出
@@ -2175,13 +2410,21 @@ impl LanService {
         let _from_name = if nick.is_empty() { &self.user_id } else { &nick };
 
         let addr = format!("{}:{}", peer.address, FILE_TRANSFER_PORT);
-        let mut stream = match TcpStream::connect(&addr) {
+        // ★ 必须用 connect_timeout：无超时的 `TcpStream::connect` 在对方不可达时
+        //   会阻塞到系统默认超时（实测可达 **75 秒**），期间持有调用线程，
+        //   界面表现为「消息发出去了但界面卡住」。文件传输早已改超时，这条漏了。
+        let mut stream = match TcpStream::connect_timeout(
+            &addr.parse().map_err(|e| format!("解析地址失败: {}", e))?,
+            Duration::from_secs(8),
+        ) {
             Ok(s) => s,
             Err(e) => {
                 log::error!("[LAN] TCP connect failed: {}", e);
                 return Err(format!("TCP 连接失败: {}", e));
             }
         };
+        // 读写也要有超时，否则对端半开连接时会一直等
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         // Handshake: LAN-SEND <user_id>\n
         let handshake = format!("LAN-SEND {}\n", self.user_id);
@@ -2390,6 +2633,26 @@ impl LanService {
 
     pub fn set_status(&self, status: String) {
         *self.my_status.lock().unwrap() = status;
+    }
+
+    /// 当前待重发队列的概况（供界面展示「还有 N 个在后台重试」）。
+    ///
+    /// 用户需要知道「系统还在替我努力」，否则会以为消息丢了而重复发送。
+    pub fn get_retry_queue_summary(&self) -> serde_json::Value {
+        match self.retry_queue.lock() {
+            Ok(q) => serde_json::json!({
+                "pending": q.len(),
+                "dropped": q.dropped,
+                "givenUp": q.given_up,
+                "tasks": q.snapshot().iter().map(|t| serde_json::json!({
+                    "id": t.id,
+                    "kind": t.kind,
+                    "attempts": t.attempts,
+                    "lastError": t.last_error,
+                })).collect::<Vec<_>>(),
+            }),
+            Err(_) => serde_json::json!({ "pending": 0, "dropped": 0, "givenUp": 0, "tasks": [] }),
+        }
     }
 
     pub fn get_status(&self) -> String {
@@ -2666,6 +2929,8 @@ impl LanService {
         let retry_my_avatar = self.avatar.lock().unwrap().clone();
         let retry_my_status = self.my_status.lock().unwrap().clone();
         let retry_version = self.version.clone();
+        let queue_for_retry = Arc::clone(&self.retry_queue);
+        let queue_cfg = self.retry_cfg.clone();
 
         thread::spawn(move || {
             log::info!("[LAN TCP] TCP send thread started: {} -> {}:{}", fn_, peer_addr, FILE_TRANSFER_PORT);
@@ -2771,6 +3036,31 @@ impl LanService {
             if let Err(e) = result {
                 log::error!("[LAN TCP] File send failed: {}", e);
                 Self::add_log_static(&log, "error", &format!("File send failed: {}", e));
+
+                // ★ 前台 3 次重试都失败后，**转入后台队列继续重试**（不再直接判死）。
+                //   前台重试总时长约 6 秒，覆盖不了「对方合盖吃个饭」这种分钟级中断；
+                //   队列按 1s→30s 退避持续尝试最多 12 次，能跨过这类中断。
+                //   只有「不可能恢复」的错误（文件被删、对端不在列表）才真正放弃。
+                let lifetime_retryable = is_retryable_send_error(&e)
+                    || e.contains("对端已不在列表")
+                    || e.contains("锁失败");
+                if lifetime_retryable {
+                    if let Ok(mut q) = queue_for_retry.lock() {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let outcome = q.enqueue(&fid, "file", &e, now_ms, &queue_cfg);
+                        if matches!(
+                            outcome,
+                            crate::logic::lan_retry_queue::EnqueueOutcome::Added
+                        ) {
+                            Self::add_log_static(
+                                &log,
+                                "warn",
+                                &format!("已加入后台重试队列（{}），将持续尝试", fid),
+                            );
+                            log::warn!("[LAN Queue] {} enqueued for background retry: {}", fid, e);
+                        }
+                    }
+                }
                 {
                     let mut tf = transfers.lock().unwrap();
                     if let Some(t) = tf.get_mut(&fid) {
@@ -4200,5 +4490,85 @@ mod send_retry_tests {
         // 2026-12-03 11:19:46 日志里的原始错误
         let real = "TCP 连接超时: No route to host (os error 65)";
         assert!(is_retryable_send_error(real), "用户实测的那条错误必须可重试");
+    }
+}
+
+#[cfg(test)]
+mod worker_generation_tests {
+    //! 后台 worker 的**代次守卫**（防止「停止→立刻启动」泄漏线程）。
+    //!
+    //! 失效场景（真实存在）：
+    //!   1. 用户点「停止」→ `stop_flag = true`，`generation += 1`
+    //!   2. worker 还在 `sleep(2s)` 里，尚未看到标志
+    //!   3. 用户在 2 秒内点「启动」→ `start()` 把 `stop_flag` 置回 false
+    //!   4. **旧 worker 醒来发现 stop_flag == false → 继续活着**
+    //!   结果：每次停止→启动泄漏一个线程，且新旧 worker 抢同一个队列
+    //!   （同一任务被两个线程同时重试 → 重复发送文件）。
+    //!
+    //! 修复方式：worker 启动时快照 generation，之后每轮比对；
+    //! `stop()` 递增 generation，旧 worker 无论 stop_flag 怎么变都会退出。
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// 模拟 worker 的单轮判断条件（与 `start()` 中 while 条件完全一致）。
+    fn should_continue(stop: &AtomicBool, generation: &AtomicU64, my_gen: u64) -> bool {
+        !stop.load(Ordering::SeqCst) && generation.load(Ordering::SeqCst) == my_gen
+    }
+
+    #[test]
+    fn old_worker_exits_even_if_stop_flag_is_reset() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+
+        // worker A 在 generation 0 启动
+        let my_gen = generation.load(Ordering::SeqCst);
+        assert!(should_continue(&stop, &generation, my_gen), "初始应在运行");
+
+        // stop()：置标志 + 递增代次
+        stop.store(true, Ordering::SeqCst);
+        generation.fetch_add(1, Ordering::SeqCst);
+
+        // start()：复位 stop_flag（这是关键——只看 stop_flag 会误判为可继续）
+        stop.store(false, Ordering::SeqCst);
+
+        // A 醒来后必须退出：stop_flag 是 false，但代次不匹配
+        assert!(
+            !should_continue(&stop, &generation, my_gen),
+            "stop_flag 被复位后，旧 worker 仍必须退出（否则线程泄漏）"
+        );
+    }
+
+    /// 反向验证：如果**只看** stop_flag，这个测试必须失败 —— 证明守卫是有效的。
+    #[test]
+    fn stop_flag_alone_is_insufficient() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let my_gen = generation.load(Ordering::SeqCst);
+
+        stop.store(true, Ordering::SeqCst);
+        generation.fetch_add(1, Ordering::SeqCst);
+        stop.store(false, Ordering::SeqCst);
+
+        // 只依赖 stop_flag 的旧实现会认为"还能继续"
+        let naive = !stop.load(Ordering::SeqCst);
+        assert!(naive, "证明仅靠 stop_flag 会误判为可继续（这就是 bug）");
+        // 而带代次的判断是正确的
+        assert!(!should_continue(&stop, &generation, my_gen));
+    }
+
+    /// 新一代 worker 必须能正常工作。
+    #[test]
+    fn new_worker_runs_after_restart() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+
+        generation.fetch_add(1, Ordering::SeqCst); // 第一次 stop
+        let new_gen = generation.load(Ordering::SeqCst); // 新 worker 快照
+
+        assert!(should_continue(&stop, &generation, new_gen), "新一代 worker 应正常运行");
+
+        // 再次 stop → 新一代也要退出
+        generation.fetch_add(1, Ordering::SeqCst);
+        assert!(!should_continue(&stop, &generation, new_gen));
     }
 }

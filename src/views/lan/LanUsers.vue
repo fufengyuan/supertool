@@ -113,6 +113,13 @@
         <span v-if="reconnecting" class="flex items-center gap-1.5 text-[11px] text-amber-500 border border-amber-500/25 rounded-full px-2 py-px" title="检测到离线节点，正在自动重连（每 12 秒自动重扫，网络恢复即自动上线）">
           <span class="size-1.5 rounded-full bg-amber-500 animate-pulse"></span>自动重连中
         </span>
+        <span
+          v-if="retryQueue.pending > 0"
+          class="flex items-center gap-1.5 text-[11px] text-sky-500 border border-sky-500/25 rounded-full px-2 py-px"
+          :title="`有 ${retryQueue.pending} 个文件/消息发送失败，正在后台自动重试（退避最长 30 秒，最多 12 次）`"
+        >
+          <span class="size-1.5 rounded-full bg-sky-500 animate-pulse"></span>后台重试 {{ retryQueue.pending }}
+        </span>
       </div>
       <button class="btn btn-ghost btn-square btn-sm" @click="refreshDiscovery" :class="{ 'animate-spin text-primary': scanning }" title="重新扫描">
         <SvgIcon name="refresh" size="16" />
@@ -284,6 +291,8 @@ const receivePath = ref<string>('');
 const reconnecting = ref(false);
 /** LAN 服务当前是否在运行（后端确认）。false 时才是真的需要重连。 */
 const serviceRunning = ref(true);
+/** 后台待重发队列概况（断网时任务会留在这里持续重试）。 */
+const retryQueue = ref<{ pending: number; givenUp: number }>({ pending: 0, givenUp: 0 });
 
 import { useLanStore } from '@/stores/lanStore'
 const lanStore = useLanStore()
@@ -558,6 +567,11 @@ onMounted(async () => {
   try {
     const statusInfo = await getTauriAPI().lanGetStatus();
     currentStatus.value = (statusInfo.status as 'online' | 'busy' | 'away') || 'online';
+    // 后台重试队列：让用户知道「系统还在替我努力」，避免以为消息丢了重复发送
+    const rq = statusInfo.retryQueue;
+    if (rq) {
+      retryQueue.value = { pending: rq.pending ?? 0, givenUp: rq.givenUp ?? 0 };
+    }
   } catch {}
   try {
     networkInfo.value = await getTauriAPI().lanGetNetworkInfo();

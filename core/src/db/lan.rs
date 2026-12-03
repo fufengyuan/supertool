@@ -762,7 +762,12 @@ mod chat_message_status_tests {
     //! 「发送中」，也看不到失败原因。
     use super::*;
 
-    fn fresh() -> (crate::db::Database, Connection, std::path::PathBuf) {
+    /// 注意：**不要**在 `Database::new` 之后再 `Connection::open` 同一个文件。
+    ///
+    /// 那是两个独立连接，并发跑测试时会互相触发 `SQLITE_BUSY`（本用例曾因此
+    /// 偶发失败：单独跑过、一起跑挂）。`Database::conn()` 复用同一个连接，
+    /// 既避免锁竞争，也保证读到的就是刚写的数据。
+    fn fresh() -> (crate::db::Database, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "chatstat_{}_{}",
             std::process::id(),
@@ -771,8 +776,7 @@ mod chat_message_status_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
-        let conn = Connection::open(dir.join("t.db")).unwrap();
-        (db, conn, dir)
+        (db, dir)
     }
 
     fn insert_file_msg(conn: &Connection, id: &str) {
@@ -785,10 +789,11 @@ mod chat_message_status_tests {
 
     #[test]
     fn failure_status_is_persisted_with_reason() {
-        let (_db, conn, dir) = fresh();
-        insert_file_msg(&conn, "f1");
+        let (db, dir) = fresh();
+        let conn = db.conn();
+        insert_file_msg(conn, "f1");
 
-        update_chat_message_status(&conn, "f1", "error", Some("网络不可达（No route to host）")).unwrap();
+        update_chat_message_status(conn, "f1", "error", Some("网络不可达（No route to host）")).unwrap();
 
         let (status, content): (String, String) = conn
             .query_row("SELECT status, content FROM chat_messages WHERE id='f1'", [], |r| {
@@ -807,11 +812,12 @@ mod chat_message_status_tests {
 
     #[test]
     fn success_clears_previous_error() {
-        let (_db, conn, dir) = fresh();
-        insert_file_msg(&conn, "f2");
+        let (db, dir) = fresh();
+        let conn = db.conn();
+        insert_file_msg(conn, "f2");
         // 先 fail 再成功 → 旧错误必须消失
-        update_chat_message_status(&conn, "f2", "error", Some("旧错误")).unwrap();
-        update_chat_message_status(&conn, "f2", "completed", None).unwrap();
+        update_chat_message_status(conn, "f2", "error", Some("旧错误")).unwrap();
+        update_chat_message_status(conn, "f2", "completed", None).unwrap();
 
         let (status, content): (String, String) = conn
             .query_row("SELECT status, content FROM chat_messages WHERE id='f2'", [], |r| {
@@ -826,13 +832,14 @@ mod chat_message_status_tests {
     /// content 不是合法 JSON 时也不能炸（历史数据可能被别处改过）。
     #[test]
     fn tolerates_non_json_content() {
-        let (_db, conn, dir) = fresh();
+        let (db, dir) = fresh();
+        let conn = db.conn();
         conn.execute(
             "INSERT INTO chat_messages (id,fromUserId,fromUserName,toUserId,toUserName,content,type,status,createdAt,read) \
              VALUES ('f3','u1','a','u2','b','not-json','file','sending','2026-01-01',0)",
             [],
         ).unwrap();
-        update_chat_message_status(&conn, "f3", "error", Some("e")).expect("不应因非法 JSON 报错");
+        update_chat_message_status(conn, "f3", "error", Some("e")).expect("不应因非法 JSON 报错");
         let status: String = conn.query_row("SELECT status FROM chat_messages WHERE id='f3'", [], |r| r.get(0)).unwrap();
         assert_eq!(status, "error");
         let _ = std::fs::remove_dir_all(&dir);
