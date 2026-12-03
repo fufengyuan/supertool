@@ -228,8 +228,20 @@ git commit -m "chore: update dependencies"       # 版本号不变
       - 只重试**连接层**错误（`is_retryable_send_error`：No route to host / Connection refused / 超时 / 网络不可达 / Connection reset）；文件读不到、Peer not found 等重试无意义的直接失败，避免白等 6 秒。该判定是纯函数，有单测覆盖（含"用户实测那条错误必须可重试"）。
       - 发送前若对端 `online=false` 或 `last_seen` 超 10 秒，**非阻塞地**广播一次唤醒（不要在命令线程 sleep——会让用户点发送就卡住）。
       - 重试期间通过 `lan-file-transfer-progress` 事件带 `retrying/attempt/message`，界面显示「连接中断，正在重试 2/3…」而不是卡死的 0%。**没有反馈的等待等于卡死。**
-      - 已知仍有盲区：心跳间隔决定了对端换 IP 后多久被发现；重试总时长约 6 秒，超过则判失败。这两项若仍引发问题，下一步应做「连接级长重试 + 后台队列」，而不是继续加提示。
-  18. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
+  18. **后台重试队列：分钟级断网要能自愈**（2026-12-03 继续优化实现，`core/src/logic/lan_retry_queue.rs`）。
+      - 前台 3 次重试只覆盖约 6 秒（瞬时抖动）；对方合盖吃饭、切 Wi-Fi 往往要几十秒到几分钟。所以前台重试耗尽后**转入后台队列持续重试**。
+      - 队列调度写成**纯数据结构**（`RetryQueue`），可精确构造时间轴做单测，不依赖真实网络。规则：
+        - **按 id 去重**：用户狂点重试不该产生 N 条任务；重复入队是「重置退避立即再试」，不是排到队尾。
+        - **有上限（200）**：满了**淘汰最旧的**并记 `dropped` 计数（用户最近的操作更重要），不静默丢新的。
+        - **退避封顶 30 秒**、最多 12 次（约覆盖 5 分钟断网）：指数增长到分钟级毫无意义，且用户会以为永远发不出去。
+        - **`in_flight` 标记**：`take_ready` 取出即标记，防两个线程重复发同一个文件。
+        - 只有**连接层**错误才入队（复用 `is_retryable_send_error`）；「文件已被删除」这类立即失败，不占队列。
+      - 队列状态经 `lan_get_status().retryQueue` 暴露，界面显示「后台重试 N」徽标 —— 用户要知道系统还在替他努力，否则会以为消息丢了重复发送。
+      - **★ 线程泄漏陷阱（实测存在，已修）**：后台 worker 用 `stop_flag` 判断退出，但 `stop()` 置 true 后 worker 最长要 2 秒才轮询到；若用户在这 2 秒内重启，`start()` 把 `stop_flag` 复位 → **旧 worker 永远退不出去**，每次「停止→启动」泄漏一个线程，且新旧 worker 抢同一队列（同一文件被发两次）。修复：新增 `lan_generation: Arc<AtomicU64>`，worker 启动时快照、每轮比对，`stop()` 递增。测试 `worker_generation_tests` 三向锁定（含「仅靠 stop_flag 会误判」的反证），实测去掉 generation 判断后 3 项全红。
+      - `stop()` 同时清空队列：重启后重发陈年任务是错的（用户可能已放弃）。
+      - 同类 `stop_flag` 模式在项目其他后台线程（心跳、接收、accept）里也有，改这些地方时注意同样问题。
+  19. **消息（非文件）的 TCP 路径也必须带超时**：`send_message_tcp` 原用无超时的 `TcpStream::connect`，对方不可达时会阻塞到系统默认（实测可达 **75 秒**），期间界面卡死。已改 `connect_timeout(8s)` + `set_write_timeout(15s)`。**改发送路径时先 grep `TcpStream::connect(` 确认没有裸调用。**
+  20. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
