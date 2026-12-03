@@ -516,6 +516,58 @@ pub fn get_lan_setting(conn: &Connection, key: &str) -> Result<Option<String>, r
     .optional()
 }
 
+/// 更新 `chat_messages` 的传输状态（含失败原因）。
+///
+/// 为什么必须有它（2026-12-03 实测）：`send_file` 只在**开始**时写一条
+/// `status='sending'` 的 chat_messages，之后无论成功还是失败都**再没更新过它**
+/// （只更新了 `file_transfers` 表）。而对话框读的是 `chat_messages` ——
+/// 于是：
+///   · 发送失败的消息重开对话框后仍显示「发送中」（永远转圈）；
+///   · 用户也看不到失败原因（数据库里根本没有这个信息）。
+///
+/// `error_msg` 写进 content 的 JSON（同时保留原有元数据），这样读回时能显示。
+pub fn update_chat_message_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    error_msg: Option<&str>,
+) -> Result<(), rusqlite::Error> {
+    // 先取出现有 content，合并 errorMessage，避免覆盖掉 fileName/fileSize 等元数据
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT content FROM chat_messages WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if let Some(old) = existing {
+        let mut meta: serde_json::Value = serde_json::from_str(&old)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("status".to_string(), serde_json::json!(status));
+            match error_msg {
+                Some(e) => {
+                    obj.insert("errorMessage".to_string(), serde_json::json!(e));
+                }
+                None => {
+                    obj.remove("errorMessage");
+                }
+            }
+        }
+        conn.execute(
+            "UPDATE chat_messages SET status = ?2, content = ?3 WHERE id = ?1",
+            params![id, status, meta.to_string()],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE chat_messages SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )?;
+    }
+    Ok(())
+}
+
 /// 读取所有以 `prefix` 开头的设置值。
 ///
 /// 用途：清理旧头像前需要知道「当前还在引用哪些头像文件」——
@@ -697,5 +749,92 @@ mod file_transfer_schema_tests {
             .expect("整行解码不得失败：file_transfers.progress 也是 REAL");
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].progress, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod chat_message_status_tests {
+    //! 文件传输失败必须能落库（2026-12-03 实测回归）。
+    //!
+    //! 背景：`send_file` 只在开始时写 `status='sending'` 的 chat_messages，
+    //! 失败时**只更新了 file_transfers**、从没更新 chat_messages。
+    //! 而对话框读的是 chat_messages —— 于是失败的消息重开对话框后永远显示
+    //! 「发送中」，也看不到失败原因。
+    use super::*;
+
+    fn fresh() -> (crate::db::Database, Connection, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "chatstat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::new(&dir.join("t.db")).unwrap();
+        let conn = Connection::open(dir.join("t.db")).unwrap();
+        (db, conn, dir)
+    }
+
+    fn insert_file_msg(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO chat_messages (id,fromUserId,fromUserName,toUserId,toUserName,content,type,fileName,fileSize,status,createdAt,read) \
+             VALUES (?1,'u1','我','u2','对方',?2,'file','a.png',100,'sending','2026-01-01T00:00:00Z',0)",
+            params![id, serde_json::json!({"fileName":"a.png","fileSize":100}).to_string()],
+        ).unwrap();
+    }
+
+    #[test]
+    fn failure_status_is_persisted_with_reason() {
+        let (_db, conn, dir) = fresh();
+        insert_file_msg(&conn, "f1");
+
+        update_chat_message_status(&conn, "f1", "error", Some("网络不可达（No route to host）")).unwrap();
+
+        let (status, content): (String, String) = conn
+            .query_row("SELECT status, content FROM chat_messages WHERE id='f1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }).unwrap();
+        assert_eq!(status, "error", "失败状态必须落库（否则界面永远显示发送中）");
+
+        let meta: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(meta["errorMessage"], "网络不可达（No route to host）", "失败原因必须能读回");
+        // 元数据不能被覆盖掉
+        assert_eq!(meta["fileName"], "a.png");
+        assert_eq!(meta["fileSize"], 100);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn success_clears_previous_error() {
+        let (_db, conn, dir) = fresh();
+        insert_file_msg(&conn, "f2");
+        // 先 fail 再成功 → 旧错误必须消失
+        update_chat_message_status(&conn, "f2", "error", Some("旧错误")).unwrap();
+        update_chat_message_status(&conn, "f2", "completed", None).unwrap();
+
+        let (status, content): (String, String) = conn
+            .query_row("SELECT status, content FROM chat_messages WHERE id='f2'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }).unwrap();
+        assert_eq!(status, "completed");
+        let meta: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert!(meta.get("errorMessage").is_none(), "成功后必须清掉旧的失败原因");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// content 不是合法 JSON 时也不能炸（历史数据可能被别处改过）。
+    #[test]
+    fn tolerates_non_json_content() {
+        let (_db, conn, dir) = fresh();
+        conn.execute(
+            "INSERT INTO chat_messages (id,fromUserId,fromUserName,toUserId,toUserName,content,type,status,createdAt,read) \
+             VALUES ('f3','u1','a','u2','b','not-json','file','sending','2026-01-01',0)",
+            [],
+        ).unwrap();
+        update_chat_message_status(&conn, "f3", "error", Some("e")).expect("不应因非法 JSON 报错");
+        let status: String = conn.query_row("SELECT status FROM chat_messages WHERE id='f3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "error");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

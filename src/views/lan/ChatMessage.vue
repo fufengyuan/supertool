@@ -45,8 +45,14 @@
                 <span class="text-[11px] text-white/90 font-medium">{{ message.status === 'sending' ? '发送' : '接收' }}中 {{ message.progress }}%</span>
               </div>
               <!-- 错误遮罩 -->
-              <div v-else-if="message.status === 'error'" class="absolute inset-0 flex flex-col items-center justify-center gap-1.5 rounded-lg bg-red-800/70">
-                <span class="text-xs text-red-300 font-semibold">{{ message.fromUserId === myUserId ? '发送失败' : '接收失败' }}</span>
+              <div v-else-if="message.status === 'error'" class="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-lg bg-red-800/80 px-2">
+                <span class="text-xs text-red-200 font-semibold">{{ message.fromUserId === myUserId ? '发送失败' : '接收失败' }}</span>
+                <!-- 具体原因（如「网络不可达：对方可能已离线」）：只显示第一句，避免长文撑破气泡 -->
+                <span
+                  v-if="message.errorMessage"
+                  class="text-[10px] text-red-100/90 text-center leading-tight line-clamp-2"
+                  :title="message.errorMessage"
+                >{{ shortError(message.errorMessage) }}</span>
                     <button @click.stop="$emit('retry', message)" class="inline-flex items-center justify-center w-7 h-7 border-none rounded-full bg-white/20 text-white cursor-pointer transition-all duration-150 hover:bg-white/35 hover:scale-110" title="重试">
                   <SvgIcon name="refresh" size="14" />
                 </button>
@@ -59,7 +65,9 @@
             <!-- 状态文字：放在图片下方 -->
             <div v-if="message.status === 'sending'" class="text-[10px] opacity-60 text-white/70">发送中 {{ message.progress }}%</div>
             <div v-else-if="message.status === 'receiving'" class="text-[10px] opacity-60 text-white/70">接收中 {{ message.progress }}%</div>
-            <div v-else-if="message.status === 'error'" class="text-[10px] text-red-300 opacity-100">传输失败</div>
+            <div v-else-if="message.status === 'error'" class="text-[10px] text-red-300 opacity-100">
+              传输失败<span v-if="message.errorMessage" class="opacity-80"> · {{ shortError(message.errorMessage) }}</span>
+            </div>
             <div v-else-if="message.status === 'cancelled'" class="text-[10px] opacity-60 text-white/70">已取消</div>
             <div v-else-if="message.status === 'completed'" class="text-[10px] text-green-300 opacity-100">{{ message.fromUserId === myUserId ? '✓ 已发送' : '✓ 已接收' }}</div>
             <!-- 操作按钮：放在图片下方水平排列 -->
@@ -212,6 +220,22 @@ defineEmits<{
   'open-folder': [message: Record<string, any>];
   retry: [message: Record<string, any>];
 }>();
+
+/**
+ * 把后端的长错误文本压缩成适合气泡显示的短句。
+ *
+ * 后端的错误形如「网络不可达（No route to host）：对方可能已离线、切换了网络，或不在同一网段（No route to host (os error 65)）」，
+ * 气泡里放不下，这里只取冒号前的主因 + 括号里的补充，最多 40 字符。
+ */
+function shortError(raw: string): string {
+  if (!raw) {return ''}
+  // 去掉末尾的原始 os error 细节（对用户没意义）
+  let t = raw.replace(/（[^）]*os error[^）]*）/g, '').trim()
+  // 取冒号前的部分作为主因
+  const idx = t.search(/[：:]/)
+  if (idx > 0 && idx <= 30) { t = t.slice(0, idx) }
+  return t.length > 40 ? `${t.slice(0, 40)}…` : t
+}
 
 // 判断是否为图片文件（提前定义，避免 hoisting 问题）
 const isImageFile = computed(() => {

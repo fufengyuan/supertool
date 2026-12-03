@@ -2627,8 +2627,15 @@ impl LanService {
                     }
                 }
                 if let Ok(conn) = db_conn.lock() {
-                    if let Err(e) = lan::update_file_transfer(&conn, &fid, "error", 0, None, None) {
-                        log::error!("[LAN] 标记传输失败状态失败（{}）: {}", fid, e);
+                    if let Err(err) = lan::update_file_transfer(&conn, &fid, "error", 0, None, None) {
+                        log::error!("[LAN] 标记传输失败状态失败（{}）: {}", fid, err);
+                    }
+                    // ★ 同步更新 chat_messages —— 对话框读的是这张表。
+                    //   不更新的话失败消息重开对话框仍显示「发送中」，且看不到原因。
+                    if let Err(err) =
+                        lan::update_chat_message_status(&conn, &fid, "error", Some(&e))
+                    {
+                        log::error!("[LAN] 标记消息传输失败状态失败（{}）: {}", fid, err);
                     }
                 }
                 if let Some(em) = send_emitter {
@@ -2678,7 +2685,38 @@ impl LanService {
                 .map_err(|e| format!("解析地址失败: {}", e))?,
             Duration::from_secs(10),
         )
-        .map_err(|e| format!("TCP 连接超时: {}", e))?;
+        .map_err(|e| {
+            // ★ 按**真实错误类型**给出可操作提示。
+            //   原实现一律写「TCP 连接超时」，而实测常见的是
+            //   `No route to host (os error 65)`（对方离线/防火墙）或
+            //   `Connection refused`（对方 LAN 服务没起）——都不是超时。
+            //   错误措辞不对会直接把排查引向错误方向（2026-12-03 实测）。
+            let kind = e.kind();
+            let hint = match kind {
+                std::io::ErrorKind::ConnectionRefused => {
+                    "对方未监听该端口：请确认对方的 SuperTool 已启动且局域网功能已开启"
+                }
+                std::io::ErrorKind::TimedOut => {
+                    "连接超时：可能对方防火墙拦截了 TCP 49154，或网络不稳定"
+                }
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable => {
+                    "网络不可达：对方可能已离线/换网，或不在同一网段"
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    "被拒绝：可能被本机或对方防火墙拦截"
+                }
+                _ => "连接失败",
+            };
+            // `No route to host`（macOS os error 65）会映射成 Uncategorized，
+            // 用原始错误文本再兜一层判断，避免提示与实际不符。
+            let raw = e.to_string();
+            let hint = if raw.contains("No route to host") {
+                "网络不可达（No route to host）：对方可能已离线、切换了网络，或不在同一网段"
+            } else {
+                hint
+            };
+            format!("{}（{}）", hint, raw)
+        })?;
 
         // Send sender identity handshake: LAN-SEND <user_id>\n
         stream

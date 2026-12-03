@@ -147,17 +147,34 @@ function normalizeMessage(msg: any): any {
     } catch {
       // content 不是 JSON，忽略
     }
+    // ★ 状态优先级：**数据库行（msg.status）优先于 content 里的旧快照（meta.status）**。
+    //   原实现是 `meta.status || msg.status` —— meta 是发送那一刻写进 content 的
+    //   历史快照，永远不会随传输进展更新；数据库的 status 才是权威。
+    //   实测后果（2026-12-03 日志）：DB 里是 `receiving`，界面却显示 `completed`；
+    //   反过来说，一条**发送失败**的消息重开对话框后会被 meta 的旧状态盖成正常，
+    //   用户以为发出去了（失败原因也随之丢失）。
+    //
+    //   例外：`error` 是终态且只可能由数据库写入，绝不能被 meta 的旧值覆盖回 completed。
+    const dbStatus = msg.status
+    const metaStatus = meta.status
+    let effectiveStatus = dbStatus || metaStatus || 'pending'
+    if (metaStatus === 'error' || dbStatus === 'error') {
+      effectiveStatus = 'error'
+    }
+
     const result = {
       ...msg,
       fileName: meta.fileName || msg.fileName || '未知文件',
       fileSize: meta.fileSize ?? msg.fileSize ?? 0,
       filePath: meta.filePath || msg.filePath || '',
       isImage: meta.isImage ?? isImageFile(meta.fileName || msg.fileName || ''),
-      status: meta.status || msg.status || 'pending',
+      status: effectiveStatus,
       progress: msg.progress ?? meta.progress ?? 0,
       completedAt: meta.completedAt || msg.completedAt,
+      // 失败原因可能存在 content 里（后端写入时带上），读回时恢复
+      errorMessage: msg.errorMessage || meta.errorMessage || '',
     };
-    logger.info(`[normalizeMessage] id=${msg.id?.slice(0,8)}, type=${msg.type}, msg.status=${msg.status}, meta.status=${meta.status}, result.status=${result.status}`);
+    logger.info(`[normalizeMessage] id=${msg.id?.slice(0,8)}, type=${msg.type}, db.status=${dbStatus}, meta.status=${metaStatus}, effective=${effectiveStatus}`);
     return result;
   }
   return msg
@@ -574,11 +591,18 @@ async function sendFile(file: any, resumeOffset = 0) {
     logger.info(`[ChatPanel][sendFile] IPC result: success=${result?.success}, error=${result?.error}`);
 
     if (!result.success) {
-      console.error(`[ChatPanel][sendFile] Transfer failed for file=${file.name}, fileId=${fileId}`);
+      // ★ 把**后端给出的具体原因**带到消息上。
+      //   原实现只设 status='error'，界面永远只显示「传输失败」四个字，
+      //   用户无法判断是网络不通、对方没开程序，还是被防火墙拦了
+      //   （2026-12-03 实测：真实原因是 `No route to host`，界面却说不出）。
+      const reason = result.error || '未知错误'
+      console.error(`[ChatPanel][sendFile] Transfer failed for file=${file.name}, fileId=${fileId}: ${reason}`);
       const msgIndex = messages.value.findIndex(m => m.id === fileId);
       if (msgIndex !== -1) {
         messages.value[msgIndex].status = 'error';
+        messages.value[msgIndex].errorMessage = reason;
       }
+      handleError(new Error(reason), { context: '发送文件', showToast: true });
     }
   } catch (error) {
     console.error(`[ChatPanel][sendFile] Exception for file=${file.name}, fileId=${fileId}:`, error);
@@ -586,6 +610,7 @@ async function sendFile(file: any, resumeOffset = 0) {
     const msgIndex = messages.value.findIndex(m => m.id === fileId);
     if (msgIndex !== -1) {
       messages.value[msgIndex].status = 'error';
+      messages.value[msgIndex].errorMessage = (error as any)?.message || String(error);
     }
   } finally {
     isSendingFile.value = false;
@@ -626,10 +651,13 @@ async function retryFileTransfer(message: any) {
     );
     logger.info(`[ChatPanel][retryFileTransfer] IPC result: success=${result?.success}, error=${result?.error}`);
     if (!result.success) {
-      console.error(`[ChatPanel][retryFileTransfer] Retry failed for messageId=${message.id}, fileName=${message.fileName}`);
+      const reason = result.error || '未知错误'
+      console.error(`[ChatPanel][retryFileTransfer] Retry failed for messageId=${message.id}: ${reason}`);
       if (msgIndex !== -1) {
         messages.value[msgIndex].status = 'error';
+        messages.value[msgIndex].errorMessage = reason;
       }
+      handleError(new Error(reason), { context: '重试文件传输', showToast: true });
     }
   } catch (error) {
     console.error(`[ChatPanel][retryFileTransfer] Exception for messageId=${message.id}, fileName=${message.fileName}:`, error);
