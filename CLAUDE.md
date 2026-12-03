@@ -222,7 +222,14 @@ git commit -m "chore: update dependencies"       # 版本号不变
       - `avatar_*` 是自己换头像的残留（时间戳命名，每换一次新增）；`peer_*` 是按 userId 覆盖的**有界**，不清理。构造 keep 白名单必须从 `lan_settings` 的 `avatar:` 前缀**精确**读出（`get_lan_settings_with_prefix`，LIKE 已转义 `%`/`_`），不做模糊匹配。
       - 安全不变量：`lan_cleanup_storage` / `lan_get_storage_usage` **刻意不注册进 Web dispatch**（远程请求不得触发本机文件删除），由 `webserver/src/security.rs::lan_storage_commands_stay_unreachable_from_web` 反向断言锁住。盘点脚本若报成"缺口"**不要补注册**。
       - 测试红线：`user_content_dirs_marked_not_auto_cleanable` 断言"用户文件即便超龄也绝不能被自动删"；已实测注入"顺手清用户目录"后该用例立即失败。改动清理逻辑前，先在真实数据的**副本**上演练并比对文件指纹。
-  17. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
+  17. **网络操作必须有自动重试，且重试要「换地址」而非死磕旧地址**（2026-12-03 用户反馈后实做，用户原话：「就这？都没有重试重连机制，动不动就报错给你看」）。
+      - **教训**：上一轮我只把错误信息显示得更清楚（更好的故障灯），并没让错误不发生——用户直接点出这是表面功夫。**加固 = 让故障自愈，不是让故障更易读。**
+      - `send_file` 现在带 3 次自动重试，退避 0.8s→1.6s→3.2s。每次重试前：① `broadcast_discovery_once` 广播心跳促使对端用自己的新 IP 回包；② 从 `peers` 表**重读对端地址**，若变了就用新地址连。原实现一直握着开头的旧地址，对方换 IP/DHCP 续租后永远连不上。
+      - 只重试**连接层**错误（`is_retryable_send_error`：No route to host / Connection refused / 超时 / 网络不可达 / Connection reset）；文件读不到、Peer not found 等重试无意义的直接失败，避免白等 6 秒。该判定是纯函数，有单测覆盖（含"用户实测那条错误必须可重试"）。
+      - 发送前若对端 `online=false` 或 `last_seen` 超 10 秒，**非阻塞地**广播一次唤醒（不要在命令线程 sleep——会让用户点发送就卡住）。
+      - 重试期间通过 `lan-file-transfer-progress` 事件带 `retrying/attempt/message`，界面显示「连接中断，正在重试 2/3…」而不是卡死的 0%。**没有反馈的等待等于卡死。**
+      - 已知仍有盲区：心跳间隔决定了对端换 IP 后多久被发现；重试总时长约 6 秒，超过则判失败。这两项若仍引发问题，下一步应做「连接级长重试 + 后台队列」，而不是继续加提示。
+  18. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
