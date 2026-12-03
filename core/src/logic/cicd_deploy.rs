@@ -408,6 +408,13 @@ pub async fn execute_deploy(
 ) -> Result<DeployResult, String> {
     let log_dir = PathBuf::from(data_dir).join("deploy-logs");
     fs::create_dir_all(&log_dir).map_err(|e| format!("创建日志目录失败: {}", e))?;
+    // 顺带轮转旧日志（不阻塞：失败只记日志）
+    //
+    // 背景（2026-12-03 实测）：`deploy-logs` 原本**没有任何清理机制**，
+    // 用户目录里堆到 137MB / 771 个文件，最早是 4 月的，`deploy_logs` 表
+    // 也有 2981 条记录（10 月后只有 24 条，其余全是历史堆积）。
+    // 放在部署开始时清理（而不是启动时）：这类用户只在部署时才在意它。
+    rotate_deploy_logs(&log_dir, DEPLOY_LOG_KEEP_DAYS, DEPLOY_LOG_MAX_FILES);
 
     let log_file = log_dir.join(format!("{}.log", deploy_id));
     let artifact_dir = PathBuf::from(data_dir)
@@ -3983,5 +3990,175 @@ mod build_tool_resolution_tests {
         assert!(!is_maven_module(&m, &cfg));
         let cfg_none = mk_config(None);
         assert!(!is_maven_module(&m, &cfg_none));
+    }
+}
+
+// =================== 部署日志轮转 ===================
+
+/// 保留天数：超过则删除。取 90 天——排查"上个月的部署为什么失败"够用。
+pub const DEPLOY_LOG_KEEP_DAYS: u64 = 90;
+
+/// 硬上限文件数：即便都在 90 天内，也不留超过这个数（防高频部署刷爆磁盘）。
+pub const DEPLOY_LOG_MAX_FILES: usize = 400;
+
+/// 轮转部署日志目录（按 mtime 删除过多的旧文件）。
+///
+/// **只删文件，不删数据库记录**（记录很小，且是部署历史的一部分）。
+/// 数据库里引用已删文件的记录，前端展示时会话当"日志文件已清理"——这比
+/// 让磁盘无限增长更好，也和 `deploy_logs.logFilePath` 的既有语义一致。
+///
+/// 任何失败都只记日志，绝不影响部署本身。
+pub fn rotate_deploy_logs(dir: &std::path::Path, keep_days: u64, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = Vec::new();
+
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        // 只处理 .log，避免误删目录里的其他东西
+        if path.extension().and_then(|s| s.to_str()) != Some("log") {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(now);
+        files.push((path, mtime, meta.len()));
+    }
+
+    // 1) 超过保留天数的直接删
+    let mut removed_days = 0u64;
+    let mut freed = 0u64;
+    let cutoff = std::time::Duration::from_secs(keep_days.saturating_mul(86400));
+    files.retain(|(path, mtime, size)| {
+        let too_old = now
+            .duration_since(*mtime)
+            .map(|age| age > cutoff)
+            .unwrap_or(false);
+        if too_old {
+            if std::fs::remove_file(path).is_ok() {
+                removed_days += 1;
+                freed += *size;
+                return false;
+            }
+        }
+        true
+    });
+
+    // 2) 仍然超过文件数上限 → 按 mtime 从旧到新删
+    let mut removed_count = 0usize;
+    if files.len() > max_files {
+        files.sort_by_key(|(_, mtime, _)| *mtime);
+        let excess = files.len() - max_files;
+        for (path, _, size) in files.iter().take(excess) {
+            if std::fs::remove_file(path).is_ok() {
+                removed_count += 1;
+                freed += *size;
+            }
+        }
+    }
+
+    if removed_days > 0 || removed_count > 0 {
+        log::info!(
+            "[Deploy] 部署日志轮转：删除 {} 个超期 + {} 个超量，共释放 {:.1} MB",
+            removed_days,
+            removed_count,
+            freed as f64 / 1024.0 / 1024.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod deploy_log_rotation_tests {
+    //! 部署日志轮转（2026-12-03 实测：用户目录堆到 137MB / 771 文件且无任何清理）。
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "deploylog_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_aged(dir: &std::path::Path, name: &str, days: u64) {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![b'x'; 1024]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(days * 86400);
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(old).unwrap();
+    }
+
+    /// 超过保留天数的日志应被删除。
+    #[test]
+    fn removes_logs_older_than_keep_days() {
+        let dir = tmp_dir("old");
+        write_aged(&dir, "old-120d.log", 120);
+        write_aged(&dir, "keep-10d.log", 10);
+
+        rotate_deploy_logs(&dir, 90, 400);
+
+        assert!(!dir.join("old-120d.log").exists(), "超过 90 天的日志应删除");
+        assert!(dir.join("keep-10d.log").exists(), "保留期内的日志不能删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 超过文件数上限时应按最旧优先删除。
+    #[test]
+    fn enforces_max_file_count() {
+        let dir = tmp_dir("count");
+        for i in 0..10 {
+            write_aged(&dir, &format!("f{}.log", i), 100 - i as u64); // i 越大越新
+        }
+        rotate_deploy_logs(&dir, 3650, 5); // 天数放宽，只测数量上限
+
+        let remaining = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
+        assert_eq!(remaining, 5, "不得超过 max_files");
+        // 最新的应保留
+        assert!(dir.join("f9.log").exists(), "最新文件必须保留");
+        assert!(!dir.join("f0.log").exists(), "最旧文件应被删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非 .log 文件不得被删除（防误删目录内其他内容）。
+    #[test]
+    fn never_touches_non_log_files() {
+        let dir = tmp_dir("other");
+        write_aged(&dir, "important.txt", 999);
+        std::fs::write(dir.join("notes.md"), b"keep").unwrap();
+
+        rotate_deploy_logs(&dir, 1, 0);
+
+        assert!(dir.join("important.txt").exists(), "非 .log 文件绝不能删");
+        assert!(dir.join("notes.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录不存在时不得 panic（首次部署前目录还没建）。
+    #[test]
+    fn missing_dir_is_harmless() {
+        let missing = std::env::temp_dir().join("definitely_not_exists_xyz_123");
+        rotate_deploy_logs(&missing, 90, 400); // 不应 panic
+    }
+
+    /// 保留期内且未超量的文件一个都不能少（防止轮转把正常日志清空）。
+    #[test]
+    fn keeps_everything_within_limits() {
+        let dir = tmp_dir("keepall");
+        for i in 0..5 {
+            write_aged(&dir, &format!("k{}.log", i), 1);
+        }
+        rotate_deploy_logs(&dir, 90, 400);
+        let n = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
+        assert_eq!(n, 5, "全部在保留期内且未超量时不得删除任何文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

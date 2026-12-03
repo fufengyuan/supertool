@@ -732,6 +732,13 @@ pub async fn deploy_core(
     })??;
 
     // Get app dir for deploy logs
+    // 日志根目录：优先设置项 `appDataDir`，**缺失时回退到真实数据目录，
+    // 绝不回退到 `/tmp`**。
+    //
+    // ★ 2026-12-03 实测缺陷：原实现 `.unwrap_or_else(|| "/tmp".to_string())`
+    //   而该设置项在正常安装里根本不存在 → 所有部署日志都写进 `/tmp/deploy-logs`，
+    //   被 macOS 定期清理，导致 **1676 条部署记录的日志永久丢失**（数据库里
+    //   指向的文件全都不存在了）。用户事后想查「上次部署为什么失败」时无从查起。
     let app_dir = core.db_read(|conn| {
         conn.query_row(
             "SELECT value FROM settings WHERE key = 'appDataDir'",
@@ -739,8 +746,19 @@ pub async fn deploy_core(
             |row| row.get::<_, String>(0),
         )
         .ok()
-        .unwrap_or_else(|| "/tmp".to_string())
     })?;
+    let app_dir = app_dir
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            let fallback = crate::logic::data_dir::resolve_data_dir()
+                .to_string_lossy()
+                .to_string();
+            log::warn!(
+                "[CICD] appDataDir 未配置，部署日志改用数据目录: {}",
+                fallback
+            );
+            fallback
+        });
 
     // Emit deploy-log-id-created event immediately
     if let Some(cb) = &sink.log_id_created {
@@ -2299,5 +2317,48 @@ mod module_dir_normalize_tests {
         let base = Path::new("/no/such/base");
         let got = normalize_module_dir(base, "../common");
         assert_eq!(got.to_string_lossy(), "/no/such/common");
+    }
+}
+
+#[cfg(test)]
+mod deploy_log_dir_tests {
+    //! 部署日志目录**绝不能回退到 `/tmp`**（2026-12-03 实测：1676 条日志被系统清理掉）。
+
+    /// 源码级不变量：不允许出现 `unwrap_or_else(|| "/tmp"...)` 这种回退。
+    ///
+    /// 为什么用源码扫描而不是运行时断言：这个 bug 的性质是"默认值选错"，
+    /// 只有静态检查才能防止有人以后又写回去。
+    #[test]
+    fn must_not_fallback_to_tmp() {
+        let src = include_str!("commands_cicd.rs");
+        // 只看注释外的代码行
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("unwrap_or_else(|| \"/tmp\".to_string())"),
+            "部署日志目录不得回退到 /tmp（会被系统清理，导致日志永久丢失）"
+        );
+        assert!(
+            !code.contains("\"/tmp/deploy-logs\""),
+            "不得硬编码 /tmp/deploy-logs"
+        );
+    }
+
+    /// 回退路径必须指向真实数据目录。
+    #[test]
+    fn falls_back_to_real_data_dir() {
+        let dir = crate::logic::data_dir::resolve_data_dir();
+        let s = dir.to_string_lossy();
+        assert!(!s.is_empty(), "数据目录不能为空");
+        assert!(
+            !s.starts_with("/tmp") && !s.starts_with("/private/tmp"),
+            "回退目录不能位于 /tmp（实际: {}）",
+            s
+        );
+        assert!(s.contains(".supertool") || std::path::Path::new(&*s).is_absolute(),
+            "回退目录应是绝对路径的持久位置（实际: {}）", s);
     }
 }
