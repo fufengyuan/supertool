@@ -2178,6 +2178,19 @@ export function useSettingsAPI() {
       const res = await tauriInvoke<string | null>('get_menu_icon', { key })
       return res.success ? (res.data ?? null) : null
     },
+    // ---- 数据库自动快照（与「自动备份」是两个独立机制）----
+    dbAutoSnapshotList: async (): Promise<any> => {
+      const res = await tauriInvoke<any>('db_auto_snapshot_list')
+      if (!res.success) throw new Error(res.error || '读取快照失败')
+      return res.data ?? res
+    },
+    dbAutoSnapshotSetDisabled: async (disabled: boolean): Promise<any> => {
+      return tauriInvoke<any>('db_auto_snapshot_set_disabled', { disabled })
+    },
+    dbAutoSnapshotClear: async (): Promise<any> => {
+      return tauriInvoke<any>('db_auto_snapshot_clear')
+    },
+
     getSetting: async (key: string): Promise<any> => {
       const res = await tauriInvoke<any>('get_setting', { key })
       return res.success ? res.data : null
@@ -2547,6 +2560,9 @@ export interface TauriAPI {
   // Settings
   getMenuIcon: (key: string) => Promise<string | null>
   getSetting: (key: string) => Promise<any>
+  dbAutoSnapshotList: () => Promise<any>
+  dbAutoSnapshotSetDisabled: (disabled: boolean) => Promise<any>
+  dbAutoSnapshotClear: () => Promise<any>
   setSetting: (key: string, value: string) => Promise<{ key: string; value: string } | undefined>
   getDbConnections: () => Promise<any[]>
   setDbConnections: (connections: any[]) => Promise<void>
@@ -3271,6 +3287,9 @@ export function getTauriAPI(): TauriAPI {
     },
     getSetting: settings.getSetting,
     setSetting: settings.setSetting,
+    dbAutoSnapshotList: settings.dbAutoSnapshotList,
+    dbAutoSnapshotSetDisabled: settings.dbAutoSnapshotSetDisabled,
+    dbAutoSnapshotClear: settings.dbAutoSnapshotClear,
     getDbConnections: settings.getDbConnections,
     setDbConnections: settings.setDbConnections,
     getNotificationSettings: settings.getNotificationSettings,

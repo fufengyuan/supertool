@@ -1348,6 +1348,25 @@ mod account_commands_not_web_reachable_tests {
     ///
     /// 同理 `lan_get_storage_usage` 会暴露本机目录结构与占用，也不开放。
     /// 盘点脚本可能把它们报成"未注册缺口"，**不要照单补注册**。
+    /// **安全不变量**：数据库快照管理命令对 Web / 公网不可达。
+    ///
+    /// `db_auto_snapshot_clear` 会**删除本机文件**，`set_disabled` 会改变
+    /// 数据保护策略 —— 两者都不该由远程请求触发。
+    #[test]
+    fn db_auto_snapshot_commands_stay_unreachable_from_web() {
+        for cmd in [
+            "db_auto_snapshot_list",
+            "db_auto_snapshot_set_disabled",
+            "db_auto_snapshot_clear",
+        ] {
+            assert!(
+                !web_registered(cmd),
+                "{} 会读写/删除本机数据库快照，必须保持对 Web 不可达",
+                cmd
+            );
+        }
+    }
+
     #[test]
     fn lan_storage_commands_stay_unreachable_from_web() {
         for cmd in ["lan_get_storage_usage", "lan_cleanup_storage"] {

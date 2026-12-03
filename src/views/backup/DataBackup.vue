@@ -127,6 +127,13 @@
       </div>
     </div>
 
+    <!-- 数据库自动快照：**与上面的「自动备份」是两个独立机制**。
+         用户 2026-12-03 报障「开关关了还在自动备份」，根因就是把两者混为一谈：
+         上面关的是按时间触发的 .nb3 备份，而吃掉 4GB 的是这里这个「打开库就复制」的机制。 -->
+    <div class="mt-4 bg-base-100 border border-base-content/10 rounded-xl p-4">
+      <DbAutoSnapshot />
+    </div>
+
     <!-- 消息 -->
     <div
       v-if="message"
@@ -286,6 +293,7 @@ import * as logger from '../../services/logger'
 import { getTauriAPI, isTauri } from '../../utils/tauri-api'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import DbAutoSnapshot from '@/views/backup/DbAutoSnapshot.vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { useErrorHandler } from '../../composables/useErrorHandler';
 

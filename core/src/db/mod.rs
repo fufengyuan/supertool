@@ -20,11 +20,29 @@ pub mod web_users;
 pub mod wireguard;
 pub use cicd::*;
 
-/// 打开库前自动快照（防升级/迁移/误操作丢数据）。
+/// 打开库前自动快照（防升级/迁移把数据弄丢）。
 ///
-/// 规则：文件存在且 > 100KB（有真实数据）才备份；快照命名
-/// `<db>.auto-bak-<YYYYMMDD-HHMMSS>`；同目录保留最近 5 份（超出删最旧）。
-/// 任何失败都静默忽略——绝不能因为备份问题导致主库打不开。
+/// ## 2026-12-03 重写（用户报障："开关关了还在不断自动备份"）
+///
+/// 原实现有四个真问题，实测把用户 820MB 的库在 1 分钟内复制了 5 份（4GB）：
+///
+/// 1. **不可关闭**：无条件执行，**没有任何设置项控制**。用户在界面上关掉的是
+///    「数据备份」里的自动备份（`auto_backup_*`），是**另一个功能**，
+///    两者毫无关系 —— 这就是"开关是假的"的真实原因。
+/// 2. **不限频**：每次 `Database::new()` 都复制一份。一次启动里若有多条
+///    打开路径（首屏、后台任务、Web 服务各自建库），1 分钟内就会堆出好几份。
+/// 3. **不防大库**：只要求 >100KB 就复制。主库到 820MB 时，5 份就是 4GB。
+/// 4. **`fs::copy` 阻塞**：复制 820MB 期间启动界面卡住。
+///
+/// ## 新规则
+///
+/// - **可关闭**：同目录放 `.no-auto-bak` 文件即禁用（不需要能读库——
+///   本函数在连接打开**之前**运行，查不了 `settings` 表，所以用文件标记）。
+/// - **限频**：同一分钟内最多一份（用已存在的快照文件名判断，不依赖额外状态）。
+/// - **大库上限**：超过 [`MAX_SNAPSHOT_BYTES`] 不再快照（复制成本 >> 收益，
+///   且大库应当用「数据备份」功能做完整备份，而不是悄悄复制）。
+/// - **数量**：保留 5 份不变。
+/// - 任何失败都静默忽略——绝不能因为备份问题导致主库打不开。
 fn snapshot_before_open(path: &Path) {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -38,22 +56,30 @@ fn snapshot_before_open(path: &Path) {
         Some(d) => d,
         None => return,
     };
+
+    // ★ 1) 开关：存在 `.no-auto-bak` 即完全禁用（用户可手动创建/删除）
+    if dir.join(".no-auto-bak").exists() {
+        return;
+    }
+
+    // ★ 2) 大库不再自动快照：820MB 复制一份的代价远超收益。
+    //    需要完整备份时走「数据备份」功能（可停写、可压缩、可校验）。
+    if meta.len() > MAX_SNAPSHOT_BYTES {
+        log::warn!(
+            "[Database] 库已{}，超过自动快照上限 {}，跳过（请用「数据备份」功能）",
+            format_size_human(meta.len()),
+            format_size_human(MAX_SNAPSHOT_BYTES)
+        );
+        return;
+    }
+
     let fname = match path.file_name().and_then(|s| s.to_str()) {
         Some(f) => f.to_string(),
         None => return,
     };
-    // 时间戳（本地时间 yyyymmdd-HHMMSS）；用 SystemTime 手动格式化避免额外依赖
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let ts = format_ts(now);
-    let bak = dir.join(format!("{}.auto-bak-{}", fname, ts));
-    if std::fs::copy(path, &bak).is_err() {
-        return; // 备份失败不阻塞启动
-    }
-    // 清理：同前缀快照超过 5 份时删最旧
     let prefix = format!("{}.auto-bak-", fname);
+
+    // 收集已有快照（复用给"限频"和"轮转"两处判断）
     let mut baks: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -68,11 +94,134 @@ fn snapshot_before_open(path: &Path) {
         })
         .collect();
     baks.sort();
-    while baks.len() > 5 {
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts = format_ts(now);
+
+    // ★ 3) 限频：同一分钟内已有快照就不再复制。
+    //    精确到分钟是因为原实现按秒命名，同一分钟能堆出多份；
+    //    而"启动了几次"并不构成需要多份快照的理由——内容几乎相同。
+    // 用「yyyymmdd-HHMM」作为限频键：
+    let minute_key = if ts.len() >= 13 { &ts[..13] } else { &ts[..] };
+    let already_this_minute = baks.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with(&format!("{}{}", prefix, minute_key)))
+            .unwrap_or(false)
+    });
+    if already_this_minute {
+        log::debug!("[Database] 本分钟已有快照，跳过重复复制");
+        return;
+    }
+
+    let bak = dir.join(format!("{}.auto-bak-{}", fname, ts));
+    if std::fs::copy(path, &bak).is_err() {
+        return; // 备份失败不阻塞启动
+    }
+    log::info!(
+        "[Database] 升级前快照已创建: {}（{}）",
+        bak.display(),
+        format_size_human(meta.len())
+    );
+
+    // 清理：同前缀快照超过保留数时删最旧
+    baks.push(bak);
+    baks.sort();
+    while baks.len() > MAX_SNAPSHOT_KEEP {
         let oldest = baks.remove(0);
         let _ = std::fs::remove_file(oldest);
     }
-    log::info!("[Database] 升级前快照已创建: {}", bak.display());
+}
+
+/// 自动快照的最大库体积：超过则跳过（改用「数据备份」功能）。
+///
+/// 取值理由：50MB 的库复制一份耗时 <100ms 且占用可接受；
+/// 再大（如用户实测的 820MB）复制 5 份就是 4GB，纯属浪费磁盘，
+/// 而这类大库本来就该用带压缩/校验的正规备份。
+pub const MAX_SNAPSHOT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// 自动快照保留份数。
+pub const MAX_SNAPSHOT_KEEP: usize = 5;
+
+/// 人类可读的体积（仅用于日志，避免额外依赖）。
+fn format_size_human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", bytes, UNITS[0])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
+/// 列出某库的自动快照明细（供界面展示与清理）。
+pub fn list_auto_snapshots(path: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    let (dir, fname) = match (path.parent(), path.file_name().and_then(|s| s.to_str())) {
+        (Some(d), Some(f)) => (d.to_path_buf(), f.to_string()),
+        _ => return Vec::new(),
+    };
+    let prefix = format!("{}.auto-bak-", fname);
+    let mut out: Vec<(std::path::PathBuf, u64)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with(&prefix) {
+                return None;
+            }
+            let size = e.metadata().ok().map(|m| m.len()).unwrap_or(0);
+            Some((e.path(), size))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 是否已通过 `.no-auto-bak` 标记关闭自动快照。
+pub fn auto_snapshot_disabled(path: &Path) -> bool {
+    path.parent()
+        .map(|d| d.join(".no-auto-bak").exists())
+        .unwrap_or(false)
+}
+
+/// 设置是否禁用自动快照（创建/删除标记文件）。
+///
+/// 为什么用标记文件而不是数据库设置：`snapshot_before_open` 在连接
+/// 打开**之前**运行，那时读不了 `settings` 表——这正是原实现"关不掉"
+/// 的结构性原因。标记文件是唯一能在此阶段生效的开关。
+pub fn set_auto_snapshot_disabled(path: &Path, disabled: bool) -> Result<(), String> {
+    let dir = path.parent().ok_or("无法确定数据库所在目录")?;
+    let marker = dir.join(".no-auto-bak");
+    if disabled {
+        std::fs::write(&marker, b"disabled by user\n")
+            .map_err(|e| format!("创建标记失败: {}", e))?;
+    } else if marker.exists() {
+        std::fs::remove_file(&marker).map_err(|e| format!("删除标记失败: {}", e))?;
+    }
+    Ok(())
+}
+
+/// 删除全部自动快照，返回释放的字节数与删除个数。
+pub fn clear_auto_snapshots(path: &Path) -> (u64, usize) {
+    let list = list_auto_snapshots(path);
+    let mut freed = 0u64;
+    let mut n = 0usize;
+    for (p, size) in list {
+        if std::fs::remove_file(&p).is_ok() {
+            freed += size;
+            n += 1;
+        }
+    }
+    (freed, n)
 }
 
 /// 秒级时间戳 → "YYYYMMDD-HHMMSS"（UTC 简化版，仅用于快照命名去重排序）
@@ -1379,5 +1528,81 @@ mod snapshot_tests {
             .collect();
         assert!(snaps.len() <= 5, "快照应prune到<=5，实际 {}", snaps.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== 2026-12-03 用户报障回归：「开关关了还在自动备份」=====
+    //
+    // 真实事故：主库长到 820MB 后，`snapshot_before_open` 在 1 分钟内
+    // 复制了 5 份完整副本 = 4.0GB。用户以为界面上关掉「自动备份」就没事了，
+    // 但那控制的是 `auto_backup_*`（另一个功能），两者毫无关系。
+
+    /// ★ 大库不得被自动复制（这条是本次事故的核心）。
+    #[test]
+    fn large_db_is_not_snapshotted() {
+        let dir = std::env::temp_dir().join(format!("st-snap-big-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("t.db");
+        {
+            // 用稀疏文件模拟大库，不真占磁盘
+            let f = std::fs::File::create(&db).unwrap();
+            f.set_len(MAX_SNAPSHOT_BYTES + 1024).unwrap();
+        }
+        snapshot_before_open(&db);
+        let baks = count_baks(&dir);
+        assert_eq!(baks, 0, "超过上限的库不得自动快照（实测曾吃掉 4GB）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.no-auto-bak` 标记能彻底关闭。
+    #[test]
+    fn no_auto_bak_marker_disables_snapshot() {
+        let dir = std::env::temp_dir().join(format!("st-snap-off-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("t.db");
+        std::fs::write(&db, vec![0u8; 200 * 1024]).unwrap();
+        std::fs::write(dir.join(".no-auto-bak"), b"").unwrap();
+
+        snapshot_before_open(&db);
+        assert_eq!(count_baks(&dir), 0, ".no-auto-bak 存在时必须完全不快照");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一分钟内多次打开只产生一份（原实现每次 new 都复制）。
+    #[test]
+    fn same_minute_does_not_duplicate_snapshot() {
+        let dir = std::env::temp_dir().join(format!("st-snap-rate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("t.db");
+        std::fs::write(&db, vec![0u8; 200 * 1024]).unwrap();
+
+        snapshot_before_open(&db);
+        snapshot_before_open(&db);
+        snapshot_before_open(&db);
+
+        assert_eq!(count_baks(&dir), 1, "同一分钟多次打开只应有 1 份快照");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 小库仍要正常快照——限频不能把功能整体关死。
+    #[test]
+    fn small_db_still_snapshotted() {
+        let dir = std::env::temp_dir().join(format!("st-snap-ok-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("t.db");
+        std::fs::write(&db, vec![0u8; 200 * 1024]).unwrap();
+
+        snapshot_before_open(&db);
+        assert_eq!(count_baks(&dir), 1, "小库应正常产生 1 份快照（保护不能被限频关死）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn count_baks(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().contains(".auto-bak-"))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 }

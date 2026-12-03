@@ -802,6 +802,9 @@ fn main() {
             commands::logs::write_system_log,
             // Data backup commands
             commands::data_backup::export_all_data,
+            commands::data_backup::db_auto_snapshot_list,
+            commands::data_backup::db_auto_snapshot_set_disabled,
+            commands::data_backup::db_auto_snapshot_clear,
             commands::data_backup::export_data,
             commands::data_backup::import_all_data,
             commands::data_backup::import_json,
