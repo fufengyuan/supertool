@@ -1,1 +1,5 @@
 {"at":1792164676795,"tag":"cfe330b4-5b5d-4602-b22b-cd25e0a5b0bb","type":"claim","paths":["src/views/misc/MoreToolsHub.vue","src/views/misc/__tests__/floatingTodoDesktopOnly.test.ts"]}
+{"at":1795691371739,"tag":"1dc0f6b8-547e-4da7-a29e-6f3a574b6e26","type":"claim","paths":["docs/lan-audit/07-regression-review.md"]}
+{"at":1795691714610,"tag":"7f86011d-1074-4211-9cea-5db9b12da453","type":"claim","paths":["docs/lan-audit/08-resource-leaks.md"]}
+{"at":1795692655928,"tag":"7f86011d-1074-4211-9cea-5db9b12da453","type":"release","paths":["docs/lan-audit/08-resource-leaks.md"]}
+{"at":1795694380672,"tag":"1dc0f6b8-547e-4da7-a29e-6f3a574b6e26","type":"release","paths":["docs/lan-audit/07-regression-review.md"]}
