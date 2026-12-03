@@ -6169,6 +6169,13 @@ pub fn init_lanchat_state(
     Ok(())
 }
 
+/// 作为**独立应用**启动（原项目入口）。
+///
+/// ⚠️ SuperTool 集成时**不要调用**：一个进程只能有一个 Tauri Builder，
+/// 且 `generate_context!` 会读本 crate 的 `tauri.conf.json`（其 `frontendDist`
+/// 指向 `../dist`，在集成场景下不存在 → proc macro panic）。
+/// 需要该入口时用 `--features standalone-app` 编译。
+#[cfg(feature = "standalone-app")]
 pub fn run() {
     if let Err(error) = acquire_lanchat_instance_lock() {
         eprintln!("{error}");

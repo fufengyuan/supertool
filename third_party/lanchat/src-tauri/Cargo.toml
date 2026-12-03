@@ -8,6 +8,11 @@ edition = "2021"
 autobins = false
 
 [features]
+# 作为**独立应用**运行（自带窗口/上下文）。SuperTool 集成时**不启用**：
+# 一个进程只能有一个 Tauri Builder，且 generate_context! 会读本 crate 的
+# tauri.conf.json（frontendDist 指向不存在的 ../dist），在集成场景下必然 panic。
+# 保留此 feature 是为了让原项目仍能独立构建，代码一行不删。
+standalone-app = []
 default = []
 # OpenVINO 通过运行时动态链接加载，只有随模型包分发 OpenVINO Runtime 时才启用。
 openvino-runtime = ["dep:openvino", "dep:openvino-sys"]
