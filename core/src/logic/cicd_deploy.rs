@@ -415,6 +415,10 @@ pub async fn execute_deploy(
     // 也有 2981 条记录（10 月后只有 24 条，其余全是历史堆积）。
     // 放在部署开始时清理（而不是启动时）：这类用户只在部署时才在意它。
     rotate_deploy_logs(&log_dir, DEPLOY_LOG_KEEP_DAYS, DEPLOY_LOG_MAX_FILES);
+    // 部署产物目录同理（每次部署建一个子目录，含 jar/dist 等）。
+    // 单独一套更保守的限额：产物清理更敏感（可能要回滚用），只删明显过期的。
+    let artifacts_root = PathBuf::from(data_dir).join("deploy-artifacts");
+    rotate_deploy_artifacts(&artifacts_root, DEPLOY_ARTIFACT_KEEP_DAYS);
 
     let log_file = log_dir.join(format!("{}.log", deploy_id));
     let artifact_dir = PathBuf::from(data_dir)
@@ -4001,6 +4005,75 @@ pub const DEPLOY_LOG_KEEP_DAYS: u64 = 90;
 /// 硬上限文件数：即便都在 90 天内，也不留超过这个数（防高频部署刷爆磁盘）。
 pub const DEPLOY_LOG_MAX_FILES: usize = 400;
 
+/// 部署产物保留天数。
+///
+/// 比日志更长（180 天）：产物是"某次部署实际发出去的东西"，回滚排查时可能要用，
+/// 价值高于纯文本日志。只在明显过期后才清。
+pub const DEPLOY_ARTIFACT_KEEP_DAYS: u64 = 180;
+
+/// 轮转部署产物目录（每个部署一个子目录）。
+///
+/// 与日志不同：这里清理的是**目录**，用目录自身 mtime 判断。
+/// 只删超过 `keep_days` 的子目录，不设数量上限（产物数量天然等于部署次数，
+/// 且单个体积可能很大，按时间清理比按数量更合理）。
+/// 任何失败只记日志，绝不影响部署。
+pub fn rotate_deploy_artifacts(root: &std::path::Path, keep_days: u64) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+
+    let now = std::time::SystemTime::now();
+    let cutoff = std::time::Duration::from_secs(keep_days.saturating_mul(86400));
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let too_old = now
+            .duration_since(meta.modified().unwrap_or(now))
+            .map(|age| age > cutoff)
+            .unwrap_or(false);
+        if !too_old {
+            continue;
+        }
+        // 先算体积再删（删完就查不到了）
+        let size = dir_size(&path);
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+            freed += size;
+        }
+    }
+
+    if removed > 0 {
+        log::info!(
+            "[Deploy] 部署产物轮转：删除 {} 个超期目录，释放 {:.1} MB",
+            removed,
+            freed as f64 / 1024.0 / 1024.0
+        );
+    }
+}
+
+/// 递归计算目录体积（用于日志统计；失败返回 0）。
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            total += dir_size(&e.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}
+
 /// 轮转部署日志目录（按 mtime 删除过多的旧文件）。
 ///
 /// **只删文件，不删数据库记录**（记录很小，且是部署历史的一部分）。
@@ -4160,5 +4233,83 @@ mod deploy_log_rotation_tests {
         let n = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
         assert_eq!(n, 5, "全部在保留期内且未超量时不得删除任何文件");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod deploy_artifact_rotation_tests {
+    //! 部署产物轮转（与日志同源：每次部署建一个子目录，原本不清理）。
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "artrot_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make_aged_dir(root: &std::path::Path, name: &str, days: u64) {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("app.jar"), vec![b'x'; 1024]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(days * 86400);
+        // 改目录 mtime 需要作用于目录本身
+        let f = std::fs::File::open(&d).unwrap();
+        f.set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn removes_expired_artifact_dirs() {
+        let root = tmp_root("old");
+        make_aged_dir(&root, "deploy-old", 200);
+        make_aged_dir(&root, "deploy-new", 5);
+
+        rotate_deploy_artifacts(&root, 180);
+
+        assert!(!root.join("deploy-old").exists(), "超 180 天的产物目录应删除");
+        assert!(root.join("deploy-new").exists(), "保留期内的不能删");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keeps_dirs_within_keep_days() {
+        let root = tmp_root("keep");
+        for i in 0..3 {
+            make_aged_dir(&root, &format!("d{}", i), 10);
+        }
+        rotate_deploy_artifacts(&root, 180);
+        let n = std::fs::read_dir(&root).unwrap().filter_map(|e| e.ok()).count();
+        assert_eq!(n, 3, "全部在保留期内时不得删除");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_root_is_harmless() {
+        rotate_deploy_artifacts(std::path::Path::new("/nonexistent/art/xyz"), 180);
+    }
+
+    #[test]
+    fn does_not_touch_loose_files() {
+        let root = tmp_root("files");
+        std::fs::write(root.join("loose.txt"), b"keep").unwrap();
+        rotate_deploy_artifacts(&root, 1);
+        assert!(root.join("loose.txt").exists(), "散落的文件不该被删（只清目录）");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_size_counts_nested() {
+        let root = tmp_root("size");
+        let nested = root.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("x.bin"), vec![0u8; 100]).unwrap();
+        std::fs::write(root.join("a/y.bin"), vec![0u8; 50]).unwrap();
+        assert_eq!(dir_size(&root), 150, "应递归统计嵌套内容");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
