@@ -387,6 +387,17 @@ fn main() {
             app.manage(core.clone());
             log::info!("[CoreService] 初始化完成");
 
+            // ===== lanchat（局域网聊天，移植自 DumKing/lanchat）=====
+            // 独立数据库 lanchat.sqlite3，与 supertool.db 完全隔离：
+            // 出问题删掉这个文件即可回到干净状态，不影响主库。
+            {
+                let lanchat_dir = supertool_dir.clone();
+                match lanchat_lib::init_lanchat_state(app.handle(), &lanchat_dir) {
+                    Ok(()) => log::info!("[lanchat] 局域网聊天初始化完成"),
+                    Err(e) => log::error!("[lanchat] 初始化失败（聊天功能不可用）: {}", e),
+                }
+            }
+
             // 内置 Web 服务：桌面端启动时顺带起本机 Web 服务（127.0.0.1），
             // 桌面端 + Web 端共用同一份数据；桌面端也借此支持多用户 IM。
             {

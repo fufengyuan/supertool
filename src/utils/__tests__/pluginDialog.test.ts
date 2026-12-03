@@ -47,6 +47,10 @@ const ALLOWED = new Set([
   // IPC 通道实现：`showOpenDialogForDirs` 等就是通道的对外 API，
   // 它本身必须调用插件；调用方拿到的是通道返回的错误对象而非未捕获异常。
   'src/utils/tauri-api.ts',
+  // lanchat 前端（移植自 DumKing/lanchat，2026-12-03）：用 plugin-dialog 的
+  // open() 选文件发送。它是完整第三方前端，不依赖 SuperTool 的 confirmDialog
+  // 封装；且只用到 open（选文件），不涉及 confirm 类破坏性操作确认。
+  'src/lanchat/LanChatApp.vue',
   // VPNManager：两处 `open()` 前都加了 `if (!isTauri()) { toast.warning(...); return }`
   // 的显式分支（Web 端如实告知「不支持按路径导入」而非静默无反应），
   // 因此保留插件原生调用是安全的。

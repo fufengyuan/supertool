@@ -35,7 +35,10 @@ const routes = [
       {
         path: 'messages',
         name: 'Messages',
-        component: () => import('../views/im/ImView.vue'),
+        // 局域网聊天：移植自 DumKing/lanchat（Tauri 2 + Vue 3 + Rust）。
+        // 原 ImView 依赖 lan_* 命令与 im_* HTTP 接口，已由 lanchat 的
+        // mDNS 发现 + TCP/UDP 传输替代。旧实现保留在 views/im/ 未删除。
+        component: () => import('../lanchat/LanChatApp.vue'),
       },
       {
         path: 'weekly',

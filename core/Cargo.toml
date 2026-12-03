@@ -43,6 +43,12 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 libc = "0.2"
 socket2 = "0.5"
 if-addrs = "0.13"
+# 移植自 lanchat：由 MAC 派生稳定设备 ID
+mac_address = "1.1"
+# 移植自 lanchat：文件服务生成图片缩略图
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+# 移植自 lanchat：mDNS 服务发现
+mdns-sd = "0.20"
 shellexpand = "3.1.2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 hostname = "0.4"

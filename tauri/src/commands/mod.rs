@@ -13,6 +13,7 @@ pub mod floating_todo;
 pub mod git;
 pub mod git_repo;
 pub mod git_sync;
+pub mod lanchat_bridge;
 pub mod ai_image;
 pub mod image;
 pub mod lan;

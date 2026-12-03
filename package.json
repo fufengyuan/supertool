@@ -92,7 +92,10 @@
     "vue-i18n": "^9.14.5",
     "vue-markdown-render": "^2.3.1",
     "vue-router": "^4.6.4",
-    "vuedraggable": "^4.1.0"
+    "vuedraggable": "^4.1.0",
+    "naive-ui": "^2.44.1",
+    "@tauri-apps/plugin-autostart": "^2.5.1",
+    "@tauri-apps/plugin-updater": "^2.10.1"
   },
   "devDependencies": {
     "@tailwindcss/typography": "^0.5.20",

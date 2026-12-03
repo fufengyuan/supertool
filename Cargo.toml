@@ -2,6 +2,8 @@
 members = [
   # SuperTool
   "tauri", "cli", "core", "webserver",
+  # 局域网聊天（移植自 DumKing/lanchat，原样集成，不改其实现）
+  "third_party/lanchat/src-tauri",
 ]
 resolver = "2"
 

@@ -1,0 +1,422 @@
+name: Release Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v0.1.0"
+        required: true
+        default: "v0.1.0"
+      force_update:
+        description: "Mark this release as mandatory for older clients"
+        required: false
+        default: false
+        type: boolean
+      min_supported_version:
+        description: "Minimum supported version shown in update metadata"
+        required: false
+        default: "0.0.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundle: nsis
+            artifact: lanchat-windows
+          - os: macos-15
+            bundle: app,dmg
+            artifact: lanchat-macos
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Python for official vision model profiles
+        if: matrix.os == 'windows-latest'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Prepare official vision model profile sources
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --disable-pip-version-check "openvino-dev==2024.6.0"
+          Get-Command omz_downloader -ErrorAction Stop | Out-Null
+          function Invoke-WithRetry([string] $label, [scriptblock] $action) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                & $action
+                return
+              } catch {
+                if ($attempt -eq 3) { throw "${label} 连续 $attempt 次失败：$($_.Exception.Message)" }
+                Start-Sleep -Seconds (10 * $attempt)
+              }
+            }
+          }
+          foreach ($model in @("face-detection-retail-0004", "face-reidentification-retail-0095", "person-detection-0203", "person-reidentification-retail-0288", "person-reidentification-retail-0286")) {
+            Invoke-WithRetry "下载 $model" { omz_downloader --name $model --precisions FP16 --output_dir .model-cache/openvino }
+          }
+          node scripts/prepare-omz-model-profiles.mjs .model-cache/openvino
+          Invoke-WithRetry "下载 InsightFace buffalo_sc" { Invoke-WebRequest -Uri "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip" -OutFile ".model-cache/buffalo_sc.zip" }
+          Expand-Archive -Path ".model-cache/buffalo_sc.zip" -DestinationPath ".model-cache/buffalo_sc" -Force
+          node scripts/prepare-insightface-arcface-profile.mjs .model-cache/buffalo_sc
+          foreach ($profile in @("office-omz-retail-0288", "office-omz-retail-0286", "office-arcface-buffalo-sc")) {
+            $manifest = Join-Path "src-tauri/resources/model-profiles/$profile" "manifest.v4.json"
+            if (-not (Test-Path -LiteralPath $manifest)) {
+              throw "模型 Profile $profile 未生成 manifest.v4.json"
+            }
+          }
+
+          # openvino-rs 0.11 需要 OpenVINO 2025.1+ 的 C API；模型下载仍可复用
+          # 2024.6 的 OMZ 工具。仅升级 Runtime，随后把官方 CPU 插件完整带入安装包。
+          python -m pip install --disable-pip-version-check --upgrade --no-deps "openvino==2025.1.0"
+          $openvinoLibDir = python -c "import openvino, pathlib; print(pathlib.Path(openvino.__file__).resolve().parent / 'libs')"
+          if (-not (Test-Path -LiteralPath $openvinoLibDir)) {
+            throw "未找到 OpenVINO Runtime 目录：$openvinoLibDir"
+          }
+          $runtimeTarget = "src-tauri/resources/openvino-runtime/windows-x86_64"
+          if (Test-Path -LiteralPath $runtimeTarget) { Remove-Item -LiteralPath $runtimeTarget -Recurse -Force }
+          New-Item -ItemType Directory -Force $runtimeTarget | Out-Null
+          Copy-Item -Path (Join-Path $openvinoLibDir "*") -Destination $runtimeTarget -Recurse -Force
+          # Python wheel 的 2025.1 Runtime 不再携带 plugins.xml；CPU 插件会由
+          # Runtime 自身发现，因此只校验实际参与装载的核心 DLL 与 CPU 插件。
+          foreach ($requiredRuntimeFile in @("openvino_c.dll", "openvino.dll", "openvino_intel_cpu_plugin.dll")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $runtimeTarget $requiredRuntimeFile))) {
+              throw "OpenVINO Runtime 中缺少 $requiredRuntimeFile"
+            }
+          }
+          Get-ChildItem -LiteralPath $runtimeTarget -Filter "*.dll" | Select-Object -ExpandProperty Name | Sort-Object
+
+      - name: Smoke test packaged OpenVINO CPU profiles
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          LANCHAT_OMZ_SMOKE_PROFILE: office-omz-retail-0288
+        run: |
+          $modelDir = "src-tauri/resources/model-profiles/$env:LANCHAT_OMZ_SMOKE_PROFILE"
+          if (-not (Test-Path -LiteralPath $modelDir)) {
+            throw "OpenVINO smoke Profile 不存在：$modelDir"
+          }
+          cargo test --manifest-path src-tauri/Cargo.toml --features openvino-runtime packaged_omz_profile_compiles_all_components_on_cpu
+
+      - name: Build external desktop pet packages
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release-assets/desktop-pets | Out-Null
+          foreach ($pet in @("violet-tail-girl", "white-fox-tech")) {
+            $source = Join-Path "desktop-pet-packages" $pet
+            if (Test-Path -LiteralPath $source) {
+              $target = Join-Path "release-assets/desktop-pets" "$pet.zip"
+              if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+              Compress-Archive -Path $source -DestinationPath $target -Force
+            }
+          }
+
+      - name: Build vision model profile packages
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/test-vision-model-catalog.mjs
+          node scripts/test-vision-package-distinctness.mjs
+          $output = "release-assets/vision-models"
+          $staging = Join-Path $output "staging"
+          New-Item -ItemType Directory -Force $output | Out-Null
+          node scripts/build-vision-model-packages.mjs $staging
+          $profiles = Get-Content scripts/vision-model-profiles.json -Raw | ConvertFrom-Json
+          foreach ($profile in $profiles.profiles) {
+            $source = Join-Path $staging $profile.profileId
+            $target = Join-Path $output $profile.assetName
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+            Compress-Archive -Path (Join-Path $source "*") -DestinationPath $target -Force
+          }
+          Remove-Item -LiteralPath $staging -Recurse -Force
+
+      - name: Build Tauri bundle
+        shell: pwsh
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $arguments = @("run", "tauri", "build", "--", "--bundles", "${{ matrix.bundle }}")
+          if ($env:RUNNER_OS -eq "Windows") {
+            $arguments += @("--features", "openvino-runtime")
+          }
+          & npm @arguments
+
+      - name: Preserve Full bundle assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release-assets/bundles/full | Out-Null
+          if (Test-Path -LiteralPath "src-tauri/target/release/bundle/nsis") {
+            Copy-Item -Path "src-tauri/target/release/bundle/nsis/*.exe" -Destination "release-assets/bundles/full" -Force
+            Copy-Item -Path "src-tauri/target/release/bundle/nsis/*.sig" -Destination "release-assets/bundles/full" -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path -LiteralPath "src-tauri/target/release/bundle/dmg") {
+            Copy-Item -Path "src-tauri/target/release/bundle/dmg/*.dmg" -Destination "release-assets/bundles/full" -Force
+          }
+          if (Test-Path -LiteralPath "src-tauri/target/release/bundle/macos") {
+            Copy-Item -Path "src-tauri/target/release/bundle/macos/*.tar.gz" -Destination "release-assets/bundles/full" -Force -ErrorAction SilentlyContinue
+            Copy-Item -Path "src-tauri/target/release/bundle/macos/*.sig" -Destination "release-assets/bundles/full" -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build Windows portable package
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $portableRoot = "release-assets/portable/lanchat-windows-portable"
+          if (Test-Path -LiteralPath $portableRoot) { Remove-Item -LiteralPath $portableRoot -Recurse -Force }
+          New-Item -ItemType Directory -Force $portableRoot | Out-Null
+          Copy-Item -LiteralPath "src-tauri/target/release/lanchat.exe" -Destination $portableRoot
+          if (Test-Path -LiteralPath "src-tauri/target/release/resources") {
+            Copy-Item -LiteralPath "src-tauri/target/release/resources" -Destination $portableRoot -Recurse
+          }
+          @"
+          LanChat Windows 绿色版
+
+          1. 解压后直接运行 lanchat.exe。
+          2. 默认内置 frog-hood-girl 桌宠，仍可在设置中切换 frog-buddy。
+          3. 如系统缺少 WebView2 Runtime，请先安装 Microsoft Edge WebView2 Runtime。
+          "@ | Set-Content -Encoding UTF8 (Join-Path $portableRoot "README.txt")
+          Compress-Archive -Path "$portableRoot/*" -DestinationPath "release-assets/portable/lanchat-windows-portable.zip" -Force
+
+      - name: Verify packaged OpenVINO Runtime layout
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $runtimeDir = "release-assets/portable/lanchat-windows-portable/resources/openvino-runtime/windows-x86_64"
+          foreach ($runtimeFile in @("openvino_c.dll", "openvino.dll", "openvino_intel_cpu_plugin.dll")) {
+            $runtimePath = Join-Path $runtimeDir $runtimeFile
+            if (-not (Test-Path -LiteralPath $runtimePath)) {
+              throw "绿色包缺少 OpenVINO Runtime 文件：$runtimePath"
+            }
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: |
+            release-assets/bundles/**/*.exe
+            release-assets/bundles/**/*.sig
+            release-assets/bundles/**/*.dmg
+            release-assets/portable/*.zip
+            release-assets/desktop-pets/*.zip
+            release-assets/vision-models/*.zip
+            release-assets/vision-models/model-diff.json
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout release notes
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-downloads
+
+      - name: Setup Rust for vision catalog signing
+        uses: dtolnay/rust-toolchain@stable
+
+      # 签名/验签工具复用主程序的可信目录解析代码，编译时需要 Tauri 的 Linux 原生依赖。
+      - name: Install native dependencies for vision catalog tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev
+
+      - name: Generate signed vision model catalog
+        shell: bash
+        env:
+          VISION_CATALOG_SIGNING_KEY: ${{ secrets.VISION_CATALOG_SIGNING_KEY }}
+        run: |
+          if [ -z "${VISION_CATALOG_SIGNING_KEY}" ]; then
+            echo "缺少 VISION_CATALOG_SIGNING_KEY Secret，无法发布受信任的视觉模型目录。"
+            exit 1
+          fi
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VISION_DIR="release-downloads/vision-models"
+          mkdir -p "${VISION_DIR}"
+          while IFS= read -r package; do
+            destination="${VISION_DIR}/$(basename "${package}")"
+            if [ "$(realpath "${package}")" != "$(realpath -m "${destination}")" ]; then
+              cp "${package}" "${destination}"
+            fi
+          done < <(find release-downloads -type f -name 'lanchat-vision-*.zip')
+          test "$(find "${VISION_DIR}" -maxdepth 1 -name 'lanchat-vision-*.zip' | wc -l)" -ge 3
+          node scripts/write-vision-catalog.mjs "${VISION_DIR}" "${TAG}" "${VISION_DIR}/vision-catalog.unsigned.json"
+          cargo run --manifest-path src-tauri/Cargo.toml --quiet --bin sign_vision_catalog -- \
+            "${VISION_DIR}/vision-catalog.unsigned.json" "${VISION_DIR}/vision-catalog.json"
+          cargo run --manifest-path src-tauri/Cargo.toml --quiet --bin verify_vision_catalog -- \
+            "${VISION_DIR}/vision-catalog.json"
+          rm "${VISION_DIR}/vision-catalog.unsigned.json"
+
+      - name: Create update metadata
+        shell: bash
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          RELEASE_CONFIG="docs/releases/${TAG}.json"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            FORCE_UPDATE="${{ inputs.force_update }}"
+            MIN_SUPPORTED_VERSION="${{ inputs.min_supported_version }}"
+          elif [ -f "${RELEASE_CONFIG}" ]; then
+            FORCE_UPDATE=$(jq -r '.force_update // false' "${RELEASE_CONFIG}")
+            MIN_SUPPORTED_VERSION=$(jq -r '.min_supported_version // "0.0.0"' "${RELEASE_CONFIG}")
+          else
+            FORCE_UPDATE="false"
+            MIN_SUPPORTED_VERSION="0.0.0"
+          fi
+          PORTABLE=$(find release-downloads -iname 'lanchat-windows-portable.zip' | head -n 1)
+          INSTALLER=$(find release-downloads -iname '*.exe' | head -n 1)
+          SIGNATURE=$(find release-downloads -iname '*.exe.sig' | head -n 1)
+          if [ -z "${PORTABLE}" ] || [ -z "${INSTALLER}" ] || [ -z "${SIGNATURE}" ]; then
+            echo "缺少绿色包或签名后的 Windows 更新包，请确认 TAURI_SIGNING_PRIVATE_KEY Secret 已配置。"
+            exit 1
+          fi
+          PORTABLE_SHA256=$(sha256sum "${PORTABLE}" | awk '{print $1}')
+          cat > release-downloads/lanchat-update.json <<EOF
+          {
+            "version": "${VERSION}",
+            "force": ${FORCE_UPDATE},
+            "min_supported_version": "${MIN_SUPPORTED_VERSION}",
+            "title": "LanChat ${TAG}",
+            "notes": "发现新版本后会弹出更新提醒；标记为强制更新的版本必须安装后才能继续使用。",
+            "downloads": {
+              "windows_portable": "https://github.com/${{ github.repository }}/releases/download/${TAG}/lanchat-windows-portable.zip",
+              "windows_portable_sha256": "${PORTABLE_SHA256}",
+              "windows_installer": "https://github.com/${{ github.repository }}/releases/download/${TAG}/$(basename "${INSTALLER}")",
+              "release_page": "https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+            }
+          }
+          EOF
+
+          cat > release-downloads/latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "notes": "LanChat ${TAG}",
+            "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "platforms": {
+              "windows-x86_64": {
+                "signature": "$(cat "${SIGNATURE}")",
+                "url": "https://github.com/${{ github.repository }}/releases/download/${TAG}/$(basename "${INSTALLER}")"
+              }
+            }
+          }
+          EOF
+
+      - name: Generate release checksums
+        shell: bash
+        run: |
+          find release-downloads -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.dmg' \) -print0 | sort -z | xargs -0 sha256sum > release-downloads/SHA256SUMS.txt
+
+      - name: Resolve release visibility
+        id: release_flags
+        shell: bash
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          RELEASE_CONFIG="docs/releases/${TAG}.json"
+          if [ -f "${RELEASE_CONFIG}" ]; then
+            PRERELEASE=$(jq -r '.prerelease // false' "${RELEASE_CONFIG}")
+          else
+            PRERELEASE=false
+          fi
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: LanChat ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          body_path: docs/releases/${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}.md
+          draft: false
+          prerelease: ${{ steps.release_flags.outputs.prerelease }}
+          overwrite_files: true
+          files: |
+            release-downloads/**/*
+
+
+      - name: Notify WeCom group
+        if: ${{ vars.WECHAT_RELEASE_NOTIFY_ENABLED == 'true' }}
+        shell: bash
+        env:
+          WECHAT_RELEASE_BOT_WEBHOOK: ${{ secrets.WECHAT_RELEASE_BOT_WEBHOOK }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -z "${WECHAT_RELEASE_BOT_WEBHOOK}" ]; then
+            echo "WECHAT_RELEASE_NOTIFY_ENABLED 已开启，但未配置 WECHAT_RELEASE_BOT_WEBHOOK Secret。"
+            exit 1
+          fi
+
+          RELEASE_NOTES_PATH="docs/releases/${RELEASE_TAG}.md"
+          if [ ! -f "${RELEASE_NOTES_PATH}" ]; then
+            echo "未找到本次发布说明：${RELEASE_NOTES_PATH}"
+            exit 1
+          fi
+          RELEASE_NOTES=$(cat "${RELEASE_NOTES_PATH}")
+          MARKDOWN_CONTENT=$(cat <<EOF
+          ## LanChat 新版本已发布
+          > **版本：** <font color="info">${RELEASE_TAG}</font>
+          > **仓库：** ${REPOSITORY}
+
+          ${RELEASE_NOTES}
+
+          [查看 Release 与下载附件](${RELEASE_URL})
+          EOF
+          )
+          PAYLOAD=$(jq -n --arg content "${MARKDOWN_CONTENT}" '{msgtype: "markdown", markdown: {content: $content}}')
+          RESPONSE=$(curl --fail-with-body --silent --show-error \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}" \
+            "${WECHAT_RELEASE_BOT_WEBHOOK}")
+          echo "${RESPONSE}"
+          test "$(echo "${RESPONSE}" | jq -r '.errcode')" = "0"

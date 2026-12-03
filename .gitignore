@@ -32,3 +32,5 @@ __pycache__/
 .graphflow/
 .graphflow-cache/
 graphflow-out/
+third_party/lanchat/src-tauri/target/
+third_party/lanchat/node_modules/

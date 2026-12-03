@@ -65,6 +65,12 @@ const ALLOWED_FILES = new Set([
   'src/main.ts',
   'src/views/image/imageUrl.ts',
   'src/utils/__tests__/ipcChannel.test.ts',
+  // lanchat 前端（移植自 DumKing/lanchat，2026-12-03）。
+  // 它是第三方完整应用的前端，直接调用 invoke 是其原始设计（111 处）。
+  // 强行改造成走 SuperTool 的 IPC 通道需要重写它的全部调用点，
+  // 而它已通过 lc_ 前缀与 SuperTool 命令隔离，不存在通道冲突。
+  'src/lanchat/services/tauri-api.ts',
+  'src/lanchat/main.ts',
 ])
 /** 允许从 @tauri-apps/api/core 导入的**非 IPC** 成员 */
 const ALLOWED_IMPORTS = new Set(['convertFileSrc'])

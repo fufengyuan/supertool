@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 2,
+  "id": "frog-buddy",
+  "name": "治愈小青蛙",
+  "version": "1.0.0",
+  "author": "Custom",
+  "description": "治愈小青蛙 Desktop Pet",
+  "resolution": 512,
+  "fps": 8,
+  "transparent": true,
+  "defaultState": "Idle",
+  "states": {
+    "Idle": {
+      "loop": "repeat",
+      "selection": "weighted-random",
+      "minDurationMs": 3000,
+      "maxDurationMs": 9000
+    },
+    "Alert": {
+      "loop": "repeat",
+      "minLoops": 1
+    },
+    "Move": {
+      "loop": "repeat"
+    },
+    "Interact": {
+      "loop": "once"
+    },
+    "Life": {
+      "loop": "once"
+    }
+  },
+  "clips": {
+    "Idle/breathe": {
+      "fps": 6,
+      "loop": "repeat",
+      "weight": 3
+    },
+    "Idle/blink": {
+      "fps": 8,
+      "loop": "repeat",
+      "weight": 2
+    },
+    "Alert/surprised": {
+      "fps": 8,
+      "loop": "repeat",
+      "weight": 1
+    },
+    "Alert/reminder_wave": {
+      "fps": 8,
+      "loop": "repeat",
+      "weight": 2
+    },
+    "Move/walk_right": {
+      "fps": 8,
+      "loop": "repeat",
+      "direction": "right",
+      "weight": 2
+    },
+    "Move/walk_left": {
+      "fps": 8,
+      "loop": "repeat",
+      "direction": "left",
+      "weight": 2
+    },
+    "Move/jump_right": {
+      "fps": 7,
+      "loop": "repeat",
+      "direction": "right",
+      "weight": 1
+    },
+    "Move/jump_left": {
+      "fps": 7,
+      "loop": "repeat",
+      "direction": "left",
+      "weight": 1
+    },
+    "Interact/head_pat": {
+      "fps": 8,
+      "loop": "once",
+      "weight": 2
+    },
+    "Interact/drag_release": {
+      "fps": 8,
+      "loop": "once",
+      "weight": 1
+    },
+    "Life/sleep": {
+      "fps": 6,
+      "loop": "once",
+      "weight": 2
+    },
+    "Life/drink_tea": {
+      "fps": 7,
+      "loop": "once",
+      "weight": 1
+    }
+  }
+}

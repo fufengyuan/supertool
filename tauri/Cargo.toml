@@ -10,6 +10,8 @@ name = "supertool"
 path = "src/main.rs"
 
 [dependencies]
+# 局域网聊天（移植自 DumKing/lanchat，原样集成）
+lanchat = { path = "../third_party/lanchat/src-tauri" }
 tauri = { version = "=2.12.0", features = ["protocol-asset", "tray-icon", "devtools", "test", "macos-private-api"] }
 tauri-plugin-notification = "=2.5.0"
 tauri-plugin-dialog = "=2.8.0"
