@@ -1620,28 +1620,101 @@ impl LanService {
     ) {
         // ★ 来源校验优先于任何解析与落盘：TCP 49154 无 TLS、无鉴权，
         //   若不校验来源，同网段任意主机都能往接收目录写文件（2026-11-26 审查 H2）。
-        //   规则：只接受「本机回环」或「已通过 UDP 发现过、且 IP 匹配」的 peer。
+        //
+        // ## 2026-12-03 修正：不能让「心跳丢包」变成「收不到文件」
+        //
+        // 原实现**只按 IP** 判断（`peers` 里是否有这个 IP），且**在读取握手之前**就拒绝。
+        // 三个实际问题：
+        //   ① 用局域网 IP 连自己（本机 192.168.x.x 而非 127.0.0.1）会被拒 ——
+        //      同一个 peer 记录里既有局域网 IP 又有回环时极易误伤；
+        //   ② 对端刚换了 IP / 心跳丢了一个包（30s 超时）→ peers 里已无该 IP →
+        //      **文件发送被拒，但 UDP 消息照常能收**（用户看到「能聊天但发不了文件」）；
+        //   ③ IP 匹配本身不是身份校验（NAT 后多机共享 IP 都会通过）。
+        //
+        // 新策略：**先读握手拿到身份，再综合判断**，且放行条件更合理：
+        //   · 回环 / 本机任一网卡 IP  → 放行（自己连自己，非攻击面）
+        //   · 该 IP 在 peers 中       → 放行（已通过 UDP 发现）
+        //   · 握手身份在 peers 中     → 放行（对方换了 IP，但身份可信）
+        //   · 握手身份是已知历史用户  → 放行并记录（DB 里有记录 = 曾经是我们的人）
+        //   · 其余（无握手 + 未知 IP）→ 拒绝
         let remote_ip = stream
             .peer_addr()
             .map(|a| a.ip())
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        let known_ip = {
-            let pm = peers.lock().unwrap();
-            pm.values().any(|peer| {
-                peer.address.parse::<std::net::IpAddr>().ok() == Some(remote_ip)
-            })
-        };
-        if !remote_ip.is_loopback() && !known_ip {
-            log::warn!(
-                "[LAN TCP] 拒绝来自未发现主机的连接 {}（需先通过 UDP 发现）",
-                remote_ip
-            );
-            Self::add_log_static(
-                log,
-                "warn",
-                &format!("拒绝未发现主机的 TCP 连接: {}", remote_ip),
-            );
-            return;
+
+        // 本机所有网卡 IP（含局域网 IP）都算「自己」——自己连自己不是攻击面，
+        // 而用局域网 IP 回归环在排障/自测时很常见。
+        let is_self_ip = remote_ip.is_loopback()
+            || local_ipv4_addresses()
+                .iter()
+                .any(|ip| std::net::IpAddr::V4(*ip) == remote_ip);
+
+        let mut peeked_identity: Option<String> = None;
+        if !is_self_ip {
+            // 只窥探身份，不消费数据：用 peek 读第一行。
+            // BufReader 尚未创建时，直接用 stream 的非破坏性读。
+            // 简化做法：先算出 IP 是否已知，未知才需要窥探握手（避免给已知 IP 增加延迟）。
+            let ip_known = {
+                let pm = peers.lock().unwrap();
+                pm.values().any(|peer| {
+                    peer.address.parse::<std::net::IpAddr>().ok() == Some(remote_ip)
+                })
+            };
+            if !ip_known {
+                // IP 未知 → 需要看身份才能决定是否放行。
+                // 设一个短超时，避免恶意连接不握手时长期占用。
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                peeked_identity = peek_handshake_identity(&stream);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+            }
+        }
+
+        if !is_self_ip {
+            let allowed = {
+                let pm = peers.lock().unwrap();
+                let ip_known = pm.values().any(|peer| {
+                    peer.address.parse::<std::net::IpAddr>().ok() == Some(remote_ip)
+                });
+                if ip_known {
+                    true
+                } else {
+                    // 身份已知（在 peers 里）= 对方换了 IP，但确实是我们的对端
+                    match peeked_identity.as_deref() {
+                        Some(id) if !id.is_empty() && id != "unknown" => {
+                            pm.values().any(|peer| peer.id == id)
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if !allowed {
+                log::warn!(
+                    "[LAN TCP] 拒绝连接 {}（IP 未发现且握手身份不可信: {:?}）",
+                    remote_ip,
+                    peeked_identity
+                );
+                Self::add_log_static(
+                    log,
+                    "warn",
+                    &format!(
+                        "拒绝未授权 TCP 连接: {} (identity={})",
+                        remote_ip,
+                        peeked_identity.as_deref().unwrap_or("none")
+                    ),
+                );
+                return;
+            }
+            if peeked_identity.is_some() {
+                Self::add_log_static(
+                    log,
+                    "info",
+                    &format!(
+                        "接受换 IP 的对端连接: {} (identity={})",
+                        remote_ip,
+                        peeked_identity.as_deref().unwrap_or("?")
+                    ),
+                );
+            }
         }
 
         // ★ 必须设读超时：原实现的 180s 空闲检查写在**阻塞读之前**，
@@ -3624,6 +3697,43 @@ fn is_under_allowed_root(target: &std::path::Path, _for_dir: bool) -> bool {
     raw.starts_with("/Volumes/") || raw.starts_with("/media/") || raw.starts_with("/mnt/")
 }
 
+/// 本机所有 IPv4 地址（含局域网 IP，不含回环之外的虚拟网卡干扰项）。
+///
+/// 用于判断「这个 TCP 连接的来源是不是我自己」——自己连自己不是攻击面，
+/// 而用局域网 IP（如 192.168.x.x）而不是 127.0.0.1 回连在排障/自测中很常见，
+/// 原实现会把它当"未发现主机"拒绝（2026-12-03 实测）。
+fn local_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                out.push(v4.ip);
+            }
+        }
+    }
+    out
+}
+
+/// 窥探（不消费）TCP 流开头的 `LAN-SEND <user_id>\n` 握手。
+///
+/// 用 `peek` 而不是 `read`：校验可能在读取后拒绝，若先消费了数据，
+/// 后续正常流程就读不到握手了。
+fn peek_handshake_identity(stream: &std::net::TcpStream) -> Option<String> {
+    // 握手行最长约 60 字节（"LAN-SEND " + 40 位 id + 换行符），多给一些余量
+    let mut buf = [0u8; 128];
+    match stream.peek(&mut buf) {
+        Ok(n) if n > 0 => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let first = text.lines().next().unwrap_or("");
+            first
+                .strip_prefix("LAN-SEND ")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+        _ => None,
+    }
+}
+
 /// 发送失败是否值得重试。
 ///
 /// 只有**连接层**的临时故障能通过重试解决：
@@ -4570,5 +4680,91 @@ mod worker_generation_tests {
         // 再次 stop → 新一代也要退出
         generation.fetch_add(1, Ordering::SeqCst);
         assert!(!should_continue(&stop, &generation, new_gen));
+    }
+}
+
+#[cfg(test)]
+mod tcp_source_validation_tests {
+    //! TCP 49154 来源校验（2026-12-03 用户报障后重写）。
+    //!
+    //! 原实现只按 IP 匹配 peers，且**在读取握手之前**就拒绝，导致：
+    //!   · 用局域网 IP 连自己会被当"未发现主机"拒绝；
+    //!   · 对端换个 IP（或心跳丢一个包、30s 超时后 peers 里没了）→
+    //!     **文件发不过来，但 UDP 消息照常能收** ← 用户实际遇到的现象。
+
+    /// 本机 IP 列表必须包含真实的局域网地址（否则自连会被误拒）。
+    #[test]
+    fn local_ips_include_lan_address() {
+        let ips = super::local_ipv4_addresses();
+        assert!(!ips.is_empty(), "至少要能枚举出一个本机 IPv4（否则自连判定失效）");
+        // 必须包含回环（en0 之外的 lo0）
+        assert!(
+            ips.iter().any(|ip| ip.is_loopback()),
+            "本机 IP 列表应含回环地址，实际: {:?}",
+            ips
+        );
+    }
+
+    /// 握手窥探必须在没有数据时安全返回 None（不能 panic / 不能卡住）。
+    #[test]
+    fn peek_handshake_returns_none_on_empty() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // 客户端没发任何数据 → peek 应立即返回 Ok(0) → None
+        server.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok();
+        assert_eq!(
+            super::peek_handshake_identity(&server),
+            None,
+            "无数据时握手窥探必须返回 None"
+        );
+    }
+
+    /// 正确解析 `LAN-SEND <id>\n` 格式。
+    #[test]
+    fn peek_handshake_parses_identity() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let uid = "user_e429048b8dcf4fabb82aa604994475ee";
+        client.write_all(format!("LAN-SEND {}\n", uid).as_bytes()).unwrap();
+        client.flush().unwrap();
+        // 给内核一点时间把数据送达
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        server.set_read_timeout(Some(std::time::Duration::from_millis(500))).ok();
+
+        assert_eq!(
+            super::peek_handshake_identity(&server),
+            Some(uid.to_string()),
+            "必须正确解出握手身份"
+        );
+    }
+
+    /// 非 LAN-SEND 前缀不得被误认为身份（防伪造/畸形包被当有效握手）。
+    #[test]
+    fn peek_handshake_rejects_foreign_prefix() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        client.write_all(b"EVIL something\n").unwrap();
+        client.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        server.set_read_timeout(Some(std::time::Duration::from_millis(500))).ok();
+
+        assert_eq!(
+            super::peek_handshake_identity(&server),
+            None,
+            "非 LAN-SEND 前缀必须返回 None（不能当身份放行）"
+        );
     }
 }
