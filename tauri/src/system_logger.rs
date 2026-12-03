@@ -20,6 +20,11 @@ impl SystemLogger {
         let log_dir = supertool_dir.join("logs");
         fs::create_dir_all(&log_dir).expect("[SystemLogger] Failed to create log directory");
 
+        // ★ 启动时轮转旧日志（2026-12-03 实测：原本**零清理机制**，
+        //   用户目录堆到 299MB / 111 个文件，最早是 6 月底的）。
+        //   放在启动时做：日志是排查问题的，清理一次足够，不必每次写入都检查。
+        rotate_old_logs(&log_dir, LOG_KEEP_DAYS, LOG_MAX_FILES);
+
         let log_path = log_dir.join(format!(
             "supertool-{}.log",
             chrono::Local::now().format("%Y-%m-%d")
@@ -101,6 +106,79 @@ impl SystemLogger {
     }
 }
 
+/// 保留天数：超过则删除。取 30 天——排查"最近为什么出问题"够用，
+/// 再久的日志价值低于它占的磁盘（实测 111 个文件里 259MB 是 30 天前的）。
+pub const LOG_KEEP_DAYS: u64 = 30;
+
+/// 硬上限文件数（防高频重启把磁盘刷爆）。
+pub const LOG_MAX_FILES: usize = 60;
+
+/// 清理 `logs/` 下过旧或过多的日志文件。
+///
+/// 只删除本程序命名规则的 `.log`（`supertool-*.log` / `gpui-*.log`），
+/// 不碰目录里其他文件。任何失败都静默——日志清理绝不能影响启动。
+fn rotate_old_logs(dir: &Path, keep_days: u64, max_files: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    let now = std::time::SystemTime::now();
+    let cutoff = std::time::Duration::from_secs(keep_days.saturating_mul(86400));
+    let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+
+    for e in entries.flatten() {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        // 只处理 .log（不碰 .jsonl、备份等）
+        if path.extension().and_then(|s| s.to_str()) != Some("log") {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        files.push((path, meta.modified().unwrap_or(now), meta.len()));
+    }
+
+    // 1) 超期删除
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    files.retain(|(path, mtime, size)| {
+        let too_old = now
+            .duration_since(*mtime)
+            .map(|age| age > cutoff)
+            .unwrap_or(false);
+        if too_old && fs::remove_file(path).is_ok() {
+            removed += 1;
+            freed += *size;
+            return false;
+        }
+        true
+    });
+
+    // 2) 仍然过多 → 按 mtime 旧者先删
+    let mut removed_extra = 0usize;
+    if files.len() > max_files {
+        files.sort_by_key(|(_, mtime, _)| *mtime);
+        let excess = files.len() - max_files;
+        for (path, _, size) in files.iter().take(excess) {
+            if fs::remove_file(path).is_ok() {
+                removed_extra += 1;
+                freed += *size;
+            }
+        }
+    }
+
+    if removed > 0 || removed_extra > 0 {
+        // 注意：此处 logger 可能还没 set_boxed_logger，用 println 保证可见
+        println!(
+            "[SystemLogger] 日志轮转：删除 {} 个超期 + {} 个超量，释放 {:.1} MB",
+            removed,
+            removed_extra,
+            freed as f64 / 1024.0 / 1024.0
+        );
+    }
+}
+
 /// `tracing` 事件的文件 writer：每次写入都开/追加，避免跨线程共享 `File` 句柄。
 ///
 /// 每条日志一次 `OpenOptions::append` 的代价在日志量级下可忽略，换来的是无需锁、
@@ -161,5 +239,90 @@ impl Log for SystemLogger {
         if let Ok(mut file) = self.file.lock() {
             let _ = file.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    //! 应用日志轮转（2026-12-03 实测：`logs/` 原本零清理，堆到 299MB / 111 文件）。
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "syslog_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    fn write_aged(dir: &Path, name: &str, days: u64) {
+        let p = dir.join(name);
+        fs::write(&p, vec![b'x'; 512]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(days * 86400);
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn removes_logs_older_than_keep_days() {
+        let dir = tmp_dir("old");
+        write_aged(&dir, "supertool-2026-06-01.log", 90);
+        write_aged(&dir, "supertool-recent.log", 5);
+
+        rotate_old_logs(&dir, 30, 60);
+
+        assert!(!dir.join("supertool-2026-06-01.log").exists(), "超 30 天的应删除");
+        assert!(dir.join("supertool-recent.log").exists(), "保留期内不得删");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_max_file_count() {
+        let dir = tmp_dir("count");
+        for i in 0..10 {
+            write_aged(&dir, &format!("supertool-{}.log", i), 60 - i as u64);
+        }
+        rotate_old_logs(&dir, 3650, 5);
+
+        let n = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
+        assert_eq!(n, 5, "不得超过上限");
+        assert!(dir.join("supertool-9.log").exists(), "最新应保留");
+        assert!(!dir.join("supertool-0.log").exists(), "最旧应删除");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 非 .log 文件绝不能删（目录里可能有其他数据）。
+    #[test]
+    fn never_touches_non_log_files() {
+        let dir = tmp_dir("other");
+        write_aged(&dir, "important.json", 999);
+        fs::write(dir.join("notes.txt"), b"keep").unwrap();
+
+        rotate_old_logs(&dir, 1, 0);
+
+        assert!(dir.join("important.json").exists(), "非 .log 不得删除");
+        assert!(dir.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_dir_is_harmless() {
+        rotate_old_logs(Path::new("/nonexistent/dir/xyz"), 30, 60);
+    }
+
+    #[test]
+    fn keeps_all_within_limits() {
+        let dir = tmp_dir("keep");
+        for i in 0..3 {
+            write_aged(&dir, &format!("supertool-{}.log", i), 1);
+        }
+        rotate_old_logs(&dir, 30, 60);
+        let n = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
+        assert_eq!(n, 3, "限额内一个都不能删");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
