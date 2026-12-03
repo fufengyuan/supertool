@@ -266,7 +266,21 @@ git commit -m "chore: update dependencies"       # 版本号不变
       轮转失败只记日志，绝不影响部署。5 项测试覆盖：超期删/超量删/不动非 .log/目录缺失不 panic/限额内一个不删。
       **通用规则**：凡是"每次操作 append 一个文件"的功能（部署日志、终端日志、备份包），都必须自带轮转，
       否则一律会无界增长。本会话已因此修过 `file_transfers`、`message_history`、`deploy-logs` 三处同类问题。
-  23. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
+  23. **无界增长问题必须系统性排查，不能只修遇到的**（2026-12-03 系统扫描结论）。
+      本会话因磁盘占用问题陆续发现**四处**同类缺陷，全部是「每次操作 append 一个文件、且无任何清理」：
+      | 位置 | 症状 | 修法 |
+      |---|---|---|
+      | `file_transfers` / `message_history` | 内存中无限堆积 | 截断到 200 / 1000 条 |
+      | `deploy-logs` | 137MB / 771 文件，最早 4 月 | `rotate_deploy_logs`（90 天 + 400 文件） |
+      | `logs/`（system_logger） | 299MB / 111 文件，最早 6 月 | `rotate_old_logs`（30 天 + 60 文件） |
+      | `deploy-artifacts` | 每部署一个子目录，不清理 | `rotate_deploy_artifacts`（180 天） |
+      **排查方法**（可复用）：① `grep -rn "OpenOptions::new()" --include=*.rs | grep -v test` 找所有 append 写入点；
+      ② `grep -rhoE 'join\("[a-z_-]+(logs?|artifacts?|cache|temp)"\)'` 找所有会产生文件的目录；
+      ③ 对照 `du -sh ~/.supertool/*/` 看实际增长；④ 确认每个目录**是否有轮转函数**（grep rotate/clean/prune/keep）。
+      **例外（已确认有轮转，勿重复加）**：`backups/` 已有 `rotate_backups(dir, keep=14)`。
+      **限额取值要有理由**：用户内容目录（`received_files`/`lan_temp`/`im_received`）**永不自动删**；
+      临时/日志类按时间（30/90 天）+ 数量双上限；产物类只按时间（180 天，回滚可能要用）。
+  24. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
