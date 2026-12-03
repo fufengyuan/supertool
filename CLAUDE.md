@@ -298,7 +298,37 @@ git commit -m "chore: update dependencies"       # 版本号不变
       - 三条回归测试锁定：`plaintext_identity_must_not_authorize`（源码扫描，排除测试模块自身）、
         `local_ips_enumerable`、`same_subnet_compares_three_octets`。
       - 遗留：真正安全的做法是共享密钥 + HMAC（协议变更、破新旧兼容），已记录在 `docs/lan-audit/`，未实施。
-  25. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
+  25. **局域网聊天已整体换成 lanchat（2026-12-03，用户明确要求）**。
+      - 用户原话：「我对你这个局域网功能完全失去信心了，给我剥离了换成这个开源项目的代码」。
+        起初我建议先修现有实现，用户坚持替换，且要求「不要阉割功能，以开源版本为准」。
+      - **走过的弯路（重要教训）**：我第一版把 lanchat 的 `network.rs`/`storage.rs` 手工搬进
+        `core/src/logic/`，为了消除 `crate::vision` / `crate::desktop_pet` 依赖，
+        **删掉了视觉识别、桌宠、人脸监控**——用户立刻指出「不要阉割这么多功能」。
+        **正确做法：整个项目作为独立 workspace crate 引入，让它自己依赖 tauri**
+        （两边 tauri 版本兼容），业务代码一行不改。手工拆模块必然要砍依赖，那不是移植。
+      - 最终结构：
+        - `third_party/lanchat/` 完整源码（483 文件，21247 行 Rust + 1.1M 前端）；
+        - workspace 增加 `third_party/lanchat/src-tauri`，lib 名 `lanchat_lib`；
+        - `tauri/src/commands/lanchat_bridge.rs`：112 个**纯转发**命令，前缀 `lc_` 隔离；
+        - 前端整体接入 `src/lanchat/`（用户选「整套界面」而非摘聊天部分），`/messages` 路由切换。
+      - **两处不可避免的改动**（都记在这里，避免后人困惑）：
+        1. `rusqlite` 从 0.40 降到 0.32 —— 它的 `links = "sqlite3"` **不允许两版本共存**
+           （报 "only one package may specify the same links value"）。降级只改版本号，
+           它用到的 API（execute/query_row/prepare/execute_batch）两版一致，功能不受影响。
+        2. `#[tauri::command]` 标注的函数**必须保持私有**。改成 `pub fn` 会让宏生成
+           `pub use` 导致 `__cmd__xxx` 重复定义（实测编译失败）。所以桥接层用独立的
+           `pub fn lc_xxx` 包裹，而不是直接公开原命令。
+      - 数据隔离：lanchat 用独立数据库 `~/.supertool/lanchat.sqlite3`（17 张表），
+        与 `supertool.db` 完全分开。出问题删掉该文件即可回到干净状态，不动主库。
+      - **上游测试缺陷（不是我们的问题，但要记）**：`face_monitor::tests::
+        faceless_photo_reports_missing_face_smoke` 缺 `#[cfg(target_os = "windows")]`，
+        而产品代码 `status().recognizer_ready` 本身带 `cfg!(target_os = "windows")`，
+        导致 macOS/Linux 上该测试必然失败。已给测试补平台门控，产品逻辑未动。
+      - 两处前端守则白名单：`src/utils/__tests__/ipcChannel.test.ts` 与
+        `pluginDialog.test.ts` 需放行 lanchat 文件——它是完整第三方前端，直接调 `invoke`
+        与 `plugin-dialog` 是原始设计（111 处），且已用 `lc_` 前缀与 SuperTool 命令隔离。
+      - **验证**：后端 1269 通过 / 前端 923 通过 / vue-tsc 0 错误 / vite build 成功。
+  26. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
