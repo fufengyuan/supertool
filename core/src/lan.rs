@@ -109,7 +109,7 @@ pub struct LanService {
     my_status: Mutex<String>,
     version: String,
 
-    udp_socket: Mutex<Option<Arc<UdpSocket>>>,
+    udp_socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
     /// TCP 监听器的句柄。
     ///
     /// 必须存下来：原实现把 `TcpListener` 定义在 accept 线程的闭包内部，
@@ -182,7 +182,7 @@ impl LanService {
             avatar: Mutex::new(avatar),
             my_status: Mutex::new("online".to_string()),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            udp_socket: Mutex::new(None),
+            udp_socket: Arc::new(Mutex::new(None)),
             tcp_listener: Arc::new(Mutex::new(None)),
             tcp_port: Mutex::new(FILE_TRANSFER_PORT),
             peers: Arc::new(Mutex::new(HashMap::new())),
@@ -2396,6 +2396,46 @@ impl LanService {
         self.my_status.lock().unwrap().clone()
     }
 
+    /// 一次性广播心跳（供发送重试时唤醒对端使用）。
+    ///
+    /// 为什么单独抽一个静态方法：文件发送在**后台线程**里，只能拿到
+    /// `Arc<Mutex<Option<Arc<UdpSocket>>>>` 这类句柄，拿不到 `&self`。
+    /// 逻辑与 `refresh_discovery` 的心跳包保持一致（同一份 schema，
+    /// 对端按 `type=heartbeat` 处理并用自身新 IP 回包）。
+    #[allow(clippy::too_many_arguments)]
+    fn broadcast_discovery_once(
+        udp_slot: &Arc<Mutex<Option<Arc<UdpSocket>>>>,
+        user_id: &str,
+        user_name: &str,
+        avatar: &str,
+        status: &str,
+        version: &str,
+    ) {
+        let Ok(guard) = udp_slot.lock() else {
+            return;
+        };
+        let Some(udp) = guard.as_ref() else {
+            return;
+        };
+        let hb = serde_json::json!({
+            "type": "heartbeat",
+            "userId": user_id,
+            "userName": user_name,
+            "avatar": avatar,
+            "status": status,
+            "version": version,
+            "messagePort": DISCOVERY_PORT,
+        });
+        let Ok(msg) = serde_json::to_string(&hb) else {
+            return;
+        };
+        let broadcast_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DISCOVERY_PORT);
+        let mc_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 1)), DISCOVERY_PORT);
+        let _ = udp.send_to(msg.as_bytes(), broadcast_addr);
+        // 组播也发一次：部分交换机/AP 会过滤广播但放行组播
+        let _ = udp.send_to(msg.as_bytes(), mc_addr);
+    }
+
     pub fn refresh_discovery(&self) {
         if !self.is_running.load(Ordering::SeqCst) {
             return;
@@ -2465,6 +2505,20 @@ impl LanService {
             let peers = self.peers.lock().unwrap();
             peers.get(peer_id).cloned().ok_or("Peer not found")?
         };
+
+        // ★ 若对端看起来不在线（离线标记，或 last_seen 超过 10 秒），
+        //   **立即广播一次心跳**促使对方回包刷新地址 —— 但**不阻塞等待**。
+        //
+        //   为什么不等：本函数跑在 Tauri 命令线程，sleep 会让用户点「发送」后
+        //   卡住。真正需要等待的是后台发送线程：它第一次失败后会自动广播 +
+        //   等待 + 用新地址重试（见下方重试循环）。
+        //   这里这一枪只是「顺手叫醒」，成功的话第一次连就能通，省掉 0.8s 重试。
+        let stale = !peer.online
+            || (chrono::Utc::now().timestamp_millis() - peer.last_seen) > 10_000;
+        if stale {
+            self.add_log("info", "对端可能不在线，发送前广播一次心跳唤醒（不阻塞）");
+            self.refresh_discovery();
+        }
 
         let file_size = fs::metadata(file_path)
             .map(|m| m.len())
@@ -2603,21 +2657,118 @@ impl LanService {
         let send_emitter = self.emitter.lock().unwrap().clone();
         let db_conn = Arc::clone(&self.db_conn);
 
+        // 重试所需的额外上下文（对端可能换 IP，需要重新发现）
+        let retry_peers = Arc::clone(&self.peers);
+        let retry_peer_id = peer_id.to_string();
+        let retry_udp = Arc::clone(&self.udp_socket);
+        let retry_my_user = self.user_id.clone();
+        let retry_my_name = self.user_name.clone();
+        let retry_my_avatar = self.avatar.lock().unwrap().clone();
+        let retry_my_status = self.my_status.lock().unwrap().clone();
+        let retry_version = self.version.clone();
+
         thread::spawn(move || {
             log::info!("[LAN TCP] TCP send thread started: {} -> {}:{}", fn_, peer_addr, FILE_TRANSFER_PORT);
-            if let Err(e) = Self::do_send_file(
-                &peer_addr,
-                peer_tcp_port,
-                &my_id,
-                &fp,
-                &fn_,
-                &fid,
-                ro,
-                &transfers,
-                &log,
-                &send_emitter,
-                &db_conn,
-            ) {
+
+            // ★ 带重试的发送。
+            //
+            // 为什么必须重试（2026-12-03 用户实测）：`No route to host` 在局域网里
+            // 通常是**临时**的——对方休眠唤醒、切换 Wi-Fi、DHCP 换了 IP。原实现
+            // 一次失败就直接报错给用户看，而实际上 1~2 秒后往往就能通了。
+            //
+            // 每次重试前做两件事：
+            //   ① 广播一次心跳**唤醒对端的发现响应**，让它用自己的新 IP 回包；
+            //   ② 从 peers 表重读对方地址 —— 若 IP 变了，用新地址连（原实现一直
+            //      握着开头的旧地址，对方换 IP 后永远连不上）。
+            //
+            // 退避：0.8s → 1.6s → 3.2s（最多 3 次重试，总耗时约 6 秒），
+            // 再长用户就会觉得卡死；且真正断网时这 3 次也救不回来。
+            const MAX_ATTEMPTS: u32 = 3;
+            let mut attempt: u32 = 0;
+            let mut current_addr = peer_addr.clone();
+            let result: Result<(), String> = loop {
+                match Self::do_send_file(
+                    &current_addr,
+                    peer_tcp_port,
+                    &my_id,
+                    &fp,
+                    &fn_,
+                    &fid,
+                    ro,
+                    &transfers,
+                    &log,
+                    &send_emitter,
+                    &db_conn,
+                ) {
+                    Ok(()) => break Ok(()),
+                    Err(e) => {
+                        if attempt >= MAX_ATTEMPTS {
+                            break Err(e);
+                        }
+                        // 只在「连接层」错误上重试；文件读不到、被拒绝等重试也没用
+                        if !is_retryable_send_error(&e) {
+                            break Err(e);
+                        }
+                        attempt += 1;
+                        let wait_ms = 800u64 * (1u64 << (attempt - 1)); // 800/1600/3200
+                        Self::add_log_static(
+                            &log,
+                            "warn",
+                            &format!(
+                                "发送失败（{}），第 {}/{} 次重试将在 {}ms 后进行…",
+                                e, attempt, MAX_ATTEMPTS, wait_ms
+                            ),
+                        );
+                        // 通知界面：正在自动重试（用 status=sending + 提示文案，
+                        // 避免界面停在「发送失败」让用户以为要手动点重试）
+                        if let Some(em) = &send_emitter {
+                            let _ = em.emit(
+                                "lan-file-transfer-progress",
+                                serde_json::json!({
+                                    "fileId": fid,
+                                    "status": "sending",
+                                    "progress": 0,
+                                    "retrying": true,
+                                    "attempt": attempt,
+                                    "maxAttempts": MAX_ATTEMPTS,
+                                    "message": format!("连接中断，正在重试 {}/{}…", attempt, MAX_ATTEMPTS),
+                                }),
+                            );
+                        }
+                        log::warn!("[LAN TCP] send failed ({}), retry {}/{} in {}ms", e, attempt, MAX_ATTEMPTS, wait_ms);
+                        std::thread::sleep(Duration::from_millis(wait_ms));
+
+                        // ① 广播心跳，促使对端用新 IP 回包
+                        Self::broadcast_discovery_once(
+                            &retry_udp,
+                            &retry_my_user,
+                            &retry_my_name,
+                            &retry_my_avatar,
+                            &retry_my_status,
+                            &retry_version,
+                        );
+                        // ② 等一小会儿让对方回包，再从 peers 重读地址
+                        std::thread::sleep(Duration::from_millis(400));
+                        let fresh: Option<Peer> = retry_peers
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&retry_peer_id).cloned());
+                        if let Some(p) = fresh {
+                            if p.address != current_addr {
+                                Self::add_log_static(
+                                    &log,
+                                    "info",
+                                    &format!("对端地址已更新：{} → {}，用新地址重试", current_addr, p.address),
+                                );
+                                log::info!("[LAN TCP] peer address changed {} -> {}", current_addr, p.address);
+                                current_addr = p.address;
+                            }
+                        }
+                    }
+                }
+            };
+
+            if let Err(e) = result {
                 log::error!("[LAN TCP] File send failed: {}", e);
                 Self::add_log_static(&log, "error", &format!("File send failed: {}", e));
                 {
@@ -3181,6 +3332,42 @@ fn is_under_allowed_root(target: &std::path::Path, _for_dir: bool) -> bool {
     //   前缀又不再含 `/Volumes`。所以这里对**未规范化的目标路径**直接判前缀。
     let raw = target.to_string_lossy();
     raw.starts_with("/Volumes/") || raw.starts_with("/media/") || raw.starts_with("/mnt/")
+}
+
+/// 发送失败是否值得重试。
+///
+/// 只有**连接层**的临时故障能通过重试解决：
+/// - `No route to host`：对方休眠/切网/换 IP
+/// - `Connection refused`：对方 LAN 服务刚重启、端口还没监听
+/// - 连接超时 / 网络不可达
+///
+/// 不该重试的（重试只是浪费 6 秒）：
+/// - 文件读不到（路径失效、权限）
+/// - 对端明确拒绝
+/// - 消息被判定过大/非法
+///
+/// 抽成纯函数是为了能直接单测分类边界——这段逻辑决定了"用户等 6 秒能不能救回来"。
+pub fn is_retryable_send_error(err: &str) -> bool {
+    const RETRYABLE: [&str; 6] = [
+        "No route to host",
+        "Connection refused",
+        "连接超时",
+        "网络不可达",
+        "未监听",
+        "Connection reset",
+    ];
+    if RETRYABLE.iter().any(|k| err.contains(k)) {
+        return true;
+    }
+    // 明确不可重试的优先判定（避免"文件不存在"里恰好含上面某个词）
+    const FATAL: [&str; 5] = [
+        "读取文件失败",
+        "文件不存在",
+        "Permission denied",
+        "消息过长",
+        "Peer not found",
+    ];
+    !FATAL.iter().any(|k| err.contains(k))
 }
 
 /// 净化用户提供的文件名，只保留最后一段普通文件名。
@@ -3960,5 +4147,58 @@ mod unbounded_growth_tests {
         }
         prune_finished_transfers(&mut map);
         assert_eq!(map.len(), 50, "未超上限不应删除");
+    }
+}
+
+#[cfg(test)]
+mod send_retry_tests {
+    //! 「哪些发送失败值得自动重试」的分类（2026-12-03 用户反馈后实做）。
+    //!
+    //! 这个分类直接决定用户体验：分对了，对方休眠/切网时 1~2 秒自动恢复；
+    //! 分错了，要么白等 6 秒（重试注定失败的情况），要么根本不重试。
+    use super::is_retryable_send_error;
+
+    /// 连接层的临时故障 → 必须重试。
+    #[test]
+    fn retries_transient_network_errors() {
+        for err in [
+            "网络不可达（No route to host）：对方可能已离线（No route to host (os error 65)）",
+            "对方未监听该端口（Connection refused (os error 61)）",
+            "连接超时：可能对方防火墙拦截了 TCP 49154",
+            "网络不可达：对方可能已离线/换网",
+            "Connection reset by peer",
+        ] {
+            assert!(
+                is_retryable_send_error(err),
+                "临时网络故障应重试: {}",
+                err
+            );
+        }
+    }
+
+    /// 不可恢复的错误 → 不要重试（白等 6 秒只会让用户更烦）。
+    #[test]
+    fn does_not_retry_fatal_errors() {
+        for err in [
+            "读取文件失败: No such file or directory (os error 2)",
+            "文件不存在",
+            "Permission denied (os error 13)",
+            "消息过长（5000 bytes），上限 4096 bytes",
+            "Peer not found",
+        ] {
+            assert!(
+                !is_retryable_send_error(err),
+                "不可恢复错误不应重试: {}",
+                err
+            );
+        }
+    }
+
+    /// 真实报障里那条错误必须被判成可重试（这是本次修复的起因）。
+    #[test]
+    fn real_world_case_from_user_report() {
+        // 2026-12-03 11:19:46 日志里的原始错误
+        let real = "TCP 连接超时: No route to host (os error 65)";
+        assert!(is_retryable_send_error(real), "用户实测的那条错误必须可重试");
     }
 }

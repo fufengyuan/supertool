@@ -743,6 +743,13 @@ onMounted(async () => {
       if (msgIndex !== -1) {
         messages.value[msgIndex].progress = data.progress;
         messages.value[msgIndex].status = data.status;
+        // 后端在连接中断自动重试时会带 retrying=true —— 要让用户看到
+        // 「正在重连」而不是以为卡死了（否则 6 秒无反馈 = 以为程序挂了）。
+        messages.value[msgIndex].retrying = !!data.retrying;
+        messages.value[msgIndex].retryMessage = data.message || '';
+        if (!data.retrying) {
+          messages.value[msgIndex].errorMessage = '';
+        }
       }
     }));
   cleanupFns.push(await getTauriAPI().lanOnFileTransferCompleted((data: any) => {
@@ -764,6 +771,10 @@ onMounted(async () => {
       if (msgIndex !== -1) {
         messages.value[msgIndex].status = data.status || 'error';
         messages.value[msgIndex].isImage = messages.value[msgIndex].isImage ?? isImageFile(messages.value[msgIndex].fileName);
+        // 后端重试耗尽后会把最后一次的失败原因带过来
+        messages.value[msgIndex].retrying = false;
+        messages.value[msgIndex].retryMessage = '';
+        if (data.error) { messages.value[msgIndex].errorMessage = data.error; }
       }
     }));
   // 收到文件时刷新消息列表（确保 DB 记录已加载）

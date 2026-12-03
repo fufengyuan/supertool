@@ -42,7 +42,11 @@
               <!-- 传输中遮罩 -->
               <div v-if="message.status === 'sending' || message.status === 'receiving'" class="absolute inset-0 flex flex-col items-center justify-center gap-1.5 rounded-lg bg-black/55">
                 <span class="inline-block w-[10px] h-[10px] border-[1.5px] border-white/30 border-t-white/80 rounded-full animate-spin"></span>
-                <span class="text-[11px] text-white/90 font-medium">{{ message.status === 'sending' ? '发送' : '接收' }}中 {{ message.progress }}%</span>
+                <!-- 自动重试时优先显示「正在重连」，避免用户以为卡死 -->
+                <span v-if="message.retrying" class="text-[11px] text-amber-200 font-medium px-1 text-center leading-tight">
+                  {{ message.retryMessage || '连接中断，正在重试…' }}
+                </span>
+                <span v-else class="text-[11px] text-white/90 font-medium">{{ message.status === 'sending' ? '发送' : '接收' }}中 {{ message.progress }}%</span>
               </div>
               <!-- 错误遮罩 -->
               <div v-else-if="message.status === 'error'" class="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-lg bg-red-800/80 px-2">
@@ -63,7 +67,8 @@
               </div>
             </div>
             <!-- 状态文字：放在图片下方 -->
-            <div v-if="message.status === 'sending'" class="text-[10px] opacity-60 text-white/70">发送中 {{ message.progress }}%</div>
+            <div v-if="message.status === 'sending' && message.retrying" class="text-[10px] text-amber-400">{{ message.retryMessage || '正在重试…' }}</div>
+            <div v-else-if="message.status === 'sending'" class="text-[10px] opacity-60 text-white/70">发送中 {{ message.progress }}%</div>
             <div v-else-if="message.status === 'receiving'" class="text-[10px] opacity-60 text-white/70">接收中 {{ message.progress }}%</div>
             <div v-else-if="message.status === 'error'" class="text-[10px] text-red-300 opacity-100">
               传输失败<span v-if="message.errorMessage" class="opacity-80"> · {{ shortError(message.errorMessage) }}</span>
