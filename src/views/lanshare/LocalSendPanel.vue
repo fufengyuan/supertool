@@ -206,9 +206,10 @@ function formatTime(secs: number): string {
 }
 
 onMounted(async () => {
-  // ★ 顺序很重要：**先挂监听，再启动服务**。
-  //   反过来的话，启动瞬间对端可能立刻发 register/宣告，事件在监听器
-  //   建立之前就发出了 → 界面永远空白（2026-12-04 用户实测现象）。
+  // 手动启动模式（2026-12-04 用户要求回退）：
+  // 打开页面只挂监听 + 拉状态，**不自动启动服务** —— 用户点「启动服务」按钮才启动。
+  // 原因：自动启动的几次尝试都不稳定，手动启动反而"点了立马能查到设备"。
+  await refresh()
   unlisteners.push(
     await listen<ReceivedFile>('localsend-file-received', (ev) => {
       files.value = [ev.payload, ...files.value].slice(0, 200)
@@ -217,6 +218,7 @@ onMounted(async () => {
   )
   unlisteners.push(
     await listen<TextMessage>('localsend-text-received', (ev) => {
+      // 收到文本立即弹窗展示（这是消息，不是文件）
       activeText.value = ev.payload
       copied.value = false
     }),
@@ -229,16 +231,6 @@ onMounted(async () => {
       else peers.value = [p, ...peers.value].slice(0, 50)
     }),
   )
-
-  await refresh()
-
-  // 打开页面即启动服务（幂等，已启动会直接返回）。
-  // 这是**唯一的启动入口** —— 不在应用 setup 里启动，因为那时界面还没挂载，
-  // 收到的事件无处可去。
-  if (!running.value) {
-    await start()
-    await refresh()
-  }
 })
 
 onUnmounted(() => {
