@@ -57,6 +57,7 @@ import VisionModelCenter from "./components/VisionModelCenter.vue";
 import VisionPeoplePanel from "./components/VisionPeoplePanel.vue";
 import VisionRuntimeStatus from "./components/VisionRuntimeStatus.vue";
 import LocalSendPanel from "../views/lanshare/LocalSendPanel.vue";
+import SvgIcon from "../components/ui/SvgIcon.vue";
 import { DEFAULT_GROUP_ID, useLanChatStore } from "./stores/lanchat";
 import { useDesktopPetStore } from "./stores/desktopPet";
 import type { DesktopPetPackage, DesktopPetRegistrySnapshot, DesktopPetSettings, ExternalPushConfig, ExternalPushKind, PetPackageSource, PetStateKind, PetStatePlaybackConfig } from "./types/desktop-pet";
@@ -843,6 +844,8 @@ const xiangqiRooms = ref<Record<string, XiangqiTableState>>({});
 const minesweeperRooms = ref<Record<string, MinesweeperTableState>>({});
 const monopolyRooms = ref<Record<string, MonopolyRoomState>>({});
 const emojiOptions = ["😀", "😄", "😂", "😉", "👍", "👏", "🎉", "🔥", "❤️", "👌", "😎", "🤝", "🍵", "🃏", "💣", "🚀"];
+// 2026-12-05：侧栏改为顶部横向标签栏后，navExpanded/toggleNav 不再被模板使用。
+// 保留定义与持久化逻辑（用户既有的展开偏好数据不破坏），后续清理时一并移除。
 const navExpanded = ref(readSavedNavExpanded());
 const themeOptions: Array<{ label: string; key: UiThemeKey; accent: string; hover: string; pressed: string }> = [
   { label: "钉钉商务蓝", key: "theme-dingtalk", accent: "#1677ff", hover: "#4096ff", pressed: "#0958d9" },
@@ -7641,106 +7644,79 @@ async function closeWindow() {
           </div>
         </header>
         <NLayout class="app-shell" has-sider>
-          <NLayoutSider class="rail" :class="{ expanded: navExpanded }" :width="navExpanded ? 176 : 64" bordered>
-            <div class="rail-inner">
-              <button class="rail-action profile-entry" title="个人资料" @click="openSection('settings')">
-                <img v-if="avatarImage(profile?.avatar)" class="avatar-image self-avatar" :src="avatarImage(profile?.avatar)" alt="本机头像" />
-                <NAvatar v-else class="self-avatar">{{ avatarLabel(profile?.avatar, profile?.nickname) }}</NAvatar>
-                <span v-if="navExpanded" class="nav-label">{{ profile?.nickname ?? "个人资料" }}</span>
-              </button>
-              <button class="rail-collapse-toggle" :title="navExpanded ? '收起侧栏' : '展开侧栏'" @click="toggleNav">
-                {{ navExpanded ? "‹" : "›" }}
-              </button>
+          <!-- 顶部横向标签栏（2026-12-05 重构：去掉深色竖栏，消除双层菜单） -->
+          <div class="top-tabs">
+            <div class="tabs-scroll">
               <button
-                class="rail-action"
+                class="tab-item"
                 :class="{ active: activeSection === 'chat' }"
-                title="聊天"
                 @click="openSection('chat')"
               >
-                <span class="nav-icon">💬</span>
-                <span v-if="navExpanded" class="nav-label">{{ t("nav.chat") }}</span>
-                <span v-if="totalUnread > 0" class="nav-unread">{{ totalUnread > 99 ? "99+" : totalUnread }}</span>
+                <SvgIcon name="messageSquare" :size="16" />
+                <span>{{ t("nav.chat") }}</span>
+                <span v-if="totalUnread > 0" class="tab-badge">{{ totalUnread > 99 ? "99+" : totalUnread }}</span>
               </button>
               <button
-                class="rail-action"
+                class="tab-item"
                 :class="{ active: activeSection === 'lanshare' }"
-                title="局域网互传（手机 LocalSend 互通）"
                 @click="openSection('lanshare')"
               >
-                <span class="nav-icon">📡</span>
-                <span v-if="navExpanded" class="nav-label">局域网互传</span>
+                <SvgIcon name="wifi" :size="16" />
+                <span>局域网互传</span>
               </button>
               <button
-                class="rail-action"
+                class="tab-item"
                 :class="{ active: activeSection === 'devices' }"
-                title="设备列表"
                 @click="openSection('devices')"
               >
-                <span class="nav-icon">🖥</span>
-                <span v-if="navExpanded" class="nav-label">{{ t("nav.devices") }}</span>
+                <SvgIcon name="monitor" :size="16" />
+                <span>{{ t("nav.devices") }}</span>
               </button>
               <button
-                class="rail-action"
+                class="tab-item"
                 :class="{ active: activeSection === 'games' }"
-                title="游戏"
                 @click="openSection('games')"
               >
-                <span class="nav-icon">🎮</span>
-                <span v-if="navExpanded" class="nav-label">{{ t("nav.games") }}</span>
-                <span v-if="showGameAttention" class="nav-unread">{{ gameAttentionCount > 9 ? "9+" : gameAttentionCount }}</span>
+                <SvgIcon name="gamepad" :size="16" />
+                <span>{{ t("nav.games") }}</span>
+                <span v-if="showGameAttention" class="tab-badge">{{ gameAttentionCount > 9 ? "9+" : gameAttentionCount }}</span>
               </button>
               <button
                 v-if="petAlertEnabled"
-                class="rail-action"
+                class="tab-item"
                 :class="{ active: activeSection === 'alerts' }"
-                title="狼来了排行榜"
                 @click="openSection('alerts')"
               >
-                <span class="nav-icon">🐸</span>
-                <span v-if="navExpanded" class="nav-label">狼来了</span>
+                <SvgIcon name="bell" :size="16" />
+                <span>狼来了</span>
               </button>
               <button
-                class="rail-action"
+                class="tab-item"
                 :class="{ active: activeSection === 'vision' }"
-                :title="t('nav.vision')"
                 @click="openSection('vision')"
               >
-                <span class="nav-icon">◉</span>
-                <span v-if="navExpanded" class="nav-label">{{ t('nav.vision') }}</span>
-                <span v-if="faceMonitorSettings.enabled && !faceMonitorRuntimeStatus?.modelReady" class="nav-notification-dot"></span>
+                <SvgIcon name="eye" :size="16" />
+                <span>{{ t('nav.vision') }}</span>
+                <span v-if="faceMonitorSettings.enabled && !faceMonitorRuntimeStatus?.modelReady" class="tab-dot"></span>
               </button>
-              <button class="rail-action add" title="添加设备" @click="openSection('devices')">
-                <span class="nav-icon">＋</span>
-                <span v-if="navExpanded" class="nav-label">添加设备</span>
-              </button>
-              <div class="rail-spacer"></div>
-              <NTooltip trigger="hover" placement="right">
-                <template #trigger>
-                  <button class="rail-action rail-notification-bell" title="历史公告" @click="openAdminNotificationHistory">
-                    <span class="nav-icon nav-bell-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path d="M18 10a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 22h4" /></svg></span>
-                    <span v-if="navExpanded" class="nav-label">公告通知</span>
-                    <span v-if="pendingAdminNotificationCount > 0" class="nav-notification-dot"></span>
-                  </button>
-                </template>
-                历史公告
-              </NTooltip>
-              <NTooltip trigger="hover" placement="right">
-                <template #trigger>
-                  <button
-                    class="rail-action"
-                    :class="{ active: activeSection === 'settings' }"
-                    title="设置"
-                    @click="openSection('settings')"
-                  >
-                    <span class="nav-icon">⚙</span>
-                    <span v-if="navExpanded" class="nav-label">设置</span>
-                    <span v-if="visibleUpdateAvailable" class="nav-upgrade-badge">{{ updateBadgeLabel }}</span>
-                  </button>
-                </template>
-                设置
-              </NTooltip>
             </div>
-          </NLayoutSider>
+
+            <div class="tabs-right">
+              <button class="tab-icon-btn" title="历史公告" @click="openAdminNotificationHistory">
+                <SvgIcon name="bell" :size="16" />
+                <span v-if="pendingAdminNotificationCount > 0" class="tab-dot"></span>
+              </button>
+              <button
+                class="tab-icon-btn"
+                title="个人资料"
+                @click="openSection('settings')"
+              >
+                <img v-if="avatarImage(profile?.avatar)" class="tab-avatar" :src="avatarImage(profile?.avatar)" alt="本机头像" />
+                <span v-else class="tab-avatar-fallback">{{ avatarLabel(profile?.avatar, profile?.nickname) }}</span>
+              </button>
+            </div>
+          </div>
+
           <button
             v-if="listPaneAvailable"
             class="list-pane-toggle"
@@ -10217,6 +10193,129 @@ async function closeWindow() {
   overflow-y: auto;
   padding: 16px 18px 24px;
   box-sizing: border-box;
+}
+
+/* ============================================================
+   顶部横向标签栏（替代原深色竖栏）
+   ============================================================ */
+.top-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in oklab, currentColor 12%, transparent);
+  flex-shrink: 0;
+}
+
+.tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.tab-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  transition: all 0.15s;
+}
+.tab-item:hover {
+  opacity: 1;
+  background: color-mix(in oklab, currentColor 8%, transparent);
+}
+.tab-item.active {
+  opacity: 1;
+  background: color-mix(in oklab, var(--n-color-target, #2563eb) 14%, transparent);
+  border-color: color-mix(in oklab, var(--n-color-target, #2563eb) 30%, transparent);
+  color: var(--n-color-target, #2563eb);
+  font-weight: 600;
+}
+
+.tab-badge {
+  font-size: 10px;
+  min-width: 16px;
+  height: 16px;
+  line-height: 16px;
+  text-align: center;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #ef4444;
+  color: #fff;
+  font-weight: 600;
+}
+
+.tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ef4444;
+  flex-shrink: 0;
+}
+
+.tabs-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tab-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.7;
+  transition: all 0.15s;
+}
+.tab-icon-btn:hover {
+  opacity: 1;
+  background: color-mix(in oklab, currentColor 10%, transparent);
+}
+.tab-icon-btn .tab-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+
+.tab-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.tab-avatar-fallback {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in oklab, currentColor 16%, transparent);
 }
 
 .chat-call-actions { margin-left: auto; padding-right: 8px; }
