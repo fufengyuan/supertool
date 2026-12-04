@@ -329,6 +329,11 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        // lanchat 的桌宠功能用全局快捷键注册/反注册。
+        // 不注册此插件 → lanchat 的 register_desktop_pet_hotkey 调
+        // app.global_shortcut() 会 panic（state() called before manage()），
+        // 而该命令由「消息」页 onMounted 触发 → 点开就闪退。
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
@@ -402,18 +407,17 @@ fn main() {
                 app.manage(ls_state);
                 log::info!("[LocalSend] 状态已注册（接收目录: localsend_received/）");
 
-                // ★ 自动启动：若只在用户点按钮时才启动，手机上永远发现不了电脑
-                //   （LocalSend 靠持续的组播宣告，不启动就不存在）。
-                //   这里在 setup 末尾异步拉起，失败只记日志不影响主功能。
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    use tauri::Manager;
-                    let st = handle.state::<crate::commands::localsend::LocalSendState>();
-                    match crate::commands::localsend::start_service_inner(&handle, &st).await {
-                        Ok(port) => log::info!("[LocalSend] 自动启动完成，HTTP 端口 {}", port),
-                        Err(e) => log::warn!("[LocalSend] 自动启动失败（可手动启动）: {}", e),
-                    }
-                });
+                // ⚠️ 不要在这里启动服务。
+                //
+                // 2026-12-04 实测教训：在 setup 里自动拉起会导致两个问题：
+                // 1. **事件全丢**——服务在窗口页面出现之前就开始跑，此时前端
+                //    还没挂载、还没 listen("localsend-peer-found")，画面上永远
+                //    看不到设备（用户现象：等半天看不到，手动点反而立刻能看到）；
+                // 2. **重复启动**——setup 异步启动 + 前端打开页面又启动一次，
+                //    两者并发通过幂等检查，各起一套 UDP/HTTP，多个 socket 抢组播包。
+                //
+                // 正确做法：**只在前端打开页面时启动**（界面已就绪，事件收得到）。
+                // 见 src/views/lanshare/LocalSendPanel.vue 的 onMounted。
             }
 
             // ===== lanchat（局域网聊天，移植自 DumKing/lanchat）=====
@@ -1220,6 +1224,7 @@ fn main() {
             // ===== LocalSend（与手机 LocalSend App 互通）=====
             commands::localsend::localsend_status,
             commands::localsend::localsend_received,
+            commands::localsend::localsend_peers,
             commands::localsend::localsend_set_alias,
             commands::localsend::localsend_set_pin,
             commands::localsend::localsend_start,

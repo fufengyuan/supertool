@@ -15,6 +15,10 @@ lanchat = { path = "../third_party/lanchat/src-tauri" }
 tauri = { version = "=2.12.0", features = ["protocol-asset", "tray-icon", "devtools", "test", "macos-private-api"] }
 tauri-plugin-notification = "=2.5.0"
 tauri-plugin-autostart = "2"
+# lanchat 的桌宠支持全局快捷键（register_desktop_pet_*_hotkey）。
+# 不注册 → app.global_shortcut() 会 panic（state() called before manage()），
+# 表现为点「消息」直接闪退（2026-12-04 实测 backtrace 定位）。
+tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "=2.8.0"
 tauri-plugin-fs = "=2.6.0"
 tauri-plugin-shell = "=2.4.0"
