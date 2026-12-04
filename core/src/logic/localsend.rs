@@ -87,8 +87,16 @@ pub struct KnownPeer {
     pub ip: String,
     pub port: u16,
     pub device_type: String,
+    /// 对端使用的协议：http 或 https（★ 关键：新版 LocalSend 默认 https，
+    /// 写死 http 会连不上 —— 2026-12-04 实测手机是 https 导致发送全失败）
+    #[serde(default = "default_http")]
+    pub protocol: String,
     /// 最后见到时间（Unix 秒）
     pub last_seen: u64,
+}
+
+fn default_http() -> String {
+    "http".to_string()
 }
 
 /// 已接收的文件。

@@ -46,6 +46,8 @@ interface PeerLite {
   ip: string
   port: number
   deviceType: string
+  /** http 或 https —— 新版 LocalSend 默认 https，必须按对端协议连接 */
+  protocol?: string
 }
 
 const status = ref<LocalSendStatus | null>(null)
@@ -172,6 +174,7 @@ async function pickAndSend(peer: PeerLite) {
     const r = await invoke<{ success: boolean; message: string }>('localsend_send_file', {
       ip: peer.ip,
       port: peer.port,
+      protocol: peer.protocol ?? 'http',
       paths,
     })
     sendResult.value = r.message
@@ -318,7 +321,7 @@ onUnmounted(() => {
         <li v-for="p in peers" :key="p.fingerprint" class="peer-row">
           <span class="peer-icon">{{ p.deviceType === 'mobile' ? '📱' : '💻' }}</span>
           <span class="peer-alias">{{ p.alias }}</span>
-          <span class="peer-ip font-mono">{{ p.ip }}:{{ p.port }}</span>
+          <span class="peer-ip font-mono">{{ p.ip }}:{{ p.port }} · {{ (p.protocol || 'http').toUpperCase() }}</span>
           <button class="btn-send" :disabled="sending" @click="pickAndSend(p)">
             {{ sending ? '发送中…' : '发送文件' }}
           </button>

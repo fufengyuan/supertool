@@ -220,6 +220,8 @@ pub async fn localsend_send_file(
     state: State<'_, LocalSendState>,
     ip: String,
     port: u16,
+    // 对端协议：http 或 https（★ 新版 LocalSend 默认 https，写死 http 会连不上）
+    protocol: Option<String>,
     paths: Vec<String>,
 ) -> Result<SendResult, String> {
     if paths.is_empty() {
@@ -267,9 +269,18 @@ pub async fn localsend_send_file(
         "files": files_json,
     });
 
-    let base = format!("http://{}:{}", ip, port);
+    let scheme = match protocol.as_deref() {
+        Some("https") => "https",
+        _ => "http",
+    };
+    let base = format!("{}://{}:{}", scheme, ip, port);
+    log::info!("[LocalSend] 发送 {} 个文件到 {}（协议 {}）", paths.len(), base, scheme);
+
+    // LocalSend 的 HTTPS 用**自签证书**（协议规范：fingerprint 就是证书哈希），
+    // 因此必须关闭证书校验，否则必然报 certificate verify failed。
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .danger_accept_invalid_certs(true)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
 
@@ -279,7 +290,14 @@ pub async fn localsend_send_file(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("连接对方失败（IP/端口是否正确？对方 App 是否打开？）: {}", e))?;
+        .map_err(|e| {
+            let hint = if scheme == "http" {
+                "（若对方是新版 LocalSend，它默认用 HTTPS，请确认设备信息里的协议）"
+            } else {
+                "（HTTPS 连接失败：对方 App 可能已关闭或证书指纹变了）"
+            };
+            format!("连接对方失败{}: {}", hint, e)
+        })?;
 
     if resp.status() == reqwest::StatusCode::FORBIDDEN {
         return Ok(SendResult {
@@ -641,6 +659,7 @@ async fn handle_http_connection(
                 ip: peer.ip.clone(),
                 port: peer.port,
                 device_type: peer.device_type.clone(),
+                protocol: peer.protocol.clone(),
                 last_seen: supertool_core::logic::localsend::now_secs(),
             });
             let _ = app.emit("localsend-peer-found", &peer);
@@ -861,6 +880,7 @@ async fn start_udp_discovery(
                         ip: peer.ip.clone(),
                         port: peer.port,
                         device_type: peer.device_type.clone(),
+                        protocol: peer.protocol.clone(),
                         last_seen: supertool_core::logic::localsend::now_secs(),
                     });
                     let _ = app.emit("localsend-peer-found", &peer);
@@ -868,7 +888,11 @@ async fn start_udp_discovery(
                     // ★ 按协议规范主动回复 register：对方靠这一步把我们加入它的设备列表。
                     //   只广播不回复的话，我们能看见手机、手机看不见我们（用户反馈的另一面）。
                     let our_dev = svc_for_reply.device_info();
-                    let url = format!("http://{}:{}/api/localsend/v2/register", addr.ip(), info.port);
+                    let peer_scheme = match info.protocol {
+                        supertool_core::logic::localsend_protocol::TransferProtocol::Https => "https",
+                        _ => "http",
+                    };
+                    let url = format!("{}://{}:{}/api/localsend/v2/register", peer_scheme, addr.ip(), info.port);
                     let body = serde_json::json!({
                         "alias": our_dev.alias,
                         "version": our_dev.version,
@@ -883,6 +907,7 @@ async fn start_udp_discovery(
                     tokio::spawn(async move {
                         if let Ok(client) = reqwest::Client::builder()
                             .timeout(Duration::from_secs(3))
+                            .danger_accept_invalid_certs(true)
                             .build()
                         {
                             match client.post(&u).json(&body).send().await {
@@ -913,6 +938,8 @@ pub struct PeerLite {
     pub ip: String,
     pub port: u16,
     pub device_type: String,
+    /// http 或 https（来自对端宣告）
+    pub protocol: String,
 }
 
 impl PeerLite {
@@ -923,6 +950,10 @@ impl PeerLite {
             ip,
             port: info.port,
             device_type: format!("{:?}", info.device_type).to_lowercase(),
+            protocol: match info.protocol {
+                supertool_core::logic::localsend_protocol::TransferProtocol::Https => "https".to_string(),
+                _ => "http".to_string(),
+            },
         }
     }
 }
