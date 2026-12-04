@@ -340,7 +340,6 @@ const navGroups = computed(() => ({
     { path: '/', icon: '📊', label: t('nav.dashboard'), viewId: 'dashboard' },
     { path: '/todo', icon: '📝', label: t('nav.tasks'), viewId: 'todo' },
     { path: '/messages', icon: '💬', label: t('nav.messages'), viewId: 'im' },
-    { path: '/lanshare', icon: '📡', label: t('nav.lanShare'), viewId: 'lanshare' },
   ],
   ops: [
     { path: '/servers', icon: '🖥️', label: t('nav.servers'), viewId: 'servers' },

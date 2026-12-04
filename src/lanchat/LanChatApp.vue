@@ -56,6 +56,7 @@ import MonopolyRoomChat from "./components/MonopolyRoomChat.vue";
 import VisionModelCenter from "./components/VisionModelCenter.vue";
 import VisionPeoplePanel from "./components/VisionPeoplePanel.vue";
 import VisionRuntimeStatus from "./components/VisionRuntimeStatus.vue";
+import LocalSendPanel from "../views/lanshare/LocalSendPanel.vue";
 import { DEFAULT_GROUP_ID, useLanChatStore } from "./stores/lanchat";
 import { useDesktopPetStore } from "./stores/desktopPet";
 import type { DesktopPetPackage, DesktopPetRegistrySnapshot, DesktopPetSettings, ExternalPushConfig, ExternalPushKind, PetPackageSource, PetStateKind, PetStatePlaybackConfig } from "./types/desktop-pet";
@@ -114,7 +115,7 @@ const MONOPOLY_RULE_CARDS: Array<{ card: MonopolyCard; description: string }> = 
   { card: "seal", description: "查封指定地产三个所属回合。" },
 ];
 type UiThemeKey = "theme-dingtalk" | "theme-work" | "theme-lan" | "theme-light";
-type MainSection = "chat" | "devices" | "games" | "alerts" | "vision" | "settings";
+type MainSection = "chat" | "lanshare" | "devices" | "games" | "alerts" | "vision" | "settings";
 type RecipientPickerMode = "gameInvite" | "privateChannelCreate" | "privateChannelInvite";
 type SimulationKind = "direct" | "channel" | "alert" | "disco";
 type UndoRequest = {
@@ -7662,6 +7663,15 @@ async function closeWindow() {
               </button>
               <button
                 class="rail-action"
+                :class="{ active: activeSection === 'lanshare' }"
+                title="局域网互传（手机 LocalSend 互通）"
+                @click="openSection('lanshare')"
+              >
+                <span class="nav-icon">📡</span>
+                <span v-if="navExpanded" class="nav-label">局域网互传</span>
+              </button>
+              <button
+                class="rail-action"
                 :class="{ active: activeSection === 'devices' }"
                 title="设备列表"
                 @click="openSection('devices')"
@@ -7932,6 +7942,11 @@ async function closeWindow() {
             <button class="pane-resize-handle left-list" type="button" aria-label="拖动调整列表宽度" title="拖动调整宽度" @mousedown="startPaneResize('list', $event)"></button>
           </NLayoutSider>
           <NLayout class="content-panel">
+            <!-- 局域网互传（LocalSend 协议，与手机 App 互通）。
+                 合并到消息页作为子菜单，不再单独占一个侧栏入口。 -->
+            <section v-if="activeSection === 'lanshare'" class="lanshare-view">
+              <LocalSendPanel />
+            </section>
             <section v-if="activeSection === 'chat'" class="chat-view">
               <header class="chat-header" data-tauri-drag-region>
                 <div class="chat-title" :class="{ 'direct-chat-title': activeConversation?.kind === 'direct' }">
@@ -10197,6 +10212,13 @@ async function closeWindow() {
 </template>
 
 <style scoped>
+.lanshare-view {
+  height: 100%;
+  overflow-y: auto;
+  padding: 16px 18px 24px;
+  box-sizing: border-box;
+}
+
 .chat-call-actions { margin-left: auto; padding-right: 8px; }
 .private-call-float { position: fixed; z-index: 2500; top: 64px; right: 16px; width: min(276px, calc(100vw - 32px)); padding: 9px 11px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel-bg, #ffffff); box-shadow: 0 10px 28px rgba(18, 36, 52, 0.16); }
 .private-call-float.expanded { width: min(360px, calc(100vw - 32px)); padding: 14px; }
