@@ -7631,22 +7631,15 @@ async function closeWindow() {
         </div>
       </NModal>
       <div class="desktop-frame">
-        <header class="app-titlebar" @mousedown="startWindowDrag">
-          <div class="titlebar-brand">
-            <span class="app-mark">L</span>
-            <strong>LanChat</strong>
-            <span>局域网聊天</span>
-          </div>
-          <div class="titlebar-actions" @mousedown.stop.prevent>
-            <button class="window-btn" title="最小化" @mousedown.stop.prevent @click.stop="minimizeWindow">─</button>
-            <button class="window-btn" title="最大化" @mousedown.stop.prevent @click.stop="toggleMaximizeWindow">□</button>
-            <button class="window-btn close" title="关闭" @mousedown.stop.prevent @click.stop="closeWindow">×</button>
-          </div>
-        </header>
-        <!-- 顶部横向标签栏（2026-12-05 重构：去掉深色竖栏，消除双层菜单）。
-             必须放在 .app-shell（has-sider 的横向 flex 容器）**外面**，
-             否则它会变成横向排列的一个子项，跑到页面中间去。 -->
+        <!-- 顶部导航栏（2026-12-05 二次重构）：
+             原 LanChat 标题栏是无用的（SuperTool 已有自己的窗口标题栏），
+             直接把它替换成导航栏 —— 品牌标识 + 菜单 + 右侧工具，一条到底。
+             注意：必须放在 .app-shell（has-sider 横向容器）**外面**。 -->
         <div class="top-tabs">
+          <div class="tabs-brand">
+            <span class="brand-mark">L</span>
+            <span class="brand-name">局域网</span>
+          </div>
           <div class="tabs-scroll">
             <button
               class="tab-item"
@@ -10204,10 +10197,42 @@ async function closeWindow() {
 .top-tabs {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 10px;
+  padding: 0 12px;
+  height: 48px;
+  min-height: 48px;
   border-bottom: 1px solid color-mix(in oklab, currentColor 12%, transparent);
   flex-shrink: 0;
+  flex-grow: 0;
+  background: color-mix(in oklab, currentColor 3%, transparent);
+}
+
+/* 品牌标识（原 titlebar 的 L 标记，缩小保留作视觉锚点） */
+.tabs-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-right: 10px;
+  border-right: 1px solid color-mix(in oklab, currentColor 12%, transparent);
+  flex-shrink: 0;
+  margin-right: 2px;
+}
+.brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  color: #fff;
+}
+.brand-name {
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.85;
 }
 
 .tabs-scroll {
