@@ -353,28 +353,39 @@ onUnmounted(() => {
     </section>
 
     <!-- 文本消息弹窗（手机发的「消息」在这里展示，可复制） -->
-    <div v-if="activeText" class="modal-mask" @click.self="activeText = null">
-      <div class="modal-box">
-        <div class="modal-head">
-          <div class="modal-title">
-            <span class="modal-icon">💬</span>
+    <!--
+      ★ 必须用 fixed inset-0 + z-[10000] 这组 Tailwind 类（项目统一约定）。
+      原因：路由页被 <main class="flex-1 overflow-y-auto"> 包着，
+      自定义 CSS 的 position:fixed 会被这个滚动容器裁剪 ——
+      表现就是"有遮罩层但看不到窗口"。加 .fixed 后 styles.css 的
+      `main > :not(.fixed)` 规则也不会再干涉宽度。
+    -->
+    <div
+      v-if="activeText"
+      class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000] p-6"
+      @click.self="activeText = null"
+    >
+      <div class="ls-modal bg-base-100 rounded-xl shadow-2xl w-full max-w-[620px] max-h-[85vh] flex flex-col overflow-hidden border border-base-300">
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-base-300">
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <span>💬</span>
             <span>收到的文本消息</span>
           </div>
-          <button class="modal-close" @click="activeText = null">✕</button>
+          <button class="btn btn-ghost btn-xs" @click="activeText = null">✕</button>
         </div>
 
-        <div class="modal-meta">
+        <div class="px-5 pt-2.5 text-[11px] opacity-55">
           来自 {{ activeText.senderIp }} · {{ formatTime(activeText.receivedAt) }}
         </div>
 
-        <div class="modal-content">{{ activeText.content }}</div>
+        <div class="mx-5 my-2.5 px-4 py-3.5 rounded-lg bg-base-200 text-sm leading-relaxed whitespace-pre-wrap break-words overflow-y-auto max-h-[320px] select-text">{{ activeText.content }}</div>
 
-        <div class="modal-actions">
-          <button class="btn-primary" @click="copyText">
+        <div class="flex gap-2 justify-end px-5 pb-4">
+          <button class="btn btn-primary btn-sm" @click="copyText">
             {{ copied ? '✓ 已复制' : '复制内容' }}
           </button>
-          <button class="btn-outline" @click="revealFile(activeText.path)">在文件夹中显示</button>
-          <button class="btn-outline" @click="activeText = null">关闭</button>
+          <button class="btn btn-outline btn-sm" @click="revealFile(activeText.path)">在文件夹中显示</button>
+          <button class="btn btn-outline btn-sm" @click="activeText = null">关闭</button>
         </div>
       </div>
     </div>
@@ -649,89 +660,9 @@ onUnmounted(() => {
   border: 1px solid color-mix(in oklab, var(--color-info) 32%, transparent);
 }
 
-/* 文本消息弹窗 */
-.modal-mask {
-  position: fixed;
-  inset: 0;
-  background: color-mix(in oklab, #000 55%, transparent);
-  backdrop-filter: blur(3px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 200;
-  padding: 24px;
-}
-
-.modal-box {
-  width: min(620px, 100%);
-  max-height: 80vh;
-  display: flex;
-  flex-direction: column;
-  background: var(--color-base-100);
-  border: 1px solid color-mix(in oklab, var(--color-base-content) 16%, transparent);
-  border-radius: 14px;
-  box-shadow: 0 18px 48px color-mix(in oklab, #000 40%, transparent);
-  overflow: hidden;
-}
-
-.modal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 18px;
-  border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
-}
-
-.modal-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.modal-icon {
-  font-size: 16px;
-}
-
-.modal-close {
-  background: transparent;
-  border: none;
-  font-size: 15px;
-  cursor: pointer;
-  opacity: 0.55;
-  padding: 4px 8px;
-  border-radius: 6px;
-}
-.modal-close:hover {
-  opacity: 1;
-  background: color-mix(in oklab, var(--color-base-content) 8%, transparent);
-}
-
-.modal-meta {
-  padding: 10px 18px 0;
-  font-size: 11px;
-  opacity: 0.55;
-}
-
-.modal-content {
-  margin: 10px 18px;
-  padding: 14px 16px;
-  border-radius: 10px;
-  background: color-mix(in oklab, var(--color-base-200) 70%, transparent);
-  font-size: 14px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow-y: auto;
-  max-height: 46vh;
-  user-select: text;
-}
-
-.modal-actions {
-  display: flex;
-  gap: 8px;
-  padding: 12px 18px 16px;
-  justify-content: flex-end;
+/* 文本消息弹窗：主体用 Tailwind 类实现（固定定位 + z-index），
+   这里只兜底最小尺寸，避免内容为空时塌成一条线。 */
+.ls-modal {
+  min-height: 200px;
 }
 </style>
