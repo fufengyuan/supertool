@@ -328,7 +328,30 @@ git commit -m "chore: update dependencies"       # 版本号不变
         `pluginDialog.test.ts` 需放行 lanchat 文件——它是完整第三方前端，直接调 `invoke`
         与 `plugin-dialog` 是原始设计（111 处），且已用 `lc_` 前缀与 SuperTool 命令隔离。
       - **验证**：后端 1269 通过 / 前端 923 通过 / vue-tsc 0 错误 / vite build 成功。
-  26. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
+  26. **LocalSend 协议兼容（2026-12-04，用户要求「手机能收发文件」）**。
+      - 用户原话：「这个协议很多软件都支持的，手机上有一堆app支持这个协议，如果能兼容就最好了」。
+        **这是正确的技术判断**——兼容成熟协议比自己造轮子强，手机端零开发。
+      - 位置：`core/src/logic/localsend.rs`（协议+会话+HTTP 路由）+ `localsend_protocol.rs`（v2.2 结构）
+        + `tauri/src/commands/localsend.rs`（UDP 组播 + HTTP 服务）+ `src/views/lanshare/LocalSendPanel.vue`。
+        入口在侧栏「局域网互传」（独立于 lanchat 的「消息」）。
+      - **协议必须严格 camelCase**：`deviceModel`/`fileType`/`sessionId`，写错一个字母手机就解析失败。
+        `fileType` 在 v1 是简写（`image`）、v2 是 MIME（`image/jpeg`），两种都要容忍。
+      - **文本消息 vs 文件**：手机端「发送消息」在协议层就是发一个 `message.txt` 的 text/plain 文件。
+        界面上必须区别对待——文本要弹可复制的对话框，不能让用户去磁盘找 txt。
+        识别规则：`text/*` 或 `.txt`/`.md` 且 ≤64KB。
+      - **打开文件必须走 Rust**：Tauri opener 插件有路径作用域白名单，未配置时 `openPath` 报
+        `Not allowed to open path`。改为 Rust 侧调系统 `open`，并做 `canonicalize` + 前缀校验，
+        只允许操作接收目录内的文件。
+      - **启动时机**：应用启动时 async 拉起 + 打开页面时再检查一次（幂等）。
+        **★ 置位时机陷阱（已修）**：原实现先 `*started = true` 再绑端口，
+        绑定失败（端口被占/权限不足）后标记仍为 true → 之后调用都返回「已启动」却根本没服务，
+        用户点重试也不会重来。改为**只有真绑上端口才置位**，失败允许重试。
+      - 安全：文件名净化拒绝路径穿越、PIN 可选、单文件上限 500MB、同名不覆盖、会话互斥(tokens)。
+        25 项测试覆盖（含 `sanitize_rejects_path_traversal`、`upload_requires_valid_token`）。
+      - 端口 53317 被占自动退 53318，宣告里带实际端口（协议支持 `port` 字段）。
+      - **实测验证方式**：手机发一条文本 + 一个文件，检查 ①弹窗是否出现且内容正确
+        ②文件是否落在 `~/.supertool/localsend_received/` ③点「打开」是否成功。
+  27. 完整审查报告在 `docs/lan-audit/`（00 排查指引 / 01 消息不可见 / 02 在线状态 / 03 安全并发 / 04 数据层 / 05 网络层 / 06 DDL迁移 / 07 回归审查 / 08 资源泄漏）。
 - **审批只拦一层，禁止跨功能穿透**（2026-11-25 实修，用户明确要求）：每个 `requiresApproval` 开关只约束**挂载它的那一类操作**，禁止在功能组合处再判别人的开关。用户原话：「审批拦截只拦截一层，不能穿透多层功能进行拦截，像这种情况就应该只拦截 server 命令，cicd 命令就不能拦截」。
   - `servers.requiresApproval` → **只**约束 `stool server ...` 直连写操作（exec / upload / mkdir / exec-batch / rm / java-restart）；不拦 CICD 部署，不拦 Nginx 部署/同步/证书签发。
   - `cicd_configs.requiresApproval` → **只**约束该配置的部署，唯一收口是 core `deploy_core`（CLI / GUI / MCP / Web 共用）。
