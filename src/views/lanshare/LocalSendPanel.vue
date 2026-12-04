@@ -197,6 +197,11 @@ function formatTime(secs: number): string {
 
 onMounted(async () => {
   await refresh()
+  // 打开页面即确保服务在跑：后端虽在应用启动时自动拉起，但那次可能因
+  // 端口被占/权限未授权而失败；进入本页时重试一次（幂等，已启动会直接返回）。
+  if (!running.value) {
+    await start()
+  }
   unlisteners.push(
     await listen<ReceivedFile>('localsend-file-received', (ev) => {
       files.value = [ev.payload, ...files.value].slice(0, 200)

@@ -412,12 +412,12 @@ pub fn localsend_set_pin(state: State<'_, LocalSendState>, pin: String) {
 /// 幂等：已启动直接返回。
 /// 内部启动实现（供命令与自动启动共用）。
 pub async fn start_service_inner(app: &AppHandle, state: &LocalSendState) -> Result<u16, String> {
-    {
-        let mut started = state.started.lock().map_err(|_| "状态损坏".to_string())?;
-        if *started {
-            return Ok(state.http_port.lock().map(|p| *p).unwrap_or(0));
+    // 幂等：已启动直接返回当前端口
+    if state.started.lock().map(|s| *s).unwrap_or(false) {
+        let port = state.http_port.lock().map(|p| *p).unwrap_or(0);
+        if port > 0 {
+            return Ok(port);
         }
-        *started = true;
     }
 
     let service = state.service.clone();
@@ -449,7 +449,19 @@ pub async fn start_service_inner(app: &AppHandle, state: &LocalSendState) -> Res
 
     // 给 HTTP 一点时间绑定，便于返回真实端口
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    Ok(port_slot.lock().map(|p| *p).unwrap_or(0))
+    let port = port_slot.lock().map(|p| *p).unwrap_or(0);
+
+    // ★ 只有**真的绑上端口**才算启动成功。
+    //   原实现先把 started 置 true 再启动，一旦绑定失败（端口被占、
+    //   权限不足）标记仍然为真 → 之后调用都直接返回"已启动"却根本没有服务，
+    //   且用户点重试也不会重来。这里改为失败不置位，允许下次重试。
+    if port == 0 {
+        return Err("服务未能绑定端口（53317/53318 可能被占用）".to_string());
+    }
+    if let Ok(mut started) = state.started.lock() {
+        *started = true;
+    }
+    Ok(port)
 }
 
 #[tauri::command]
