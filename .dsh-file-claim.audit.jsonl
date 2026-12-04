@@ -3,3 +3,5 @@
 {"at":1795691714610,"tag":"7f86011d-1074-4211-9cea-5db9b12da453","type":"claim","paths":["docs/lan-audit/08-resource-leaks.md"]}
 {"at":1795692655928,"tag":"7f86011d-1074-4211-9cea-5db9b12da453","type":"release","paths":["docs/lan-audit/08-resource-leaks.md"]}
 {"at":1795694380672,"tag":"1dc0f6b8-547e-4da7-a29e-6f3a574b6e26","type":"release","paths":["docs/lan-audit/07-regression-review.md"]}
+{"at":1796361093249,"tag":"session-b8d23657-4841-4fbb-ae8f-68b59f6b10bd","type":"claim","paths":["core/src/logic/localsend.rs","core/src/logic/localsend_protocol.rs","tauri/src/commands/localsend.rs","src/views/lanshare/LocalSendPanel.vue"]}
+{"at":1796362146166,"tag":"session-b8d23657-4841-4fbb-ae8f-68b59f6b10bd","type":"release","paths":["core/src/logic/localsend.rs","core/src/logic/localsend_protocol.rs","src/views/lanshare/LocalSendPanel.vue","tauri/src/commands/localsend.rs"]}
