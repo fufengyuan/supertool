@@ -6156,11 +6156,57 @@ pub fn init_lanchat_state(
     // 然后函数返回 —— **局部变量被 drop，后台任务持有的 clone 随之失效**，
     // 表现为"初始化日志正常、端口也 LISTEN，但永远发现不了任何 peer"。
     // 端口能绑上是因为 socket 在 start() 期间已创建，但后续广播循环随对象一起死了。
+    // ===== 设备身份诊断（2026-12-04）=====
+    // 目的：原版 lanchat.app 取到 56:b3:86:0f:d2:d6（anpi0 真实 MAC），
+    // 集成版取到 02:00:00:00:00:00。同一份代码差异只在"进程能看到哪些网卡"。
+    // 这里把实际可见结果写到 diag 文件，用事实定位，不靠猜。
+    // 双击启动的 .app 看不到 stderr，所以必须落盘。
+    {
+        let mut d = String::new();
+        d.push_str(&format!("=== lanchat 设备身份诊断 ===\n"));
+        d.push_str(&format!("时间: {}\n", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|x| x.as_secs()).unwrap_or(0)));
+        match if_addrs::get_if_addrs() {
+            Ok(list) => {
+                d.push_str(&format!("可见网卡数量: {}\n", list.len()));
+                for iface in &list {
+                    let mac = std::process::Command::new("ifconfig")
+                        .arg(&iface.name)
+                        .output()
+                        .ok()
+                        .and_then(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .find_map(|l| l.trim().strip_prefix("ether ").map(|s| s.trim().to_string()))
+                        })
+                        .unwrap_or_else(|| "?".to_string());
+                    d.push_str(&format!("  {} ip={} mac={}\n", iface.name, iface.addr.ip(), mac));
+                }
+            }
+            Err(err) => d.push_str(&format!("get_if_addrs 失败: {}\n", err)),
+        }
+        d.push_str(&format!("mac_address::get_mac_address() = {:?}\n",
+            mac_address::get_mac_address().map(|m| m.map(|v| v.to_string()))));
+        d.push_str(&format!("resolve_device_id() = {}\n", identity::resolve_device_id()));
+        let _ = std::fs::write(app_dir.join("lanchat-identity-diag.txt"), &d);
+        eprintln!("{}", d);
+    }
+
     let storage = std::sync::Arc::new(
         storage::Storage::open(app_dir.join("lanchat.sqlite3"))
             .map_err(|err| format!("初始化 lanchat 存储失败：{err}"))?,
     );
     storage.get_or_create_profile()?;
+    if let Ok(Some(p)) = storage.get_profile() {
+        let _ = std::fs::write(
+            app_dir.join("lanchat-identity-diag.txt"),
+            format!(
+                "{}\n数据库中 device_id = {}\n",
+                std::fs::read_to_string(app_dir.join("lanchat-identity-diag.txt")).unwrap_or_default(),
+                p.device_id
+            ),
+        );
+    }
 
     let desktop_pet = desktop_pet::DesktopPetManager::new_lazy(
         Vec::new(),
