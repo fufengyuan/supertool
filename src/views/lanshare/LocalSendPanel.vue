@@ -71,6 +71,16 @@ async function refresh() {
   try {
     status.value = await invoke<LocalSendStatus>('localsend_status')
     files.value = await invoke<ReceivedFile[]>('localsend_received')
+    // 拉取后端已记录的已知设备：补齐"监听器建立/启动之前"错过的事件，
+    // 否则启动瞬间已发现的对端不会出现在界面上。
+    const known = await invoke<PeerLite[]>('localsend_peers')
+    if (known.length > 0) {
+      const merged = [...known]
+      for (const p of peers.value) {
+        if (!merged.some((m) => m.fingerprint === p.fingerprint)) merged.push(p)
+      }
+      peers.value = merged.slice(0, 50)
+    }
     if (status.value && !aliasDraft.value) aliasDraft.value = status.value.alias
   } catch (e) {
     error.value = String(e)
@@ -196,12 +206,9 @@ function formatTime(secs: number): string {
 }
 
 onMounted(async () => {
-  await refresh()
-  // 打开页面即确保服务在跑：后端虽在应用启动时自动拉起，但那次可能因
-  // 端口被占/权限未授权而失败；进入本页时重试一次（幂等，已启动会直接返回）。
-  if (!running.value) {
-    await start()
-  }
+  // ★ 顺序很重要：**先挂监听，再启动服务**。
+  //   反过来的话，启动瞬间对端可能立刻发 register/宣告，事件在监听器
+  //   建立之前就发出了 → 界面永远空白（2026-12-04 用户实测现象）。
   unlisteners.push(
     await listen<ReceivedFile>('localsend-file-received', (ev) => {
       files.value = [ev.payload, ...files.value].slice(0, 200)
@@ -210,7 +217,6 @@ onMounted(async () => {
   )
   unlisteners.push(
     await listen<TextMessage>('localsend-text-received', (ev) => {
-      // 收到文本立即弹窗展示（这是消息，不是文件）
       activeText.value = ev.payload
       copied.value = false
     }),
@@ -223,6 +229,16 @@ onMounted(async () => {
       else peers.value = [p, ...peers.value].slice(0, 50)
     }),
   )
+
+  await refresh()
+
+  // 打开页面即启动服务（幂等，已启动会直接返回）。
+  // 这是**唯一的启动入口** —— 不在应用 setup 里启动，因为那时界面还没挂载，
+  // 收到的事件无处可去。
+  if (!running.value) {
+    await start()
+    await refresh()
+  }
 })
 
 onUnmounted(() => {

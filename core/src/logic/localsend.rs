@@ -62,6 +62,9 @@ struct Session {
 pub struct LocalSendService {
     /// 已保存到磁盘的文件记录
     received: Mutex<Vec<ReceivedFile>>,
+    /// 已发现的设备（按 fingerprint 去重；供前端启动后一次性拉取，
+    /// 避免"事件在监听器建立前发出导致界面空白"）
+    peers: Mutex<Vec<KnownPeer>>,
     /// 活动会话
     sessions: Mutex<HashMap<String, Session>>,
     /// 接收目录
@@ -73,6 +76,19 @@ pub struct LocalSendService {
     running: AtomicBool,
     /// 本机设备信息
     device: Mutex<DeviceInfo>,
+}
+
+/// 已发现的局域网设备（LocalSend 协议的对端）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownPeer {
+    pub alias: String,
+    pub fingerprint: String,
+    pub ip: String,
+    pub port: u16,
+    pub device_type: String,
+    /// 最后见到时间（Unix 秒）
+    pub last_seen: u64,
 }
 
 /// 已接收的文件。
@@ -98,6 +114,7 @@ impl LocalSendService {
         let _ = std::fs::create_dir_all(&receive_dir);
         Self {
             received: Mutex::new(Vec::new()),
+            peers: Mutex::new(Vec::new()),
             sessions: Mutex::new(HashMap::new()),
             receive_dir,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
@@ -146,6 +163,26 @@ impl LocalSendService {
         // receive_dir 是 &self 字段但需要可变：用 unsafe 不合适，这里改用 AtomicBool 之外的方案
         // 简化：不提供运行时改目录（构造时确定），保持不可变以避免锁复杂度
         let _ = dir;
+    }
+
+    /// 记录/更新一个已发现设备（按 fingerprint 去重，保留最近 50 个）。
+    pub fn upsert_peer(&self, peer: KnownPeer) {
+        if let Ok(mut list) = self.peers.lock() {
+            if let Some(existing) = list.iter_mut().find(|p| p.fingerprint == peer.fingerprint) {
+                *existing = peer;
+            } else {
+                list.push(peer);
+                if list.len() > 50 {
+                    let drain = list.len() - 50;
+                    list.drain(0..drain);
+                }
+            }
+        }
+    }
+
+    /// 当前已知设备（供前端启动后拉取一次）。
+    pub fn known_peers(&self) -> Vec<KnownPeer> {
+        self.peers.lock().map(|v| v.clone()).unwrap_or_default()
     }
 
     pub fn received_files(&self) -> Vec<ReceivedFile> {

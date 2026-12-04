@@ -394,6 +394,14 @@ pub fn localsend_received(state: State<'_, LocalSendState>) -> Vec<ReceivedFile>
     state.service.received_files()
 }
 
+/// 已发现的局域网设备（前端挂载后拉取一次，补齐挂载前错过的事件）。
+#[tauri::command]
+pub fn localsend_peers(
+    state: State<'_, LocalSendState>,
+) -> Vec<supertool_core::logic::localsend::KnownPeer> {
+    state.service.known_peers()
+}
+
 /// 设置设备别名。
 #[tauri::command]
 pub fn localsend_set_alias(state: State<'_, LocalSendState>, alias: String) {
@@ -627,6 +635,14 @@ async fn handle_http_connection(
                 info.alias,
                 reg_ip
             );
+            service.upsert_peer(supertool_core::logic::localsend::KnownPeer {
+                alias: peer.alias.clone(),
+                fingerprint: peer.fingerprint.clone(),
+                ip: peer.ip.clone(),
+                port: peer.port,
+                device_type: peer.device_type.clone(),
+                last_seen: supertool_core::logic::localsend::now_secs(),
+            });
             let _ = app.emit("localsend-peer-found", &peer);
             write_response(stream, &response).await?;
         }
@@ -839,6 +855,14 @@ async fn start_udp_discovery(
                         addr.ip()
                     );
                     let peer = PeerLite::from_device(&info, addr.ip().to_string());
+                    svc_for_reply.upsert_peer(supertool_core::logic::localsend::KnownPeer {
+                        alias: peer.alias.clone(),
+                        fingerprint: peer.fingerprint.clone(),
+                        ip: peer.ip.clone(),
+                        port: peer.port,
+                        device_type: peer.device_type.clone(),
+                        last_seen: supertool_core::logic::localsend::now_secs(),
+                    });
                     let _ = app.emit("localsend-peer-found", &peer);
 
                     // ★ 按协议规范主动回复 register：对方靠这一步把我们加入它的设备列表。
