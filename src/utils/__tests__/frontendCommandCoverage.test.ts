@@ -71,6 +71,57 @@ function rustSource(): string {
  * 加新条目前先确认：这是有意保留的死代码，还是又一个"UI 摆着但功能不存在"。
  */
 const ALLOWED_MISSING: Record<string, string> = {
+  // ── 旧 LAN（UDP 49152 / TCP 49154）整套已删除，改用 lanchat（2026-12-04）──
+  //
+  // 用户明确要求「替换掉旧局域网功能，不留旧入口」。core/src/lan.rs（206K）、
+  // core/src/db/lan.rs、core/src/commands_lan.rs、tauri/src/commands/lan.rs
+  // 全部删除，这些 lan_* 命令在 Rust 侧已不存在。
+  //
+  // 唯一仍在使用的 getUserInfo 已改走 lc_get_profile，不会再触发
+  // "Command not found"（该错误会让 Tauri panic → 点消息闪退，已实测）。
+  //
+  // 为什么保留方法名而不整段删除：这批声明与 SFTP / 日志 / 部署等方法**交错**
+  // 在同一个巨型对象里，批量正则删除曾误删 116 个无关声明，已回滚。
+  // 故先白名单隔离；后续单独立项「tauri-api.ts 瘦身」时统一清理。
+  lan_assign_task: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_broadcast_collaboration_ended: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_broadcast_collaboration_started: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_broadcast_message: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_broadcast_task_comment: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_broadcast_task_status_change: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_broadcast_task_update: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_check_network_permission: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_all_unread_counts: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_avatar_path: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_file_transfer_history: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_logs: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_message_history: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_messages_between: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_network_info: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_permission_status: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_status: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_unread_count: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_get_user_info: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_mark_messages_read: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_open_file: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_open_file_folder: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_refresh_discovery: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_save_temp_file: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_load_local_file_as_base64: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_screenshot: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_send_file: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_send_message: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_set_avatar: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_set_nick_name: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_set_peer_remark: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_set_receive_path: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_set_status: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_start: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_start_if_stopped: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_stop: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_sync_task_status: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+  lan_upload_avatar: '旧 LAN 已删除（2026-12-04 改用 lanchat）',
+
   // ── API 调试器（接口调试）：5 个命令**三端都不存在** ──
   //
   // ⚠️ 本条理由**订正过一次**，教训值得留在这里。

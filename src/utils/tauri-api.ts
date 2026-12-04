@@ -2708,6 +2708,7 @@ export interface TauriAPI {
   readLogCacheFile: (path: string) => Promise<string>
   getFileTree: (repoPath: string, subdir?: string) => Promise<any>
   getUserInfo: () => Promise<any>
+  lcGetProfile: () => Promise<{ device_id?: string; nickname?: string } | null>
   lanGetUserInfo: () => Promise<any>
   setStatus: (status: string) => Promise<any>
   refreshDiscovery: () => Promise<any>
@@ -3727,6 +3728,11 @@ export function getTauriAPI(): TauriAPI {
       return typeof res === 'string' ? res : (res.path ?? null);
     },
     loadLocalFileAsBase64: async (filePath: string) => tauriCall("lan_load_local_file_as_base64", { filePath }),
+    // lanchat：本机 profile（昵称等）。旧 lan_get_user_info 已随 LAN 删除，
+    // todo 协作取用户名改走这里。
+    lcGetProfile: async (): Promise<{ device_id?: string; nickname?: string } | null> => {
+      return tauriCall('lc_get_profile')
+    },
     // SSH Terminal
     connectServer: async (serverId: string) => tauriCall("connect_server", { serverId }),
     disconnectServer: async (serverId: string) => tauriCall("disconnect_server", { serverId }),

@@ -1,7 +1,7 @@
 {
   "name": "supertool",
   "private": true,
-  "version": "7.100.0",
+  "version": "7.101.0",
   "type": "module",
   "scripts": {
     "postinstall": "./scripts/init-hooks.sh",

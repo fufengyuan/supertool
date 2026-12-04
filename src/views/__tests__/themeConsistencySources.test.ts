@@ -23,14 +23,6 @@ const API_DEBUGGER = pick(
   import.meta.glob('../devtools/tools/ApiDebugger.vue', { query: '?raw', import: 'default', eager: true }) as Record<string, string>,
   'ApiDebugger.vue'
 )
-const LAN_USERS = pick(
-  import.meta.glob('../lan/LanUsers.vue', { query: '?raw', import: 'default', eager: true }) as Record<string, string>,
-  'LanUsers.vue'
-)
-const CHAT_INPUT = pick(
-  import.meta.glob('../lan/ChatInput.vue', { query: '?raw', import: 'default', eager: true }) as Record<string, string>,
-  'ChatInput.vue'
-)
 const DEPLOY_PANEL = pick(
   import.meta.glob('../cicd/DeployPanel.vue', { query: '?raw', import: 'default', eager: true }) as Record<string, string>,
   'DeployPanel.vue'
@@ -66,11 +58,6 @@ describe('深色主题：浅色专用色必须有语义 token 或 dark: 兜底',
     expect(API_DEBUGGER, '删除按钮 hover 不应再用 bg-red-100').not.toContain('hover:bg-red-100')
   })
 
-  it('局域网面板不再依赖固定白色叠层（浅色主题下会不可见）', () => {
-    for (const [name, src] of [['LanUsers.vue', LAN_USERS], ['ChatInput.vue', CHAT_INPUT]] as const) {
-      expect(src, `${name} 应改用 bg-base-content/* 主题 token`).not.toMatch(/bg-white\/\d+/)
-    }
-  })
 })
 
 describe('页面宽度：不再有页面级窄容器（统一由 main > :not(.fixed) 收口）', () => {

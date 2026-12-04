@@ -34,12 +34,17 @@ export function useTodoSync() {
 
   // ============ 用户信息 ============
 
+  // 用户信息改从 lanchat 的 profile 取（原 lan_get_user_info 已随旧 LAN 删除）。
+  // 注意：不要在这里调用不存在的命令 —— Tauri 对未注册命令会 **panic**，
+  // 表现为"点一下就闪退"（2026-12-04 实测）。
   const getUserInfo = async (): Promise<{ name: string }> => {
     try {
-      return await getTauriAPI().getUserInfo();
+      // 走统一 IPC 通道（项目守则：禁止 composable 直接 import invoke）
+      const profile = await getTauriAPI().lcGetProfile();
+      return { name: profile?.nickname || '我' };
     } catch (err) {
       handleError(err, { context: 'getUserInfo', showToast: false });
-      return { name: '未知用户' };
+      return { name: '我' };
     }
   };
 
