@@ -73,8 +73,11 @@ use vision::{
         download_and_install, fetch_official_catalog, validate_installed_package,
         VisionCatalogProfile,
     },
-    runtime::VisionRuntimeState,
-    types::{VisionModelProfileSummary, VisionRuntimeDiagnostics, VisionRuntimeSnapshot},
+    runtime::{PersistedVisionRuntimeState, VisionRuntimeState},
+    types::{
+        VisionLifecycleState, VisionModelProfileSummary, VisionPerformanceState,
+        VisionRuntimeDiagnostics, VisionRuntimeSnapshot, VisionSamplingState,
+    },
 };
 
 #[cfg(target_os = "windows")]
@@ -6147,6 +6150,12 @@ pub fn init_lanchat_state(
     app: &tauri::AppHandle,
     app_dir: &std::path::Path,
 ) -> Result<(), String> {
+    // ⚠️ 关键：必须把 Network/FileServer/Storage 放进 AppState 并 `app.manage()`。
+    //
+    // 2026-12-04 踩坑：第一版只写了 `let network = Network::new(...); network.start(...)`
+    // 然后函数返回 —— **局部变量被 drop，后台任务持有的 clone 随之失效**，
+    // 表现为"初始化日志正常、端口也 LISTEN，但永远发现不了任何 peer"。
+    // 端口能绑上是因为 socket 在 start() 期间已创建，但后续广播循环随对象一起死了。
     let storage = std::sync::Arc::new(
         storage::Storage::open(app_dir.join("lanchat.sqlite3"))
             .map_err(|err| format!("初始化 lanchat 存储失败：{err}"))?,
@@ -6164,8 +6173,55 @@ pub fn init_lanchat_state(
     let file_server = file_server::FileServer::new();
     file_server.start();
 
-    // 完整状态（含视觉/桌宠）由原 run() 构建；这里只保证聊天链路可用。
-    eprintln!("[lanchat] 聊天运行时已初始化（storage/network/file_server）");
+    // 视觉/人脸模块在集成版里保持"可构造但不启用"的最小状态。
+    let vision_mailbox = Arc::new(LatestFrameMailbox::default());
+    // 视觉运行时状态：读得到就恢复，读不到用 storage 层的默认实现（集成版不启用视觉）。
+    let vision_runtime = match storage.load_vision_runtime_state() {
+        Ok(persisted) => Arc::new(VisionRuntimeState::restore(persisted)),
+        Err(_) => Arc::new(VisionRuntimeState::restore(
+            // 集成版不启用视觉识别：用"已禁用"的最小状态，字段与
+            // storage::default_persisted_vision_runtime_state 保持一致
+            // （那个函数是私有的，故此处内联）。
+            PersistedVisionRuntimeState {
+                user_paused: false,
+                snapshot: VisionRuntimeSnapshot {
+                    lifecycle: VisionLifecycleState::Disabled,
+                    sampling: VisionSamplingState::Running,
+                    performance: VisionPerformanceState::Normal,
+                    active_profile_id: None,
+                    active_profile_version: None,
+                    revision: 0,
+                    reason_code: None,
+                },
+            },
+        )),
+    };
+    let face_monitor = Arc::new(FaceMonitorRuntime::from_candidate_dirs(Vec::new()));
+    let vision_worker = VisionWorker::start(vision_mailbox.clone(), move |_frame| {
+        // 集成版不启用视觉识别：丢弃帧即可（不阻塞网络链路）。
+    });
+    let desktop_pet_controller = DesktopPetController::start(app.clone());
+
+    // ★ 持有所有状态，确保后台任务存活
+    app.manage(AppState {
+        storage,
+        network,
+        file_server,
+        tray: Arc::new(Mutex::new(TrayState::default())),
+        desktop_pet_controller,
+        desktop_pet,
+        desktop_pet_send_hotkey: Arc::new(Mutex::new(None)),
+        desktop_pet_stop_hotkey: Arc::new(Mutex::new(None)),
+        super_admin_session: Arc::new(Mutex::new(false)),
+        face_monitor,
+        vision_mailbox,
+        vision_runtime,
+        vision_model_catalog: Arc::new(Mutex::new(Vec::new())),
+        vision_model_root: app_dir.join("vision-models"),
+        _vision_worker: vision_worker,
+    });
+
+    eprintln!("[lanchat] 聊天运行时已初始化（storage/network/file_server 已托管）");
     Ok(())
 }
 
