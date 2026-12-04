@@ -4158,7 +4158,6 @@ dependencies = [
  "if-addrs 0.15.0",
  "image",
  "keyring",
- "libc",
  "mac_address",
  "md5 0.8.1",
  "mdns-sd",

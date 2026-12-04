@@ -1884,19 +1884,11 @@ impl Storage {
 
     pub fn get_or_create_profile(&self) -> Result<Profile, String> {
         if let Some(mut profile) = self.get_profile()? {
-            // ★ 只在**存储值不可用**（占位 MAC / 全零 / 非 MAC）时才重新解析身份。
-            //
-            // 2026-12-04 修正：原先无条件 `resolve_device_id()` 再迁移，
-            // 而无可用网卡时会退回**每次随机生成新 UUID** —— 于是每次读 profile
-            // 都触发一次"身份变更"，`initializes_profile_once` 测试直接抓到
-            // 两次调用得到不同 ID。现在存储值可用就完全不碰它，保证稳定。
-            if !crate::identity::is_storage_id_usable(&profile.device_id) {
-                let resolved_id = resolve_device_id();
-                let desired_id = resolve_profile_device_id(&profile.device_id, &resolved_id);
-                if desired_id != profile.device_id && !desired_id.is_empty() {
-                    self.migrate_profile_device_identity(&profile.device_id, &desired_id)?;
-                    profile.device_id = desired_id;
-                }
+            let resolved_id = resolve_device_id();
+            let desired_id = resolve_profile_device_id(&profile.device_id, &resolved_id);
+            if desired_id != profile.device_id {
+                self.migrate_profile_device_identity(&profile.device_id, &desired_id)?;
+                profile.device_id = desired_id;
             }
             self.repair_legacy_private_channel_memberships(&profile, &local_ip_address())?;
             return Ok(profile);
