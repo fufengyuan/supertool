@@ -1,0 +1,69 @@
+# ============================================================
+# Docker 构建上下文排除规则
+# ============================================================
+#
+# ⚠️ 这个文件是必须的：target/ 有 51GB，不排除的话 Docker 会把整个
+# 目录打包传给 daemon，构建直接卡死（实测会停在 "Sending build context"）。
+
+# ---- Rust 构建产物（最大头，51GB）----
+target/
+**/target/
+
+# ---- 前端依赖与产物 ----
+node_modules/
+**/node_modules/
+dist/
+dist-deb/
+
+# ---- 版本控制 ----
+.git/
+.gitignore
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# ---- 日志与临时 ----
+*.log
+logs/
+tmp/
+.dsh-file-claim.audit.jsonl
+
+# ---- 文档与截图 ----
+# ⚠️ 不能排除 docs/：tauri/src/assistant/project_knowledge.rs 用
+# include_str!("../../../docs/xxx.md") 在**编译期**把 6 个文档嵌入二进制。
+# 排掉会在 cargo build 阶段报 "couldn't read ... No such file or directory"
+# （2026-12-05 实测，6 个错误全因此）。
+# docs/*.md 总量很小（几 MB），保留不影响构建速度。
+# docs/ 下的大图片仍然排除（见下方图片规则）
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+!src/**/*.png
+!src/**/*.svg
+!public/**/*
+!tauri/icons/**
+!third_party/lanchat/**/icons/**
+
+# ---- lanchat 资源：**不要排除** ----
+# resources/object-models/（71MB ONNX）是 bundle resources，且 face_monitor 的
+# 测试用 env!("CARGO_MANIFEST_DIR") 定位它；排掉会导致 cargo test 失败。
+# 71MB 对构建上下文影响不大（相比 target/ 的 51GB）。
+
+# ---- 构建脚本产物 ----
+pkg-build/
+*.pkg
+*.deb
+*.dmg
+*.rpm
+*.msi
+*.exe
+
+# ---- Rust/Node 缓存 ----
+.cargo/
+.rustup/
+.pnpm-store/
