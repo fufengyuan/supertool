@@ -3250,5 +3250,12 @@ mod response_shape_tests {
     }
 
     /// 反向确认：分支仍然实现了取目录 + 取不到时报错（不是返回空串糊过去）。
-
+    #[test]
+    fn downloads_dir_arm_still_errors_when_dir_unknown() {
+        let arm = arm_source();
+        assert!(
+            arm.contains("Cannot determine downloads directory"),
+            "取不到下载目录时应报错（与桌面端一致），而不是返回空串"
+        );
+    }
 }

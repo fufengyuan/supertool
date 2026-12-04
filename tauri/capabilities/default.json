@@ -2,7 +2,11 @@
   "identifier": "default",
   "description": "Default capabilities for SuperTool",
   "local": true,
-  "windows": ["main", "floating-todo", "floating-assistant"],
+  "windows": [
+    "main",
+    "floating-todo",
+    "floating-assistant"
+  ],
   "permissions": [
     "core:default",
     "core:window:default",
@@ -50,6 +54,10 @@
     "fs:allow-home-write-recursive",
     "fs:allow-appdata-read-recursive",
     "fs:allow-appdata-write-recursive",
-    "fs:allow-resource-read-recursive"
+    "fs:allow-resource-read-recursive",
+    "autostart:default",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
   ]
 }

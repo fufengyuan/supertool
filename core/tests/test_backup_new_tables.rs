@@ -1,4 +1,4 @@
-/// 验证备份导出/导入对新增补丁表（db_connections / lan_settings / audit_logs）的覆盖，
+/// 验证备份导出/导入对新增补丁表（db_connections / audit_logs 等）的覆盖，
 /// 以及 replace 模式「只清空备份里带键的表」的安全行为。
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,12 +32,7 @@ fn setup_core(seed_extra: bool) -> (CoreService, PathBuf) {
             rusqlite::params!["db-1", "pg-conn", "postgres", "10.0.0.1", 5432, "pguser", "enc:pw", "n", "n"],
         )
         .unwrap();
-    db.conn()
-        .execute(
-            "INSERT INTO lan_settings (key, value) VALUES (?1,?2)",
-            rusqlite::params!["peer_remark:user_x", "张三"],
-        )
-        .unwrap();
+    // lan_settings 已随旧 LAN 删除（2026-12-04 改用 lanchat 独立库），不再插入。
     db.conn()
         .execute(
             "INSERT INTO audit_logs (id, actor_type, actor_name, command, result, created_at) \
@@ -85,19 +80,14 @@ fn backup_exports_and_restores_new_tables() {
         "导出结果应含 dbConnections，实际键: {:?}",
         obj.keys().collect::<Vec<_>>()
     );
-    assert!(
-        obj.contains_key("lanSettings"),
-        "导出结果应含 lanSettings"
-    );
     assert!(obj.contains_key("auditLogs"), "导出结果应含 auditLogs");
 
     let db_rows = obj["dbConnections"].as_array().unwrap();
     assert_eq!(db_rows.len(), 1);
     assert_eq!(db_rows[0]["name"], "pg-conn");
 
-    let lan = obj["lanSettings"].as_array().unwrap();
-    assert_eq!(lan.len(), 1);
-    assert_eq!(lan[0]["key"], "peer_remark:user_x");
+    // lanSettings 已废弃（旧 LAN 删除，2026-12-04）：备份不再导出该字段
+    assert!(obj.get("lanSettings").is_none(), "备份不应再导出已废弃的 lanSettings");
 
     let audit = obj["auditLogs"].as_array().unwrap();
     assert_eq!(audit.len(), 1);
@@ -164,10 +154,16 @@ fn replace_import_only_clears_tables_present_in_backup() {
         let n: i64 = c
             .query_row("SELECT COUNT(*) FROM db_connections", [], |r| r.get(0))
             .unwrap();
-        // lan_settings 本测试未插 → 仍是 0；audit_logs 未插 → 0
-        let lan: i64 = c
-            .query_row("SELECT COUNT(*) FROM lan_settings", [], |r| r.get(0))
+        // 旧 LAN 的 lan_settings 表已不再创建（改用 lanchat 独立库）。
+        // 这里反向断言：表不存在 → 未来谁把它加回来会立刻红。
+        let lan_table_exists: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lan_settings'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
+        assert_eq!(lan_table_exists, 0, "旧 LAN 的 lan_settings 表不应再被创建");
         let audit: i64 = c
             .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))
             .unwrap();
@@ -177,15 +173,14 @@ fn replace_import_only_clears_tables_present_in_backup() {
             .optional()
             .unwrap()
             .unwrap_or(-1);
-        Ok::<_, String>((n, lan, audit, deny))
+        Ok::<_, String>((n, audit, deny))
     });
-    let (n, lan, audit, deny) = read.unwrap().unwrap();
+    let (n, audit, deny) = read.unwrap().unwrap();
     // 关键安全断言：备份里没有 dbConnections 键，不得清空本地 db-1（replace 模式的基础防御）
     assert_eq!(n, 1, "备份无 dbConnections 键时，本地 db-1 应保留");
     // 备份无 nginx_deny_allows 键 → 本地 deny-2 必须保留
     assert_eq!(deny, 1, "备份无 nginx_deny_allows 键时，本地 deny-2 应保留");
-    // lan/audit 从未插入，替换后仍为 0
-    assert_eq!(lan, 0);
+    // audit 从未插入，替换后仍为 0
     assert_eq!(audit, 0);
 }
 

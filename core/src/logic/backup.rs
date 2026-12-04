@@ -120,9 +120,9 @@ pub const GENERIC_TABLES: &[(&str, &str, &str, &[&str])] = &[
     ("imConversations", "im_conversations", "id", &[]),
     ("imFiles", "im_files", "id", &[]),
     ("imMessages", "im_messages", "id", &[]),
-    // 与导出端 export_extra_tables 的 db_connections / lan_settings / audit_logs 对应
+    // 与导出端 export_extra_tables 的 db_connections / audit_logs 对应
+    // （lan_settings 已随旧 LAN 删除，2026-12-04 改用 lanchat 独立库）
     ("dbConnections", "db_connections", "id", &[]),
-    ("lanSettings", "lan_settings", "key", &[]),
     ("auditLogs", "audit_logs", "id", &[]),
     // CICD 五表（此前走独立 import_cicd_data，硬编码列清单漏 5 个新列静默丢配置，现统一走通用引擎）
     ("cicdConfigs", "cicd_configs", "id", &["localPath"]),

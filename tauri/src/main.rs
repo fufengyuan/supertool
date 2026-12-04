@@ -322,6 +322,13 @@ fn main() {
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        // lanchat 前端有「开机自启」开关，走 autostart 插件。
+        // 不注册 → 前端调用 plugin:autostart|is_enabled 会报
+        // "not allowed by ACL" 并弹错误框（用户实测点「消息」就弹）。
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
