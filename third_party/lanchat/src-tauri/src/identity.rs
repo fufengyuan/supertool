@@ -92,18 +92,53 @@ fn pick_interface_mac() -> Option<String> {
     candidates.into_iter().next().map(|(_, mac)| mac)
 }
 
-/// 读取指定网卡的 MAC（用系统命令，跨平台且不引入额外依赖）。
-#[cfg(target_os = "macos")]
+/// 读取指定网卡的 MAC。
+///
+/// macOS 用 `getifaddrs` 的 AF_LINK 记录（系统 API，不依赖外部命令）。
+///
+/// **为什么不用 `ifconfig` 命令**：2026-12-04 调试时发现在受限环境
+/// （沙盒/部分 CI）里，子进程的 `ifconfig` 会被伪装成占位值
+/// `02:00:00:00:00:00`，而同一台机器 shell 里直读是真值。
+/// 走系统 API 不依赖子进程环境，结果更可信。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn read_iface_mac(name: &str) -> Option<String> {
-    let out = std::process::Command::new("ifconfig").arg(name).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("ether ") {
-            return Some(rest.trim().to_string());
+    use std::ffi::CStr;
+    // getifaddrs 的 AF_LINK 记录里 sockaddr_dl 带 MAC
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return None;
         }
+        let mut cur = ifap;
+        let mut result = None;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_name.is_null() {
+                let ifname = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                // AF_LINK == 18 on macOS (link layer)
+                if ifname == name
+                    && !ifa.ifa_addr.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_LINK
+                {
+                    let sdl = ifa.ifa_addr as *const libc::sockaddr_dl;
+                    let alen = (*sdl).sdl_alen as usize;
+                    if alen == 6 {
+                        let nlen = (*sdl).sdl_nlen as usize;
+                        let base = (*sdl).sdl_data.as_ptr() as *const u8;
+                        let mac_ptr = base.add(nlen);
+                        let bytes = std::slice::from_raw_parts(mac_ptr, 6);
+                        result = Some(format!(
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+                        ));
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        result
     }
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -149,14 +184,54 @@ pub fn is_mac_device_id(input: &str) -> bool {
         && compact.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
+/// 存储里的 device_id 是否"可用"（可长期复用、需要保留）。
+///
+/// 可用的定义：
+/// - 是合法 MAC 且不是占位/全零/全同字符 → 可用（真实网卡身份）
+/// - 是 `uuid_` 开头且长度合理 → 可用（极端环境的稳定兜底，一旦写入就不再变）
+///
+/// 不可用（需要重新解析）：
+/// - 占位值 `02:00:00:00:00:00`、全零、全同字符
+/// - 空串
+pub fn is_storage_id_usable(id: &str) -> bool {
+    let normalized = normalize_device_id(id);
+    if normalized.is_empty() {
+        return false;
+    }
+    if is_mac_device_id(&normalized) {
+        return is_usable_mac(&normalized);
+    }
+    // uuid_ 兜底：只要非空就视为可用（它的价值是"唯一且稳定"，不能反复重生成）
+    normalized.starts_with("uuid_") && normalized.len() > 10
+}
+
+/// 决定档案里最终使用的 device_id。
+///
+/// ## 2026-12-04 修正：必须能从"占位值"迁出
+///
+/// 旧逻辑是 `if is_mac_device_id(resolved) && stored != resolved { resolved }`。
+/// 问题：占位值 `02:00:00:00:00:00` **本身能通过 `is_mac_device_id`**，
+/// 于是它会一直被当成"合法身份"保留；而沙盒/受限环境下 `resolved` 可能是
+/// `uuid_...`，又不满足条件 → **永远迁不出去**，全网设备身份相同。
+///
+/// 新规则：
+/// - `resolved` 是**可用 MAC** → 用 resolved（真实网卡身份最可信）
+/// - 否则若 `stored` **不可用**（占位/全零）→ 用 resolved（哪怕是 uuid_）
+///   ，至少保证唯一，不会与他人撞车
+/// - 其余情况保留 stored（尊重用户既有稳定身份）
 pub fn resolve_profile_device_id(stored: &str, resolved: &str) -> String {
     let stored = normalize_device_id(stored);
     let resolved = normalize_device_id(resolved);
-    if is_mac_device_id(&resolved) && stored != resolved {
-        resolved
-    } else {
-        stored
+
+    // 解析出了可用的真实 MAC：直接采用（最高优先级）
+    if is_usable_mac(&resolved) && stored != resolved {
+        return resolved;
     }
+    // 存的本身是废值（占位/全零）：换成 resolved 的任何非空值，避免全网同身份
+    if !is_usable_mac(&stored) && !resolved.is_empty() {
+        return resolved;
+    }
+    stored
 }
 
 #[cfg(test)]
@@ -234,11 +309,43 @@ mod tests {
         );
     }
 
+    /// 语义已变更（2026-12-04）：当**存的值不可用**（非 MAC 形式）时，
+    /// 改用解析出的任何非空值（含 `uuid_` 兜底），优先保证唯一性。
+    /// 原实现会保留 `old-derived-device-id`，但那正是"迁不出占位值"的成因。
     #[test]
-    fn keeps_stored_id_when_runtime_mac_is_unavailable() {
+    fn non_mac_stored_id_is_replaced_by_resolved_fallback() {
         assert_eq!(
-            "old-derived-device-id",
+            "uuid_runtime-fallback",
             resolve_profile_device_id("old-derived-device-id", "uuid_runtime-fallback")
+        );
+    }
+
+    /// 但存的值**本身是好 MAC** 时，若解析不出可用 MAC 就保留它（尊重既有稳定身份）。
+    #[test]
+    fn keeps_stored_mac_when_runtime_mac_is_unavailable() {
+        assert_eq!(
+            "4a:cb:a2:9e:74:4c",
+            resolve_profile_device_id("4a:cb:a2:9e:74:4c", "uuid_runtime-fallback")
+        );
+    }
+
+    /// ★ 核心回归：占位值必须能被迁出（这是全网同身份的根因）。
+    #[test]
+    fn placeholder_stored_id_is_migrated_out() {
+        // 存的是占位值，解析出可用 MAC → 迁到真实 MAC
+        assert_eq!(
+            "4a:cb:a2:9e:74:4c",
+            resolve_profile_device_id("02:00:00:00:00:00", "4a:cb:a2:9e:74:4c")
+        );
+        // 存的是占位值，只解析出 uuid 兜底 → 也要迁出（否则永远相同）
+        assert_eq!(
+            "uuid_abc",
+            resolve_profile_device_id("02:00:00:00:00:00", "uuid_abc")
+        );
+        // 全零同样要迁出
+        assert_eq!(
+            "uuid_xyz",
+            resolve_profile_device_id("00:00:00:00:00:00", "uuid_xyz")
         );
     }
 }
