@@ -7643,79 +7643,82 @@ async function closeWindow() {
             <button class="window-btn close" title="关闭" @mousedown.stop.prevent @click.stop="closeWindow">×</button>
           </div>
         </header>
-        <NLayout class="app-shell" has-sider>
-          <!-- 顶部横向标签栏（2026-12-05 重构：去掉深色竖栏，消除双层菜单） -->
-          <div class="top-tabs">
-            <div class="tabs-scroll">
-              <button
-                class="tab-item"
-                :class="{ active: activeSection === 'chat' }"
-                @click="openSection('chat')"
-              >
-                <SvgIcon name="messageSquare" :size="16" />
-                <span>{{ t("nav.chat") }}</span>
-                <span v-if="totalUnread > 0" class="tab-badge">{{ totalUnread > 99 ? "99+" : totalUnread }}</span>
-              </button>
-              <button
-                class="tab-item"
-                :class="{ active: activeSection === 'lanshare' }"
-                @click="openSection('lanshare')"
-              >
-                <SvgIcon name="wifi" :size="16" />
-                <span>局域网互传</span>
-              </button>
-              <button
-                class="tab-item"
-                :class="{ active: activeSection === 'devices' }"
-                @click="openSection('devices')"
-              >
-                <SvgIcon name="monitor" :size="16" />
-                <span>{{ t("nav.devices") }}</span>
-              </button>
-              <button
-                class="tab-item"
-                :class="{ active: activeSection === 'games' }"
-                @click="openSection('games')"
-              >
-                <SvgIcon name="gamepad" :size="16" />
-                <span>{{ t("nav.games") }}</span>
-                <span v-if="showGameAttention" class="tab-badge">{{ gameAttentionCount > 9 ? "9+" : gameAttentionCount }}</span>
-              </button>
-              <button
-                v-if="petAlertEnabled"
-                class="tab-item"
-                :class="{ active: activeSection === 'alerts' }"
-                @click="openSection('alerts')"
-              >
-                <SvgIcon name="bell" :size="16" />
-                <span>狼来了</span>
-              </button>
-              <button
-                class="tab-item"
-                :class="{ active: activeSection === 'vision' }"
-                @click="openSection('vision')"
-              >
-                <SvgIcon name="eye" :size="16" />
-                <span>{{ t('nav.vision') }}</span>
-                <span v-if="faceMonitorSettings.enabled && !faceMonitorRuntimeStatus?.modelReady" class="tab-dot"></span>
-              </button>
-            </div>
-
-            <div class="tabs-right">
-              <button class="tab-icon-btn" title="历史公告" @click="openAdminNotificationHistory">
-                <SvgIcon name="bell" :size="16" />
-                <span v-if="pendingAdminNotificationCount > 0" class="tab-dot"></span>
-              </button>
-              <button
-                class="tab-icon-btn"
-                title="个人资料"
-                @click="openSection('settings')"
-              >
-                <img v-if="avatarImage(profile?.avatar)" class="tab-avatar" :src="avatarImage(profile?.avatar)" alt="本机头像" />
-                <span v-else class="tab-avatar-fallback">{{ avatarLabel(profile?.avatar, profile?.nickname) }}</span>
-              </button>
-            </div>
+        <!-- 顶部横向标签栏（2026-12-05 重构：去掉深色竖栏，消除双层菜单）。
+             必须放在 .app-shell（has-sider 的横向 flex 容器）**外面**，
+             否则它会变成横向排列的一个子项，跑到页面中间去。 -->
+        <div class="top-tabs">
+          <div class="tabs-scroll">
+            <button
+              class="tab-item"
+              :class="{ active: activeSection === 'chat' }"
+              @click="openSection('chat')"
+            >
+              <SvgIcon name="messageSquare" :size="16" />
+              <span>{{ t("nav.chat") }}</span>
+              <span v-if="totalUnread > 0" class="tab-badge">{{ totalUnread > 99 ? "99+" : totalUnread }}</span>
+            </button>
+            <button
+              class="tab-item"
+              :class="{ active: activeSection === 'lanshare' }"
+              @click="openSection('lanshare')"
+            >
+              <SvgIcon name="wifi" :size="16" />
+              <span>局域网互传</span>
+            </button>
+            <button
+              class="tab-item"
+              :class="{ active: activeSection === 'devices' }"
+              @click="openSection('devices')"
+            >
+              <SvgIcon name="monitor" :size="16" />
+              <span>{{ t("nav.devices") }}</span>
+            </button>
+            <button
+              class="tab-item"
+              :class="{ active: activeSection === 'games' }"
+              @click="openSection('games')"
+            >
+              <SvgIcon name="gamepad" :size="16" />
+              <span>{{ t("nav.games") }}</span>
+              <span v-if="showGameAttention" class="tab-badge">{{ gameAttentionCount > 9 ? "9+" : gameAttentionCount }}</span>
+            </button>
+            <button
+              v-if="petAlertEnabled"
+              class="tab-item"
+              :class="{ active: activeSection === 'alerts' }"
+              @click="openSection('alerts')"
+            >
+              <SvgIcon name="bell" :size="16" />
+              <span>狼来了</span>
+            </button>
+            <button
+              class="tab-item"
+              :class="{ active: activeSection === 'vision' }"
+              @click="openSection('vision')"
+            >
+              <SvgIcon name="eye" :size="16" />
+              <span>{{ t('nav.vision') }}</span>
+              <span v-if="faceMonitorSettings.enabled && !faceMonitorRuntimeStatus?.modelReady" class="tab-dot"></span>
+            </button>
           </div>
+
+          <div class="tabs-right">
+            <button class="tab-icon-btn" title="历史公告" @click="openAdminNotificationHistory">
+              <SvgIcon name="bell" :size="16" />
+              <span v-if="pendingAdminNotificationCount > 0" class="tab-dot"></span>
+            </button>
+            <button
+              class="tab-icon-btn"
+              title="个人资料"
+              @click="openSection('settings')"
+            >
+              <img v-if="avatarImage(profile?.avatar)" class="tab-avatar" :src="avatarImage(profile?.avatar)" alt="本机头像" />
+              <span v-else class="tab-avatar-fallback">{{ avatarLabel(profile?.avatar, profile?.nickname) }}</span>
+            </button>
+          </div>
+        </div>
+        <NLayout class="app-shell" has-sider>
+
 
           <button
             v-if="listPaneAvailable"
@@ -10629,11 +10632,19 @@ async function closeWindow() {
 .lanchat-host .provider-root {
   width: 100% !important;
   height: 100% !important;
+  /* ★ 必须是纵向 flex：顶部标签栏 + app-shell 上下排列。
+     原版是"标题栏 + app-shell"两段，但标题栏在 header 里用绝对定位/固定高度，
+     这里改成 flex 列才不会让标签栏被 app-shell 的 has-sider 横向布局挤走。 */
+  display: flex !important;
+  flex-direction: column !important;
+  min-height: 0;
 }
 /* 覆盖 100vw / 100vh：改为撑满宿主容器 */
 .lanchat-host .app-shell {
   width: 100% !important;
-  height: 100% !important;
+  /* ★ 用 flex:1 撑满标签栏剩余空间，而不是 height:100%（那会溢出） */
+  height: auto !important;
+  flex: 1 1 auto !important;
   min-width: 0 !important;   /* 原版 min-width:1080px 在窄窗口下会横向溢出 */
   min-height: 0 !important;
 }
