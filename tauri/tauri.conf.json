@@ -27,7 +27,9 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": ["**"],
+          "allow": [
+            "**"
+          ],
           "deny": []
         }
       }
@@ -50,7 +52,8 @@
     ],
     "macOS": {
       "minimumSystemVersion": "10.15",
-      "entitlements": "SuperTool.entitlements"
+      "entitlements": "SuperTool.entitlements",
+      "infoPlist": "Info.plist"
     },
     "resources": [
       "../target/release/stool",

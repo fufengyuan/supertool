@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      macOS 15+ 本地网络授权声明。
+
+      为什么必须有：没有这条时系统**不会**弹出「是否允许访问本地网络」的授权窗，
+      而应用读取网卡底层信息（如 MAC）会被系统脱敏。
+      实测（2026-12-04）：SuperTool 读到的所有网卡 MAC 都是 02:00:00:00:00:00，
+      而同一台机器上的原版 lanchat.app（授权过）能读到 56:b3:86:0f:d2:d6。
+      后果：两台设备的 device_id 相同 → 互相认为是自己 → 永远发现不了对方。
+
+      entitlements 里的 com.apple.security.network.* 只解决「沙盒内能否联网」，
+      和这条是两件事，不能互相替代。
+    -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SuperTool 需要访问本地网络，用于发现和连接同一局域网内的其他设备（聊天、文件传输）。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_lanchat._tcp</string>
+    </array>
+</dict>
+</plist>
