@@ -87,6 +87,10 @@ pub struct ReceivedFile {
     pub sender_ip: String,
     /// 接收完成时间（Unix 秒）
     pub received_at: u64,
+    /// MIME 类型（来自 prepare-upload 的 fileType）——
+    /// 用于区分"文本消息"与"文件"，二者在界面上必须有不同交互。
+    #[serde(default)]
+    pub file_type: String,
 }
 
 impl LocalSendService {
@@ -239,7 +243,7 @@ impl LocalSendService {
         session_id: &str,
         file_id: &str,
         token: &str,
-    ) -> Result<(PathBuf, u64, String), (u16, String)> {
+    ) -> Result<(PathBuf, u64, String, String), (u16, String)> {
         let (meta, expected_token) = {
             let guard = self
                 .sessions
@@ -272,7 +276,7 @@ impl LocalSendService {
 
         // 同名文件不覆盖：追加序号
         let final_path = unique_path(&self.receive_dir, &safe_name);
-        Ok((final_path, meta.size, meta.file_name))
+        Ok((final_path, meta.size, meta.file_name, meta.file_type))
     }
 
     /// 上传完成后登记。
@@ -284,6 +288,7 @@ impl LocalSendService {
         path: PathBuf,
         sender_alias: String,
         sender_ip: String,
+        file_type: String,
     ) {
         let mut rec = ReceivedFile {
             id: file_id.to_string(),
@@ -293,6 +298,7 @@ impl LocalSendService {
             sender_alias,
             sender_ip,
             received_at: now_secs(),
+            file_type,
         };
         if let Ok(mut v) = self.received.lock() {
             v.push(rec.clone());
@@ -632,6 +638,7 @@ mod tests {
                 PathBuf::from(format!("/tmp/f{}.jpg", i)),
                 "Phone".into(),
                 "127.0.0.1".into(),
+                "image/jpeg".into(),
             );
         }
         let list = s.received_files();
@@ -755,6 +762,8 @@ pub enum Routing {
         file_name: String,
         sender_alias: String,
         sender_ip: String,
+        /// MIME 类型（用于区分文本消息）
+        file_type: String,
     },
 }
 
@@ -817,13 +826,14 @@ pub fn route(
             return Routing::Respond(HttpResponse::error(400, "缺少 sessionId 或 fileId"));
         }
         return match service.authorize_upload(&session_id, &file_id, &token) {
-            Ok((path, expected_size, file_name)) => Routing::ReceiveFile {
+            Ok((path, expected_size, file_name, file_type)) => Routing::ReceiveFile {
                 path,
                 expected_size,
                 file_id,
                 file_name,
                 sender_alias: String::new(),
                 sender_ip: peer_ip.to_string(),
+                file_type,
             },
             Err((code, msg)) => Routing::Respond(HttpResponse::error(code, &msg)),
         };

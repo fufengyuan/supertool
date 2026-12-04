@@ -77,6 +77,127 @@ fn suptool_fingerprint() -> String {
     s
 }
 
+
+/// 判断接收到的文件是否为"文本消息"（LocalSend 发文本时就传 text/plain 文件）。
+///
+/// 手机端 LocalSend 的「发送消息」实际是发一个 `message.txt` 的 text/plain 文件，
+/// 内容就是用户输入的文本。这与"发文件"体验上完全不同，界面上必须区别对待：
+/// 文本应当弹出可复制的对话框，而不是让用户去磁盘找 txt 文件。
+pub fn is_text_message(file_name: &str, file_type: &str, size: u64) -> bool {
+    // 文本类型 + 体积很小（真文件很少小于 64KB 还叫 text/plain）
+    let ft = file_type.to_ascii_lowercase();
+    let name_lower = file_name.to_ascii_lowercase();
+    let textish = ft.starts_with("text/")
+        || name_lower.ends_with(".txt")
+        || name_lower.ends_with(".md")
+        || ft.is_empty();
+    textish && size <= 64 * 1024
+}
+
+/// 文本消息内容。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextMessage {
+    pub id: String,
+    pub content: String,
+    pub sender_ip: String,
+    pub received_at: u64,
+    pub path: String,
+}
+
+/// 读取一条已接收记录，若为文本消息则返回内容（供前端弹窗展示）。
+#[tauri::command]
+pub fn localsend_read_text(state: State<'_, LocalSendState>, id: String) -> Result<TextMessage, String> {
+    let files = state.service.received_files();
+    let rec = files
+        .iter()
+        .find(|f| f.id == id)
+        .ok_or_else(|| format!("找不到记录: {}", id))?;
+    let content = std::fs::read_to_string(&rec.path)
+        .map_err(|e| format!("读取失败（可能不是文本）: {}", e))?;
+    Ok(TextMessage {
+        id: rec.id.clone(),
+        content,
+        sender_ip: rec.sender_ip.clone(),
+        received_at: rec.received_at,
+        path: rec.path.clone(),
+    })
+}
+
+/// 用系统默认程序打开已接收的文件。
+///
+/// **为什么要走 Rust 而不是前端 `openPath`**：
+/// Tauri 的 opener 插件有路径作用域白名单，未配置时 `openPath` 会报
+/// `Not allowed to open path`（实测）。在 Rust 侧用系统 `open` 命令
+/// 不受插件作用域限制，且路径来自我们自己的接收记录（可信）。
+#[tauri::command]
+pub fn localsend_open_file(state: State<'_, LocalSendState>, path: String) -> Result<(), String> {
+    // 只允许打开"已接收目录"内的文件，防前端传入任意路径
+    let root = state.service.receive_dir().to_path_buf();
+    let target = std::path::PathBuf::from(&path);
+    let canon_target = target
+        .canonicalize()
+        .map_err(|e| format!("路径无效: {}", e))?;
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("接收目录无效: {}", e))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("拒绝访问：只能打开接收目录内的文件".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    let output = std::process::Command::new("open").arg(&canon_target).output();
+    #[cfg(target_os = "windows")]
+    let output = std::process::Command::new("explorer").arg(&canon_target).output();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let output = std::process::Command::new("xdg-open").arg(&canon_target).output();
+
+    match output {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "打开失败: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("无法调用系统打开命令: {}", e)),
+    }
+}
+
+/// 在文件管理器里显示已接收文件。
+#[tauri::command]
+pub fn localsend_reveal_file(state: State<'_, LocalSendState>, path: String) -> Result<(), String> {
+    let root = state.service.receive_dir().to_path_buf();
+    let target = std::path::PathBuf::from(&path);
+    let Ok(canon_target) = target.canonicalize() else {
+        return Err("路径无效".to_string());
+    };
+    let Ok(canon_root) = root.canonicalize() else {
+        return Err("接收目录无效".to_string());
+    };
+    if !canon_target.starts_with(&canon_root) {
+        return Err("拒绝访问：只能定位接收目录内的文件".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    let output = std::process::Command::new("open")
+        .args(["-R"])
+        .arg(&canon_target)
+        .output();
+    #[cfg(target_os = "windows")]
+    let output = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", canon_target.display()))
+        .output();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let output = std::process::Command::new("xdg-open")
+        .arg(canon_target.parent().unwrap_or(&canon_target))
+        .output();
+
+    match output {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("定位失败: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("无法调用系统命令: {}", e)),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSendStatus {
@@ -123,16 +244,12 @@ pub fn localsend_set_pin(state: State<'_, LocalSendState>, pin: String) {
 /// 启动 UDP 发现 + HTTP 服务。
 ///
 /// 幂等：已启动直接返回。
-#[tauri::command]
-pub async fn localsend_start(
-    app: AppHandle,
-    state: State<'_, LocalSendState>,
-) -> Result<LocalSendStatus, String> {
+/// 内部启动实现（供命令与自动启动共用）。
+pub async fn start_service_inner(app: &AppHandle, state: &LocalSendState) -> Result<u16, String> {
     {
         let mut started = state.started.lock().map_err(|_| "状态损坏".to_string())?;
         if *started {
-            drop(started);
-            return Ok(localsend_status(state));
+            return Ok(state.http_port.lock().map(|p| *p).unwrap_or(0));
         }
         *started = true;
     }
@@ -143,13 +260,13 @@ pub async fn localsend_start(
     let port_slot_for_http = port_slot.clone();
     let fp = state.fingerprint.lock().map(|f| f.clone()).unwrap_or_default();
 
-    // ① HTTP 服务器（接收方）
     let app_http = app.clone();
+    let port_slot_inside = port_slot.clone();
     tauri::async_runtime::spawn(async move {
         match start_http_server(service_http.clone(), port_slot_for_http, app_http).await {
             Ok(port) => {
                 log::info!("[LocalSend] HTTP 服务已启动，端口 {}", port);
-                if let Ok(mut p) = port_slot.lock() {
+                if let Ok(mut p) = port_slot_inside.lock() {
                     *p = port;
                 }
             }
@@ -157,13 +274,24 @@ pub async fn localsend_start(
         }
     });
 
-    // ② UDP 组播发现
     let app_udp = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(e) = start_udp_discovery(service, fp, app_udp).await {
             log::error!("[LocalSend] UDP 发现启动失败: {}", e);
         }
     });
+
+    // 给 HTTP 一点时间绑定，便于返回真实端口
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Ok(port_slot.lock().map(|p| *p).unwrap_or(0))
+}
+
+#[tauri::command]
+pub async fn localsend_start(
+    app: AppHandle,
+    state: State<'_, LocalSendState>,
+) -> Result<LocalSendStatus, String> {
+    start_service_inner(&app, &state).await?;
 
     let final_port = state.http_port.lock().map(|p| *p).unwrap_or(0);
     Ok(LocalSendStatus {
@@ -315,7 +443,8 @@ async fn handle_http_connection(
             file_id,
             file_name,
             sender_ip,
-            ..
+            file_type,
+            sender_alias: _,
         } => {
             // 先把剩余 body 写盘，再继续读流
             let written = receive_file_body(
@@ -334,7 +463,9 @@ async fn handle_http_connection(
                     path.clone(),
                     String::new(),
                     sender_ip,
+                    file_type.clone(),
                 );
+                let is_text = is_text_message(&file_name, &file_type, written);
                 let rec = ReceivedFile {
                     id: file_id,
                     file_name,
@@ -343,8 +474,24 @@ async fn handle_http_connection(
                     sender_alias: String::new(),
                     sender_ip: peer_ip.to_string(),
                     received_at: supertool_core::logic::localsend::now_secs(),
+                    file_type: file_type.clone(),
                 };
                 let _ = app.emit("localsend-file-received", &rec);
+                // 文本消息额外发专用事件——界面要弹"可复制的消息框"而不是让用户找文件
+                if is_text {
+                    if let Ok(content) = std::fs::read_to_string(&rec.path) {
+                        let _ = app.emit(
+                            "localsend-text-received",
+                            &serde_json::json!({
+                                "id": rec.id,
+                                "content": content,
+                                "senderIp": rec.sender_ip,
+                                "receivedAt": rec.received_at,
+                                "path": rec.path,
+                            }),
+                        );
+                    }
+                }
                 write_response(stream, &HttpResponse::empty(200)).await?;
             } else {
                 write_response(stream, &HttpResponse::error(500, "文件未完整接收")).await?;
