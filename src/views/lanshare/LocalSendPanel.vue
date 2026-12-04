@@ -162,30 +162,117 @@ async function copyText() {
 }
 
 /** 选择文件并发送给指定设备 */
-async function pickAndSend(peer: PeerLite) {
+/** 当前选中的目标设备（对齐官方：先选类型，再点设备发送） */
+const selectedPeer = ref<PeerLite | null>(null)
+/** 正在发送的类型（用于按钮 loading） */
+const sendingKind = ref<'' | 'file' | 'folder' | 'text' | 'clipboard'>('')
+/** 文本输入弹窗 */
+const showTextComposer = ref(false)
+const textDraft = ref('')
+
+function selectPeer(p: PeerLite) {
+  selectedPeer.value = selectedPeer.value?.fingerprint === p.fingerprint ? null : p
+}
+
+async function ensurePeer(): Promise<PeerLite | null> {
+  if (!selectedPeer.value) {
+    sendResult.value = '请先点击下方的设备选中接收方'
+    return null
+  }
+  return selectedPeer.value
+}
+
+async function doSend(
+  kind: 'file' | 'folder' | 'text' | 'clipboard',
+  call: (peer: PeerLite) => Promise<{ success: boolean; message: string }>,
+) {
+  const peer = await ensurePeer()
+  if (!peer) return
+  sendingKind.value = kind
+  sendResult.value = ''
+  try {
+    const r = await call(peer)
+    sendResult.value = r.message
+    if (r.success) setTimeout(() => (sendResult.value = ''), 4000)
+  } catch (e) {
+    sendResult.value = `发送失败: ${e}`
+  } finally {
+    sendingKind.value = ''
+  }
+}
+
+/** 发送文件（可多选） */
+async function sendFiles() {
   const picked = await openDialog({ multiple: true, title: '选择要发送的文件' })
   if (!picked) return
   const paths = Array.isArray(picked) ? picked : [picked]
   if (paths.length === 0) return
-
-  sending.value = true
-  sendResult.value = ''
-  try {
-    const r = await invoke<{ success: boolean; message: string }>('localsend_send_file', {
+  await doSend('file', (peer) =>
+    invoke('localsend_send_file', {
       ip: peer.ip,
       port: peer.port,
       protocol: peer.protocol ?? 'http',
       paths,
-    })
-    sendResult.value = r.message
-    if (r.success) {
-      setTimeout(() => (sendResult.value = ''), 4000)
-    }
-  } catch (e) {
-    sendResult.value = `发送失败: ${e}`
-  } finally {
-    sending.value = false
+    }),
+  )
+}
+
+/** 发送文件夹 */
+async function sendFolder() {
+  const picked = await openDialog({ directory: true, multiple: false, title: '选择要发送的文件夹' })
+  if (!picked || Array.isArray(picked)) return
+  await doSend('folder', (peer) =>
+    invoke('localsend_send_folder', {
+      ip: peer.ip,
+      port: peer.port,
+      protocol: peer.protocol ?? 'http',
+      dir: picked,
+    }),
+  )
+}
+
+/** 打开文本输入框 */
+function openTextComposer() {
+  textDraft.value = ''
+  showTextComposer.value = true
+}
+
+/** 发送文本 */
+async function sendText() {
+  const content = textDraft.value
+  if (!content.trim()) return
+  showTextComposer.value = false
+  await doSend('text', (peer) =>
+    invoke('localsend_send_text', {
+      ip: peer.ip,
+      port: peer.port,
+      protocol: peer.protocol ?? 'http',
+      text: content,
+    }),
+  )
+}
+
+/** 发送剪贴板 */
+async function sendClipboard() {
+  let content = ''
+  try {
+    content = await navigator.clipboard.readText()
+  } catch {
+    sendResult.value = '读取剪贴板失败（系统可能未授权）'
+    return
   }
+  if (!content.trim()) {
+    sendResult.value = '剪贴板是空的'
+    return
+  }
+  await doSend('clipboard', (peer) =>
+    invoke('localsend_send_clipboard', {
+      ip: peer.ip,
+      port: peer.port,
+      protocol: peer.protocol ?? 'http',
+      content,
+    }),
+  )
 }
 
 /** 判断某条记录是否是文本消息 */
@@ -287,6 +374,36 @@ onUnmounted(() => {
       </div>
     </section>
 
+    <!-- 发送（对齐 LocalSend 官方：四种类型） -->
+    <section class="card-section">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="section-title-sm" style="margin: 0">选择</h3>
+        <span v-if="selectedPeer" class="target-hint">
+          发送到：<b>{{ selectedPeer.alias }}</b>
+        </span>
+        <span v-else class="target-hint muted">请先在下方选中一个设备</span>
+      </div>
+
+      <div class="send-grid">
+        <button class="send-tile" :disabled="!!sendingKind" @click="sendFiles">
+          <span class="send-icon">📄</span>
+          <span class="send-label">{{ sendingKind === 'file' ? '发送中…' : '文件' }}</span>
+        </button>
+        <button class="send-tile" :disabled="!!sendingKind" @click="sendFolder">
+          <span class="send-icon">📁</span>
+          <span class="send-label">{{ sendingKind === 'folder' ? '发送中…' : '文件夹' }}</span>
+        </button>
+        <button class="send-tile" :disabled="!!sendingKind" @click="openTextComposer">
+          <span class="send-icon">📝</span>
+          <span class="send-label">文本</span>
+        </button>
+        <button class="send-tile" :disabled="!!sendingKind" @click="sendClipboard">
+          <span class="send-icon">📋</span>
+          <span class="send-label">{{ sendingKind === 'clipboard' ? '发送中…' : '剪贴板' }}</span>
+        </button>
+      </div>
+    </section>
+
     <!-- 设置 -->
     <section class="card-section">
       <h3 class="section-title-sm">设备设置</h3>
@@ -318,13 +435,21 @@ onUnmounted(() => {
         暂无。请确认手机与电脑在同一 Wi-Fi，且手机 App 已打开。
       </p>
       <ul v-else class="peer-list">
-        <li v-for="p in peers" :key="p.fingerprint" class="peer-row">
+        <li
+          v-for="p in peers"
+          :key="p.fingerprint"
+          class="peer-row"
+          :class="{ 'is-selected': selectedPeer?.fingerprint === p.fingerprint }"
+          @click="selectPeer(p)"
+        >
           <span class="peer-icon">{{ p.deviceType === 'mobile' ? '📱' : '💻' }}</span>
-          <span class="peer-alias">{{ p.alias }}</span>
-          <span class="peer-ip font-mono">{{ p.ip }}:{{ p.port }} · {{ (p.protocol || 'http').toUpperCase() }}</span>
-          <button class="btn-send" :disabled="sending" @click="pickAndSend(p)">
-            {{ sending ? '发送中…' : '发送文件' }}
-          </button>
+          <div class="peer-info">
+            <span class="peer-alias">{{ p.alias }}</span>
+            <span class="peer-ip font-mono">
+              {{ p.ip }}:{{ p.port }} · {{ (p.protocol || 'http').toUpperCase() }}
+            </span>
+          </div>
+          <span v-if="selectedPeer?.fingerprint === p.fingerprint" class="peer-check">✓</span>
         </li>
       </ul>
     </section>
@@ -354,6 +479,34 @@ onUnmounted(() => {
         </li>
       </ul>
     </section>
+
+    <!-- 文本输入弹窗（发送文本用） -->
+    <div
+      v-if="showTextComposer"
+      class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000] p-6"
+      @click.self="showTextComposer = false"
+    >
+      <div class="bg-base-100 rounded-xl shadow-2xl w-full max-w-[560px] flex flex-col overflow-hidden border border-base-300">
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-base-300">
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <span>📝</span>
+            <span>发送文本</span>
+          </div>
+          <button class="btn btn-ghost btn-xs" @click="showTextComposer = false">✕</button>
+        </div>
+        <textarea
+          v-model="textDraft"
+          class="textarea textarea-bordered m-4 min-h-[140px] text-sm"
+          placeholder="输入要发送的文本…"
+        ></textarea>
+        <div class="flex gap-2 justify-end px-5 pb-4">
+          <button class="btn btn-primary btn-sm" :disabled="!textDraft.trim()" @click="sendText">
+            发送
+          </button>
+          <button class="btn btn-outline btn-sm" @click="showTextComposer = false">取消</button>
+        </div>
+      </div>
+    </div>
 
     <!-- 文本消息弹窗（手机发的「消息」在这里展示，可复制） -->
     <!--
@@ -636,22 +789,74 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.btn-send {
-  font-size: 12px;
-  padding: 4px 12px;
-  border-radius: 7px;
+/* 四种发送类型（对齐官方：四个方块） */
+.send-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.send-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 16px 8px;
+  border-radius: 10px;
   cursor: pointer;
-  background: color-mix(in oklab, var(--color-primary) 14%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-primary) 26%, transparent);
   color: var(--color-primary);
-  border: 1px solid color-mix(in oklab, var(--color-primary) 32%, transparent);
-  flex-shrink: 0;
+  transition: all 0.15s;
 }
-.btn-send:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--color-primary) 24%, transparent);
+.send-tile:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-primary) 20%, transparent);
+  transform: translateY(-1px);
 }
-.btn-send:disabled {
+.send-tile:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+.send-icon {
+  font-size: 20px;
+  line-height: 1;
+}
+.send-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.target-hint {
+  font-size: 12px;
+  opacity: 0.8;
+}
+.target-hint.muted {
+  opacity: 0.45;
+}
+
+/* 设备行选中态 */
+.peer-row {
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.peer-row:hover {
+  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
+}
+.peer-row.is-selected {
+  background: color-mix(in oklab, var(--color-primary) 16%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-primary) 40%, transparent);
+}
+.peer-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.peer-check {
+  margin-left: auto;
+  color: var(--color-primary);
+  font-weight: 700;
 }
 
 .send-result {

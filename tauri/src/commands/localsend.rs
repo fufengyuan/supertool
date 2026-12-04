@@ -382,6 +382,135 @@ fn guess_mime(name: &str) -> &'static str {
     }
 }
 
+
+// ============================================================================
+// 四种发送类型（对齐 LocalSend 官方界面：文件 / 文件夹 / 文本 / 剪贴板）
+// ============================================================================
+
+/// 发送单个文本消息（等价于手机端「文本」按钮）。
+///
+/// 协议层实现：把文本包成一个 `message.txt` 的 text/plain 文件发送。
+/// 这与手机端 LocalSend 发文本的行为完全一致（我们接收时也是这么识别的）。
+#[tauri::command]
+pub async fn localsend_send_text(
+    state: State<'_, LocalSendState>,
+    ip: String,
+    port: u16,
+    protocol: Option<String>,
+    text: String,
+) -> Result<SendResult, String> {
+    if text.trim().is_empty() {
+        return Ok(SendResult {
+            success: false,
+            message: "文本内容为空".to_string(),
+        });
+    }
+    // 落到临时文件后走统一发送流程（复用 prepare-upload → upload）
+    let tmp_dir = std::env::temp_dir().join("supertool-localsend-out");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let file_path = tmp_dir.join("message.txt");
+    std::fs::write(&file_path, text.as_bytes())
+        .map_err(|e| format!("写入临时文件失败: {}", e))?;
+
+    let r = localsend_send_file(
+        state,
+        ip,
+        port,
+        protocol,
+        vec![file_path.to_string_lossy().to_string()],
+    )
+    .await?;
+    Ok(r)
+}
+
+/// 发送文件夹（等价于手机端「文件夹」按钮）：递归收集其中所有普通文件后发送。
+///
+/// 安全约束：只接受存在的目录；跳过符号链接（防目录套目录的死循环）；
+/// 文件数上限 500、总体积上限 2GB（防误选大目录把对端打爆）。
+#[tauri::command]
+pub async fn localsend_send_folder(
+    state: State<'_, LocalSendState>,
+    ip: String,
+    port: u16,
+    protocol: Option<String>,
+    dir: String,
+) -> Result<SendResult, String> {
+    const MAX_FILES: usize = 500;
+    const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+    let root = std::path::Path::new(&dir);
+    if !root.is_dir() {
+        return Ok(SendResult {
+            success: false,
+            message: format!("不是目录: {}", dir),
+        });
+    }
+
+    let mut collected: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            // 跳过符号链接，避免循环
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total += meta.len();
+                if total > MAX_TOTAL_BYTES {
+                    return Ok(SendResult {
+                        success: false,
+                        message: "文件夹总大小超过 2GB，请分批发送".to_string(),
+                    });
+                }
+                collected.push(path.to_string_lossy().to_string());
+                if collected.len() > MAX_FILES {
+                    return Ok(SendResult {
+                        success: false,
+                        message: format!("文件数超过 {} 个，请分批发送", MAX_FILES),
+                    });
+                }
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        return Ok(SendResult {
+            success: false,
+            message: "文件夹里没有可发送的文件".to_string(),
+        });
+    }
+
+    log::info!("[LocalSend] 发送文件夹 {}（{} 个文件）", dir, collected.len());
+    localsend_send_file(state, ip, port, protocol, collected).await
+}
+
+/// 发送剪贴板内容（等价于手机端「剪贴板」按钮）。
+///
+/// 实现与「文本」相同，只是内容来自系统剪贴板。前端负责读剪贴板，
+/// 这里只做发送（避免在 Rust 侧引入平台剪贴板依赖）。
+#[tauri::command]
+pub async fn localsend_send_clipboard(
+    state: State<'_, LocalSendState>,
+    ip: String,
+    port: u16,
+    protocol: Option<String>,
+    content: String,
+) -> Result<SendResult, String> {
+    if content.trim().is_empty() {
+        return Ok(SendResult {
+            success: false,
+            message: "剪贴板是空的".to_string(),
+        });
+    }
+    localsend_send_text(state, ip, port, protocol, content).await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSendStatus {
