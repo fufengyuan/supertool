@@ -306,8 +306,11 @@ impl super::CoreService {
         }
 
         let tags = self.get_all_tags().await.unwrap_or(json!([]));
-        let lan_users = self.get_all_lan_users().await.unwrap_or(json!([]));
-        let lan_msgs = self.get_all_lan_messages().await.unwrap_or(json!({}));
+        // 旧 LAN（lan_users / chat_messages / file_transfers）已废弃：
+        // 局域网聊天改用 lanchat，数据在独立的 lanchat.sqlite3 里。
+        // 这里保留字段名并导出空集合，保证旧备份文件的读取方不报错。
+        let lan_users = json!([]);
+        let lan_msgs = json!({});
 
         // ---- Missing modules: fetch all via raw SQL ----
         let extra = self.export_extra_tables().await?;

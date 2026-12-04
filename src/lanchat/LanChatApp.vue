@@ -1,4 +1,9 @@
 <script setup lang="ts">
+// ★ 必须导入 lanchat 的全局样式（2026-12-04 修复布局塌陷）。
+// 原版由 main.ts 导入；集成版作为子页面使用，导入链断了会导致
+// .app-shell / .provider-root 等布局规则全部失效 —— 界面只挤在上半部分。
+import "./styles/global.css";
+
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -7411,7 +7416,7 @@ async function closeWindow() {
 }
 </script>
 <template>
-  <NConfigProvider :theme-overrides="themeOverrides" :locale="naiveLocale" :date-locale="dateLocale" :class="['provider-root', selectedTheme]">
+  <NConfigProvider :theme-overrides="themeOverrides" :locale="naiveLocale" :date-locale="dateLocale" :class="['provider-root', 'lanchat-host', selectedTheme]">
     <NMessageProvider>
       <NModal
         :show="updateReminderOpen"
@@ -10478,3 +10483,44 @@ async function closeWindow() {
 
 
 <style scoped src="./styles/monopoly3d-room.css"></style>
+
+<style>
+/* ===== SuperTool 集成适配（2026-12-04）=====
+ *
+ * lanchat 原版是**独立窗口应用**，global.css 里写死了：
+ *   html, body, #app, .provider-root { width:100%; height:100% }
+ *   .app-shell { width:100vw; height:calc(100vh - 36px); min-width:1080px }
+ *
+ * 装进 SuperTool 的页面容器后：
+ *   ① 原版有自绘标题栏（36px），集成版没有 → 高度差 36px；
+ *   ② 100vw/100vh 是**视口**尺寸，而它现在只占页面的一个内容区 →
+ *      宽度溢出、下方留白（用户反馈的"布局错位"就是这两条叠加）。
+ *
+ * 这里用 .lanchat-host 作用域把它改成"填满父容器"，不动原版样式文件，
+ * 便于后续对比上游改动。
+ */
+.lanchat-host {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.lanchat-host .provider-root {
+  width: 100% !important;
+  height: 100% !important;
+}
+/* 覆盖 100vw / 100vh：改为撑满宿主容器 */
+.lanchat-host .app-shell {
+  width: 100% !important;
+  height: 100% !important;
+  min-width: 0 !important;   /* 原版 min-width:1080px 在窄窗口下会横向溢出 */
+  min-height: 0 !important;
+}
+/* 原版列表滚动高度按视口算（100vh-122px），这里按容器算 */
+.lanchat-host .list-scroll {
+  height: auto !important;
+  max-height: 100%;
+  flex: 1;
+  min-height: 0;
+}
+</style>

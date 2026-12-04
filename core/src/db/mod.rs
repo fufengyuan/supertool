@@ -9,7 +9,6 @@ pub mod cicd_tables;
 pub mod database;
 pub mod git_repo;
 pub mod im;
-pub mod lan;
 pub mod nginx;
 
 pub mod projects;
@@ -1339,7 +1338,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     );
 
     cicd_tables::init_cicd_tables(conn)?;
-    lan::init_lan_tables(conn)?;
+    // 旧 LAN 表已废弃（2026-12-04 改用 lanchat，独立数据库）
     im::init_im_tables(conn)?;
     // 账号表：建表权归位到 core（此前由 webserver 建，导致 core 只能对 web_users
     // 做「弱耦合 SELECT」并声明「表由 webserver 建」）。任何构造 Database 的入口

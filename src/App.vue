@@ -40,7 +40,6 @@ import FloatingTodoPanel from '@/components/FloatingTodoPanel.vue'
 import FloatingAssistantPanel from '@/components/FloatingAssistantPanel.vue'
 import FirstRunWizard from '@/components/FirstRunWizard.vue'
 import { useAppStore } from '@/stores/appStore'
-import { useLanStore } from '@/stores/lanStore'
 import { useTheme } from '@/utils/theme'
 
 const isFloatingTodo = ref(false)
@@ -144,11 +143,6 @@ onMounted(async () => {
   unlistenFns.push(() => document.removeEventListener('keydown', onCmdK))
 
   const api = getTauriAPI()
-
-  // Initialize LAN message store (persistent listener across navigation)
-  try {
-    useLanStore().init()
-  } catch { /* lan store may fail if not available */ }
 
   // Check theme — 统一主题由 MainLayout 初始化（settingsStore → 多套主题，默认科技风）
 

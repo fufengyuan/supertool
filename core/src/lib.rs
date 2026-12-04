@@ -10,14 +10,12 @@ pub mod commands_es;
 pub mod commands_fetch;
 pub mod commands_git_sync;
 pub mod commands_im;
-pub mod commands_lan;
 pub mod commands_logs;
 pub mod db;
 pub mod db_ops;
 pub mod db_pool;
 pub mod encryption;
 pub mod es;
-pub mod lan;
 pub mod lan_emitter;
 pub mod logic;
 

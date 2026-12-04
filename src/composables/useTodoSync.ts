@@ -32,22 +32,6 @@ export function useTodoSync() {
     }
   };
 
-  const broadcastCollaborationStarted = async (todoId: string, editorName: string): Promise<void> => {
-    try {
-      await getTauriAPI().lanBroadcastCollaborationStarted(JSON.stringify({ todoId, editorName }));
-    } catch (err) {
-      handleError(err, { context: 'broadcastCollaborationStarted', showToast: false });
-    }
-  };
-
-  const broadcastCollaborationEnded = async (todoId: string, editorName: string): Promise<void> => {
-    try {
-      await getTauriAPI().lanBroadcastCollaborationEnded(JSON.stringify({ todoId, editorName }));
-    } catch (err) {
-      handleError(err, { context: 'broadcastCollaborationEnded', showToast: false });
-    }
-  };
-
   // ============ 用户信息 ============
 
   const getUserInfo = async (): Promise<{ name: string }> => {
@@ -111,8 +95,6 @@ export function useTodoSync() {
     // 协作广播
     broadcastTaskUpdate,
     broadcastTaskComment,
-    broadcastCollaborationStarted,
-    broadcastCollaborationEnded,
     // 用户信息
     getUserInfo,
     // 导入导出

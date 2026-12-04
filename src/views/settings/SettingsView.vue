@@ -177,7 +177,6 @@
            `lan_storage_commands_stay_unreachable_from_web` 反向断言）——
            远程请求不能触发本机文件删除。 -->
       <div v-if="isDesktop" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
-        <LanStorageSettings />
       </div>
       <div v-if="isDesktop" class="bg-base-100 border border-base-content/10 rounded-xl p-5">
         <DiskCleaner />
@@ -249,7 +248,6 @@ import RemoteAccessCard from './RemoteAccessCard.vue'
 import TotpCard from './TotpCard.vue'
 import AccountManagementCard from './AccountManagementCard.vue'
 import DiskCleaner from '@/components/DiskCleaner.vue'
-import LanStorageSettings from '@/views/settings/LanStorageSettings.vue'
 import AuditView from '@/views/audit/AuditView.vue'
 import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'

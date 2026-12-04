@@ -8,10 +8,6 @@ import { confirmDialog } from '@/utils/confirmDialog'
 interface TodosApi {
   getUserInfo: () => Promise<{ name: string }>;
   broadcastTaskComment: (todoId: string, comment: Comment) => Promise<void>;
-  broadcastCollaborationStarted: (todoId: string, editorName: string) => Promise<void>;
-  broadcastCollaborationEnded: (todoId: string, editorName: string) => Promise<void>;
-  lanBroadcastCollaborationStarted: (data: string) => Promise<void>;
-  lanBroadcastCollaborationEnded: (data: string) => Promise<void>;
 }
 
 interface TodoStore {
@@ -55,27 +51,19 @@ export function useTodoCollaboration(todosApi: TodosApi) {
     }
   };
 
+  // 本地协作状态：只在本进程内标记"谁正在编辑"，不再跨机广播。
+  // 跨机协作提示依赖旧 LAN 的广播能力，已随 core/lan.rs 一并移除（2026-12-04）。
   const startCollaborationEdit = async (todo: Todo): Promise<void> => {
     try {
       const userInfo = await todosApi.getUserInfo();
-
       collaboratingUsers.value[todo.id] = userInfo.name;
-      await todosApi.lanBroadcastCollaborationStarted(JSON.stringify({ todoId: todo.id, editorName: userInfo.name }));
     } catch (error) {
       handleError(error, { context: 'startCollaborationEdit' });
     }
   };
 
   const endCollaborationEdit = async (todoId: string): Promise<void> => {
-    try {
-      const userInfo = await todosApi.getUserInfo();
-
-      delete collaboratingUsers.value[todoId];
-
-      await todosApi.lanBroadcastCollaborationEnded(JSON.stringify({ todoId, editorName: userInfo.name }));
-    } catch (error) {
-      handleError(error, { context: 'endCollaborationEdit' });
-    }
+    delete collaboratingUsers.value[todoId];
   };
 
   const handleMarkdownDoubleClick = async (todo: Todo, onEdit: (todo: Todo) => void): Promise<void> => {
@@ -113,13 +101,8 @@ export function useTodoCollaboration(todosApi: TodosApi) {
       taskComments.value[data.todoId].push(data.comment as Comment);
     });
 
-    getTauriAPI().onCollaborationStarted((data) => {
-      collaboratingUsers.value[data.todoId] = data.editorName;
-    });
-
-    getTauriAPI().onCollaborationEnded((data) => {
-      delete collaboratingUsers.value[data.todoId];
-    });
+    // 协作编辑提示已移除（2026-12-04）：旧 LAN 的 lan_broadcast_collaboration
+    // 随 core/lan.rs 一起删除，发送端不存在，接收端保留只会永远收不到事件。
   };
 
   return {

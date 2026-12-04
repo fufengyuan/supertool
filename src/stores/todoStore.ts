@@ -217,10 +217,8 @@ export const useTodoStore = defineStore('todos', () => {
     try {
       await todosApi.updateTodo(todo);
 
-      // 局域网任务状态同步
-      if (getTauriAPI().syncTaskStatus && (todo.assignedTo || todo.owner)) {
-        getTauriAPI().syncTaskStatus(todo.id, !!todo.completed)
-      }
+      // 局域网任务状态同步已移除（2026-12-04）：依赖旧 LAN 的
+      // lan_sync_task_status，已随 core/lan.rs 删除。
 
       // 如果是重复任务且标记为完成，创建下一个实例
       if (todo.completed && todo.repeatType) {

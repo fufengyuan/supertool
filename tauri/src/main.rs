@@ -391,8 +391,22 @@ fn main() {
             // 接收目录固定为数据目录下的 localsend_received（用户内容，不自动清理）。
             {
                 let ls_dir = supertool_dir.join("localsend_received");
-                app.manage(crate::commands::localsend::LocalSendState::new(ls_dir));
+                let ls_state = crate::commands::localsend::LocalSendState::new(ls_dir);
+                app.manage(ls_state);
                 log::info!("[LocalSend] 状态已注册（接收目录: localsend_received/）");
+
+                // ★ 自动启动：若只在用户点按钮时才启动，手机上永远发现不了电脑
+                //   （LocalSend 靠持续的组播宣告，不启动就不存在）。
+                //   这里在 setup 末尾异步拉起，失败只记日志不影响主功能。
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Manager;
+                    let st = handle.state::<crate::commands::localsend::LocalSendState>();
+                    match crate::commands::localsend::start_service_inner(&handle, &st).await {
+                        Ok(port) => log::info!("[LocalSend] 自动启动完成，HTTP 端口 {}", port),
+                        Err(e) => log::warn!("[LocalSend] 自动启动失败（可手动启动）: {}", e),
+                    }
+                });
             }
 
             // ===== lanchat（局域网聊天，移植自 DumKing/lanchat）=====

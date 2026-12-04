@@ -381,10 +381,6 @@ export function useTodos() {
     getUserInfo: todoSync.getUserInfo,
     broadcastTaskUpdate: todoSync.broadcastTaskUpdate,
     broadcastTaskComment: todoSync.broadcastTaskComment,
-    broadcastCollaborationStarted: todoSync.broadcastCollaborationStarted,
-    broadcastCollaborationEnded: todoSync.broadcastCollaborationEnded,
-    lanBroadcastCollaborationStarted: (data: string) => getTauriAPI().lanBroadcastCollaborationStarted(data),
-    lanBroadcastCollaborationEnded: (data: string) => getTauriAPI().lanBroadcastCollaborationEnded(data),
     // 导入导出
     exportData: todoSync.exportData,
     importJson: todoSync.importJson,
