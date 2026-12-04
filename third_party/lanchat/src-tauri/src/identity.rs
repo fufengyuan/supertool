@@ -92,18 +92,50 @@ fn pick_interface_mac() -> Option<String> {
     candidates.into_iter().next().map(|(_, mac)| mac)
 }
 
-/// 读取指定网卡的 MAC。
+/// 读取指定网卡的 MAC（优先**稳定的硬件地址**）。
 ///
-/// macOS 用 `getifaddrs` 的 AF_LINK 记录（系统 API，不依赖外部命令）。
+/// ## 为什么不能直接用 getifaddrs / ifconfig 的 ether
 ///
-/// **为什么不用 `ifconfig` 命令**：2026-12-04 调试时发现在受限环境
-/// （沙盒/部分 CI）里，子进程的 `ifconfig` 会被伪装成占位值
-/// `02:00:00:00:00:00`，而同一台机器 shell 里直读是真值。
-/// 走系统 API 不依赖子进程环境，结果更可信。
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+/// 2026-12-04 实测本机（macOS 15）：
+/// - `ifconfig en0` → `4a:cb:a2:9e:74:4c`
+/// - `networksetup -getmacaddress en0` → `14:7f:ce:cf:9c:43`
+///
+/// 前者是 **私有 Wi-Fi 地址**（macOS 随机化 MAC 功能），会随网络/重启变化；
+/// 后者是**出厂硬件地址**，稳定。拿随机地址当设备身份，会造成"同一台机器
+/// 每次换网就变成新设备"——比占位值好，但仍然错。
+///
+/// 所以策略：macOS 上优先 `networksetup`（稳定），拿不到再退回 getifaddrs。
+#[cfg(target_os = "macos")]
 fn read_iface_mac(name: &str) -> Option<String> {
+    // ① 优先：networksetup 给出厂硬件地址（不受私有 Wi-Fi 地址影响）
+    if let Ok(out) = std::process::Command::new("networksetup")
+        .args(["-getmacaddress", name])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        // 输出形如：Ethernet Address: aa:bb:cc:dd:ee:ff (Device: en0)
+        if let Some(rest) = text.split("Ethernet Address:").nth(1) {
+            let mac = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let normalized = normalize_device_id(&mac);
+            if is_usable_mac(&normalized) {
+                return Some(normalized);
+            }
+        }
+    }
+
+    // ② 退回：getifaddrs 的 AF_LINK 记录
+    read_iface_mac_via_getifaddrs(name)
+}
+
+/// getifaddrs 读取 AF_LINK 记录的 MAC（可能拿到随机化的私有地址）。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn read_iface_mac_via_getifaddrs(name: &str) -> Option<String> {
     use std::ffi::CStr;
-    // getifaddrs 的 AF_LINK 记录里 sockaddr_dl 带 MAC
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) != 0 {
@@ -115,22 +147,20 @@ fn read_iface_mac(name: &str) -> Option<String> {
             let ifa = &*cur;
             if !ifa.ifa_name.is_null() {
                 let ifname = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
-                // AF_LINK == 18 on macOS (link layer)
                 if ifname == name
                     && !ifa.ifa_addr.is_null()
                     && (*ifa.ifa_addr).sa_family as i32 == libc::AF_LINK
                 {
                     let sdl = ifa.ifa_addr as *const libc::sockaddr_dl;
-                    let alen = (*sdl).sdl_alen as usize;
-                    if alen == 6 {
+                    if (*sdl).sdl_alen as usize == 6 {
                         let nlen = (*sdl).sdl_nlen as usize;
                         let base = (*sdl).sdl_data.as_ptr() as *const u8;
-                        let mac_ptr = base.add(nlen);
-                        let bytes = std::slice::from_raw_parts(mac_ptr, 6);
+                        let bytes = std::slice::from_raw_parts(base.add(nlen), 6);
                         result = Some(format!(
                             "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
                         ));
+                        break;
                     }
                 }
             }
