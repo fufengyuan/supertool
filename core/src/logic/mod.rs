@@ -6,6 +6,10 @@ pub mod log_stream;
 /// Tauri commands 和 CLI 都通过这一层操作数据库和服务。
 /// 保证 CLI 和 GUI 走同一套代码路径，行为 100% 一致。
 pub mod data_dir;
+/// LocalSend 协议 v2.2 数据结构（与手机 LocalSend App 互通）
+pub mod localsend_protocol;
+/// LocalSend 服务端（UDP 发现 + 会话管理）
+pub mod localsend;
 pub mod git;
 pub mod log_sanitizer;
 pub mod nginx;
@@ -15,9 +19,7 @@ pub mod nginx_generator;
 pub mod nginx_parser;
 
 /// 局域网/IM 相关目录的占用统计与安全清理（纯逻辑，目录可注入便于测试）
-pub mod lan_storage;
 /// 局域网待重发队列的调度逻辑（纯数据结构，可精确构造时间轴做测试）
-pub mod lan_retry_queue;
 pub mod ssh;
 // WireGuard 依赖 Unix 的 TUN 设备与 SCM_RIGHTS fd 传递，Windows 上不可移植。
 // 非 Unix 平台用 stub 提供同名 API（编译可用、功能明确报错）。
@@ -46,7 +48,6 @@ pub mod cicd_tools;
 pub mod db_connections;
 pub mod sql_safety;
 pub mod file_ops;
-pub mod lan;
 pub mod log_presets;
 pub mod mfa;
 pub mod user_totp;

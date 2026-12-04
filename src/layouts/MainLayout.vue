@@ -100,19 +100,6 @@
               <SvgIcon name="bot" :size="14" stroke-width="1.7" :style="navIconStyle('assistant')" />
             </span>
           </button>
-          <button
-            class="flex flex-1 items-center justify-center h-8 rounded-lg transition-colors"
-            :class="showLan ? 'text-primary bg-primary/10' : 'text-base-content/60 hover:text-base-content hover:bg-base-content/5'"
-            @click="toggleLan" title="局域网协作"
-          >
-            <span class="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
-              :style="navChipStyle('lan', showLan)">
-              <IconNetwork size="14" stroke-width="1.7" :style="navIconStyle('lan')" />
-              <span v-if="lanStore.totalUnread > 0" class="absolute -top-1.5 -right-2 badge badge-error badge-xs min-w-4 h-4 text-[10px] px-1 shadow-[0_2px_8px_rgba(239,68,68,0.4)]">
-                {{ lanStore.totalUnread > 99 ? '99+' : lanStore.totalUnread }}
-              </span>
-            </span>
-          </button>
         </div>
       </aside>
 
@@ -132,19 +119,6 @@
         </main>
       </div>
 
-      <!-- 右侧 LAN 面板 -->
-      <aside v-if="showLan" class="hidden md:flex flex-none w-96 bg-base-100 border-l border-base-300 overflow-y-auto flex-col">
-        <div class="sticky top-0 bg-base-100 border-b border-base-300 p-3 flex items-center justify-between z-10">
-          <h3 class="font-semibold text-base"><IconNetwork size="16" stroke-width="1.5" class="shrink-0 inline-block align-text-bottom" /> 局域网协作</h3>
-          <button class="btn btn-ghost btn-sm btn-circle" @click="showLan = false">
-            <SvgIcon name="x" size="14" />
-          </button>
-        </div>
-        <div class="p-3">
-          <LanUsers @open-chat="onOpenChat" />
-          <ChatPanel v-if="chatPeer" :peer="chatPeer" @close="chatPeer = null" class="mt-3" />
-        </div>
-      </aside>
     </div>
 
     <!-- 移动端：底部 Tab 导航（与桌面侧栏同一份菜单，横向滚动，无差异） -->
@@ -199,14 +173,11 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { getTauriAPI, isTauri } from '@/utils/tauri-api'
 import { useAppStore } from '@/stores/appStore'
-import { useLanStore } from '@/stores/lanStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useSettingsStore, isDarkTheme } from '@/utils/settings'
 import { useTheme } from '@/utils/theme'
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
 import { useI18n } from 'vue-i18n'
-import LanUsers from '@/views/lan/LanUsers.vue'
-import ChatPanel from '@/views/lan/ChatPanel.vue'
 
 import {
   IconLayoutDashboard,
@@ -226,7 +197,6 @@ import {
   IconShieldLock,
   IconCloudDownload,
   IconTrash,
-  IconNetwork,
   IconBell,
   IconRobot,
   IconUsers,
@@ -307,7 +277,6 @@ async function updateCli() {
   }
 }
 const tabStore = useTabStore()
-const lanStore = useLanStore()
 
 /** 当前路由是否为 Agent 相关 */
 
@@ -327,7 +296,6 @@ const sidebarCollapsed = computed({
   get: () => appStore.sidebarCollapsed,
   set: (v: boolean) => { appStore.sidebarCollapsed = v },
 })
-const showLan = ref(false)
 const settingsStore = useSettingsStore()
 
 // ===== 移动端适配 =====
@@ -364,8 +332,6 @@ const { t } = useI18n()
 
 // 除浅色 cupcake 外都是深色底（科技风 supertool 也是深色）
 const isDark = computed(() => isDarkTheme(settingsStore.theme))
-const chatPeer = ref<{ id: string; name: string; avatar?: string; version?: string } | null>(null)
-const lanStarted = ref(false)
 
 // label 用 **computed** 才能跟随语言切换实时更新；
 // 写成静态字符串的话切换语言后要刷新页面才变。
@@ -374,6 +340,7 @@ const navGroups = computed(() => ({
     { path: '/', icon: '📊', label: t('nav.dashboard'), viewId: 'dashboard' },
     { path: '/todo', icon: '📝', label: t('nav.tasks'), viewId: 'todo' },
     { path: '/messages', icon: '💬', label: t('nav.messages'), viewId: 'im' },
+    { path: '/lanshare', icon: '📡', label: t('nav.lanShare'), viewId: 'lanshare' },
   ],
   ops: [
     { path: '/servers', icon: '🖥️', label: t('nav.servers'), viewId: 'servers' },
@@ -414,27 +381,6 @@ watch(() => route.path, (path) => {
 function reopenIntro() {
   const intro = getIntroForPath(route.path)
   if (intro) {showIntro(intro)}
-}
-
-async function toggleLan() {
-  if (!showLan.value && !lanStarted.value) {
-    try {
-      const api = getTauriAPI()
-      const userInfo = await api.lanGetUserInfo().catch(() => ({ id: '', name: '' }))
-      const userId = userInfo.id || `user_${crypto.randomUUID().slice(0, 8)}`
-      const userName = userInfo.name || 'User'
-      await api.startLan(userId, userName)
-      lanStarted.value = true
-    } catch (e) {
-      console.error('[Layout] Failed to start LAN:', e)
-    }
-  }
-  showLan.value = !showLan.value
-  if (!showLan.value) {chatPeer.value = null}
-}
-
-function onOpenChat(peer: { id: string; name: string; avatar?: string; version?: string }) {
-  chatPeer.value = peer
 }
 
 async function toggleTheme() {

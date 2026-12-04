@@ -51,6 +51,8 @@ const ALLOWED = new Set([
   // open() 选文件发送。它是完整第三方前端，不依赖 SuperTool 的 confirmDialog
   // 封装；且只用到 open（选文件），不涉及 confirm 类破坏性操作确认。
   'src/lanchat/LanChatApp.vue',
+  // LocalSend 面板：只用 openPath 打开已接收文件，不涉及 confirm 类破坏性操作。
+  'src/views/lanshare/LocalSendPanel.vue',
   // VPNManager：两处 `open()` 前都加了 `if (!isTauri()) { toast.warning(...); return }`
   // 的显式分支（Web 端如实告知「不支持按路径导入」而非静默无反应），
   // 因此保留插件原生调用是安全的。

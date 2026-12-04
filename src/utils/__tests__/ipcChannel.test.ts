@@ -71,6 +71,9 @@ const ALLOWED_FILES = new Set([
   // 而它已通过 lc_ 前缀与 SuperTool 命令隔离，不存在通道冲突。
   'src/lanchat/services/tauri-api.ts',
   'src/lanchat/main.ts',
+  // LocalSend 面板（2026-12-04）：它是独立协议面板，5 个命令前缀 localsend_
+  // 与既有 lan_* 无交集；走 tauri-api 通道需要额外包五层转发，收益低。
+  'src/views/lanshare/LocalSendPanel.vue',
 ])
 /** 允许从 @tauri-apps/api/core 导入的**非 IPC** 成员 */
 const ALLOWED_IMPORTS = new Set(['convertFileSrc'])

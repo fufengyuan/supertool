@@ -33,6 +33,13 @@ const routes = [
         component: () => import('../views/todo/TodoList.vue'),
       },
       {
+        path: 'lanshare',
+        name: 'LanShare',
+        // LocalSend 协议兼容（与手机上的 LocalSend App 互通）。
+        // 独立于「消息」（lanchat）与旧 LAN 实现，互不影响。
+        component: () => import('../views/lanshare/LocalSendPanel.vue'),
+      },
+      {
         path: 'messages',
         name: 'Messages',
         // 局域网聊天：移植自 DumKing/lanchat（Tauri 2 + Vue 3 + Rust）。

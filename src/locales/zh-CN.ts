@@ -25,6 +25,7 @@ export default {
     security: '安全',
     dashboard: '综合看板',
     messages: '消息',
+    lanShare: '局域网互传',
     logs: '日志聚合',
     nginx: 'Nginx',
     devTools: '开发工具',
