@@ -9,8 +9,8 @@
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { openPath } from '@tauri-apps/plugin-opener'
 
 interface LocalSendStatus {
   running: boolean
@@ -28,6 +28,16 @@ interface ReceivedFile {
   senderAlias: string
   senderIp: string
   receivedAt: number
+  fileType?: string
+}
+
+/** 文本消息（手机端「发送消息」实际是发 text/plain） */
+interface TextMessage {
+  id: string
+  content: string
+  senderIp: string
+  receivedAt: number
+  path: string
 }
 
 interface PeerLite {
@@ -45,6 +55,11 @@ const loading = ref(false)
 const error = ref('')
 const aliasDraft = ref('')
 const pinDraft = ref('')
+/** 当前弹窗展示的文本消息 */
+const activeText = ref<TextMessage | null>(null)
+const copied = ref(false)
+const sending = ref(false)
+const sendResult = ref('')
 
 const unlisteners: UnlistenFn[] = []
 
@@ -98,10 +113,74 @@ async function savePin() {
 
 async function openFile(path: string) {
   try {
-    await openPath(path)
+    await invoke('localsend_open_file', { path })
   } catch (e) {
     error.value = String(e)
   }
+}
+
+async function revealFile(path: string) {
+  try {
+    await invoke('localsend_reveal_file', { path })
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+/** 打开文本消息弹窗（消息类内容直接展示，不让用户去磁盘找文件） */
+async function showText(id: string) {
+  try {
+    activeText.value = await invoke<TextMessage>('localsend_read_text', { id })
+    copied.value = false
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+async function copyText() {
+  if (!activeText.value) return
+  try {
+    await navigator.clipboard.writeText(activeText.value.content)
+    copied.value = true
+    setTimeout(() => (copied.value = false), 1600)
+  } catch {
+    // 剪贴板 API 可能被拒，退回手动选中提示
+    error.value = '复制失败，请手动选中文本复制'
+  }
+}
+
+/** 选择文件并发送给指定设备 */
+async function pickAndSend(peer: PeerLite) {
+  const picked = await openDialog({ multiple: true, title: '选择要发送的文件' })
+  if (!picked) return
+  const paths = Array.isArray(picked) ? picked : [picked]
+  if (paths.length === 0) return
+
+  sending.value = true
+  sendResult.value = ''
+  try {
+    const r = await invoke<{ success: boolean; message: string }>('localsend_send_file', {
+      ip: peer.ip,
+      port: peer.port,
+      paths,
+    })
+    sendResult.value = r.message
+    if (r.success) {
+      setTimeout(() => (sendResult.value = ''), 4000)
+    }
+  } catch (e) {
+    sendResult.value = `发送失败: ${e}`
+  } finally {
+    sending.value = false
+  }
+}
+
+/** 判断某条记录是否是文本消息 */
+function isText(rec: ReceivedFile): boolean {
+  const ft = (rec.fileType || '').toLowerCase()
+  const name = rec.fileName.toLowerCase()
+  const textish = ft.startsWith('text/') || name.endsWith('.txt') || name.endsWith('.md') || !ft
+  return textish && rec.size <= 64 * 1024
 }
 
 function formatSize(bytes: number): string {
@@ -122,6 +201,13 @@ onMounted(async () => {
     await listen<ReceivedFile>('localsend-file-received', (ev) => {
       files.value = [ev.payload, ...files.value].slice(0, 200)
       void refresh()
+    }),
+  )
+  unlisteners.push(
+    await listen<TextMessage>('localsend-text-received', (ev) => {
+      // 收到文本立即弹窗展示（这是消息，不是文件）
+      activeText.value = ev.payload
+      copied.value = false
     }),
   )
   unlisteners.push(
@@ -211,6 +297,7 @@ onUnmounted(() => {
         局域网发现的设备
         <span class="count-badge">{{ peers.length }}</span>
       </h3>
+      <p v-if="sendResult" class="send-result">{{ sendResult }}</p>
       <p v-if="peers.length === 0" class="empty-hint">
         暂无。请确认手机与电脑在同一 Wi-Fi，且手机 App 已打开。
       </p>
@@ -219,6 +306,9 @@ onUnmounted(() => {
           <span class="peer-icon">{{ p.deviceType === 'mobile' ? '📱' : '💻' }}</span>
           <span class="peer-alias">{{ p.alias }}</span>
           <span class="peer-ip font-mono">{{ p.ip }}:{{ p.port }}</span>
+          <button class="btn-send" :disabled="sending" @click="pickAndSend(p)">
+            {{ sending ? '发送中…' : '发送文件' }}
+          </button>
         </li>
       </ul>
     </section>
@@ -232,17 +322,49 @@ onUnmounted(() => {
       <p v-if="files.length === 0" class="empty-hint">还没有收到文件。</p>
       <ul v-else class="file-list">
         <li v-for="f in files" :key="f.id" class="file-row">
+          <span class="file-kind">{{ isText(f) ? '💬' : '📄' }}</span>
           <div class="file-main">
-            <span class="file-name">{{ f.fileName }}</span>
+            <span class="file-name">{{ isText(f) ? '文本消息' : f.fileName }}</span>
             <span class="file-meta">
-              {{ formatSize(f.size) }} · 来自 {{ f.senderAlias || f.senderIp }} ·
-              {{ formatTime(f.receivedAt) }}
+              {{ isText(f) ? formatSize(f.size) : formatSize(f.size) }} · 来自
+              {{ f.senderAlias || f.senderIp }} · {{ formatTime(f.receivedAt) }}
             </span>
           </div>
-          <button class="btn-ghost-sm" @click="openFile(f.path)">打开</button>
+          <button v-if="isText(f)" class="btn-ghost-sm" @click="showText(f.id)">查看</button>
+          <template v-else>
+            <button class="btn-ghost-sm" @click="openFile(f.path)">打开</button>
+            <button class="btn-ghost-sm" @click="revealFile(f.path)">定位</button>
+          </template>
         </li>
       </ul>
     </section>
+
+    <!-- 文本消息弹窗（手机发的「消息」在这里展示，可复制） -->
+    <div v-if="activeText" class="modal-mask" @click.self="activeText = null">
+      <div class="modal-box">
+        <div class="modal-head">
+          <div class="modal-title">
+            <span class="modal-icon">💬</span>
+            <span>收到的文本消息</span>
+          </div>
+          <button class="modal-close" @click="activeText = null">✕</button>
+        </div>
+
+        <div class="modal-meta">
+          来自 {{ activeText.senderIp }} · {{ formatTime(activeText.receivedAt) }}
+        </div>
+
+        <div class="modal-content">{{ activeText.content }}</div>
+
+        <div class="modal-actions">
+          <button class="btn-primary" @click="copyText">
+            {{ copied ? '✓ 已复制' : '复制内容' }}
+          </button>
+          <button class="btn-outline" @click="revealFile(activeText.path)">在文件夹中显示</button>
+          <button class="btn-outline" @click="activeText = null">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -480,5 +602,123 @@ onUnmounted(() => {
 
 .font-mono {
   font-family: var(--font-mono, monospace);
+}
+
+.file-kind {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.btn-send {
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  background: color-mix(in oklab, var(--color-primary) 14%, transparent);
+  color: var(--color-primary);
+  border: 1px solid color-mix(in oklab, var(--color-primary) 32%, transparent);
+  flex-shrink: 0;
+}
+.btn-send:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-primary) 24%, transparent);
+}
+.btn-send:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.send-result {
+  font-size: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  margin: 0 0 10px;
+  background: color-mix(in oklab, var(--color-info) 14%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-info) 32%, transparent);
+}
+
+/* 文本消息弹窗 */
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in oklab, #000 55%, transparent);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 200;
+  padding: 24px;
+}
+
+.modal-box {
+  width: min(620px, 100%);
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-base-100);
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 16%, transparent);
+  border-radius: 14px;
+  box-shadow: 0 18px 48px color-mix(in oklab, #000 40%, transparent);
+  overflow: hidden;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
+}
+
+.modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.modal-icon {
+  font-size: 16px;
+}
+
+.modal-close {
+  background: transparent;
+  border: none;
+  font-size: 15px;
+  cursor: pointer;
+  opacity: 0.55;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.modal-close:hover {
+  opacity: 1;
+  background: color-mix(in oklab, var(--color-base-content) 8%, transparent);
+}
+
+.modal-meta {
+  padding: 10px 18px 0;
+  font-size: 11px;
+  opacity: 0.55;
+}
+
+.modal-content {
+  margin: 10px 18px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--color-base-200) 70%, transparent);
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+  max-height: 46vh;
+  user-select: text;
+}
+
+.modal-actions {
+  display: flex;
+  gap: 8px;
+  padding: 12px 18px 16px;
+  justify-content: flex-end;
 }
 </style>

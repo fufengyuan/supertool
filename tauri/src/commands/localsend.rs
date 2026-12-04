@@ -198,6 +198,172 @@ pub fn localsend_reveal_file(state: State<'_, LocalSendState>, path: String) -> 
     }
 }
 
+
+/// 发送结果。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendResult {
+    pub success: bool,
+    pub message: String,
+}
+
+/// 向指定设备发送文件（我们作为 HTTP 客户端，对方是服务器）。
+///
+/// 流程与接收对称：
+/// 1. `POST /api/localsend/v2/prepare-upload` 交元数据 → 对方返回 sessionId + token
+/// 2. `POST /api/localsend/v2/upload?sessionId&fileId&token` 传二进制
+///
+/// 失败常见原因：对方拒绝了请求（403）、对方没在监听（连接失败）、
+/// 端口不对（用宣告里带的 port）。
+#[tauri::command]
+pub async fn localsend_send_file(
+    state: State<'_, LocalSendState>,
+    ip: String,
+    port: u16,
+    paths: Vec<String>,
+) -> Result<SendResult, String> {
+    if paths.is_empty() {
+        return Ok(SendResult {
+            success: false,
+            message: "没有选择文件".to_string(),
+        });
+    }
+
+    // 组装元数据
+    let mut files_json = serde_json::Map::new();
+    let mut local_files: Vec<(String, String, Vec<u8>)> = Vec::new();
+    for (idx, path) in paths.iter().enumerate() {
+        let p = std::path::Path::new(path);
+        let data = std::fs::read(p).map_err(|e| format!("读取 {} 失败: {}", path, e))?;
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("file{}", idx));
+        let id = format!("f{}", idx);
+        let mime = guess_mime(&name);
+        files_json.insert(
+            id.clone(),
+            serde_json::json!({
+                "id": id,
+                "fileName": name,
+                "size": data.len(),
+                "fileType": mime,
+            }),
+        );
+        local_files.push((id, name, data));
+    }
+
+    let dev = state.service.device_info();
+    let body = serde_json::json!({
+        "info": {
+            "alias": dev.alias,
+            "version": dev.version,
+            "deviceModel": null,
+            "deviceType": dev.device_type.map(|t| format!("{:?}", t).to_lowercase()),
+            "fingerprint": dev.fingerprint,
+            "port": dev.port,
+            "protocol": "http",
+        },
+        "files": files_json,
+    });
+
+    let base = format!("http://{}:{}", ip, port);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+
+    // ① prepare-upload
+    let resp = client
+        .post(format!("{}/api/localsend/v2/prepare-upload", base))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("连接对方失败（IP/端口是否正确？对方 App 是否打开？）: {}", e))?;
+
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        return Ok(SendResult {
+            success: false,
+            message: "对方拒绝了这次传输（可能对方点了拒绝，或需要在手机上确认）".to_string(),
+        });
+    }
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Ok(SendResult {
+            success: false,
+            message: format!("对方返回错误 {}: {}", code, text.chars().take(200).collect::<String>()),
+        });
+    }
+
+    let prep: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析对方响应失败: {}", e))?;
+    let session_id = prep["sessionId"].as_str().unwrap_or("").to_string();
+    if session_id.is_empty() {
+        return Ok(SendResult {
+            success: false,
+            message: "对方未返回 sessionId".to_string(),
+        });
+    }
+
+    // ② 逐个 upload
+    let mut ok = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for (id, name, data) in &local_files {
+        let token = prep["files"][id].as_str().unwrap_or("");
+        if token.is_empty() {
+            failed.push(format!("{}（对方未授权）", name));
+            continue;
+        }
+        let url = format!(
+            "{}/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
+            base, session_id, id, token
+        );
+        match client
+            .post(&url)
+            .header("Content-Type", "application/octet-stream")
+            .body(data.clone())
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => ok += 1,
+            Ok(r) => failed.push(format!("{}（HTTP {}）", name, r.status())),
+            Err(e) => failed.push(format!("{}（{}）", name, e)),
+        }
+    }
+
+    let message = if failed.is_empty() {
+        format!("已发送 {} 个文件", ok)
+    } else {
+        format!("成功 {} 个，失败 {} 个: {}", ok, failed.len(), failed.join("; "))
+    };
+    Ok(SendResult {
+        success: failed.is_empty(),
+        message,
+    })
+}
+
+/// 按扩展名猜 MIME（LocalSend 用它显示图标）。
+fn guess_mime(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSendStatus {

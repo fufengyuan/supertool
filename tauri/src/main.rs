@@ -1219,6 +1219,7 @@ fn main() {
             commands::localsend::localsend_read_text,
             commands::localsend::localsend_open_file,
             commands::localsend::localsend_reveal_file,
+            commands::localsend::localsend_send_file,
             // ===== lanchat（移植自 DumKing/lanchat，112 个命令）=====
             commands::lanchat_bridge::lc_refresh_update_proxy,
             commands::lanchat_bridge::lc_get_platform_info,
