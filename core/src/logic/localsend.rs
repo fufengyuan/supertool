@@ -752,6 +752,13 @@ pub fn percent_decode(s: &str) -> String {
 
 /// 路由处理结果。
 pub enum Routing {
+    /// 别的设备来登记（/register）：已有设备信息，调用方应推给前端；
+    /// 同时按 LocalSend 规范回复本机设备信息。
+    Register {
+        info: DeviceInfo,
+        peer_ip: IpAddr,
+        response: HttpResponse,
+    },
     /// 立即返回响应
     Respond(HttpResponse),
     /// 需要接收文件流（附带落盘路径与期望大小）
@@ -786,20 +793,25 @@ pub fn route(
     }
 
     // POST /api/localsend/v2/register —— 别的设备来登记（发现流程）
+    //
+    // ★ 2026-12-04 修：原实现只写日志、没有把设备信息推给前端，
+    //   导致手机上明明已经在广播（日志能刷出「设备登记」），
+    //   但界面「局域网发现的设备」永远为空 —— 用户看到的就是这个现象。
     if p.ends_with("/register") {
-        if let Ok(info) = serde_json::from_slice::<DeviceInfo>(&req.body) {
-            log::info!(
-                "[LocalSend] 设备登记: {} ({}) from {}",
-                info.alias,
-                info.fingerprint,
-                peer_ip
-            );
-        }
         let dev = service.device_info();
-        return Routing::Respond(HttpResponse::json(
+        let response = HttpResponse::json(
             200,
             &serde_json::to_value(&dev).unwrap_or_else(|_| serde_json::json!({})),
-        ));
+        );
+        return match serde_json::from_slice::<DeviceInfo>(&req.body) {
+            Ok(info) => Routing::Register {
+                info,
+                peer_ip,
+                response,
+            },
+            // 报文不合法仍要回本机信息（否则对方认为我们离线），只是没有对端可上报
+            Err(_) => Routing::Respond(response),
+        };
     }
 
     // POST /api/localsend/v2/prepare-upload
@@ -965,6 +977,38 @@ mod http_tests {
         match r {
             Routing::Respond(resp) => assert_eq!(resp.status, 403),
             _ => panic!("无效会话应 403"),
+        }
+    }
+
+    /// ★ 回归防护（2026-12-04 用户实测缺陷）：
+    /// `/register` 必须把对端设备信息**返回给调用方**去推前端，
+    /// 而不是只写日志。原实现只 `log::info!`，导致手机上明明在广播
+    /// （日志能刷出「设备登记」），界面「局域网发现的设备」却永远为空。
+    #[test]
+    fn register_returns_peer_info_for_ui() {
+        let (s, _d) = mk_service();
+        let body = serde_json::json!({
+            "alias": "符风圆的 macmini",
+            "version": "2.0",
+            "deviceModel": "Mac mini",
+            "deviceType": "desktop",
+            "fingerprint": "abc123",
+            "port": 53317,
+            "protocol": "http"
+        });
+        let r = route(
+            &s,
+            &req("POST", "/api/localsend/v2/register", serde_json::to_vec(&body).unwrap()),
+            "192.168.1.35".parse().unwrap(),
+            None,
+        );
+        match r {
+            Routing::Register { info, peer_ip, response } => {
+                assert_eq!(info.alias, "符风圆的 macmini", "必须带回对端名字供界面显示");
+                assert_eq!(peer_ip.to_string(), "192.168.1.35", "必须带回对端 IP");
+                assert_eq!(response.status, 200, "同时要回 200 + 本机信息给对端");
+            }
+            _ => panic!("/register 必须返回 Register 变体（否则前端收不到设备）"),
         }
     }
 

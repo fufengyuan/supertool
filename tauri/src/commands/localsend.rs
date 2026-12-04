@@ -615,6 +615,21 @@ async fn handle_http_connection(
         supertool_core::logic::localsend::Routing::Respond(resp) => {
             write_response(stream, &resp).await?;
         }
+        supertool_core::logic::localsend::Routing::Register {
+            info,
+            response,
+            peer_ip: reg_ip,
+        } => {
+            // 已有设备来登记：推给前端（这是"局域网发现的设备"的来源之一）
+            let peer = PeerLite::from_device(&info, reg_ip.to_string());
+            log::info!(
+                "[LocalSend] 设备登记: {} @ {}",
+                info.alias,
+                reg_ip
+            );
+            let _ = app.emit("localsend-peer-found", &peer);
+            write_response(stream, &response).await?;
+        }
         supertool_core::logic::localsend::Routing::ReceiveFile {
             path,
             expected_size,
@@ -808,6 +823,7 @@ async fn start_udp_discovery(
     });
 
     // 接收循环
+    let svc_for_reply = service.clone();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match socket.recv_from(&mut buf).await {
@@ -824,6 +840,36 @@ async fn start_udp_discovery(
                     );
                     let peer = PeerLite::from_device(&info, addr.ip().to_string());
                     let _ = app.emit("localsend-peer-found", &peer);
+
+                    // ★ 按协议规范主动回复 register：对方靠这一步把我们加入它的设备列表。
+                    //   只广播不回复的话，我们能看见手机、手机看不见我们（用户反馈的另一面）。
+                    let our_dev = svc_for_reply.device_info();
+                    let url = format!("http://{}:{}/api/localsend/v2/register", addr.ip(), info.port);
+                    let body = serde_json::json!({
+                        "alias": our_dev.alias,
+                        "version": our_dev.version,
+                        "deviceModel": null,
+                        "deviceType": "desktop",
+                        "fingerprint": our_dev.fingerprint,
+                        "port": our_dev.port,
+                        "protocol": "http",
+                        "download": false,
+                    });
+                    let u = url.clone();
+                    tokio::spawn(async move {
+                        if let Ok(client) = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(3))
+                            .build()
+                        {
+                            match client.post(&u).json(&body).send().await {
+                                Ok(r) if r.status().is_success() => {
+                                    log::info!("[LocalSend] 已回复 register 给 {}", u);
+                                }
+                                Ok(r) => log::warn!("[LocalSend] register 回复被拒: {}", r.status()),
+                                Err(e) => log::debug!("[LocalSend] register 回复失败: {}", e),
+                            }
+                        }
+                    });
                 }
             }
             Err(e) => {
