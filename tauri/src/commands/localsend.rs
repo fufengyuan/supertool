@@ -524,6 +524,117 @@ pub async fn localsend_send_clipboard(
     localsend_send_text(state, ip, port, protocol, content).await
 }
 
+
+// ============================================================================
+// 剪贴板读取（供「粘贴上传」「剪贴板自动识别」使用）
+// ============================================================================
+
+/// 剪贴板内容快照。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardContent {
+    /// text 或 image
+    pub kind: String,
+    /// 文本内容（kind=text 时有效）
+    pub text: String,
+    /// 临时文件路径（kind=image 时有效，已写入磁盘供发送）
+    pub path: String,
+    /// 文件字节数（kind=image 时有效）
+    pub size: u64,
+    /// 建议的文件名
+    pub file_name: String,
+}
+
+/// 读取系统剪贴板，识别是文本还是图片，写入临时文件供发送。
+///
+/// **为什么要落到临时文件**：LocalSend 的发送流程只接受文件路径
+/// （prepare-upload 要 size/fileName/fileType），剪贴板里的图片没有路径，
+/// 必须先落盘。文本则不需要落盘，直接返回内容。
+///
+/// 用 macOS 的 `pbpaste`/`osascript` 而不是引新依赖：
+/// 项目里 arboard 只是间接依赖（不能直接用），而读剪贴板图片的原生 API
+/// 各平台差异大，用系统命令最省事且可控。
+#[tauri::command]
+pub async fn localsend_read_clipboard() -> Result<ClipboardContent, String> {
+    let tmp_dir = std::env::temp_dir().join("supertool-localsend-out");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // ① 先看剪贴板里有没有图片（图片优先：用户复制截图时通常只想发图）
+    #[cfg(target_os = "macos")]
+    {
+        // osascript 检查剪贴板类型
+        let check = std::process::Command::new("osascript")
+            .args(["-e", "clipboard info"])
+            .output();
+        if let Ok(out) = check {
+            let info = String::from_utf8_lossy(&out.stdout);
+            if info.contains("PNG") || info.contains("TIFF") || info.contains("picture") {
+                // 用 osascript 把剪贴板图片存成 PNG
+                let base = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let file_name = format!("clipboard_{}.png", base);
+                let path = tmp_dir.join(&file_name);
+                let script = format!(
+                    r#"set theFile to (open for access POSIX file "{}" with write permission)
+                    try
+                      write (the clipboard as «class PNGf») to theFile
+                    end try
+                    close access theFile"#,
+                    path.display()
+                );
+                let saved = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .output();
+                if saved.map(|o| o.status.success()).unwrap_or(false) {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.len() > 0 {
+                            return Ok(ClipboardContent {
+                                kind: "image".to_string(),
+                                text: String::new(),
+                                path: path.to_string_lossy().to_string(),
+                                size: meta.len(),
+                                file_name,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ② 再取文本
+    #[cfg(target_os = "macos")]
+    let text_out = std::process::Command::new("pbpaste").output();
+    #[cfg(target_os = "windows")]
+    let text_out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .output();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let text_out = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .output();
+
+    let text = text_out
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    if text.trim().is_empty() {
+        return Err("剪贴板是空的（没有文本或图片）".to_string());
+    }
+
+    Ok(ClipboardContent {
+        kind: "text".to_string(),
+        text,
+        path: String::new(),
+        size: 0,
+        file_name: String::new(),
+    })
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSendStatus {

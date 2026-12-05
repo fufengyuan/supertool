@@ -11,6 +11,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import SvgIcon from '../../components/ui/SvgIcon.vue'
 
 interface LocalSendStatus {
@@ -57,6 +58,20 @@ const status = ref<LocalSendStatus | null>(null)
 const page = ref<'send' | 'receive' | 'settings'>('send')
 /** 自动启动进行中（用于界面提示，避免用户以为没反应） */
 const autoStarting = ref(false)
+/** 拖拽悬停中（高亮提示） */
+const dragOver = ref(false)
+/** 剪贴板识别出的内容（等待用户确认） */
+interface ClipSnapshot {
+  kind: 'text' | 'image'
+  text: string
+  path: string
+  size: number
+  fileName: string
+}
+const clipPending = ref<ClipSnapshot | null>(null)
+const clipBusy = ref(false)
+/** 拖入的待发送文件（等待确认） */
+const droppedFiles = ref<string[]>([])
 const files = ref<ReceivedFile[]>([])
 const peers = ref<PeerLite[]>([])
 const loading = ref(false)
@@ -286,6 +301,108 @@ async function sendClipboard() {
   )
 }
 
+// ============================================================================
+// 拖拽 / 粘贴 / 剪贴板识别
+// ============================================================================
+
+/** 读取剪贴板并弹出确认框（不直接发送 —— 用户要先确认内容对不对） */
+async function detectClipboard() {
+  if (clipBusy.value) return
+  clipBusy.value = true
+  try {
+    const snap = await invoke<ClipSnapshot>('localsend_read_clipboard')
+    if (!snap || (snap.kind === 'text' && !snap.text.trim())) {
+      error.value = '剪贴板是空的'
+      return
+    }
+    clipPending.value = snap
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    clipBusy.value = false
+  }
+}
+
+/** 确认发送剪贴板内容 */
+async function confirmClipboardSend() {
+  const snap = clipPending.value
+  if (!snap) return
+  clipPending.value = null
+  if (snap.kind === 'image') {
+    // 图片已落盘，走文件发送流程
+    await doSend('file', (peer) =>
+      invoke('localsend_send_file', {
+        ip: peer.ip,
+        port: peer.port,
+        protocol: peer.protocol ?? 'http',
+        paths: [snap.path],
+      }),
+    )
+  } else {
+    await doSend('text', (peer) =>
+      invoke('localsend_send_text', {
+        ip: peer.ip,
+        port: peer.port,
+        protocol: peer.protocol ?? 'http',
+        text: snap.text,
+      }),
+    )
+  }
+}
+
+/** 处理拖入的文件（先让用户确认） */
+function handleDroppedFiles(paths: string[]) {
+  if (paths.length === 0) return
+  droppedFiles.value = paths
+}
+
+/** 确认发送拖入的文件 */
+async function confirmDroppedSend() {
+  const paths = droppedFiles.value
+  if (paths.length === 0) return
+  droppedFiles.value = []
+  await doSend('file', (peer) =>
+    invoke('localsend_send_file', {
+      ip: peer.ip,
+      port: peer.port,
+      protocol: peer.protocol ?? 'http',
+      paths,
+    }),
+  )
+}
+
+/** 从粘贴事件里提取文件路径（Tauri 的 WebView 在 paste 时可能带 files） */
+function pathsFromPasteEvent(ev: ClipboardEvent): string[] {
+  const out: string[] = []
+  const items = ev.clipboardData?.items
+  if (!items) return out
+  for (const item of Array.from(items)) {
+    if (item.kind === 'file') {
+      const f = item.getAsFile()
+      // Tauri WebView 里 File 可能带 path 属性（非标准，但 webkit 有）
+      const anyFile = f as unknown as { path?: string }
+      if (anyFile?.path) out.push(anyFile.path)
+    }
+  }
+  return out
+}
+
+/** 全局粘贴监听 */
+function onWindowPaste(ev: ClipboardEvent) {
+  // 输入框内粘贴不拦截（用户可能只是在打字）
+  const target = ev.target as HTMLElement | null
+  if (target && /^(INPUT|TEXTAREA)$/.test(target.tagName)) return
+
+  const paths = pathsFromPasteEvent(ev)
+  if (paths.length > 0) {
+    // 剪贴板里是文件（从访达复制的）→ 走文件发送确认
+    handleDroppedFiles(paths)
+  } else {
+    // 否则读系统剪贴板（文本或图片）
+    void detectClipboard()
+  }
+}
+
 /** 判断某条记录是否是文本消息 */
 function isText(rec: ReceivedFile): boolean {
   const ft = (rec.fileType || '').toLowerCase()
@@ -351,10 +468,34 @@ onMounted(async () => {
       autoStarting.value = false
     }
   }
+
+  // ── 拖拽上传（Tauri 原生事件，比 HTML5 drag 可靠：能拿到真实路径）──
+  try {
+    const win = getCurrentWebviewWindow()
+    const unlistenDrag = await win.onDragDropEvent(({ payload }) => {
+      if (payload.type === 'enter' || payload.type === 'over') {
+        dragOver.value = true
+      } else if (payload.type === 'drop') {
+        dragOver.value = false
+        const paths = (payload as { paths?: string[] }).paths
+        if (paths && paths.length > 0) handleDroppedFiles(paths)
+      } else if (payload.type === 'leave') {
+        dragOver.value = false
+      }
+    })
+    unlisteners.push(unlistenDrag)
+  } catch (e) {
+    // 拖拽不可用不影响其它功能
+    console.warn('[lanshare] 拖拽监听注册失败', e)
+  }
+
+  // ── 粘贴上传（Cmd/Ctrl+V）──
+  window.addEventListener('paste', onWindowPaste)
 })
 
 onUnmounted(() => {
   for (const un of unlisteners) un()
+  window.removeEventListener('paste', onWindowPaste)
 })
 </script>
 
@@ -412,6 +553,18 @@ onUnmounted(() => {
           <SvgIcon name="clipboard" :size="26" />
           <span class="ls-sendlabel">{{ sendingKind === 'clipboard' ? '发送中…' : '剪贴板' }}</span>
         </button>
+      </div>
+
+      <!-- 拖拽 / 粘贴 提示区 -->
+      <div class="ls-dropzone" :class="{ active: dragOver }">
+        <SvgIcon name="upload" :size="18" />
+        <span v-if="dragOver">松开即可发送</span>
+        <span v-else>
+          把文件拖到这里，或按 <kbd>⌘V</kbd> 粘贴
+          <button class="ls-linkbtn" :disabled="clipBusy" @click="detectClipboard">
+            {{ clipBusy ? '读取中…' : '识别剪贴板' }}
+          </button>
+        </span>
       </div>
 
       <div class="ls-peershead">
@@ -547,6 +700,67 @@ onUnmounted(() => {
 
     <!-- 错误提示 -->
     <p v-if="error" class="ls-error">{{ error }}</p>
+
+    <!-- 剪贴板识别确认弹窗（自动读取后让用户确认，不直接发送） -->
+    <div
+      v-if="clipPending"
+      class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000] p-6"
+      @click.self="clipPending = null"
+    >
+      <div class="bg-base-100 rounded-xl shadow-2xl w-full max-w-[560px] flex flex-col overflow-hidden border border-base-300">
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-base-300">
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <SvgIcon :name="clipPending.kind === 'image' ? 'image' : 'fileText'" :size="15" />
+            <span>检测到剪贴板{{ clipPending.kind === 'image' ? '图片' : '文本' }}</span>
+          </div>
+          <button class="btn btn-ghost btn-xs" @click="clipPending = null">✕</button>
+        </div>
+
+        <div class="px-5 py-4 text-sm">
+          <template v-if="clipPending.kind === 'image'">
+            <p class="opacity-70 mb-2">图片已保存到临时文件，确认后发送：</p>
+            <p class="font-mono text-xs opacity-60 break-all">
+              {{ clipPending.fileName }}（{{ formatSize(clipPending.size) }}）
+            </p>
+          </template>
+          <template v-else>
+            <p class="opacity-70 mb-2">文本预览（前 300 字）：</p>
+            <pre class="whitespace-pre-wrap break-words text-xs leading-relaxed bg-base-200 rounded-lg p-3 max-h-[240px] overflow-y-auto select-text">{{ clipPending.text.slice(0, 300) }}{{ clipPending.text.length > 300 ? '…' : '' }}</pre>
+          </template>
+        </div>
+
+        <div class="flex gap-2 justify-end px-5 pb-4">
+          <button class="btn btn-primary btn-sm" @click="confirmClipboardSend">发送</button>
+          <button class="btn btn-outline btn-sm" @click="clipPending = null">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 拖入文件确认弹窗 -->
+    <div
+      v-if="droppedFiles.length > 0"
+      class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000] p-6"
+      @click.self="droppedFiles = []"
+    >
+      <div class="bg-base-100 rounded-xl shadow-2xl w-full max-w-[560px] flex flex-col overflow-hidden border border-base-300">
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-base-300">
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <SvgIcon name="file" :size="15" />
+            <span>准备发送 {{ droppedFiles.length }} 个文件</span>
+          </div>
+          <button class="btn btn-ghost btn-xs" @click="droppedFiles = []">✕</button>
+        </div>
+        <ul class="px-5 py-3 max-h-[260px] overflow-y-auto text-xs space-y-1">
+          <li v-for="f in droppedFiles" :key="f" class="font-mono opacity-70 break-all">
+            {{ f.split('/').pop() }}
+          </li>
+        </ul>
+        <div class="flex gap-2 justify-end px-5 pb-4">
+          <button class="btn btn-primary btn-sm" @click="confirmDroppedSend">发送</button>
+          <button class="btn btn-outline btn-sm" @click="droppedFiles = []">取消</button>
+        </div>
+      </div>
+    </div>
 
     <!-- 文本输入弹窗 -->
     <div
@@ -753,6 +967,59 @@ onUnmounted(() => {
 .ls-sendlabel {
   font-size: 13px;
   font-weight: 500;
+}
+
+/* ── 拖拽 / 粘贴区 ── */
+.ls-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  border-radius: 11px;
+  border: 1.5px dashed color-mix(in oklab, currentColor 20%, transparent);
+  background: color-mix(in oklab, currentColor 3%, transparent);
+  font-size: 12.5px;
+  opacity: 0.7;
+  transition: all 0.16s;
+  text-align: center;
+  flex-wrap: wrap;
+}
+.ls-dropzone.active {
+  opacity: 1;
+  border-color: var(--color-primary);
+  border-style: solid;
+  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+  transform: scale(1.01);
+}
+.ls-dropzone kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  margin: 0 2px;
+  font-size: 11px;
+  font-family: inherit;
+  border-radius: 4px;
+  border: 1px solid color-mix(in oklab, currentColor 22%, transparent);
+  background: color-mix(in oklab, currentColor 7%, transparent);
+}
+.ls-linkbtn {
+  margin-left: 6px;
+  padding: 2px 9px;
+  font-size: 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid color-mix(in oklab, var(--color-primary) 35%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
+  color: var(--color-primary);
+}
+.ls-linkbtn:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-primary) 20%, transparent);
+}
+.ls-linkbtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* ── 附近的设备 ── */
