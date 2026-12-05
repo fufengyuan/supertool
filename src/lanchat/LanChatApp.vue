@@ -5545,7 +5545,13 @@ async function handleIncomingNudge(nudge: Nudge) {
   if (peer) await store.openDirect(peer);
   else await store.selectConversation(nudge.sender_device_id);
   await store.addSystemNotice(nudge.sender_device_id, `${nudge.sender_nickname} 抖了一下你`);
-  await api.revealAndShakeMainWindow().catch(() => undefined);
+  // ★ 不要把错误静默吞掉（原实现 .catch(() => undefined)）：
+  //   抖不动时用户完全无从判断是实现没生效还是命令报错。
+  try {
+    await api.revealAndShakeMainWindow();
+  } catch (err) {
+    console.warn("[lanchat] 窗口抖动失败", err);
+  }
 }
 async function acceptIncomingCall() {
   const signal = incomingCallSignal.value;

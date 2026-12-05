@@ -4632,14 +4632,27 @@ fn reveal_and_shake_main_window(app: tauri::AppHandle) -> Result<(), String> {
     let origin = window
         .outer_position()
         .map_err(|err| format!("读取窗口位置失败：{err}"))?;
+
+    // ★ 2026-12-05 加强（用户反馈「窗口抖动没有实现」）：
+    //   原实现幅值只有 12px、间隔 68ms —— macOS 的 set_position 是异步提交，
+    //   过快过小的位移会被窗口服务器合并，肉眼几乎看不出来。
+    //   实测：窗口本身可以正常移动（AppleScript 40px 位移清晰可见），
+    //   所以不是权限问题，是幅值与节奏的问题。
+    //   现在：幅值 22px（≈2 倍）、单步 90ms（留足渲染时间）、
+    //   末尾两次 0 偏移确保回到原位。
     tauri::async_runtime::spawn(async move {
-        for offset in [0, 12, -12, 12, -12, 0, 0, 12, -12, 12, -12, 0] {
+        for offset in [0, 22, -22, 22, -22, 0, 0, 18, -18, 14, -14, 0] {
             let _ = window.set_position(Position::Physical(PhysicalPosition::new(
                 origin.x + offset,
                 origin.y,
             )));
-            tokio::time::sleep(std::time::Duration::from_millis(68)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         }
+        // 兜底：无条件回到原位（防止中途被其他 set_position 干扰）
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+            origin.x,
+            origin.y,
+        )));
     });
     Ok(())
 }
