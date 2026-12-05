@@ -5,7 +5,7 @@
  * 协议说明：LocalSend 是开源局域网传输协议，手机端装现成 App 即可，
  * 我们只做兼容实现（UDP 组播发现 + HTTP 接收）。
  *
- * 挂在「局域网协作」入口下（原局域网功能的位置）。
+ * 挂在消息页的「文件互传」入口下。
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'

@@ -7662,7 +7662,7 @@ async function closeWindow() {
               @click="openSection('lanshare')"
             >
               <SvgIcon name="wifi" :size="16" />
-              <span>局域网互传</span>
+              <span>文件互传</span>
             </button>
             <button
               class="tab-item"
@@ -7920,7 +7920,7 @@ async function closeWindow() {
             <button class="pane-resize-handle left-list" type="button" aria-label="拖动调整列表宽度" title="拖动调整宽度" @mousedown="startPaneResize('list', $event)"></button>
           </NLayoutSider>
           <NLayout class="content-panel">
-            <!-- 局域网互传（LocalSend 协议，与手机 App 互通）。
+            <!-- 文件互传（LocalSend 协议，与手机 App 互通）。
                  合并到消息页作为子菜单，不再单独占一个侧栏入口。 -->
             <section v-if="activeSection === 'lanshare'" class="lanshare-view">
               <LocalSendPanel />
