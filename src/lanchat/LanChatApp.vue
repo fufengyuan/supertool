@@ -10665,13 +10665,36 @@ async function closeWindow() {
   min-height: 0;
 }
 /* 覆盖 100vw / 100vh：改为撑满宿主容器 */
+/* ★ 关键：.desktop-frame 原版写 width:100vw / height:100vh
+   （它是独立窗口应用，视口就是窗口）。装进 SuperTool 的页面内容区后，
+   100vw 是**整个窗口宽度**，而内容区左边还有主侧栏 —— 于是整体向右溢出，
+   右侧被裁掉（用户截图的现象）。
+   改成 100% 填满父容器，并按「导航栏 48px + 内容」两行分配高度
+   （36px 是原版标题栏预留，我们的导航栏是 48px）。 */
+.lanchat-host .desktop-frame {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100% !important;
+  grid-template-rows: 48px minmax(0, 1fr) !important;
+  overflow: hidden;
+}
+
+/* 列表滚动高度：原版 calc(100vh - 122px) 按视口算，容器化后必须用 flex */
+.lanchat-host .list-scroll {
+  height: auto !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+}
+
 .lanchat-host .app-shell {
   width: 100% !important;
   /* ★ 用 flex:1 撑满标签栏剩余空间，而不是 height:100%（那会溢出） */
   height: auto !important;
   flex: 1 1 auto !important;
   min-width: 0 !important;   /* 原版 min-width:1080px 在窄窗口下会横向溢出 */
-  min-height: 0 !important;
+  min-height: 0 !important;  /* 原版 min-height:604px 在矮窗口下会纵向溢出 */
+  max-height: 100% !important;
+  overflow: hidden;
 }
 /* 原版列表滚动高度按视口算（100vh-122px），这里按容器算 */
 .lanchat-host .list-scroll {
