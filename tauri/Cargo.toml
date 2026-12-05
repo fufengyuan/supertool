@@ -86,7 +86,17 @@ if-addrs = "0.13"
 socket2 = "0.5"
 hostname = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
-reqwest = { version = "0.12", features = ["json", "stream", "blocking"] }
+# ★ 必须启用 TLS feature —— LocalSend 新版（协议 2.1）默认走 HTTPS。
+# 没有 rustls-tls/native-tls 时 reqwest 遇到 https:// 会直接报
+# "error sending request"（实测：curl 能通但 reqwest 不能，就是缺这个）。
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "blocking",
+    "rustls-tls",
+    "charset",
+    "http2",
+] }
 url = "2"
 shellexpand = "3.1.2"
 lazy_static = "1.4"

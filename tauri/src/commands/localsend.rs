@@ -305,6 +305,15 @@ pub async fn localsend_send_file(
             message: "对方拒绝了这次传输（可能对方点了拒绝，或需要在手机上确认）".to_string(),
         });
     }
+    // 409 = 对方有未完成的传输会话（LocalSend 协议规定同一时间只允许一个会话）。
+    // 这是**手机端状态**，不是我们的 bug：需要在手机上把卡住的传输处理掉。
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        return Ok(SendResult {
+            success: false,
+            message: "对方有未完成的传输（HTTP 409）。请在手机上处理掉之前那个待确认/卡住的传输，然后再发一次。"
+                .to_string(),
+        });
+    }
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
