@@ -11,6 +11,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import SvgIcon from '../../components/ui/SvgIcon.vue'
 
 interface LocalSendStatus {
   running: boolean
@@ -18,6 +19,7 @@ interface LocalSendStatus {
   alias: string
   receiveDir: string
   receivedCount: number
+  fingerprint: string
 }
 
 interface ReceivedFile {
@@ -51,6 +53,8 @@ interface PeerLite {
 }
 
 const status = ref<LocalSendStatus | null>(null)
+/** 当前页：send 发送 / receive 接收 / settings 设置（对齐官方三段式） */
+const page = ref<'send' | 'receive' | 'settings'>('send')
 const files = ref<ReceivedFile[]>([])
 const peers = ref<PeerLite[]>([])
 const loading = ref(false)
@@ -66,6 +70,11 @@ const sendResult = ref('')
 const unlisteners: UnlistenFn[] = []
 
 const running = computed(() => status.value?.running ?? false)
+/** 指纹只显示前 12 位（完整值太长，界面上放不下） */
+const shortFingerprint = computed(() => {
+  const fp = status.value?.fingerprint || ''
+  return fp.length > 12 ? fp.slice(0, 12) + '…' : fp || '—'
+})
 
 async function refresh() {
   loading.value = true
@@ -329,158 +338,191 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="lanshare-root">
-    <!-- 顶部状态卡 -->
-    <section class="card-section">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">LocalSend 文件互传</h2>
-          <p class="section-desc">
-            手机装任意支持 LocalSend 协议的 App（如 LocalSend 官方 App），与本机互传文件。
-          </p>
-        </div>
-        <div class="flex items-center gap-2">
-          <span class="status-pill" :class="running ? 'is-on' : 'is-off'">
-            {{ running ? '运行中' : '未启动' }}
-          </span>
-          <button v-if="!running" class="btn-primary" :disabled="loading" @click="start">
-            {{ loading ? '启动中…' : '启动服务' }}
-          </button>
-          <button v-else class="btn-outline" :disabled="loading" @click="refresh">刷新</button>
-        </div>
-      </div>
+  <div class="ls-root">
+    <!-- 页面切换（对齐官方：发送 / 接收 / 设置） -->
+    <div class="ls-pagenav">
+      <button
+        v-for="t in [
+          { id: 'send', label: '发送', icon: 'upload' },
+          { id: 'receive', label: '接收', icon: 'download' },
+          { id: 'settings', label: '设置', icon: 'settings' },
+        ]"
+        :key="t.id"
+        class="ls-pagebtn"
+        :class="{ active: page === t.id }"
+        @click="page = t.id as 'send' | 'receive' | 'settings'"
+      >
+        <SvgIcon :name="t.icon" :size="15" />
+        <span>{{ t.label }}</span>
+      </button>
 
-      <p v-if="error" class="error-bar">{{ error }}</p>
-
-      <div v-if="status" class="info-grid">
-        <div class="info-item">
-          <span class="info-label">本机名称</span>
-          <span class="info-value">{{ status.alias }}</span>
-        </div>
-        <div class="info-item">
-          <span class="info-label">HTTP 端口</span>
-          <span class="info-value font-mono">{{ status.httpPort || '—' }}</span>
-        </div>
-        <div class="info-item">
-          <span class="info-label">接收目录</span>
-          <span class="info-value font-mono truncate" :title="status.receiveDir">
-            {{ status.receiveDir }}
-          </span>
-        </div>
-        <div class="info-item">
-          <span class="info-label">已接收</span>
-          <span class="info-value">{{ status.receivedCount }} 个文件</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- 发送（对齐 LocalSend 官方：四种类型） -->
-    <section class="card-section">
-      <div class="flex items-center justify-between mb-3">
-        <h3 class="section-title-sm" style="margin: 0">选择</h3>
-        <span v-if="selectedPeer" class="target-hint">
-          发送到：<b>{{ selectedPeer.alias }}</b>
-        </span>
-        <span v-else class="target-hint muted">请先在下方选中一个设备</span>
-      </div>
-
-      <div class="send-grid">
-        <button class="send-tile" :disabled="!!sendingKind" @click="sendFiles">
-          <span class="send-icon">📄</span>
-          <span class="send-label">{{ sendingKind === 'file' ? '发送中…' : '文件' }}</span>
-        </button>
-        <button class="send-tile" :disabled="!!sendingKind" @click="sendFolder">
-          <span class="send-icon">📁</span>
-          <span class="send-label">{{ sendingKind === 'folder' ? '发送中…' : '文件夹' }}</span>
-        </button>
-        <button class="send-tile" :disabled="!!sendingKind" @click="openTextComposer">
-          <span class="send-icon">📝</span>
-          <span class="send-label">文本</span>
-        </button>
-        <button class="send-tile" :disabled="!!sendingKind" @click="sendClipboard">
-          <span class="send-icon">📋</span>
-          <span class="send-label">{{ sendingKind === 'clipboard' ? '发送中…' : '剪贴板' }}</span>
+      <div class="ls-pagestatus">
+        <span class="ls-dot" :class="{ on: running }"></span>
+        <span>{{ running ? '运行中' : '未启动' }}</span>
+        <button v-if="!running" class="ls-startbtn" :disabled="loading" @click="start">
+          启动服务
         </button>
       </div>
-    </section>
+    </div>
 
-    <!-- 设置 -->
-    <section class="card-section">
-      <h3 class="section-title-sm">设备设置</h3>
-      <div class="settings-row">
-        <label class="setting-label">设备名称</label>
-        <input v-model="aliasDraft" class="input-box" placeholder="手机端看到的名字" />
-        <button class="btn-outline" @click="saveAlias">保存</button>
-      </div>
-      <div class="settings-row">
-        <label class="setting-label">访问 PIN</label>
-        <input
-          v-model="pinDraft"
-          class="input-box"
-          type="text"
-          placeholder="留空 = 不校验（仅局域网）"
-        />
-        <button class="btn-outline" @click="savePin">设置</button>
-      </div>
-    </section>
+    <!-- ══════════════════ 发送页 ══════════════════ -->
+    <div v-if="page === 'send'" class="ls-body">
+      <h3 class="ls-h3">选择</h3>
 
-    <!-- 发现的设备 -->
-    <section class="card-section">
-      <h3 class="section-title-sm">
-        局域网发现的设备
-        <span class="count-badge">{{ peers.length }}</span>
-      </h3>
-      <p v-if="sendResult" class="send-result">{{ sendResult }}</p>
-      <p v-if="peers.length === 0" class="empty-hint">
-        暂无。请确认手机与电脑在同一 Wi-Fi，且手机 App 已打开。
-      </p>
-      <ul v-else class="peer-list">
+      <div class="ls-sendgrid">
+        <button class="ls-sendcard" :disabled="!!sendingKind" @click="sendFiles">
+          <SvgIcon name="file" :size="26" />
+          <span class="ls-sendlabel">{{ sendingKind === 'file' ? '发送中…' : '文件' }}</span>
+        </button>
+        <button class="ls-sendcard" :disabled="!!sendingKind" @click="sendFolder">
+          <SvgIcon name="folder" :size="26" />
+          <span class="ls-sendlabel">{{ sendingKind === 'folder' ? '发送中…' : '文件夹' }}</span>
+        </button>
+        <button class="ls-sendcard" :disabled="!!sendingKind" @click="openTextComposer">
+          <SvgIcon name="fileText" :size="26" />
+          <span class="ls-sendlabel">文本</span>
+        </button>
+        <button class="ls-sendcard" :disabled="!!sendingKind" @click="sendClipboard">
+          <SvgIcon name="clipboard" :size="26" />
+          <span class="ls-sendlabel">{{ sendingKind === 'clipboard' ? '发送中…' : '剪贴板' }}</span>
+        </button>
+      </div>
+
+      <div class="ls-peershead">
+        <h3 class="ls-h3" style="margin: 0">附近的设备</h3>
+        <button class="ls-iconbtn" title="刷新" @click="refresh">
+          <SvgIcon name="refreshCw" :size="15" />
+        </button>
+      </div>
+
+      <p v-if="sendResult" class="ls-result">{{ sendResult }}</p>
+
+      <div v-if="peers.length === 0" class="ls-empty">
+        <SvgIcon name="wifi" :size="30" />
+        <p>暂无设备</p>
+        <span>请确认手机与电脑连同一 Wi-Fi，且手机 App 已打开</span>
+      </div>
+
+      <ul v-else class="ls-peerlist">
         <li
           v-for="p in peers"
           :key="p.fingerprint"
-          class="peer-row"
-          :class="{ 'is-selected': selectedPeer?.fingerprint === p.fingerprint }"
+          class="ls-peercard"
+          :class="{ selected: selectedPeer?.fingerprint === p.fingerprint }"
           @click="selectPeer(p)"
         >
-          <span class="peer-icon">{{ p.deviceType === 'mobile' ? '📱' : '💻' }}</span>
-          <div class="peer-info">
-            <span class="peer-alias">{{ p.alias }}</span>
-            <span class="peer-ip font-mono">
-              {{ p.ip }}:{{ p.port }} · {{ (p.protocol || 'http').toUpperCase() }}
+          <div class="ls-peeravatar">
+            <SvgIcon :name="p.deviceType === 'mobile' ? 'smartphone' : 'monitor'" :size="20" />
+          </div>
+          <div class="ls-peerinfo">
+            <span class="ls-peername">{{ p.alias }}</span>
+            <span class="ls-peertags">
+              <em>{{ (p.protocol || 'http').toUpperCase() }}</em>
+              <em>{{ p.deviceType === 'mobile' ? '手机' : '电脑' }}</em>
             </span>
           </div>
-          <span v-if="selectedPeer?.fingerprint === p.fingerprint" class="peer-check">✓</span>
+          <span v-if="selectedPeer?.fingerprint === p.fingerprint" class="ls-peercheck">
+            <SvgIcon name="check" :size="16" />
+          </span>
         </li>
       </ul>
-    </section>
+    </div>
 
-    <!-- 已接收文件 -->
-    <section class="card-section">
-      <h3 class="section-title-sm">
-        已接收文件
-        <span class="count-badge">{{ files.length }}</span>
-      </h3>
-      <p v-if="files.length === 0" class="empty-hint">还没有收到文件。</p>
-      <ul v-else class="file-list">
-        <li v-for="f in files" :key="f.id" class="file-row">
-          <span class="file-kind">{{ isText(f) ? '💬' : '📄' }}</span>
-          <div class="file-main">
-            <span class="file-name">{{ isText(f) ? '文本消息' : f.fileName }}</span>
-            <span class="file-meta">
-              {{ isText(f) ? formatSize(f.size) : formatSize(f.size) }} · 来自
-              {{ f.senderAlias || f.senderIp }} · {{ formatTime(f.receivedAt) }}
+    <!-- ══════════════════ 接收页 ══════════════════ -->
+    <div v-if="page === 'receive'" class="ls-body">
+      <div class="ls-infogrid">
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">本机名称</span>
+          <span class="ls-infovalue">{{ status?.alias || '—' }}</span>
+        </div>
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">HTTP 端口</span>
+          <span class="ls-infovalue">{{ status?.httpPort || '—' }}</span>
+        </div>
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">接收目录</span>
+          <span class="ls-infovalue mono" :title="status?.receiveDir">{{ status?.receiveDir || '—' }}</span>
+        </div>
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">已接收</span>
+          <span class="ls-infovalue">{{ files.length }} 个</span>
+        </div>
+      </div>
+
+      <h3 class="ls-h3">已接收文件</h3>
+
+      <div v-if="files.length === 0" class="ls-empty">
+        <SvgIcon name="inbox" :size="30" />
+        <p>还没有收到文件</p>
+        <span>手机发送时会自动出现在这里</span>
+      </div>
+
+      <ul v-else class="ls-filelist">
+        <li v-for="f in files" :key="f.id" class="ls-filerow">
+          <div class="ls-fileicon">
+            <SvgIcon :name="isText(f) ? 'fileText' : 'file'" :size="18" />
+          </div>
+          <div class="ls-fileinfo">
+            <span class="ls-filename">{{ isText(f) ? '文本消息' : f.fileName }}</span>
+            <span class="ls-filemeta">
+              {{ formatSize(f.size) }} · 来自 {{ f.senderAlias || f.senderIp }} ·
+              {{ formatTime(f.receivedAt) }}
             </span>
           </div>
-          <button v-if="isText(f)" class="btn-ghost-sm" @click="showText(f.id)">查看</button>
+          <button v-if="isText(f)" class="ls-ghostbtn" @click="showText(f.id)">查看</button>
           <template v-else>
-            <button class="btn-ghost-sm" @click="openFile(f.path)">打开</button>
-            <button class="btn-ghost-sm" @click="revealFile(f.path)">定位</button>
+            <button class="ls-ghostbtn" @click="openFile(f.path)">打开</button>
+            <button class="ls-ghostbtn" @click="revealFile(f.path)">定位</button>
           </template>
         </li>
       </ul>
-    </section>
+    </div>
 
-    <!-- 文本输入弹窗（发送文本用） -->
+    <!-- ══════════════════ 设置页 ══════════════════ -->
+    <div v-if="page === 'settings'" class="ls-body">
+      <h3 class="ls-h3">设备信息</h3>
+
+      <div class="ls-formrow">
+        <label>设备名称</label>
+        <input v-model="aliasDraft" class="ls-input" placeholder="其他设备看到的名字" />
+        <button class="ls-savebtn" :disabled="loading" @click="saveAlias">保存</button>
+      </div>
+
+      <div class="ls-formrow">
+        <label>访问 PIN</label>
+        <input v-model="pinDraft" class="ls-input" placeholder="留空 = 不校验（仅局域网）" />
+        <button class="ls-savebtn" :disabled="loading" @click="savePin">设置</button>
+      </div>
+
+      <p class="ls-hint">
+        设置 PIN 后，其他设备发送文件时必须输入该 PIN 才能传过来。仅建议在公共网络下使用。
+      </p>
+
+      <h3 class="ls-h3">网络信息</h3>
+      <div class="ls-infogrid">
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">HTTP 端口</span>
+          <span class="ls-infovalue">{{ status?.httpPort || '—' }}</span>
+        </div>
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">协议版本</span>
+          <span class="ls-infovalue">2.0</span>
+        </div>
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">接收目录</span>
+          <span class="ls-infovalue mono" :title="status?.receiveDir">{{ status?.receiveDir || '—' }}</span>
+        </div>
+        <div class="ls-infoitem">
+          <span class="ls-infolabel">指纹</span>
+          <span class="ls-infovalue mono">{{ shortFingerprint }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 错误提示 -->
+    <p v-if="error" class="ls-error">{{ error }}</p>
+
+    <!-- 文本输入弹窗 -->
     <div
       v-if="showTextComposer"
       class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000] p-6"
@@ -489,7 +531,7 @@ onUnmounted(() => {
       <div class="bg-base-100 rounded-xl shadow-2xl w-full max-w-[560px] flex flex-col overflow-hidden border border-base-300">
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-base-300">
           <div class="flex items-center gap-2 text-sm font-semibold">
-            <span>📝</span>
+            <SvgIcon name="fileText" :size="15" />
             <span>发送文本</span>
           </div>
           <button class="btn btn-ghost btn-xs" @click="showTextComposer = false">✕</button>
@@ -508,14 +550,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 文本消息弹窗（手机发的「消息」在这里展示，可复制） -->
-    <!--
-      ★ 必须用 fixed inset-0 + z-[10000] 这组 Tailwind 类（项目统一约定）。
-      原因：路由页被 <main class="flex-1 overflow-y-auto"> 包着，
-      自定义 CSS 的 position:fixed 会被这个滚动容器裁剪 ——
-      表现就是"有遮罩层但看不到窗口"。加 .fixed 后 styles.css 的
-      `main > :not(.fixed)` 规则也不会再干涉宽度。
-    -->
+    <!-- 文本消息弹窗 -->
     <div
       v-if="activeText"
       class="fixed inset-0 bg-black/50 flex items-center justify-center z-[10000] p-6"
@@ -524,21 +559,18 @@ onUnmounted(() => {
       <div class="ls-modal bg-base-100 rounded-xl shadow-2xl w-full max-w-[620px] max-h-[85vh] flex flex-col overflow-hidden border border-base-300">
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-base-300">
           <div class="flex items-center gap-2 text-sm font-semibold">
-            <span>💬</span>
+            <SvgIcon name="fileText" :size="15" />
             <span>收到的文本消息</span>
           </div>
           <button class="btn btn-ghost btn-xs" @click="activeText = null">✕</button>
         </div>
-
         <div class="px-5 pt-2.5 text-[11px] opacity-55">
           来自 {{ activeText.senderIp }} · {{ formatTime(activeText.receivedAt) }}
         </div>
-
         <div class="mx-5 my-2.5 px-4 py-3.5 rounded-lg bg-base-200 text-sm leading-relaxed whitespace-pre-wrap break-words overflow-y-auto max-h-[320px] select-text">{{ activeText.content }}</div>
-
         <div class="flex gap-2 justify-end px-5 pb-4">
           <button class="btn btn-primary btn-sm" @click="copyText">
-            {{ copied ? '✓ 已复制' : '复制内容' }}
+            {{ copied ? '已复制' : '复制内容' }}
           </button>
           <button class="btn btn-outline btn-sm" @click="revealFile(activeText.path)">在文件夹中显示</button>
           <button class="btn btn-outline btn-sm" @click="activeText = null">关闭</button>
@@ -549,181 +581,277 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.lanshare-root {
+/* ============================================================
+   LocalSend 面板 —— 对齐官方 App 的三段式布局
+   （发送 / 接收 / 设置 三个页面，每页只放该功能需要的东西）
+   ============================================================ */
+.ls-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  font-size: 13px;
+}
+
+/* ── 页面切换栏 ── */
+.ls-pagenav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 10px;
+  border-bottom: 1px solid color-mix(in oklab, currentColor 10%, transparent);
+  margin-bottom: 14px;
+  flex-shrink: 0;
+}
+
+.ls-pagebtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 16px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0.6;
+  transition: all 0.15s;
+}
+.ls-pagebtn:hover {
+  opacity: 1;
+  background: color-mix(in oklab, currentColor 8%, transparent);
+}
+.ls-pagebtn.active {
+  opacity: 1;
+  font-weight: 600;
+  color: var(--color-primary);
+  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  border-color: color-mix(in oklab, var(--color-primary) 28%, transparent);
+}
+
+.ls-pagestatus {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.ls-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: color-mix(in oklab, currentColor 30%, transparent);
+}
+.ls-dot.on {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px color-mix(in oklab, #22c55e 22%, transparent);
+}
+
+.ls-startbtn {
+  margin-left: 4px;
+  padding: 4px 12px;
+  font-size: 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  border: 1px solid color-mix(in oklab, var(--color-primary) 35%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+}
+.ls-startbtn:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-primary) 22%, transparent);
+}
+.ls-startbtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── 页面主体 ── */
+.ls-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 4px 20px;
+}
+
+.ls-h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 10px;
+  opacity: 0.9;
+}
+
+/* ── 发送：四个大卡片（官方是 2×2 到 4 列的自适应网格） ── */
+.ls-sendgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: 22px;
+}
+
+.ls-sendcard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 22px 12px;
+  border-radius: 12px;
+  cursor: pointer;
+  border: 1px solid color-mix(in oklab, var(--color-primary) 22%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 8%, transparent);
+  color: var(--color-primary);
+  transition: all 0.16s;
+}
+.ls-sendcard:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-primary) 16%, transparent);
+  border-color: color-mix(in oklab, var(--color-primary) 40%, transparent);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 16px color-mix(in oklab, var(--color-primary) 15%, transparent);
+}
+.ls-sendcard:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ls-sendlabel {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* ── 附近的设备 ── */
+.ls-peershead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ls-iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.55;
+}
+.ls-iconbtn:hover {
+  opacity: 1;
+  background: color-mix(in oklab, currentColor 10%, transparent);
+}
+
+.ls-peerlist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.card-section {
-  background: color-mix(in oklab, var(--color-base-100) 92%, transparent);
-  border: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
-  border-radius: 10px;
-  padding: 10px 14px;
-}
-
-.section-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 8px;
-}
-
-.section-title {
-  font-size: 15px;
-  font-weight: 600;
-  margin: 0 0 4px;
-}
-
-.section-title-sm {
-  font-size: 14px;
-  font-weight: 600;
-  margin: 0 0 10px;
+.ls-peercard {
   display: flex;
   align-items: center;
-  gap: 8px;
-}
-
-.section-desc {
-  font-size: 12px;
-  opacity: 0.65;
-  margin: 0;
-  max-width: 620px;
-}
-
-.status-pill {
-  font-size: 12px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-}
-.status-pill.is-on {
-  background: color-mix(in oklab, var(--color-success) 18%, transparent);
-  color: var(--color-success);
-  border-color: color-mix(in oklab, var(--color-success) 35%, transparent);
-}
-.status-pill.is-off {
-  background: color-mix(in oklab, var(--color-base-content) 8%, transparent);
-  opacity: 0.7;
-}
-
-.btn-primary,
-.btn-outline,
-.btn-ghost-sm {
-  font-size: 13px;
-  padding: 6px 14px;
-  border-radius: 8px;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 11px;
   cursor: pointer;
+  border: 1px solid color-mix(in oklab, currentColor 12%, transparent);
+  background: color-mix(in oklab, var(--color-base-100) 70%, transparent);
   transition: all 0.15s;
 }
-.btn-primary {
-  background: var(--color-primary);
-  color: var(--color-primary-content);
-  border: 1px solid var(--color-primary);
+.ls-peercard:hover {
+  border-color: color-mix(in oklab, var(--color-primary) 35%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 7%, transparent);
 }
-.btn-primary:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.ls-peercard.selected {
+  border-color: color-mix(in oklab, var(--color-primary) 55%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 13%, transparent);
 }
-.btn-outline {
-  background: transparent;
-  border: 1px solid color-mix(in oklab, var(--color-base-content) 22%, transparent);
-}
-.btn-outline:hover {
-  border-color: var(--color-primary);
+
+.ls-peeravatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  background: color-mix(in oklab, var(--color-primary) 14%, transparent);
   color: var(--color-primary);
 }
-.btn-ghost-sm {
-  background: transparent;
-  border: none;
-  color: var(--color-primary);
-  padding: 4px 8px;
-}
-.btn-ghost-sm:hover {
-  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
-}
 
-.error-bar {
-  background: color-mix(in oklab, var(--color-error) 14%, transparent);
-  border: 1px solid color-mix(in oklab, var(--color-error) 35%, transparent);
-  color: var(--color-error);
-  font-size: 12px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  margin: 0 0 12px;
-}
-
-.info-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 8px 12px;
-}
-
-.info-item {
+.ls-peerinfo {
   display: flex;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
 }
-.info-label {
-  font-size: 11px;
-  opacity: 0.55;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+.ls-peername {
+  font-size: 13.5px;
+  font-weight: 600;
 }
-.info-value {
+.ls-peertags {
+  display: flex;
+  gap: 6px;
+}
+.ls-peertags em {
+  font-style: normal;
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: color-mix(in oklab, currentColor 10%, transparent);
+  opacity: 0.7;
+}
+
+.ls-peercheck {
+  margin-left: auto;
+  color: var(--color-primary);
+  display: flex;
+}
+
+/* ── 信息网格（接收页 / 设置页共用） ── */
+.ls-infogrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 14px 20px;
+  padding: 14px 16px;
+  margin-bottom: 20px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in oklab, currentColor 10%, transparent);
+  background: color-mix(in oklab, var(--color-base-100) 55%, transparent);
+}
+.ls-infoitem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ls-infolabel {
+  font-size: 11px;
+  opacity: 0.5;
+}
+.ls-infovalue {
   font-size: 13px;
   font-weight: 500;
-}
-.truncate {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-.settings-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-.setting-label {
+.ls-infovalue.mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 12px;
-  opacity: 0.7;
-  width: 72px;
-  flex-shrink: 0;
-}
-.input-box {
-  flex: 1;
-  max-width: 360px;
-  font-size: 13px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in oklab, var(--color-base-content) 18%, transparent);
-  background: color-mix(in oklab, var(--color-base-200) 60%, transparent);
-}
-.input-box:focus {
-  outline: none;
-  border-color: var(--color-primary);
 }
 
-.count-badge {
-  font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: color-mix(in oklab, var(--color-primary) 16%, transparent);
-  color: var(--color-primary);
-}
-
-.empty-hint {
-  font-size: 12px;
-  opacity: 0.5;
-  margin: 0;
-}
-
-.peer-list,
-.file-list {
+/* ── 已接收文件列表 ── */
+.ls-filelist {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -732,144 +860,153 @@ onUnmounted(() => {
   gap: 6px;
 }
 
-.peer-row {
+.ls-filerow {
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 13px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: color-mix(in oklab, var(--color-base-200) 50%, transparent);
-}
-.peer-icon {
-  font-size: 15px;
-}
-.peer-alias {
-  font-weight: 500;
-}
-.peer-ip {
-  margin-left: auto;
-  font-size: 11px;
-  opacity: 0.55;
+  gap: 11px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklab, currentColor 10%, transparent);
+  background: color-mix(in oklab, var(--color-base-100) 55%, transparent);
 }
 
-.file-row {
+.ls-fileicon {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
   border-radius: 8px;
-  background: color-mix(in oklab, var(--color-base-200) 50%, transparent);
+  flex-shrink: 0;
+  background: color-mix(in oklab, currentColor 8%, transparent);
+  opacity: 0.75;
 }
-.file-main {
+
+.ls-fileinfo {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
   flex: 1;
 }
-.file-name {
+.ls-filename {
   font-size: 13px;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.file-meta {
+.ls-filemeta {
   font-size: 11px;
-  opacity: 0.55;
+  opacity: 0.5;
 }
 
-.font-mono {
-  font-family: var(--font-mono, monospace);
-}
-
-.file-kind {
-  font-size: 14px;
+.ls-ghostbtn {
+  padding: 4px 11px;
+  font-size: 12px;
+  border-radius: 7px;
+  cursor: pointer;
   flex-shrink: 0;
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  background: transparent;
+  color: inherit;
+  transition: all 0.15s;
+}
+.ls-ghostbtn:hover {
+  background: color-mix(in oklab, var(--color-primary) 13%, transparent);
+  border-color: color-mix(in oklab, var(--color-primary) 38%, transparent);
+  color: var(--color-primary);
 }
 
-/* 四种发送类型（对齐官方：四个方块） */
-.send-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.send-tile {
+/* ── 空状态 ── */
+.ls-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 10px 8px;
-  border-radius: 10px;
-  cursor: pointer;
-  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
-  border: 1px solid color-mix(in oklab, var(--color-primary) 26%, transparent);
-  color: var(--color-primary);
-  transition: all 0.15s;
-}
-.send-tile:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--color-primary) 20%, transparent);
-  transform: translateY(-1px);
-}
-.send-tile:disabled {
+  gap: 8px;
+  padding: 42px 20px;
+  border-radius: 11px;
+  border: 1px dashed color-mix(in oklab, currentColor 16%, transparent);
   opacity: 0.5;
-  cursor: not-allowed;
+  text-align: center;
 }
-.send-icon {
-  font-size: 20px;
-  line-height: 1;
-}
-.send-label {
-  font-size: 12px;
+.ls-empty p {
+  margin: 0;
+  font-size: 13px;
   font-weight: 500;
 }
-
-.target-hint {
-  font-size: 12px;
-  opacity: 0.8;
+.ls-empty span {
+  font-size: 11.5px;
 }
-.target-hint.muted {
+
+/* ── 设置页表单 ── */
+.ls-formrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.ls-formrow label {
+  width: 72px;
+  font-size: 12.5px;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+.ls-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 11px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  background: color-mix(in oklab, var(--color-base-100) 70%, transparent);
+  color: inherit;
+  outline: none;
+}
+.ls-input:focus {
+  border-color: color-mix(in oklab, var(--color-primary) 55%, transparent);
+}
+.ls-savebtn {
+  padding: 7px 15px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+  border: 1px solid color-mix(in oklab, var(--color-primary) 35%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+}
+.ls-savebtn:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--color-primary) 22%, transparent);
+}
+
+.ls-hint {
+  margin: 0 0 22px;
+  font-size: 11.5px;
+  line-height: 1.55;
   opacity: 0.45;
 }
 
-/* 设备行选中态 */
-.peer-row {
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.peer-row:hover {
-  background: color-mix(in oklab, var(--color-primary) 10%, transparent);
-}
-.peer-row.is-selected {
-  background: color-mix(in oklab, var(--color-primary) 16%, transparent);
-  border: 1px solid color-mix(in oklab, var(--color-primary) 40%, transparent);
-}
-.peer-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.peer-check {
-  margin-left: auto;
-  color: var(--color-primary);
-  font-weight: 700;
-}
-
-.send-result {
+/* ── 结果 / 错误提示 ── */
+.ls-result {
+  margin: 0 0 12px;
+  padding: 8px 13px;
   font-size: 12px;
-  padding: 8px 12px;
   border-radius: 8px;
-  margin: 0 0 10px;
-  background: color-mix(in oklab, var(--color-info) 14%, transparent);
-  border: 1px solid color-mix(in oklab, var(--color-info) 32%, transparent);
+  background: color-mix(in oklab, var(--color-info) 13%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-info) 30%, transparent);
+}
+.ls-error {
+  margin: 10px 0 0;
+  padding: 8px 13px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--color-error) 13%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-error) 32%, transparent);
 }
 
-/* 文本消息弹窗：主体用 Tailwind 类实现（固定定位 + z-index），
-   这里只兜底最小尺寸，避免内容为空时塌成一条线。 */
+/* ── 弹窗兜底最小高度 ── */
 .ls-modal {
   min-height: 200px;
 }

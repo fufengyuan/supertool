@@ -519,6 +519,8 @@ pub struct LocalSendStatus {
     pub alias: String,
     pub receive_dir: String,
     pub received_count: usize,
+    /// 本机指纹（设置页展示，用于跨网段识别同一设备）
+    pub fingerprint: String,
 }
 
 /// 查询状态。
@@ -532,6 +534,7 @@ pub fn localsend_status(state: State<'_, LocalSendState>) -> LocalSendStatus {
         alias: dev.alias,
         receive_dir: state.service.receive_dir().to_string_lossy().to_string(),
         received_count: state.service.received_files().len(),
+        fingerprint: dev.fingerprint,
     }
 }
 
@@ -627,12 +630,14 @@ pub async fn localsend_start(
     start_service_inner(&app, &state).await?;
 
     let final_port = state.http_port.lock().map(|p| *p).unwrap_or(0);
+    let dev = state.service.device_info();
     Ok(LocalSendStatus {
         running: true,
         http_port: final_port,
-        alias: state.service.device_info().alias,
+        alias: dev.alias,
         receive_dir: state.service.receive_dir().to_string_lossy().to_string(),
-        received_count: 0,
+        received_count: state.service.received_files().len(),
+        fingerprint: dev.fingerprint,
     })
 }
 
