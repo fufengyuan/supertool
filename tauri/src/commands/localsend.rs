@@ -70,14 +70,42 @@ fn hostname() -> Option<String> {
 }
 
 /// 本机指纹：随机生成一次后持久化（协议只要求"能区分自己"）。
+/// 本机 LocalSend 指纹 —— **必须跨重启稳定**。
+///
+/// ★ 2026-12-06 实修：原实现每次启动都用 `Uuid::new_v4()` 生成随机后缀，
+///   导致每次启动指纹都变。按 LocalSend 协议规范，fingerprint 用于识别
+///   「同一台设备」，随机化会带来两个后果：
+///   ① 对端（包括标准 LocalSend 客户端）会把你当成**新设备**，
+///      旧的传输记录、信任关系全部失效；
+///   ② 自己也认不出自己 —— `is_self_announcement` 靠指纹比对过滤本机广播，
+///      指纹变了就过滤不掉（虽然目前用固定值比对，但语义已经错了）。
+///
+///   正确做法：首次生成后**持久化到数据目录**，之后一直复用。
 fn suptool_fingerprint() -> String {
-    // 用设备+进程随机源拼一个稳定指纹；不落库也能工作（重启换个指纹只影响自我识别）
+    let dir = supertool_core::logic::data_dir::resolve_data_dir();
+    let path = dir.join("localsend_fingerprint.txt");
+
+    // 已有就复用（并 trim 掉可能的换行）
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+
+    // 首次生成：hostname + 随机后缀（一次性），随后落盘固定下来
     let mut s = String::new();
     if let Some(h) = hostname() {
         s.push_str(&h);
     }
     s.push('-');
     s.push_str(&uuid::Uuid::new_v4().simple().to_string()[..16]);
+
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("[LocalSend] 创建数据目录失败（指纹将不持久化）: {}", e);
+    } else if let Err(e) = std::fs::write(&path, &s) {
+        log::warn!("[LocalSend] 写入指纹文件失败（指纹将不持久化）: {}", e);
+    }
     s
 }
 
@@ -809,8 +837,9 @@ pub async fn start_service_ex(app: &AppHandle, state: &LocalSendState) -> Result
     });
 
     let app_udp = app.clone();
+    let port_slot_for_announce = port_slot.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = start_udp_discovery(service, fp, app_udp).await {
+        if let Err(e) = start_udp_discovery(service, fp, port_slot_for_announce, app_udp).await {
             log::error!("[LocalSend] UDP 发现启动失败: {}", e);
         }
     });
@@ -1168,13 +1197,46 @@ fn status_text(code: u16) -> &'static str {
 async fn start_udp_discovery(
     service: Arc<LocalSendService>,
     own_fingerprint: String,
+    port_slot: Arc<Mutex<u16>>,
     app: AppHandle,
 ) -> Result<(), String> {
     use tokio::net::UdpSocket;
 
-    let socket = UdpSocket::bind(("0.0.0.0", DEFAULT_PORT))
-        .await
+    // ★★ 必须用 socket2 显式开 SO_REUSEADDR + SO_REUSEPORT（2026-12-06 实修）。
+    //
+    //   原实现直接用 tokio UdpSocket::bind —— 它会**独占** 53317。
+    //   后果非常严重：
+    //   ① 同机另一个 LocalSend 客户端/另一份 SuperTool 无法同时绑定，
+    //      组播包只投给其中一个（实测：python 尝试绑 53317 直接
+    //      "Address already in use"）；
+    //   ② 更关键的是 macOS/Linux 下组播投递依赖 SO_REUSEPORT，
+    //      没有它时**收不到别人的宣告**（能看到现象是"发现不了其他电脑"）；
+    //   ③ 标准 LocalSend 客户端在手机上能发现我们，是因为它每次都主动
+    //      HTTP register 到我们监听着的 TCP 端口，不依赖 UDP 双向。
+    //
+    //   这与项目 CLAUDE.md 里记的旧 LAN 教训同源（第 15 条：SO_REUSEADDR +
+    //   SO_REUSEPORT 都绑成功但包只投给一个）。正确做法是**都打开**，
+    //   让内核把组播包投递给同机所有监听者。
+    let sock = {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| format!("创建 UDP socket 失败: {}", e))?;
+        raw.set_reuse_address(true)
+            .map_err(|e| format!("设置 SO_REUSEADDR 失败: {}", e))?;
+        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        raw.set_reuse_port(true)
+            .map_err(|e| format!("设置 SO_REUSEPORT 失败: {}", e))?;
+        raw.set_nonblocking(true)
+            .map_err(|e| format!("设置非阻塞失败: {}", e))?;
+        raw.bind(&socket2::SockAddr::from(std::net::SocketAddr::from((
+            [0u8, 0, 0, 0],
+            DEFAULT_PORT,
+        ))))
         .map_err(|e| format!("绑定 UDP {} 失败: {}", DEFAULT_PORT, e))?;
+        UdpSocket::from_std(std::net::UdpSocket::from(raw))
+            .map_err(|e| format!("转换 UDP socket 失败: {}", e))?
+    };
+    let socket = sock;
     socket
         .set_multicast_loop_v4(true)
         .map_err(|e| format!("设置组播失败: {}", e))?;
@@ -1242,14 +1304,22 @@ async fn start_udp_discovery(
                         _ => "http",
                     };
                     let url = format!("{}://{}:{}/api/localsend/v2/register", peer_scheme, addr.ip(), info.port);
+                    // ★ 用**实际**端口和协议，不能写死。
+                    //   53317 被占时 HTTP 会退到 53318，写死 53317 会让对端
+                    //   连到错误端口 → 表现为「能看到设备但发不了/看不到我们」。
+                    let actual_port = port_slot.lock().map(|p| *p).unwrap_or(our_dev.port);
+                    let our_scheme = match our_dev.protocol {
+                        supertool_core::logic::localsend_protocol::TransferProtocol::Https => "https",
+                        _ => "http",
+                    };
                     let body = serde_json::json!({
                         "alias": our_dev.alias,
                         "version": our_dev.version,
                         "deviceModel": null,
                         "deviceType": "desktop",
                         "fingerprint": our_dev.fingerprint,
-                        "port": our_dev.port,
-                        "protocol": "http",
+                        "port": if actual_port > 0 { actual_port } else { our_dev.port },
+                        "protocol": our_scheme,
                         "download": false,
                     });
                     let u = url.clone();

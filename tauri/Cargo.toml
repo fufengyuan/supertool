@@ -83,7 +83,7 @@ boringtun = "0.7"
 tun2 = { version = "4", features = ["async"] }
 rand = "0.8"
 if-addrs = "0.13"
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
 hostname = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 # ★ 必须启用 TLS feature —— LocalSend 新版（协议 2.1）默认走 HTTPS。
