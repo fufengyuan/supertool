@@ -55,6 +55,8 @@ interface PeerLite {
 const status = ref<LocalSendStatus | null>(null)
 /** 当前页：send 发送 / receive 接收 / settings 设置（对齐官方三段式） */
 const page = ref<'send' | 'receive' | 'settings'>('send')
+/** 自动启动进行中（用于界面提示，避免用户以为没反应） */
+const autoStarting = ref(false)
 const files = ref<ReceivedFile[]>([])
 const peers = ref<PeerLite[]>([])
 const loading = ref(false)
@@ -305,10 +307,11 @@ function formatTime(secs: number): string {
 }
 
 onMounted(async () => {
-  // 手动启动模式（2026-12-04 用户要求回退）：
-  // 打开页面只挂监听 + 拉状态，**不自动启动服务** —— 用户点「启动服务」按钮才启动。
-  // 原因：自动启动的几次尝试都不稳定，手动启动反而"点了立马能查到设备"。
-  await refresh()
+  // ★ 顺序关键：**先挂事件监听，再启动服务**。
+  //   反过来的话，启动瞬间对端可能立刻发 register/宣告，
+  //   事件在监听器建立之前就发出 → 界面永远空白。
+  //   （2026-12-04 在 tauri setup 里自动启动踩过这个坑：那时页面还没挂载，
+  //    事件全丢，用户看到的现象是"等半天看不到设备，手动点反而立刻能查到"。）
   unlisteners.push(
     await listen<ReceivedFile>('localsend-file-received', (ev) => {
       files.value = [ev.payload, ...files.value].slice(0, 200)
@@ -330,6 +333,24 @@ onMounted(async () => {
       else peers.value = [p, ...peers.value].slice(0, 50)
     }),
   )
+
+  // 拉一次当前状态（可能已在别处启动过 → 直接显示运行中，不重复启动）
+  await refresh()
+
+  // ★ 自动启动：监听器已就绪，此刻启动不会有事件丢失。
+  //   幂等由后端保证：已启动直接返回端口；并发调用由 starting 标志串行化。
+  //   失败（如 53317/53318 被占）会把可操作的原因写到 error，界面上能看到。
+  if (!running.value) {
+    autoStarting.value = true
+    try {
+      await start()
+    } catch (e) {
+      // start() 内部已处理错误并写入 error，这里兜底防未捕获
+      if (!error.value) error.value = String(e)
+    } finally {
+      autoStarting.value = false
+    }
+  }
 })
 
 onUnmounted(() => {
@@ -357,9 +378,14 @@ onUnmounted(() => {
       </button>
 
       <div class="ls-pagestatus">
-        <span class="ls-dot" :class="{ on: running }"></span>
-        <span>{{ running ? '运行中' : '未启动' }}</span>
-        <button v-if="!running" class="ls-startbtn" :disabled="loading" @click="start">
+        <span class="ls-dot" :class="{ on: running, pending: autoStarting }"></span>
+        <span>{{ running ? '运行中' : autoStarting ? '正在启动…' : '未启动' }}</span>
+        <button
+          v-if="!running && !autoStarting"
+          class="ls-startbtn"
+          :disabled="loading"
+          @click="start"
+        >
           启动服务
         </button>
       </div>
@@ -649,6 +675,14 @@ onUnmounted(() => {
 .ls-dot.on {
   background: #22c55e;
   box-shadow: 0 0 0 3px color-mix(in oklab, #22c55e 22%, transparent);
+}
+.ls-dot.pending {
+  background: #f59e0b;
+  animation: ls-pulse 1s ease-in-out infinite;
+}
+@keyframes ls-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .ls-startbtn {
@@ -999,11 +1033,14 @@ onUnmounted(() => {
 }
 .ls-error {
   margin: 10px 0 0;
-  padding: 8px 13px;
-  font-size: 12px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  line-height: 1.6;
   border-radius: 8px;
   background: color-mix(in oklab, var(--color-error) 13%, transparent);
   border: 1px solid color-mix(in oklab, var(--color-error) 32%, transparent);
+  color: var(--color-error);
+  font-weight: 500;
 }
 
 /* ── 弹窗兜底最小高度 ── */

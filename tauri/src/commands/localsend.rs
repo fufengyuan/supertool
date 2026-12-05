@@ -29,6 +29,9 @@ pub struct LocalSendState {
     pub service: Arc<LocalSendService>,
     /// 运行时是否已启动
     pub started: Arc<Mutex<bool>>,
+    /// 是否正在启动中（★ 并发互斥：页面自动启动 + 用户点按钮可能同时到达，
+    /// 两者都能通过 started 检查，会各起一套 UDP/HTTP，多个 socket 抢同一批组播包）
+    pub starting: Arc<Mutex<bool>>,
     /// 实际 HTTP 端口
     pub http_port: Arc<Mutex<u16>>,
     /// 本机指纹（区分自己）
@@ -45,6 +48,7 @@ impl LocalSendState {
                 receive_dir,
             )),
             started: Arc::new(Mutex::new(false)),
+            starting: Arc::new(Mutex::new(false)),
             http_port: Arc::new(Mutex::new(0)),
             fingerprint: Arc::new(Mutex::new(fingerprint)),
         }
@@ -578,13 +582,81 @@ pub fn localsend_set_pin(state: State<'_, LocalSendState>, pin: String) {
 ///
 /// 幂等：已启动直接返回。
 /// 内部启动实现（供命令与自动启动共用）。
+/// 启动结果：成功返回端口；失败带「错误类型」便于前端区分提示
+/// （端口冲突要给用户可操作的指引，而不是一句泛泛的“启动失败”）。
+#[derive(Debug)]
+pub enum StartError {
+    /// 53317/53318 都被占用 —— 用户需要关掉占用的程序
+    PortTaken,
+    /// 正在启动中（并发调用被挡）
+    Starting,
+    /// 其他错误
+    Other(String),
+}
+
+impl StartError {
+    pub fn message(&self) -> String {
+        match self {
+            StartError::PortTaken => {
+                "端口被占用：53317 和 53318 都无法绑定。\
+请关掉可能占用该端口的程序（如另一个 LocalSend 客户端），再点重试。"
+                    .to_string()
+            }
+            StartError::Starting => "服务正在启动中，请稍候…".to_string(),
+            StartError::Other(e) => e.clone(),
+        }
+    }
+}
+
 pub async fn start_service_inner(app: &AppHandle, state: &LocalSendState) -> Result<u16, String> {
-    // 幂等：已启动直接返回当前端口
+    start_service_ex(app, state).await.map_err(|e| e.message())
+}
+
+/// 带错误类型的启动实现（命令层转成字符串，内部调用可区分原因）。
+pub async fn start_service_ex(app: &AppHandle, state: &LocalSendState) -> Result<u16, StartError> {
+    // 幂等：已启动且端口有效 → 直接返回
     if state.started.lock().map(|s| *s).unwrap_or(false) {
         let port = state.http_port.lock().map(|p| *p).unwrap_or(0);
         if port > 0 {
             return Ok(port);
         }
+    }
+
+    // ★ 并发互斥：页面自动启动与用户点按钮可能同时进来，两者都能通过上面的检查
+    //   （此刻 started 还是 false）→ 会各起一套 UDP/HTTP，多个 socket 抢组播包。
+    //   用 starting 标志串行化：抢到的继续，没抢到的等它完成。
+    // ★ 注意：MutexGuard 不是 Send，绝不能跨 await 持有（否则 tauri 命令
+    //   的 future 不是 Send，编译失败）。所以先用一个小作用域取状态、置标志，
+    //   guard 在该作用域结束时立刻 drop，之后才允许 await。
+    let already_starting = {
+        let mut starting = state
+            .starting
+            .lock()
+            .map_err(|_| StartError::Other("状态损坏".to_string()))?;
+        if *starting {
+            true
+        } else {
+            *starting = true;
+            false
+        }
+    }; // ← guard 在此 drop，后续 await 安全
+
+    if already_starting {
+        // 别人正在启动：等它完成（最多 5 秒），期间不持有任何锁
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if state.started.lock().map(|s| *s).unwrap_or(false) {
+                let port = state.http_port.lock().map(|p| *p).unwrap_or(0);
+                if port > 0 {
+                    return Ok(port);
+                }
+            }
+            if !state.starting.lock().map(|s| *s).unwrap_or(false) {
+                break;
+            }
+        }
+        let port = state.http_port.lock().map(|p| *p).unwrap_or(0);
+        return if port > 0 { Ok(port) } else { Err(StartError::Starting) };
     }
 
     let service = state.service.clone();
@@ -622,8 +694,13 @@ pub async fn start_service_inner(app: &AppHandle, state: &LocalSendState) -> Res
     //   原实现先把 started 置 true 再启动，一旦绑定失败（端口被占、
     //   权限不足）标记仍然为真 → 之后调用都直接返回"已启动"却根本没有服务，
     //   且用户点重试也不会重来。这里改为失败不置位，允许下次重试。
+    // ★ 无论成败都要释放 starting 标志，否则后续重试会永远卡在「正在启动中」
+    if let Ok(mut starting) = state.starting.lock() {
+        *starting = false;
+    }
+
     if port == 0 {
-        return Err("服务未能绑定端口（53317/53318 可能被占用）".to_string());
+        return Err(StartError::PortTaken);
     }
     if let Ok(mut started) = state.started.lock() {
         *started = true;
