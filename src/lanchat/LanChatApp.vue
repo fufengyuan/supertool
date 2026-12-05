@@ -762,8 +762,8 @@ const settingsCategory = ref<"basic" | "pet" | "admin">("basic");
 const listPaneCollapsed = ref(false);
 type ResizePaneKind = "list" | "group";
 type PaneResizeState = { kind: ResizePaneKind; startX: number; startWidth: number };
-const listPaneWidth = ref(readSavedPaneWidth("lanchat-list-pane-width", 292, 240, 380));
-const groupInspectorWidth = ref(readSavedPaneWidth("lanchat-group-inspector-width", 252, 210, 340));
+const listPaneWidth = ref(readSavedPaneWidth("lanchat-list-pane-width", 264, 220, 360));
+const groupInspectorWidth = ref(readSavedPaneWidth("lanchat-group-inspector-width", 216, 190, 320));
 const paneResizeState = ref<PaneResizeState | null>(null);
 const chatEmojiOpen = ref(false);
 const roomEmojiOpen = ref(false);
@@ -8044,12 +8044,12 @@ async function closeWindow() {
               </button>
               <footer class="composer work-composer">
                 <div class="composer-tools">
-                  <button class="composer-tool" title="发送文件" :disabled="!canSendActive" @click="chooseAndSendFile">📎</button>
-                  <button class="composer-tool" :class="{ recording: isRecording }" :disabled="!canSendActive" :title="isRecording ? '停止录音' : '发送语音'" @click="toggleVoiceRecording">🎙</button>
+                  <button class="composer-tool" title="发送文件" :disabled="!canSendActive" @click="chooseAndSendFile"><SvgIcon name="paperclip" :size="16" /></button>
+                  <button class="composer-tool" :class="{ recording: isRecording }" :disabled="!canSendActive" :title="isRecording ? '停止录音' : '发送语音'" @click="toggleVoiceRecording"><SvgIcon name="mic" :size="16" /></button>
                   <template v-if="activeConversation?.kind === 'direct'">
                     <span class="composer-tool-divider" aria-hidden="true"></span>
                     <NTooltip>
-                      <template #trigger><button class="composer-tool call-composer-tool" type="button" title="语音通话" :disabled="!canStartPrivateCall || !!callSession" @click="startPrivateCall('audio')">☎</button></template>
+                      <template #trigger><button class="composer-tool call-composer-tool" type="button" title="语音通话" :disabled="!canStartPrivateCall || !!callSession" @click="startPrivateCall('audio')"><SvgIcon name="phone" :size="16" /></button></template>
                       语音通话
                     </NTooltip>
                     <NTooltip>
@@ -10685,6 +10685,64 @@ async function closeWindow() {
   height: auto !important;
   flex: 1 1 auto !important;
   min-height: 0 !important;
+}
+
+/* ============================================================
+   对话区美化（2026-12-05 加强版）：用户反馈"中间对话框有点拥挤"
+   根因：左右两个侧栏共占 480px，中间消息区被挤压；气泡 max-width 68%
+   又偏窄，长消息频繁折行。
+   ============================================================ */
+
+/* 1) 气泡放宽 + 内距加大 + 行高更松 */
+.lanchat-host .message-bubble {
+  max-width: min(760px, 82%) !important;
+  padding: 12px 16px 10px !important;
+  line-height: 1.68 !important;
+  border-radius: 14px !important;
+  font-size: 13.5px !important;
+}
+
+/* 2) 消息之间留呼吸感 */
+.lanchat-host .chat-message + .chat-message,
+.lanchat-host .message-row + .message-row {
+  margin-top: 10px;
+}
+
+/* 3) 消息流内距（左右各 18px，避免贴边显挤） */
+.lanchat-host .chat-stream,
+.lanchat-host .channel-stream {
+  padding-left: 18px !important;
+  padding-right: 18px !important;
+}
+
+/* 4) 输入区更宽敞 */
+.lanchat-host .composer {
+  border-top: 1px solid color-mix(in oklab, currentColor 10%, transparent);
+  padding-top: 10px !important;
+}
+.lanchat-host .composer textarea {
+  line-height: 1.6 !important;
+  padding: 10px 12px !important;
+}
+
+/* 5) 工具栏按钮换成 SVG 后统一尺寸 */
+.lanchat-host .composer-tool {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  transition: background 0.15s;
+}
+.lanchat-host .composer-tool:hover:not(:disabled) {
+  background: color-mix(in oklab, currentColor 10%, transparent);
+}
+
+/* 6) 群公告/群成员侧栏标题去掉装饰 emoji */
+.lanchat-host .group-inspector-section h3::before,
+.lanchat-host .group-inspector-section h2::before {
+  content: none !important;
 }
 
 .lanchat-host .app-shell {
