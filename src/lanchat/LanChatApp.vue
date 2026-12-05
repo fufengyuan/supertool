@@ -10187,7 +10187,8 @@ async function closeWindow() {
 .lanshare-view {
   height: 100%;
   overflow-y: auto;
-  padding: 16px 18px 24px;
+  /* 外层 <main> 已有 p-3~p-5 的边距，这里不再叠一圈 */
+  padding: 4px 2px 16px;
   box-sizing: border-box;
 }
 
@@ -10198,9 +10199,9 @@ async function closeWindow() {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 12px;
-  height: 48px;
-  min-height: 48px;
+  padding: 0 10px;
+  height: 42px;
+  min-height: 42px;
   border-bottom: 1px solid color-mix(in oklab, currentColor 12%, transparent);
   flex-shrink: 0;
   flex-grow: 0;
@@ -10250,9 +10251,9 @@ async function closeWindow() {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
-  border-radius: 8px;
-  font-size: 13px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -10675,7 +10676,7 @@ async function closeWindow() {
   width: 100% !important;
   height: 100% !important;
   max-width: 100% !important;
-  grid-template-rows: 48px minmax(0, 1fr) !important;
+  grid-template-rows: 42px minmax(0, 1fr) !important;
   overflow: hidden;
 }
 

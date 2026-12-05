@@ -552,14 +552,14 @@ onUnmounted(() => {
 .lanshare-root {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 8px;
 }
 
 .card-section {
   background: color-mix(in oklab, var(--color-base-100) 92%, transparent);
   border: 1px solid color-mix(in oklab, var(--color-base-content) 12%, transparent);
-  border-radius: 12px;
-  padding: 16px 18px;
+  border-radius: 10px;
+  padding: 10px 14px;
 }
 
 .section-head {
@@ -567,7 +567,7 @@ onUnmounted(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .section-title {
@@ -657,7 +657,7 @@ onUnmounted(() => {
 .info-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .info-item {
@@ -801,8 +801,8 @@ onUnmounted(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 16px 8px;
+  gap: 4px;
+  padding: 10px 8px;
   border-radius: 10px;
   cursor: pointer;
   background: color-mix(in oklab, var(--color-primary) 10%, transparent);
