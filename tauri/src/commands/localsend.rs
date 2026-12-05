@@ -635,6 +635,24 @@ pub async fn localsend_read_clipboard() -> Result<ClipboardContent, String> {
     })
 }
 
+
+/// 批量检查路径是否都是真实存在的文件。
+///
+/// **为什么需要这个**：聊天框粘贴时，我们靠「文本看起来像绝对路径」来判断
+/// 是否要发文件（访达复制文件给的是文本路径）。但普通消息文本也可能以 `/`
+/// 开头（`/api/users`、`/etc/passwd` 这类），直接当路径发会出错。
+/// 必须用文件系统核实。
+#[tauri::command]
+pub fn localsend_check_paths(paths: Vec<String>) -> Vec<bool> {
+    paths
+        .iter()
+        .map(|p| {
+            let path = std::path::Path::new(p);
+            path.is_file()
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSendStatus {

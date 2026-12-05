@@ -1226,6 +1226,7 @@ fn main() {
             commands::localsend::localsend_received,
             commands::localsend::localsend_peers,
             commands::localsend::localsend_read_clipboard,
+            commands::localsend::localsend_check_paths,
             commands::localsend::localsend_set_alias,
             commands::localsend::localsend_set_pin,
             commands::localsend::localsend_start,

@@ -9,6 +9,16 @@ import type { MinesweeperLeaderboardRecord } from "../games/minesweeperLeaderboa
 
 export const api = {
   getPlatformInfo: () => invoke<PlatformInfo>("lc_get_platform_info"),
+  /**
+   * 检查路径是否都是真实存在的文件。
+   *
+   * 用途：聊天框粘贴时判断「剪贴板文本是不是文件路径」。
+   * 从访达复制文件给的是**文本路径**（clipboardData.files 为空），
+   * 但普通消息也可能以 / 开头（/api/users），必须用文件系统核实，
+   * 不能只看「像路径」就发。
+   */
+  checkLocalPaths: (paths: string[]) =>
+    invoke<boolean[]>("localsend_check_paths", { paths }),
   getFaceMonitorStatus: () => invoke<FaceMonitorRuntimeStatus>("lc_get_face_monitor_status"),
   updateFaceMonitorLocalSettings: (settings: CameraMonitorSettings) => invoke<CameraMonitorSettings>("lc_update_face_monitor_local_settings", { settings }),
   submitVisionFrameRaw: (sample: VisionFrameSample) =>

@@ -5,9 +5,10 @@
 import "./styles/global.css";
 
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import { check as checkNativeUpdate } from "@tauri-apps/plugin-updater";
@@ -1952,6 +1953,27 @@ onMounted(async () => {
   stopUiTranslation = installUiTranslation();
   void initializeAutostart();
   platformInfo.value = await api.getPlatformInfo().catch(() => null);
+
+  // ── 拖拽上传到聊天（2026-12-05 用户要求「聊天框也要支持」）──
+  // 用 Tauri 原生事件（能拿到真实路径，HTML5 drag 拿不到）。
+  // 只在「聊天」页且拖到聊天内容区时才接收，拖到侧栏/其它面板不触发。
+  try {
+    const win = getCurrentWebviewWindow();
+    unlistenChatDragDrop = await win.onDragDropEvent(({ payload }) => {
+      if (activeSection.value !== "chat") return;
+      if (payload.type === "enter" || payload.type === "over") {
+        chatDragOver.value = true;
+      } else if (payload.type === "drop") {
+        chatDragOver.value = false;
+        const paths = (payload as { paths?: string[] }).paths;
+        if (paths && paths.length > 0) void handleChatDrop(paths);
+      } else {
+        chatDragOver.value = false;
+      }
+    });
+  } catch (err) {
+    console.warn("[lanchat] 拖拽监听注册失败", err);
+  }
   appVersionInfo.value = await api.getAppVersionInfo().catch(() => null);
   updateGithubTokenInfo.value = await api.getUpdateGithubTokenInfo().catch(() => null);
   await store.initialize();
@@ -2026,6 +2048,8 @@ onMounted(async () => {
   }
 });
 onUnmounted(() => {
+  unlistenChatDragDrop?.();
+  unlistenChatDragDrop = null;
   stopUiTranslation?.();
   stopUiTranslation = null;
   monopolyAnnouncementTimers.forEach((timer) => window.clearTimeout(timer));
@@ -7332,10 +7356,57 @@ async function sendPastedImageFile(file: File) {
 async function handleComposerPaste(event: ClipboardEvent) {
   if (!canSendActive.value) return;
   const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith("image/"));
-  if (files.length === 0) return;
+  if (files.length > 0) {
+    event.preventDefault();
+    for (const file of files) {
+      await sendPastedImageFile(file);
+    }
+    return;
+  }
+
+  // ★ 从访达复制文件时，clipboardData.files 为空，只有**文本路径**。
+  //   这里识别「看起来像本机绝对路径」的文本，按文件发送。
+  //   （2026-12-05 用户要求：聊天框也要支持复制粘贴上传）
+  const text = event.clipboardData?.getData("text/plain")?.trim() ?? "";
+  if (!text) return;
+  const candidates = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("/") || /^[A-Za-z]:\\/.test(line));
+  if (candidates.length === 0) return;
+
+  // ★ 必须用文件系统核实，不能只看「像路径」就发。
+  //   普通消息里也可能出现 /api/users、/etc/passwd 这类以 / 开头的文本，
+  //   直接当文件发会报错且行为诡异。由后端 is_file() 判定。
+  let existing: boolean[] = [];
+  try {
+    existing = await api.checkLocalPaths(candidates);
+  } catch {
+    return; // 校验失败就当普通文本，不拦截
+  }
+  const paths = candidates.filter((_, i) => existing[i]);
+  if (paths.length === 0) return; // 没有真实文件 → 按普通文本粘贴处理
+
   event.preventDefault();
-  for (const file of files) {
-    await sendPastedImageFile(file);
+  for (const path of paths) {
+    await store.sendFile(path);
+  }
+}
+
+/** 拖拽进入聊天区（高亮提示） */
+const chatDragOver = ref(false);
+/** 拖拽事件解绑函数 */
+let unlistenChatDragDrop: UnlistenFn | null = null;
+
+/** 把拖入的文件作为聊天消息发送 */
+async function handleChatDrop(paths: string[]) {
+  if (paths.length === 0) return;
+  if (!canSendActive.value) {
+    store.error = "对方已离线，不能发送文件";
+    return;
+  }
+  for (const path of paths) {
+    await store.sendFile(path);
   }
 }
 async function toggleVoiceRecording() {
@@ -7926,6 +7997,14 @@ async function closeWindow() {
               <LocalSendPanel />
             </section>
             <section v-if="activeSection === 'chat'" class="chat-view">
+              <!-- 拖拽上传提示层（拖入时覆盖整个聊天区） -->
+              <div v-if="chatDragOver" class="chat-drop-overlay">
+                <div class="chat-drop-inner">
+                  <SvgIcon name="upload" :size="28" />
+                  <strong>松开即发送文件</strong>
+                  <span>可拖多个文件</span>
+                </div>
+              </div>
               <header class="chat-header" data-tauri-drag-region>
                 <div class="chat-title" :class="{ 'direct-chat-title': activeConversation?.kind === 'direct' }">
                   <h2>{{ activeConversation ? conversationDisplayName(activeConversation) : "局域网频道" }}</h2>
@@ -10691,6 +10770,43 @@ async function closeWindow() {
   height: auto !important;
   flex: 1 1 auto !important;
   min-height: 0 !important;
+}
+
+/* ── 拖拽上传提示层（聊天区） ── */
+.chat-view {
+  position: relative;
+}
+.chat-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in oklab, var(--n-color-target, #2563eb) 12%, transparent);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+  border: 2px dashed var(--n-color-target, #2563eb);
+  border-radius: 10px;
+}
+.chat-drop-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 26px 40px;
+  border-radius: 14px;
+  background: color-mix(in oklab, var(--n-color-target, #2563eb) 18%, white);
+  color: var(--n-color-target, #2563eb);
+  box-shadow: 0 12px 32px color-mix(in oklab, #000 18%, transparent);
+}
+.chat-drop-inner strong {
+  font-size: 15px;
+  font-weight: 700;
+}
+.chat-drop-inner span {
+  font-size: 11.5px;
+  opacity: 0.7;
 }
 
 /* ============================================================
