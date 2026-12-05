@@ -39,7 +39,18 @@ flate2 = "1"
 hex = "0.4"
 url = "2"
 # stream：assistant_llm 的 SSE 流式读取需要 bytes_stream()
-reqwest = { version = "0.12", features = ["json", "stream"] }
+# ★ 必须与 tauri/Cargo.toml 用**同一套 TLS 后端**（rustls-tls）。
+# Cargo 会合并同一 crate 的 features：core 用默认 features（引入
+# default-tls → native-tls），tauri 用 rustls-tls，两个后端同时启用时
+# 实际行为不可预期 —— 实测表现为 reqwest 报 "error sending request"
+# 而独立程序同样的 URL 能通（localsend HTTPS 发送踩过这个坑）。
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+    "charset",
+    "http2",
+] }
 libc = "0.2"
 socket2 = "0.5"
 if-addrs = "0.13"
