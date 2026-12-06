@@ -7992,8 +7992,15 @@ async function closeWindow() {
           </NLayoutSider>
           <NLayout class="content-panel">
             <!-- 文件互传（LocalSend 协议，与手机 App 互通）。
-                 合并到消息页作为子菜单，不再单独占一个侧栏入口。 -->
-            <section v-if="activeSection === 'lanshare'" class="lanshare-view">
+                 合并到消息页作为子菜单，不再单独占一个侧栏入口。
+
+                 ★ 用 v-show 而不是 v-if（2026-12-06 实修）：
+                   v-if 下组件只在点进本标签时才挂载，onMounted 才触发自动启动
+                   → 用户不点这一页，服务全程不开，手机永远发现不了电脑。
+                   v-show 让组件在进入「消息」页时就挂载并启动服务，
+                   之后切到聊天/游戏等标签也继续运行（切回来是瞬间显示，
+                   不用重新启动、不会丢事件）。 -->
+            <section v-show="activeSection === 'lanshare'" class="lanshare-view">
               <LocalSendPanel />
             </section>
             <section v-if="activeSection === 'chat'" class="chat-view">
