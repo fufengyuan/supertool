@@ -54,6 +54,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 fastrand = "2.4.1"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
 fs2 = "0.4.3"
+# 局域网发现要用 SO_REUSEADDR/SO_REUSEPORT（tokio 的裸 UdpSocket::bind 无法设置）。
+# 版本必须与 SuperTool tauri crate 的 socket2 0.5 一致，避免多编译一份。
+socket2 = { version = "0.5", features = ["all"] }
 md5 = "0.8.0"
 tauri-plugin-updater = "2.10.1"
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }

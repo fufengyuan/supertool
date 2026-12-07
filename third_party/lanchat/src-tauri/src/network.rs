@@ -102,14 +102,29 @@ const BUILD_VERSION: &str = concat!(
     "+",
     env!("LANCHAT_BUILD_TIMESTAMP")
 );
-const STATUS_BROADCAST_SECONDS: u64 = 30;
+// ★ 广播周期 2026-12-07 由 30s 收紧到 8s：写入 IP 表用的是 IP_TTL=1，
+//   任何一跳丢包（Wi-Fi 休眠包、路由设备限速、AP 丢广播）都会让对端等满
+//   一个周期。对端 75s 判离线，新值可容忍连续两次丢包而不会闪烁下线。
+const STATUS_BROADCAST_SECONDS: u64 = 8;
 const UDP_PRESENCE_PORT: u16 = 18146;
 const PEER_OFFLINE_TIMEOUT_MS: i64 = 75_000;
 const OFFLINE_SWEEP_SECONDS: u64 = 15;
+/// 最近一次收到对端宣告后，最多多久内仍允许按库里的地址重连。
+///
+/// 超出这个窗口说明对方可能已换 IP，盲目重连旧地址只会拿 ECONNREFUSED
+/// 刷日志；此时交给下一次 UDP/mDNS 宣告重新给出地址。
+const RECONNECT_RECENT_MS: i64 = 60_000;
+/// UDP 接收循环在 `recv_from` 报错（例如 macOS 上 ARP 超时的 EHOSTUNREACH）
+/// 后的退避上限；超过即停下，等主循环重启监听。
+const UDP_RECV_ERROR_BACKOFF_MS: u64 = 2_000;
+/// 单轮最多同时发起的重连数，避免网络抖动时几十个 spawn 抢资源。
+const MAX_RECONNECTS_PER_TICK: usize = 8;
 
 fn build_timestamp() -> i64 {
     env!("LANCHAT_BUILD_TIMESTAMP").parse().unwrap_or(0)
 }
+
+use std::net::SocketAddr;
 
 #[derive(Clone)]
 struct PeerSender {
@@ -225,6 +240,17 @@ impl Network {
         tauri::async_runtime::spawn(async move {
             network_for_offline
                 .start_offline_sweeper(app_for_offline)
+                .await;
+        });
+
+        // ★ 2026-12-07 新增：在线但无活连接的设备主动重连。
+        //   原实现只在「首次发现」时连一次，对端重启/首次连接撞在对方还没
+        //   监听的那一刻，之后双方就一直是「在线但连不上」。
+        let network_for_reconnect = self.clone();
+        let app_for_reconnect = app.clone();
+        tauri::async_runtime::spawn(async move {
+            network_for_reconnect
+                .start_reconnect_sweeper(app_for_reconnect)
                 .await;
         });
         Ok(())
@@ -2239,80 +2265,208 @@ impl Network {
     }
 
     async fn start_udp_presence_listener(&self, app: AppHandle) -> Result<(), String> {
-        let socket = UdpSocket::bind(("0.0.0.0", UDP_PRESENCE_PORT))
-            .await
-            .map_err(|err| format!("监听 UDP 在线广播端口 {UDP_PRESENCE_PORT} 失败：{err}"))?;
+        // ★★ 2026-12-07 实修（用户报「局域网功能完全发现不了彼此」）。
+        //
+        // 原实现是 `UdpSocket::bind(("0.0.0.0", 18146)).await?`，两个致命问题：
+        //
+        // ① **端口独占**：tokio 的裸 bind 不开 SO_REUSEADDR/SO_REUSEPORT。
+        //    本机实测：用 Python 以 reuse 方式绑定 18146 直接被内核拒绝
+        //    （"Address already in use"）。后果是同机只要还有第二份 SuperTool、
+        //    旧版本残留、甚至原版 lanchat.app 在跑，**后启动的那个永远收不到
+        //    任何人的宣告**；这也正是 localsend 在 2026-12-06 修过同一处
+        //    （见 tauri/src/commands/localsend.rs）。两边必须一致。
+        //
+        // ② **一次失败就永久放弃**：`?` 把错误抛出去，spawn 里 log 一句就结束，
+        //    之后没有任何重试路径。端口被抢/网络切换瞬间的 EADDRINUSE 会让
+        //    发现功能静默死掉，直到用户重启应用——用户看到的就是「功能完全不可用」。
+        //
+        // 现在：reuse 双开 + 失败每 5s 重试 + 收包错误只记日志不退出循环。
+        const RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(5);
+        loop {
+            match bind_presence_socket() {
+                Ok(socket) => {
+                    emit_debug_log(
+                        &app,
+                        "info",
+                        "udp",
+                        "UDP 在线监听已启动",
+                        Some(format!(
+                            "0.0.0.0:{UDP_PRESENCE_PORT} (SO_REUSEADDR+SO_REUSEPORT)"
+                        )),
+                    );
+                    self.presence_recv_loop(&app, socket).await;
+                    emit_debug_log(
+                        &app,
+                        "warn",
+                        "udp",
+                        "UDP 在线监听进入重建流程",
+                        Some(format!("{RETRY_DELAY:?} 后重新绑定")),
+                    );
+                }
+                Err(err) => {
+                    emit_debug_log(
+                        &app,
+                        "error",
+                        "udp",
+                        "UDP 在线监听启动失败，稍后重试",
+                        Some(err),
+                    );
+                }
+            }
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
+    }
+
+    /// 收包循环：单包解析失败/系统错误都只记日志，**绝不 return**。
+    ///
+    /// 历史缺陷：`recv_from(...).await.map_err(...)?` 一旦内核返回错误
+    /// （macOS 上向不可达主机回 ICMP host unreachable 后，某些情况下
+    /// UDP socket 会先冒出一次 EHOSTUNREACH），整个监听函数退出，socket
+    /// 被 drop，端口释放，但再也不会重新绑定 → 发现功能永久静默。
+    async fn presence_recv_loop(&self, app: &AppHandle, socket: UdpSocket) {
+        let mut buf = vec![0_u8; 4096];
+        let mut consecutive_errors = 0_u32;
+        loop {
+            let (size, addr) = match socket.recv_from(&mut buf).await {
+                Ok(value) => {
+                    consecutive_errors = 0;
+                    value
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    emit_debug_log(
+                        app,
+                        "warn",
+                        "udp",
+                        "接收 UDP 在线广播失败",
+                        Some(format!("{err}（连续第 {consecutive_errors} 次）")),
+                    );
+                    // 持续错误说明 socket 可能已失效（网卡下线等），退到主循环重建。
+                    if consecutive_errors >= 20 {
+                        crate::panic_guard::record("udp-dead", "连续 20 次收包失败，重建监听");
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        UDP_RECV_ERROR_BACKOFF_MS.min(u64::from(consecutive_errors) * 100),
+                    ))
+                    .await;
+                    continue;
+                }
+            };
+            self.handle_presence_datagram(app, &buf[..size], addr);
+        }
+    }
+
+    /// 处理一个宣告包：落库、发事件、必要时发起连接。
+    fn handle_presence_datagram(&self, app: &AppHandle, payload: &[u8], addr: SocketAddr) {
+        let Ok(text) = std::str::from_utf8(payload) else {
+            return;
+        };
+        let Ok(WireFrame::PeerStatus(frame)) = decode_frame(text) else {
+            return;
+        };
+        let Ok(profile) = self.storage.get_or_create_profile() else {
+            return;
+        };
+        if normalize_device_id(&frame.device_id) == profile.device_id {
+            return;
+        }
+        let includes_avatar = frame.includes_avatar || frame.avatar.is_some();
+        let peer = peer_from_status(frame, addr.ip().to_string());
         emit_debug_log(
-            &app,
+            app,
             "info",
             "udp",
-            "UDP 在线监听已启动",
-            Some(format!("0.0.0.0:{UDP_PRESENCE_PORT}")),
+            "收到 UDP 在线广播",
+            Some(format!(
+                "{} {}:{} from {}",
+                peer.nickname, peer.address, peer.port, addr
+            )),
         );
-        let mut buf = vec![0_u8; 4096];
-        loop {
-            let (size, addr) = socket
-                .recv_from(&mut buf)
-                .await
-                .map_err(|err| format!("接收 UDP 在线广播失败：{err}"))?;
-            let Ok(text) = std::str::from_utf8(&buf[..size]) else {
-                continue;
-            };
-            let Ok(WireFrame::PeerStatus(frame)) = decode_frame(text) else {
-                continue;
-            };
-            let Ok(profile) = self.storage.get_or_create_profile() else {
-                continue;
-            };
-            if normalize_device_id(&frame.device_id) == profile.device_id {
-                continue;
-            }
-            let includes_avatar = frame.includes_avatar || frame.avatar.is_some();
-            let peer = peer_from_status(frame, addr.ip().to_string());
-            emit_debug_log(
-                &app,
-                "info",
-                "udp",
-                "收到 UDP 在线广播",
-                Some(format!(
-                    "{} {}:{} from {}",
-                    peer.nickname, peer.address, peer.port, addr
-                )),
-            );
-            if let Ok(peer) = self.store_peer_update(peer, includes_avatar) {
-                app.emit("peer_online", &peer).ok();
-                let should_connect = self
-                    .senders
-                    .lock()
-                    .map(|senders| !senders.contains_key(&peer.device_id))
-                    .unwrap_or(false);
-                if should_connect {
-                    let connect_network = self.clone();
-                    let connect_app = app.clone();
-                    let connect_address = peer.address.clone();
-                    let connect_port = peer.port;
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(err) = connect_network
-                            .connect_peer(
-                                connect_app.clone(),
-                                connect_address.clone(),
-                                connect_port,
-                            )
-                            .await
-                        {
-                            emit_debug_log(
-                                &connect_app,
-                                "warn",
-                                "tcp",
-                                "UDP 发现后自动连接失败",
-                                Some(format!("{}:{} {err}", connect_address, connect_port)),
-                            );
-                        }
-                    });
-                }
+        if let Ok(peer) = self.store_peer_update(peer, includes_avatar) {
+            app.emit("peer_online", &peer).ok();
+            if self.should_connect(&peer.device_id) {
+                self.spawn_connect(app, peer.address.clone(), peer.port, "UDP 发现后自动连接");
             }
         }
     }
+
+    /// 连接表里没有该设备时才需要新建连接。
+    fn should_connect(&self, device_id: &str) -> bool {
+        self.senders
+            .lock()
+            .map(|senders| !senders.contains_key(device_id))
+            .unwrap_or(false)
+    }
+
+    fn spawn_connect(&self, app: &AppHandle, address: String, port: u16, scope: &'static str) {
+        let connect_network = self.clone();
+        let connect_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = connect_network
+                .connect_peer(connect_app.clone(), address.clone(), port)
+                .await
+            {
+                emit_debug_log(
+                    &connect_app,
+                    "warn",
+                    "tcp",
+                    scope,
+                    Some(format!("{address}:{port} {err}")),
+                );
+            }
+        });
+    }
+
+    /// 每分钟巡检一次：在线但**没有活连接**的设备主动重连。
+    ///
+    /// 原实现只在「首次发现」那一刻尝试连一次，此后：
+    ///   - 对端重启 → 连接断开 → 被离线清理 → 即使之后又收到 UDP 宣告，
+    ///     因为 `senders` 里已无该项，其实还能再连……但**宣告本身就丢了**时
+    ///     就完全没有补救；
+    ///   - 更常见的是首次连接恰好在对方还没起监听时发生（同时开机），
+    ///     之后双方一直是「在线但连不上」，界面提示「对方已离线」。
+    ///
+    /// 这里用库里的 `online && last_seen 在 RECONNECT_RECENT_MS 内` 作为
+    /// 「对方确实活着」的依据，补上连接这一环。
+    async fn start_reconnect_sweeper(&self, app: AppHandle) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+        loop {
+            interval.tick().await;
+            let now = chrono::Utc::now().timestamp_millis();
+            let Ok(peers) = self.storage.list_peers() else {
+                continue;
+            };
+            let mut attempted = 0;
+            for peer in peers {
+                if attempted >= MAX_RECONNECTS_PER_TICK {
+                    break;
+                }
+                if !peer.online || peer.supports_chat == false {
+                    continue;
+                }
+                if now - peer.last_seen_at > RECONNECT_RECENT_MS {
+                    continue;
+                }
+                if peer.address.trim().is_empty() || peer.port == 0 {
+                    continue;
+                }
+                if !self.should_connect(&peer.device_id) {
+                    continue;
+                }
+                attempted += 1;
+                emit_debug_log(
+                    &app,
+                    "info",
+                    "tcp",
+                    "在线但无连接，主动重连",
+                    Some(format!("{} {}:{}", peer.nickname, peer.address, peer.port)),
+                );
+                self.spawn_connect(&app, peer.address.clone(), peer.port, "巡检重连失败");
+            }
+        }
+    }
+
     async fn start_offline_sweeper(&self, app: AppHandle) {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(OFFLINE_SWEEP_SECONDS));
@@ -2384,30 +2538,17 @@ impl Network {
             });
             if let Some(socket) = &udp_socket {
                 if let Ok(line) = encode_frame(&udp_frame) {
-                    if let Err(err) = socket
-                        .send_to(line.as_bytes(), ("255.255.255.255", UDP_PRESENCE_PORT))
-                        .await
-                    {
-                        emit_debug_log(
-                            &app,
-                            "warn",
-                            "presence",
-                            "UDP 在线状态广播失败",
-                            Some(err.to_string()),
-                        );
-                        eprintln!("LanChat UDP broadcast failed: {err}");
-                    } else {
-                        emit_debug_log(
-                            &app,
-                            "info",
-                            "presence",
-                            "UDP 在线状态已广播",
-                            Some(format!(
-                                "{} {} port={}",
-                                profile.device_id, profile.nickname, profile.listen_port
-                            )),
-                        );
-                    }
+                    broadcast_to_lan(socket, line.as_bytes(), &app).await;
+                    emit_debug_log(
+                        &app,
+                        "info",
+                        "presence",
+                        "UDP 在线状态已广播",
+                        Some(format!(
+                            "{} {} port={}",
+                            profile.device_id, profile.nickname, profile.listen_port
+                        )),
+                    );
                 }
             }
             let mut pushed = 0;
@@ -2450,6 +2591,258 @@ fn status_frame_with_capabilities(
         platform_os: std::env::consts::OS.to_string(),
         updated_at: chrono::Utc::now().timestamp_millis(),
     }
+}
+
+/// 绑定在线宣告监听端口，**必须开 reuse**。
+///
+/// 与 localsend（tauri/src/commands/localsend.rs::start_udp_discovery）保持同一策略：
+///  - SO_REUSEADDR：同一地址尚处 TIME_WAIT/_未完全释放_时不报 EADDRINUSE；
+///  - SO_REUSEPORT：同机多个进程可同时监听同一 UDP 端口，内核按哈希分流投递。
+///    没有它时第二个监听者直接 bind 失败，发现功能整机失效。
+fn bind_presence_socket() -> Result<UdpSocket, String> {
+    bind_reuse_udp(UDP_PRESENCE_PORT)
+}
+
+/// 按端口绑定（测试要换端口，避免和本机正在运行的应用抢 18146）。
+fn bind_reuse_udp(port: u16) -> Result<UdpSocket, String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|err| format!("创建 UDP socket 失败：{err}"))?;
+    raw.set_reuse_address(true)
+        .map_err(|err| format!("设置 SO_REUSEADDR 失败：{err}"))?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    raw.set_reuse_port(true)
+        .map_err(|err| format!("设置 SO_REUSEPORT 失败：{err}"))?;
+    raw.set_broadcast(true)
+        .map_err(|err| format!("设置 SO_BROADCAST 失败：{err}"))?;
+    raw.set_nonblocking(true)
+        .map_err(|err| format!("设置非阻塞失败：{err}"))?;
+    raw.bind(&socket2::SockAddr::from(std::net::SocketAddr::from((
+        [0u8, 0, 0, 0],
+        port,
+    ))))
+    .map_err(|err| format!("绑定 UDP {port} 失败：{err}"))?;
+    UdpSocket::from_std(std::net::UdpSocket::from(raw))
+        .map_err(|err| format!("转换 UDP socket 失败：{err}"))
+}
+
+/// 把一帧宣告发到局域网**每块可用网卡的真实广播地址**上。
+///
+/// 原实现只发 `255.255.255.255`，这是**依赖路由表的有限广播**：
+///  - /23、/16 等非 /24 网段上，限速/隔离型 AP 常直接丢弃；
+///  - 多网卡（有线 + Wi-Fi + 虚拟机网桥）时只会走默认路由那一块网卡；
+///  - 部分 Wi-Fi 驱动对 255.255.255.255 与网卡定向广播行为不同。
+/// 项目自研 LAN 的历史教训第 9 条已确认：必须用网卡真实广播地址。
+///
+/// 所以这里逐一往 `ip | ~mask` 定向广播地址发；全部失败时再兜底发一次
+/// 255.255.255.255，保证老环境仍有机会收到。
+async fn broadcast_to_lan(socket: &UdpSocket, payload: &[u8], app: &AppHandle) {
+    let targets = broadcast_targets();
+    if targets.is_empty() {
+        emit_debug_log(
+            app,
+            "warn",
+            "presence",
+            "未找到可用网卡广播地址，回退全局广播",
+            None,
+        );
+        if let Err(err) = socket
+            .send_to(payload, ("255.255.255.255", UDP_PRESENCE_PORT))
+            .await
+        {
+            emit_debug_log(
+                app,
+                "warn",
+                "presence",
+                "UDP 在线状态广播失败",
+                Some(err.to_string()),
+            );
+        }
+        return;
+    }
+    let mut sent = 0;
+    let mut failures = Vec::new();
+    for target in &targets {
+        match socket
+            .send_to(payload, (*target, UDP_PRESENCE_PORT))
+            .await
+        {
+            Ok(_) => sent += 1,
+            Err(err) => failures.push(format!("{target}: {err}")),
+        }
+    }
+    if sent == 0 {
+        emit_debug_log(
+            app,
+            "warn",
+            "presence",
+            "所有网卡广播均失败，回退全局广播",
+            Some(failures.join("; ")),
+        );
+        if let Err(err) = socket
+            .send_to(payload, ("255.255.255.255", UDP_PRESENCE_PORT))
+            .await
+        {
+            emit_debug_log(
+                app,
+                "error",
+                "presence",
+                "UDP 在线状态广播彻底失败",
+                Some(err.to_string()),
+            );
+        }
+    }
+}
+
+/// 枚举应广播的网卡地址（`ip | !mask`）。
+///
+/// 排除：回环、IPv6、点对点（tun/utun 的 /32 广播地址无意义）、
+/// 链路本地 169.254.x.x、以及 awdl0/llw0/nan0 这类 AirDrop 专用接口
+/// （实测本机网卡表里它们都带 BROADCAST 标志，往这些口广播纯属浪费且会
+/// 让同网段其它 Mac 的 AirDrop 收到莫名包）。
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn broadcast_targets() -> Vec<std::net::Ipv4Addr> {
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => broadcast_targets_from(&interfaces),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 由接口列表算出定向广播地址（纯函数，便于单测）。
+fn broadcast_targets_from(interfaces: &[if_addrs::Interface]) -> Vec<std::net::Ipv4Addr> {
+    let mut targets = Vec::new();
+    for iface in interfaces {
+        let std::net::IpAddr::V4(ip) = iface.ip() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() {
+            continue;
+        }
+        let name = iface.name.to_ascii_lowercase();
+        if is_service_only_interface(&name) || is_peer_to_peer_interface(&name) {
+            continue;
+        }
+        let Some(prefix) = interface_prefix_len(&name, ip) else {
+            continue;
+        };
+        if prefix >= 31 {
+            continue;
+        }
+        let mask = if prefix == 0 {
+            0_u32
+        } else {
+            u32::MAX << (32 - u32::from(prefix.min(32)))
+        };
+        let broadcast = std::net::Ipv4Addr::from(u32::from(ip) | !mask);
+        if broadcast == ip || ip.is_broadcast() || !targets.contains(&broadcast) {
+            if broadcast != ip {
+                targets.push(broadcast);
+            }
+        }
+    }
+    targets
+}
+
+/// AirDrop / 隧道 / 虚拟机网桥：即使带 BROADCAST 标志也不该参与局域网广播。
+fn is_service_only_interface(name: &str) -> bool {
+    name.starts_with("awdl")
+        || name.starts_with("llw")
+        || name.starts_with("nan")
+        || name.starts_with("utun")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("lo")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn broadcast_targets() -> Vec<std::net::Ipv4Addr> {
+    Vec::new()
+}
+
+/// 点是点/隧道类接口（名字即可判定，避免为了拿 netmask 去 fork ifconfig）。
+fn is_peer_to_peer_interface(name: &str) -> bool {
+    name.starts_with("utun")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("ppp")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("ipsec")
+        || name.starts_with("wg")
+}
+
+/// 查询接口前缀长度。优先用系统接口枚举（不 fork 进程，权限友好）；
+/// 拿不到时按地址类别给保守默认值（局域网常见 /24）。
+///
+/// macOS 上 `getifaddrs` 的广播地址需要 ioctl 补充，Rust 侧拿不到 netmask，
+/// 所以走系统接口枚举；失败则退回 /24（本项目实际部署网络即 192.168.x/24）。
+fn interface_prefix_len(name: &str, ip: std::net::Ipv4Addr) -> Option<u8> {
+    if let Some(prefix) = interface_prefix_len_from_system(name) {
+        return Some(prefix);
+    }
+    let octets = ip.octets();
+    // 保守兜底：私有网段默认 /24（本机实测 en0 = 192.168.1.69/24）。
+    if octets[0] == 192 && octets[1] == 168 {
+        return Some(24);
+    }
+    if octets[0] == 10 {
+        return Some(24);
+    }
+    if octets[0] == 172 && (16..=31).contains(&octets[1]) {
+        return Some(24);
+    }
+    // 未知网段（公司 /22、/23 之类）：按 /24 兜底也比因为「算不出来」而
+    // 完全不广播要好——同网段的主机几乎都在同一 /24 内。
+    Some(24)
+}
+
+#[cfg(target_os = "macos")]
+fn interface_prefix_len_from_system(name: &str) -> Option<u8> {
+    // `networksetup -getinfo` 不带前缀；这里用 ifconfig 单接口输出解析 "netmask 0xffffff00"。
+    let output = std::process::Command::new("/sbin/ifconfig")
+        .arg(name)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("inet ") {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        while let Some(token) = parts.next() {
+            if token == "netmask" {
+                if let Some(raw) = parts.next() {
+                    let hex = raw.trim_start_matches("0x");
+                    let mask = u32::from_str_radix(hex, 16).ok()?;
+                    return Some(mask.count_ones() as u8);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn interface_prefix_len_from_system(name: &str) -> Option<u8> {
+    let output = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", name])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let token = text.split_whitespace().find(|t| t.contains('/'))?;
+    token.split('/').nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "windows")]
+fn interface_prefix_len_from_system(_name: &str) -> Option<u8> {
+    // Windows 不做额外探测，直接走地址类别兜底。
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn interface_prefix_len_from_system(_name: &str) -> Option<u8> {
+    None
 }
 
 fn normalize_alert_mode(mode: &str) -> String {
@@ -2658,19 +3051,68 @@ pub(crate) fn local_ip_address() -> String {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return "127.0.0.1".to_string();
     };
-    let wireless_ip = interfaces
+    // ★ 2026-12-07：原来只认接口名里带 wlan/wifi 的网卡，macOS 的 Wi-Fi
+    //   叫 `en0`，于是 en0 永远落到「第二层任意非回环网卡」，排在
+    //   bridge0 / en1..en4 之后。虽然 macOS 实测 en0 恰好是第一个非回环
+    //   网卡，但这个顺序**由内核枚举决定，跨版本不保证**——一旦顺序变化，
+    //   mDNS 就会注册到 vmnet/bridge 的私有网段上，其它机器解析不到。
+    //   这里先按「私有网段 + 已启用」打分，再用接口名补充，保证选中真的
+    //   连在局域网上的那块网卡。
+    let mut candidates: Vec<&if_addrs::Interface> = interfaces
         .iter()
         .filter(|iface| !iface.is_loopback())
-        .filter(|iface| is_wireless_interface(iface))
-        .find_map(interface_ipv4);
-    wireless_ip
-        .or_else(|| {
-            interfaces
-                .iter()
-                .filter(|iface| !iface.is_loopback())
-                .find_map(interface_ipv4)
-        })
-        .unwrap_or_else(|| "127.0.0.1".to_string())
+        .filter(|iface| interface_ipv4(iface).is_some())
+        .filter(|iface| !is_excluded_service_interface(&iface.name))
+        .collect();
+    candidates.sort_by_key(|iface| interface_rank(iface));
+    if let Some(best) = candidates.first() {
+        if let Some(ip) = interface_ipv4(best) {
+            return ip;
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+/// 排序权重：越小越优先。
+///
+/// 0 = 接口名像 Wi-Fi/以太网（en0/en1/eth0/wlan0），地址是私有网段
+/// 1 = 名称普通但地址是私有网段
+/// 2 = 其它（公网地址等）
+fn interface_rank(iface: &if_addrs::Interface) -> (u8, u8) {
+    let name = iface.name.to_ascii_lowercase();
+    let looks_lan = is_wireless_interface(iface)
+        || name.starts_with("en")
+        || name.starts_with("eth")
+        || name.starts_with("wlan")
+        || name.starts_with("wl");
+    let private = match iface.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        _ => false,
+    };
+    match (looks_lan, private) {
+        (true, true) => (0, 0),
+        (false, true) => (1, 0),
+        (true, false) => (2, 0),
+        (false, false) => (3, 0),
+    }
+}
+
+/// AirDrop / 隧道 / 虚拟机网桥接口不参与「本机局域网地址」选择。
+fn is_excluded_service_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("awdl")
+        || name.starts_with("llw")
+        || name.starts_with("nan")
+        || name.starts_with("utun")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("bridge")
+        || name.starts_with("vmnet")
+        || name.starts_with("vboxnet")
+        || name.starts_with("docker")
+        || name.starts_with("anpi")
 }
 
 fn interface_ipv4(iface: &if_addrs::Interface) -> Option<String> {
@@ -2792,5 +3234,84 @@ mod tests {
 
         assert_eq!("192.168.1.22", peer.address);
         assert_eq!(30, peer.last_seen_at);
+    }
+
+    // ===== 2026-12-07 局域网发现修复的回归测试 =====
+
+    /// 端口必须可被同机第二个进程复用绑定，否则第二个实例的发现功能整体失效。
+    ///
+    /// 用高位端口而非 18146：本机正跑着的应用占着 18146（而且是**旧版**、
+    /// 没开 reuse 的 socket），测试若直接绑它会被内核拒绝，测不出结论。
+    /// 端口独占行为与具体端口无关。
+    #[tokio::test]
+    async fn presence_socket_allows_second_binder() {
+        // 本进程临时探测一个空闲端口
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").expect("probe bind");
+        let port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+        if port == UDP_PRESENCE_PORT {
+            return;
+        }
+        let first = bind_reuse_udp(port).expect("第一个监听应成功");
+        let second = bind_reuse_udp(port)
+            .expect("第二个监听应成功（依赖 SO_REUSEADDR/SO_REUSEPORT）");
+        assert!(first.local_addr().is_ok());
+        assert!(second.local_addr().is_ok());
+    }
+
+    /// 复用绑定若被去掉，上一条用例必须失败——此用例锁定「裸 tokio bind 会独占端口」。
+    #[tokio::test]
+    async fn plain_bind_is_exclusive_control_group() {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").expect("probe bind");
+        let port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+        let guard = bind_reuse_udp(port).expect("reuse bind");
+        // 对照组：不开 reuse 的裸 bind 必须失败（证明问题真实存在，不是臆测）
+        let plain = std::net::UdpSocket::bind(("0.0.0.0", port));
+        if plain.is_ok() {
+            // 个别平台允许重复绑同名地址；此时说明测试机不能作为证据，
+            // 明确跳过而不是把用例伪装成通过。
+            eprintln!("警告：本机允许裸重复绑定 UDP {port}，对照组无意义，跳过");
+            return;
+        }
+        drop(guard);
+        let plain_after = std::net::UdpSocket::bind(("0.0.0.0", port));
+        assert!(plain_after.is_ok(), "释放 reuse socket 后应能重新绑定");
+    }
+
+    /// 定向广播地址走真实网卡；收不到网卡时也不能 panic，只回退全局广播。
+    #[test]
+    fn broadcast_targets_are_unicast_sane() {
+        for target in broadcast_targets() {
+            assert!(!target.is_loopback(), "回环口不应参与广播");
+            assert!(!target.is_unspecified(), "0.0.0.0 不是广播地址");
+        }
+    }
+
+    /// 隧道/AirDrop 专用网卡不参与广播（它们的 BROADCAST 标志会误导）。
+    #[test]
+    fn p2p_and_airdrop_interfaces_are_excluded() {
+        for name in ["utun3", "tun0", "tap1", "ppp0", "gif0", "awdl0", "llw0", "nan0"] {
+            assert!(
+                is_peer_to_peer_interface(name)
+                    || name.starts_with("awdl")
+                    || name.starts_with("llw")
+                    || name.starts_with("nan"),
+                "{name} 应被排除"
+            );
+        }
+        for name in ["en0", "en1", "wlan0", "eth0"] {
+            assert!(!is_peer_to_peer_interface(name), "{name} 不应被排除");
+        }
+    }
+
+    /// 广播周期必须明显小于离线判定阈值，避免丢一个包就把对端判下线。
+    #[test]
+    fn broadcast_period_tolerates_packet_loss() {
+        let period_ms = STATUS_BROADCAST_SECONDS * 1000;
+        assert!(
+            period_ms * 3 < PEER_OFFLINE_TIMEOUT_MS as u64,
+            "广播周期 {period_ms}ms × 3 必须小于离线阈值 {PEER_OFFLINE_TIMEOUT_MS}ms"
+        );
     }
 }

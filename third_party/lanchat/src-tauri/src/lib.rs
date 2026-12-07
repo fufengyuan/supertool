@@ -7,6 +7,7 @@ pub mod file_server;
 pub mod identity;
 pub mod network;
 pub mod protocol;
+mod panic_guard;
 pub mod storage;
 pub mod vision;
 
@@ -6226,6 +6227,8 @@ pub fn init_lanchat_state(
         app_dir.join("desktop-pets"),
         app_dir.join("desktop-pet-settings.json"),
     );
+    // ★ 2026-12-07：安装 panic 落盘守卫，避免后台线程 panic 后功能静默失效。
+    panic_guard::install(app_dir.join("lanchat-panic.log"));
     let network = network::Network::new_with_desktop_pet(storage.clone(), desktop_pet.clone());
     network.start(app.clone())?;
 

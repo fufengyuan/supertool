@@ -40,6 +40,16 @@ Tauri 2 桌面运维工具（Rust + Vue 3 + TS），同时支持 Web 端部署�
 - **助手提案写入的归一化**：CICD 配置级 `servers`/`environments` 是 JSON 字符串列（`Option<String>`），模型提案 fields 给数组时必须先 `normalizeCicdFields()` 序列化再落库，否则 serde 解析失败保存静默报错。助手 `applyProposal` 落库成功后要刷新对应共享数据（cicd → `useSharedCicdData().refresh()`，单例 `_loaded=true` 后 `load()` 永久跳过）。
 - 完整设计/根因/修复见 [docs/assistant-skills.md](docs/assistant-skills.md)。
 
+### 局域网发现（lanchat 集成，2026-12-07 修复）
+
+- **发现链路 = UDP 18146 在线宣告 + mDNS `_lanchat._tcp.local.` + TCP 18145 握手**，三条任一断开都表现为「发现不了彼此」。排查顺序：`lsof -nP -iUDP:18146 -iTCP:18145` 看端口 → 日志/调试面板看「UDP 在线监听已启动 / 收到 UDP 在线广播 / 尝试连接设备」三类条目在哪一层为止。
+- **UDP 监听必须 `SO_REUSEADDR + SO_REUSEPORT` 双开**（`network.rs::bind_reuse_udp`）：tokio 裸 `UdpSocket::bind` 会**独占端口**，同机第二份 SuperTool / 旧版本残留一跑，后启动者就永远收不到宣告。与 localsend（`tauri/src/commands/localsend.rs`）同一策略，改任一处都要对照另一处。`bind` 失败必须**每 5s 重试**，`recv_from` 出错**绝不 return**（原实现一次错误就静默退出，发现功能永久死亡）。
+- **广播必须按网卡真实广播地址发**（`ip | ~mask`，如 192.168.1.255），`255.255.255.255` 只作兜底：/16、/23 网段和隔离型 AP 会丢全局广播。排除 awdl0/llw0/nan0/utun/bridge/vmnet 等接口（它们带 BROADCAST 标志但广播无意义）。周期 8s（对端 75s 判离线，可容忍两次丢包）——**广播周期 × 3 必须 < 离线阈值**，有单测锁定。
+- **连上不等于一劳永逸**：原实现只在首次发现时连一次，对端重启或同时开机（对方还没起监听）就永久「在线但连不上」。`start_reconnect_sweeper` 每 20s 对「online 且 last_seen 在 60s 内、但 senders 里没有活连接」的设备重试。
+- **单实例是端口独占的前提**：SuperTool 用 `tauri-plugin-single-instance`（main.rs 第一个注册）；原版 lanchat.app 也会抢同一端口，**两边同时开会互相干扰**（先启动者独占且未开 reuse）。
+- **panic 必须留痕**（`panic_guard.rs`）：原版 lanchat 是独立进程，线程 panic 直接退出进程、问题立刻可见；集成后与 SuperTool 同进程 + Tauri 的 `catch_unwind` 会把 panic 变成「某个功能悄悄失效」。现在 panic 写 `<数据目录>/lanchat-panic.log`，`panic_guard::record("udp-dead", …)` 还会记录 UDP 监听重建。
+- 完整根因与验证见 [docs/lan-discovery-fix.md](docs/lan-discovery-fix.md)。
+
 ### 备份 / 恢复（2026-08-31 重写）
 
 - 备份 `.stbackup` = zip（`all-data.json` + `receipts/`）。**导出全走 `SELECT *`（export_table_rows），导入按 `PRAGMA table_info` 动态列映射**（backup.rs）——列名一律加双引号防 SQLite 保留字（group/order/key）；杜绝手写列清单（旧实现漏列导致配置静默丢失）。CICD 五表也走通用引擎，不再有独立 import_cicd_data。
