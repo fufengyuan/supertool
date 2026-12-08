@@ -269,7 +269,7 @@ async function applyWizardPayload(payload: Record<string, unknown>) {
   const p = payload as {
     id?: string | null; name?: string; gitRepoId?: string; groupName?: string; deployBranch?: string;
     buildTool?: string; mavenProfile?: string; npmScript?: string; npmCustomScript?: string;
-    restartScript?: string; deployPath?: string; localPath?: string; repoUrl?: string;
+    restartScript?: string; deployPath?: string; localPath?: string; repoUrl?: string; buildMode?: string;
     mavenHome?: string; javaHome?: string; nodeHome?: string; mavenSettings?: string; buildCommand?: string;
     parentBuildMode?: boolean; parentBuildPath?: string; outputPath?: string; libFilterRules?: string; libSeparate?: boolean;
     incrementalUpload?: boolean; requiresApproval?: boolean;
@@ -290,6 +290,9 @@ async function applyWizardPayload(payload: Record<string, unknown>) {
     restartScript: p.restartScript || './restart.sh',
     deployPath: p.deployPath || '',
     repoUrl: p.repoUrl || '',
+    // 构建方式：向导显式传入即生效；未传（老调用方）保留当前值而不是清空，
+    // 否则一次普通保存就会把用户的「独立工作区」选择静默改回本地目录
+    buildMode: p.buildMode ?? cicd.config.value.buildMode,
     mavenHome: p.mavenHome || '',
     javaHome: p.javaHome || '',
     nodeHome: p.nodeHome || '',

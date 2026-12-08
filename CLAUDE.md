@@ -380,6 +380,15 @@ git commit -m "chore: update dependencies"       # 版本号不变
   3. 重命名 / 删除作用于整棵子树；删除时子树内配置移到「未分组」，不删配置本身。
   4. 新建分组对话框支持输入完整路径；分组行 `folderPlus` 按钮可建子分组（只需输入叶子名，父路径自动拼接）。
   5. 回归测试 `src/views/cicd/__tests__/groupTree.test.ts`（9 项：规范化/多级派生/折叠/空节点/前缀边界/去重）。
+- **CICD 构建方式（buildMode）开关必须可见，且「本地目录」不得静默回退克隆（2026-12-08 用户反复报障后实修）**：用户原话「有没有一个开关可以控制 CICD 不要走 cicd-workspace 目录去构建打包，配置页面的这一项配置怎么没有展示出来」。
+  - **根因链**：① 提交 `0cb4a7f2`「删除旧分组表单仅保留全功能向导」把配置页上原有的两张模式卡片（本地目录 / Git 克隆）连同整块 UI 一起删掉，**向导没有接手** → 界面上从此没有任何 buildMode 入口；② 后端判据是「`build_mode == "local"` 才本地，**其余全部克隆**」，而库里还混着 `single`（助手 `useAssistantChat.cicdDefaults` 默认）/ `maven`（core `add_cicd_config` 默认）/ 空串等历史值 → **从没选过的人反而被送进 cicd-workspace**；③ `applyWizardPayload` 的对象白名单里**没有 buildMode**，即便向导传了也会在保存时被丢掉。
+  - **修法与口径**：前后端统一为「**只有显式 `git_clone` 才克隆，其余一律本地**」。前端唯一入口 `src/views/cicd/buildMode.ts`（`normalizeBuildMode` / `isGitCloneMode` / `repoDirName` / `workspaceDirHint`），后端唯一入口 `cicd_deploy::is_git_clone_mode`。**两侧判据写在同一语义上**（字符串相等，绝不用「不等于 A 就是 B」）。
+  - **向导第 1 步新增「构建方式」两卡片**（`data-build-mode` 便于测试断言，图标走 `SvgIcon` 不用 emoji），选中克隆时**显示运行时数据目录算出的真实克隆路径**（`getDataDir()` + `repoDirName`，与后端 `cicd_workspace_dir()/get_repo_name` 一致）；本地模式明确写「**不会**复制到 cicd-workspace」。确认页摘要同步展示「构建方式 + 工作区目录」。
+  - **★ 开关不许是假的**：原来本地模式没有 `local_path` 时会**掉进克隆分支**——「我选了本地」和「实际在 cicd-workspace 构建」同时成立。现在缺 localPath 直接报错并告知去哪填，绝不换一种方式偷偷克隆。
+  - **克隆模式路径折叠**（`resolve_against_clone_root` / `single_deploy_root_checked` / `resolve_module_dir_checked`）：`parentBuildPath` 与模块行 `modulePath` 允许绝对路径，而 `Path::join` 遇绝对路径会**整体替换前缀** → 实际构建在**本机源码目录**里（用户以为在用隔离工作区，实际污染本机工作副本）。真实库里有 2 条 `git_clone` 配置的 `parentBuildPath` 就是本机绝对路径。折叠规则：绝对路径先按「最长存在尾部 → 末段回退」折回工作区根，**都找不到也绝不放回绝对路径**。
+  - **日志必须自证**：本地模式打「本地目录构建（不复制代码）：<路径>」，克隆模式打「独立工作区构建：<工作区路径>」——这是用户确认开关是否生效的唯一客观依据。
+  - **回归测试**：后端 `single_deploy_tests::only_explicit_git_clone_takes_the_workspace` / `clone_mode_folds_absolute_paths_into_the_workspace` / `single_deploy_root_stays_inside_workspace_in_clone_mode`；前端 `__tests__/buildModeSwitch.test.ts`（10 项）。**均已实测"注入旧行为/删掉控件"立刻变红**（分别 4 项红），不是空过。
+  - **通用教训**：报障说「配置页这一项没展示出来」时，先 git log -S 那个字段名，查**是哪次 UI 重构把它删掉却没接手**；再查字段**保存链路是否被白名单丢弃**；最后查**默认值/兜底分支是否让开关形同虚设**（三处任缺一处，用户看到的就是"假开关"）。
 - **UI 设计系统（ui-ux-pro-max，2026-11-12）**：设计决策不再靠拍脑袋，统一走技能检索。
   - 技能位置：`~/.dsh/skills/ui-ux-pro-max`（自 WorkBuddy 的 `uidesign__skillhub` 复制而来）；调用：
     `python3 ~/.dsh/skills/ui-ux-pro-max/scripts/search.py "<query>" --design-system [-p 项目] [--variance/--motion/--density]`，

@@ -2,6 +2,7 @@ import { getTauriAPI } from '../../../utils/tauri-api'
 import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue';
 import { useToast } from '../../../composables/useToast'
 import { normalizeModuleList } from '../moduleNormalize';
+import { normalizeBuildMode } from '../buildMode';
 import {
   UNGROUPED,
   buildGroupTree,
@@ -125,6 +126,11 @@ export interface ConfigForm {
   libFilterRules: string;
   requiresApproval: boolean;
   showAdvanced: boolean;
+  /**
+   * 构建方式：'local' = 用本地代码目录（默认）/ 'git_clone' = 克隆到数据目录下 cicd-workspace。
+   * 存量库里还残留 'single' / 'maven' / 空串等历史值，读写两侧都过 normalizeBuildMode 收敛；
+   * 只有显式 git_clone 才克隆（旧实现是"除 local 外一律克隆"，把从没选过的人也带进工作区）。
+   */
   buildMode: string;
   buildCommand: string;
   /** 多环境列表（保存时序列化为 JSON 存 DB） */
@@ -276,7 +282,7 @@ export function useCicdConfig() {
       buildTool: '', npmScript: 'build', npmCustomScript: '', mavenSettings: '', mavenProfile: 'prod',
       mavenHome: '', javaHome: '', npmHome: '', pnpmHome: '', yarnHome: '', nodeHome: '', deployPath: '', libSeparate: true,
       restartScript: './restart.sh', healthCheckUrl: '', healthCheckTimeout: 30, healthCheckRetries: 3, groupName: '未分组',
-      parentBuildMode: false, parentBuildPath: '', outputPath: '', libFilterRules: '', requiresApproval: false, showAdvanced: false, buildMode: 'local', buildCommand: '',
+      parentBuildMode: false, parentBuildPath: '', outputPath: '', libFilterRules: '', requiresApproval: false, showAdvanced: false, buildMode: normalizeBuildMode(''), buildCommand: '',
       environments: [], incrementalUpload: true,
     };
   }
@@ -1097,6 +1103,10 @@ export function useCicdConfig() {
       const existing = await getTauriAPI().getCicdConfigById(configId) as CicdConfigEntry | undefined;
       if (existing && existing.id) {
         config.value = { ...defaultConfig(), ...existing } as ConfigForm;
+        // 历史库里的 buildMode 可能是 'single'（助手默认）/ 'maven'（core add_cicd_config 默认）/
+        // null（未迁移）。不归一就会让「除 local 外一律克隆」的老判据继续生效，
+        // 界面显示与实际行为不一致。
+        config.value.buildMode = normalizeBuildMode(config.value.buildMode);
         // 修复：Rust Option::None 序列化为 JSON null，会覆盖 defaultConfig 的空字符串
         // 将所有 null 字符串字段转回空字符串
         for (const key of ['gitRepoId', 'deployBranch', 'groupName', 'name', 'localPath', 'repoUrl',
@@ -1297,7 +1307,7 @@ export function useCicdConfig() {
 
   // 切换到 Git 克隆模式并自动获取远程仓库地址
   async function switchToGitCloneMode() {
-    config.value.buildMode = 'git_clone';
+    config.value.buildMode = normalizeBuildMode('git_clone');
     // 如果已选择本地仓库，自动获取其远程地址
     if (selectedGitRepo.value?.path && !config.value.repoUrl) {
       await fetchGitRemoteUrl();

@@ -494,7 +494,7 @@ pub async fn execute_deploy(
     }
 
     // Step 1.5: Install dependencies (git_clone mode only)
-    if config.build_mode == "git_clone" {
+    if is_git_clone_mode(&config.build_mode) {
         if let Err(e) = with_timeout(install_dependencies(config, &project_path, &emit), 600, "依赖安装").await {
             emit("deps", "failed", &e);
             return Ok(DeployResult {
@@ -742,9 +742,30 @@ async fn do_git_sync(
     emit: &impl Fn(&str, &str, &str),
 ) -> Result<PathBuf, String> {
     // Determine working directory based on build mode
-    if config.build_mode == "local" {
-        // Local mode: use local project directory
-        if let Some(ref local_path) = config.local_path {
+    // 只有显式 git_clone 才克隆；single/maven/空串等历史值一律按本地目录（默认本地）
+    if !is_git_clone_mode(&config.build_mode) {
+        // ★ 用户显式选择「本地目录构建」时绝不能静默回退成克隆。
+        // 原来的兜底是「local 模式但没有 local_path → 走下面的克隆分支」，于是
+        // 「我选了本地」和「实际在 cicd-workspace 构建」同时成立 —— 开关看着有用其实无效。
+        // （build_deploy_config 已把 localPath 回退成 gitRepo.path，正常路径不会空；
+        //  真为空说明是 CLI/MCP 直接构造的 DeployConfig —— 这种更要报错，不能偷偷克隆。）
+        let local_path = config
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if local_path.is_none() {
+            return Err(
+                "构建方式为「本地目录构建」，但没有本地代码目录（localPath）。\
+                 请到配置页「项目与分支」步骤填写/选择代码目录，\
+                 或把构建方式改成「独立工作区构建」。"
+                    .to_string(),
+            );
+        }
+        // Local mode: use local project directory（上面已保证非空）
+        {
+            let local_path = local_path.expect("上面已校验非 None");
+            emit("git", "info", &format!("本地目录构建（不复制代码）：{}", local_path));
             let path = PathBuf::from(local_path);
             if !path.exists() {
                 return Err(format!("本地路径不存在: {}", local_path));
@@ -898,6 +919,13 @@ async fn do_git_sync(
     fs::create_dir_all(&workspace).map_err(|e| format!("创建工作目录失败: {}", e))?;
 
     let target = workspace.join(&repo_name);
+    // 显式打出工作区位置：这就是「不要走 cicd-workspace」时用户想确认/关掉的那条路径，
+    // 日志里必须能一眼看到实际用的是工作区还是本机目录（见 git 步骤的前后两条 emit）
+    emit(
+        "git",
+        "info",
+        &format!("独立工作区构建：{}", target.display()),
+    );
 
     if target.exists() {
         emit("git", "pulling", "拉取最新代码...");
@@ -1010,6 +1038,16 @@ async fn do_git_sync(
     }
 
     Ok(target)
+}
+
+/// 是否「克隆到独立工作区」模式。
+///
+/// 历史判据是 `build_mode == "local"` 才走本地目录，**其余全部克隆** —— 于是库里
+/// `single`（助手默认）/ `maven`（core add_cicd_config 默认）/ 空串这些历史值
+/// 都会不知不觉走进 `cicd-workspace`，而配置页上又没有对应开关（见 buildMode.ts 注释）。
+/// 现在反过来判定：**只有显式 git_clone 才克隆**，语义最保守，也和老数据兼容。
+pub(crate) fn is_git_clone_mode(build_mode: &str) -> bool {
+    build_mode.trim() == "git_clone"
 }
 
 fn get_repo_name(url: &str) -> String {
@@ -1282,6 +1320,58 @@ fn single_deploy_root(config: &DeployConfig, project_path: &Path) -> PathBuf {
     }
 }
 
+/// `single_deploy_root` 的克隆模式版本：绝对路径视为「相对仓库根」，与
+/// `resolve_against_clone_root` 同一套改写规则，避免 join 语义把构建根整体替换掉。
+fn single_deploy_root_checked(config: &DeployConfig, project_path: &Path) -> PathBuf {
+    let root = single_deploy_root(config, project_path);
+    if is_git_clone_mode(&config.build_mode) {
+        return resolve_against_clone_root(&root, project_path, "--");
+    }
+    root
+}
+
+/// 克隆模式下把路径对齐到工作区根。
+///
+/// 为什么需要：`parentBuildPath` / 模块行 `modulePath` 允许绝对路径，而存量 git_clone
+/// 配置里确实存在写死的 `/Users/otherdev/projects/.../SRC/mall`（本机源码目录）。
+/// `Path::join` 遇绝对路径会**整体替换前缀**，于是构建跑在**本机源码目录**里 ——
+/// 用户以为在用隔离工作区，实际污染了本机工作副本（反之亦然）。
+/// 这里把绝对路径折叠成「相对工作区根」的候选，再按「存在性」挑：
+/// 完整尾部 → 末段（兼容 localPath 曾为子目录的老数据）→ 原样（仅用于报错信息）。
+fn resolve_against_clone_root(
+    path: &Path,
+    clone_root: &Path,
+    label: &str,
+) -> PathBuf {
+    if !path.is_absolute() {
+        return clone_root.join(path);
+    }
+    // 1) 从最长尾部开始找：优先保留 worktree 内部结构（如 SRC/front/mall-h5）
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    for start in 0..parts.len().saturating_sub(1) {
+        let rel = parts[start..].join("/");
+        let candidate = clone_root.join(&rel);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    // 2) 末段回退（localPath 曾为子目录时，历史模块行常带仓库前缀）
+    if let Some(last) = path.file_name() {
+        let candidate = clone_root.join(last);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    // 3) 都不存在：原始信息交给调用方报错，绝不再拿绝对路径去构建本机目录
+    clone_root.join(label)
+}
+
 /// 在项目目录下查找前端构建产物目录（dist）。
 /// 候选顺序：显式 dist 目录（dist / dist/build/h5 等 uni-app 布局）→ package.json 的
 /// vite/outDir 配置。找不到返回 None。
@@ -1471,7 +1561,8 @@ async fn do_build(
         }
     } else {
         // Single project build（单体部署：主模块目录为准，次选 buildPath）
-        let build_path = single_deploy_root(config, project_path);
+        // 克隆模式：绝对路径（存量配置里常见）必须折回工作区，绝不能落到本机源码目录
+        let build_path = single_deploy_root_checked(config, project_path);
 
         let build_tool = config
             .build_tool
@@ -1520,6 +1611,28 @@ fn is_maven_module(module: &DeployModuleConfig, config: &DeployConfig) -> bool {
     }
 }
 
+/// 克隆模式下先折回工作区根，再走 `resolve_module_dir` 的存在性回退。
+/// 模块行 modulePath 同样允许绝对路径（历史数据里真有本机源码绝对路径），
+/// 不折叠会绕过工作区直接构建本机目录。
+fn resolve_module_dir_checked(
+    project_path: &Path,
+    rel: Option<&str>,
+    build_mode: &str,
+) -> PathBuf {
+    let rel = rel.filter(|s| !s.trim().is_empty());
+    if !is_git_clone_mode(build_mode) {
+        return resolve_module_dir(project_path, rel);
+    }
+    let Some(rel) = rel else {
+        return project_path.to_path_buf();
+    };
+    let folded = resolve_against_clone_root(Path::new(rel), project_path, rel);
+    if folded.exists() {
+        return folded;
+    }
+    resolve_module_dir(project_path, Some(rel))
+}
+
 /// 模块目录解析：相对路径 join 项目根后不存在时，尝试剥掉与历史仓库根重叠的前缀
 /// （取路径末段再 join）。用于兼容「localPath 后来从仓库根改为子目录」的存量模块行。
 fn resolve_module_dir(project_path: &Path, rel: Option<&str>) -> PathBuf {
@@ -1555,7 +1668,11 @@ async fn build_single_module(
     // 若 localPath 后来改为子目录（如 .../SRC/mall），直接 join 会双重前缀导致目录不存在。
     // 回退策略：join 不存在 → 只取相对路径末段（"base-api"）再 join。
     // 优先 modulePath（模块目录本身）而非 buildPath（可能是父目录，如 SRC/mall）。
-    let build_path = resolve_module_dir(project_path, raw_rel.as_deref());
+    let build_path = resolve_module_dir_checked(
+        project_path,
+        raw_rel.as_deref(),
+        &config.build_mode,
+    );
 
     // Custom build command (stream output for real-time logs)
     if let Some(ref cmd) = module.build_command.as_ref().filter(|s| !s.is_empty()) {
@@ -2296,7 +2413,9 @@ fn collect_artifacts(
         //   npm/pnpm/yarn → 前端产物目录（zip 整目录，outputPath 如 build/h5 优先，否则自动扫描 dist）
         let is_cargo = config.build_tool.as_deref() == Some("cargo");
         let is_maven = matches!(config.build_tool.as_deref(), Some("maven"));
-        let root = single_deploy_root(config, project_path);
+        // 与 do_build 用同一解析函数：必须「在哪构建、就在哪收集」，
+        // 克隆模式下两边都要折回工作区根
+        let root = single_deploy_root_checked(config, project_path);
         // 配置级 outputPath：相对构建根的产物子目录（maven 如 mall-server/target；前端如 build/h5）
         let configured_output = config
             .output_path
@@ -2363,7 +2482,11 @@ fn collect_artifacts(
             }
 
             // 模块目录解析带存在性回退（与 build_single_module 一致，防双重前缀）
-            let artifact_root = resolve_module_dir(project_path, module.path.as_deref().filter(|s| !s.is_empty()).or(module.build_path.as_deref().filter(|s| !s.is_empty())));
+            let artifact_root = resolve_module_dir_checked(
+                project_path,
+                module.path.as_deref().filter(|s| !s.is_empty()).or(module.build_path.as_deref().filter(|s| !s.is_empty())),
+                &config.build_mode,
+            );
             // 前端模块判定：模块级或配置级 build_tool 为 npm/pnpm/yarn，或产物类型标为 dist
             let is_frontend = matches!(module.build_tool.as_deref(), Some("npm" | "pnpm" | "yarn"))
                 || module.artifact_type.as_deref() == Some("dist")
@@ -3765,6 +3888,86 @@ mod single_deploy_tests {
         assert_eq!(resolve_module_dir(&tmp, Some("  ")), tmp);
 
         fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // ─── 构建方式（buildMode）：只有显式 git_clone 才克隆 ───
+
+    /// 历史值是 `local` 才本地、其余全克隆 —— 于是 `single` / `maven` / `""` 都不知不觉
+    /// 进了 cicd-workspace。这条锁住「默认本地、仅显式克隆」。
+    #[test]
+    fn only_explicit_git_clone_takes_the_workspace() {
+        assert!(is_git_clone_mode("git_clone"));
+        assert!(is_git_clone_mode(" git_clone "), "容忍首尾空白（表单回填常见）");
+        for legacy in ["local", "single", "maven", "", "  ", "Git_Clone", "gitclone"] {
+            assert!(
+                !is_git_clone_mode(legacy),
+                "历史/拼错的值 {legacy:?} 必须按本地目录构建，不能静默走工作区"
+            );
+        }
+    }
+
+    /// 克隆模式下绝对路径必须折回工作区根：存量 git_clone 配置的 parentBuildPath
+    /// 真有写死本机源码绝对路径的（Path::join 会把前缀整体替换掉 → 构建污染本机工作副本）。
+    #[test]
+    fn clone_mode_folds_absolute_paths_into_the_workspace() {
+        let ws = std::env::temp_dir().join(format!("st-ws-fold-{}", std::process::id()));
+        fs::create_dir_all(ws.join("SRC/mall/server-api")).unwrap();
+
+        // 绝对路径 → 按存在性取最长尾部（保留工作区内结构）
+        assert_eq!(
+            resolve_against_clone_root(
+                Path::new("/Users/otherdev/projects/mall/SRC/mall/server-api"),
+                &ws,
+                "--"
+            ),
+            ws.join("SRC/mall/server-api")
+        );
+        // 末段回退：只有 server-api 存在时也能命中
+        let ws2 = std::env::temp_dir().join(format!("st-ws-fold2-{}", std::process::id()));
+        fs::create_dir_all(ws2.join("server-api")).unwrap();
+        assert_eq!(
+            resolve_against_clone_root(Path::new("/abs/mall/SRC/mall/server-api"), &ws2, "--"),
+            ws2.join("server-api")
+        );
+        // 相对路径原样拼工作区根
+        assert_eq!(
+            resolve_against_clone_root(Path::new("SRC/mall/server-api"), &ws, "--"),
+            ws.join("SRC/mall/server-api")
+        );
+        // ★ 不存在时绝不能退回绝对路径（那正是"在本机目录构建"的老缺陷）
+        let missing = resolve_against_clone_root(Path::new("/abs/nope/missing"), &ws, "--");
+        assert!(
+            missing.starts_with(&ws),
+            "解析结果必须留在工作区内，实际 {}",
+            missing.display()
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&ws2);
+    }
+
+    /// 单体构建根：克隆模式下 parentBuildPath 是绝对路径也要落回工作区
+    #[test]
+    fn single_deploy_root_stays_inside_workspace_in_clone_mode() {
+        let ws = std::env::temp_dir().join(format!("st-ws-root-{}", std::process::id()));
+        fs::create_dir_all(ws.join("SRC/front/mall-h5")).unwrap();
+
+        let mut c = base_config();
+        c.build_mode = "git_clone".into();
+        c.parent_build_path = Some("/Users/someone/proj/SRC/front/mall-h5".into());
+        assert_eq!(
+            single_deploy_root_checked(&c, &ws),
+            ws.join("SRC/front/mall-h5")
+        );
+
+        // 本地模式保持原语义（绝对路径 join 整体替换）
+        c.build_mode = "local".into();
+        assert_eq!(
+            single_deploy_root_checked(&c, &ws),
+            PathBuf::from("/Users/someone/proj/SRC/front/mall-h5")
+        );
+
+        let _ = fs::remove_dir_all(&ws);
     }
 
     // ─── 条件字段兜底清理（sanitize）───

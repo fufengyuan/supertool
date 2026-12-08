@@ -105,6 +105,41 @@
                 </button>
               </div>
             </div>
+            <!-- 构建方式（buildMode）：配置页上唯一入口。
+                 0cb4a7f2 删旧表单时把原来的两张模式卡片一并删掉且未在此接手，
+                 导致「不要走 cicd-workspace 构建」在界面上完全无法设置（用户反复报障）。 -->
+            <div class="col-span-2">
+              <label class="block mb-1.5 text-xs font-medium text-base-content/60 uppercase tracking-wider">构建方式</label>
+              <div class="grid grid-cols-2 gap-2 max-md:grid-cols-1">
+                <button
+                  v-for="opt in BUILD_MODE_OPTIONS"
+                  :key="opt.key"
+                  type="button"
+                  class="flex flex-col items-start gap-1 border-2 rounded-xl px-3 py-2.5 text-left transition-all duration-150"
+                  :class="draft.buildMode === opt.key ? 'border-primary bg-primary/10' : 'border-base-content/10 hover:border-primary/60'"
+                  :data-build-mode="opt.key"
+                  @click="draft.buildMode = opt.key">
+                  <span class="flex items-center gap-2 text-sm font-semibold text-base-content">
+                    <SvgIcon :name="opt.icon" :size="14" :class="draft.buildMode === opt.key ? 'text-primary' : 'text-base-content/50'" />
+                    {{ opt.name }}
+                    <span v-if="opt.key === 'local'" class="badge badge-xs badge-ghost">默认</span>
+                  </span>
+                  <span class="text-[11px] leading-snug text-base-content/50">{{ opt.desc }}</span>
+                </button>
+              </div>
+              <!-- 选中克隆模式时把真实路径摆出来：用户要能一眼确认"到底往哪拷、怎么关" -->
+              <p v-if="draft.buildMode === 'git_clone'" class="mt-1.5 text-[11px] text-amber-600 flex items-start gap-1.5">
+                <SvgIcon name="alertTriangle" :size="12" class="shrink-0 mt-0.5" />
+                <span>
+                  构建会在 <code class="bg-base-200 px-1 rounded font-mono">{{ cloneDirPreview }}</code> 内进行（每次部署前 git fetch/pull，与本机目录完全隔离）。
+                  想改回本机目录直接选「本地目录构建」即可，无需删任何文件。
+                </span>
+              </p>
+              <p v-else class="mt-1.5 text-[11px] text-base-content/50 flex items-start gap-1.5">
+                <SvgIcon name="info" :size="12" class="shrink-0 mt-0.5" />
+                <span>直接使用上面的本地代码目录构建，<b>不会</b>复制到 cicd-workspace。</span>
+              </p>
+            </div>
           </div>
           <div class="flex items-start gap-2 px-3 py-2.5 rounded-lg bg-primary/5 border border-primary/15 text-xs text-base-content/70">
             <SvgIcon name="lightbulb" :size="14" class="shrink-0 mt-0.5" />
@@ -470,6 +505,7 @@ import DeployModeSelector from './DeployModeSelector.vue'
 import { getTauriAPI } from '../../utils/tauri-api'
 import { useToast } from '../../composables/useToast'
 import { normalizeModuleList, pathBase, stripLocalPrefix } from './moduleNormalize'
+import { BUILD_MODE_OPTIONS, normalizeBuildMode, repoDirName } from './buildMode'
 import type { Server } from '../../types'
 
 interface GitRepoEntry { id: string; name: string; path?: string; branch?: string }
@@ -557,6 +593,9 @@ const draft = reactive({
   deployPath: '',
   // 实际代码目录（可能不在 git 仓库根目录，如 src/xxx 子模块），用于扫描识别构建工具与模块
   localPath: '',
+  // 构建方式：'local' 用本地目录 / 'git_clone' 克隆到 cicd-workspace。
+  // 存量库里有 single/maven/空串等历史值，一律经 normalizeBuildMode 收敛成两态。
+  buildMode: normalizeBuildMode('') as string,
   // ── 高级配置（涵盖旧分组表单全部字段）──
   repoUrl: '',
   mavenHome: '',
@@ -734,6 +773,8 @@ function prefillFromInitial() {
   draft.restartScript = (c.restartScript as string) || './restart.sh'
   draft.deployPath = (c.deployPath as string) || ''
   draft.localPath = (c.localPath as string) || ''
+  // 构建方式：历史值（single / maven / 空串）一律收敛成 local，避免「没选过却被送进 cicd-workspace」
+  draft.buildMode = normalizeBuildMode(c.buildMode)
   // ── 高级配置回填（涵盖旧分组表单全部字段）──
   draft.repoUrl = (c.repoUrl as string) || ''
   draft.mavenHome = (c.mavenHome as string) || ''
@@ -1140,6 +1181,32 @@ const missingKeys = computed(() => {
 const allValid = computed(() => missingKeys.value.length === 0)
 
 const repoName = computed(() => props.gitRepos.find(r => r.id === draft.gitRepoId)?.name || '')
+
+// ── 构建方式（buildMode）：克隆模式的真实落地目录预览 ──
+// 数据目录不在编译期已知，必须运行时取；取不到就退回相对路径提示，绝不编一个假绝对路径。
+const cicdDataDir = ref('')
+watch(() => draft.buildMode, async (mode) => {
+  if (mode !== 'git_clone' || cicdDataDir.value) {return;}
+  try {
+    const res = await getTauriAPI().getDataDir?.()
+    const path = (res as { path?: string; data?: { path?: string } } | undefined)
+    cicdDataDir.value = String(path?.path || path?.data?.path || '')
+  } catch { /* 取不到就用相对提示，不阻塞表单 */ }
+}, { immediate: true })
+
+/** 克隆模式的仓库标识：优先远程地址（后端 get_repo_name 用的是 repoUrl），退回仓库本地路径 */
+const cloneRepoKey = computed(() => {
+  const repo = props.gitRepos.find(r => r.id === draft.gitRepoId)
+  const remote = String(draft.repoUrl || (repo as { remote?: string } | undefined)?.remote || '')
+  return remote || String(repo?.path || '')
+})
+
+/** 「构建会在 xxx 内进行」里的 xxx：与后端 cicd_workspace_dir()/get_repo_name 完全一致 */
+const cloneDirPreview = computed(() => {
+  const base = cicdDataDir.value.replace(/[\\/]+$/, '')
+  const dir = repoDirName(cloneRepoKey.value)
+  return base ? `${base}/cicd-workspace/${dir}` : `cicd-workspace/${dir}`
+})
 const serverNames = computed(() =>
   selectedServerIds.value.map(id => props.servers.find(s => s.id === id)?.name).filter(Boolean).join('、'))
 // 已勾选要部署的模块
@@ -1157,6 +1224,11 @@ const summaryRows = computed(() => {
     { label: '目标服务器', value: serverNames.value },
     { label: '部署路径', value: draft.deployPath },
   ];
+  // 构建方式必须先于部署模式出现：用户最关心的是「会不会拷到 cicd-workspace」
+  rows.push({ label: '构建方式', value: draft.buildMode === 'git_clone' ? '独立工作区构建' : '本地目录构建' });
+  if (draft.buildMode === 'git_clone') {
+    rows.push({ label: '工作区目录', value: cloneDirPreview.value });
+  }
   // 部署模式、构建目录、Jar/Lib 分离始终展示（部署模式选择器不再因单/多模块而隐藏）
   rows.push({ label: '部署模式', value: monolithMode.value ? '单体部署' : '多模块部署' });
   rows.push({ label: '构建目录', value: draft.parentBuildPath || '代码目录' });
@@ -1219,6 +1291,9 @@ async function finish() {
         })))
     emit('complete', {
       ...draft,
+      // 显式带上归一化后的构建方式：draft 里已收敛，这里再兜一次防止
+      // 「编辑时没动过下拉」把历史值（single/maven）原样写回库里
+      buildMode: normalizeBuildMode(draft.buildMode),
       id: (props.initial as Record<string, unknown> | null)?.id ?? null,
       servers: serverEntries,
       parentBuildMode: monolith,
