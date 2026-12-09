@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>屏幕录制权限检测 · 界面方案</title>
+<style>
+/* ============================================================
+   设计样稿，不是产品代码。
+   颜色变量对齐 SuperTool 现有主题（浅色取 theme-dingtalk，
+   深色按 Naive UI dark 的卡片色改写）。
+   ============================================================ */
+:root{
+  --accent:#1677ff; --accent-hover:#4096ff;
+  --app-bg:#f3f6fb; --text:#172033; --muted:#6e7b91;
+  --line:#dce3ee; --panel-bg:#ffffff; --panel-line:#e1e7f0;
+  --sidebar-bg:#f7f9fd; --item-active:#eaf3ff; --soft-accent:#e8f2ff;
+  --rail-bg:#183153; --rail-fg:#c8d6ec; --input-bg:#ffffff;
+  --ok:#15803d;  --ok-bg:rgba(21,128,61,.055);  --ok-line:rgba(21,128,61,.26);
+  --warn:#b45309; --warn-bg:rgba(180,83,9,.055); --warn-line:rgba(180,83,9,.30);
+  --danger:#c62828; --danger-bg:rgba(198,40,40,.05); --danger-line:rgba(198,40,40,.28);
+  --radius:8px;
+  --font:Inter,"Segoe UI","PingFang SC","Microsoft YaHei",Arial,sans-serif;
+  --mono:"SF Mono",Consolas,"Cascadia Mono",monospace;
+}
+html[data-theme="dark"]{
+  --accent:#3b8cff; --accent-hover:#5aa0ff;
+  --app-bg:#0f1419; --text:#e6edf3; --muted:#8b98a8;
+  --line:#232b36; --panel-bg:#171d25; --panel-line:#252e3a;
+  --sidebar-bg:#121820; --item-active:#1b2733; --soft-accent:#16273d;
+  --rail-bg:#0a0f15; --rail-fg:#93a4b8; --input-bg:#11171e;
+  --ok:#4ac26b;  --ok-bg:rgba(74,194,107,.09);  --ok-line:rgba(74,194,107,.28);
+  --warn:#e0a33a; --warn-bg:rgba(224,163,58,.09); --warn-line:rgba(224,163,58,.30);
+  --danger:#f0736c; --danger-bg:rgba(240,115,108,.09); --danger-line:rgba(240,115,108,.30);
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%}
+body{background:var(--app-bg);color:var(--text);font-family:var(--font);font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;cursor:pointer}
+h1,h2,h3,p{margin:0}
+ol,ul{margin:0;padding:0;list-style:none}
+
+/* ---------- 样稿工具条（不属于产品界面） ---------- */
+.spec-bar{position:sticky;top:0;z-index:60;display:flex;align-items:center;gap:10px;
+  padding:7px 14px;background:var(--rail-bg);color:var(--rail-fg);font-size:12px}
+.spec-bar b{color:#fff;font-weight:650}
+.spec-bar .spacer{flex:1}
+.spec-bar .grp{display:flex;gap:3px;align-items:center;padding:2px;border-radius:7px;background:rgba(255,255,255,.07)}
+.spec-bar .grp i{font-style:normal;padding:0 5px;opacity:.5;font-size:11px}
+.spec-bar button{border:1px solid transparent;background:transparent;color:inherit;
+  border-radius:5px;padding:4px 8px;font-size:12px;white-space:nowrap}
+.spec-bar button:hover{background:rgba(255,255,255,.1)}
+.spec-bar button.on{background:#fff;color:#183153;font-weight:650}
+html[data-theme="dark"] .spec-bar button.on{background:var(--accent);color:#fff}
+
+/* ---------- 应用外壳 ---------- */
+.app{height:calc(100vh - 35px);display:grid;grid-template-rows:36px minmax(0,1fr);min-height:620px}
+.titlebar{display:flex;align-items:center;gap:9px;padding:0 13px;border-bottom:1px solid var(--line);background:var(--panel-bg)}
+.app-mark{display:grid;place-items:center;width:22px;height:22px;border-radius:6px;background:var(--accent);color:#fff;font-size:11px;font-weight:800}
+.titlebar strong{font-size:13px;font-weight:750}
+.titlebar span{color:var(--muted);font-size:12px}
+.winbtns{margin-left:auto;display:flex;gap:2px}
+.winbtns i{width:26px;height:22px;border-radius:5px;display:grid;place-items:center;color:var(--muted);font-style:normal;font-size:11px}
+
+.shell{display:grid;grid-template-columns:52px minmax(0,1fr);min-height:0}
+.rail{background:var(--rail-bg);color:var(--rail-fg);display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 0}
+.rail button{width:36px;height:36px;border:0;border-radius:8px;background:transparent;color:inherit;display:grid;place-items:center;font-size:15px}
+.rail button.on{background:rgba(255,255,255,.14);color:#fff}
+.rail .gap{flex:1}
+
+/* 设置页：左侧子导航 152 + 内容区 */
+.settings{display:grid;grid-template-columns:152px minmax(0,1fr);min-height:0;background:var(--app-bg)}
+.subnav{display:flex;flex-direction:column;gap:4px;padding:18px 10px;border-right:1px solid var(--line);background:var(--sidebar-bg)}
+.subnav button{height:38px;padding:0 12px;border:0;border-radius:7px;color:var(--muted);background:transparent;
+  font-size:13px;font-weight:720;text-align:left;display:flex;align-items:center;gap:6px}
+.subnav button.on{color:var(--accent);background:var(--item-active);box-shadow:inset 3px 0 var(--accent)}
+/* 权限异常时，导航上的静默提示：用户滚到别处也不至于永远发现不了 */
+.nav-dot{margin-left:auto;width:6px;height:6px;border-radius:50%;background:var(--danger)}
+
+.content{min-width:0;min-height:0;padding:24px;overflow-y:auto}
+.page-head{margin-bottom:18px}
+.page-head h2{font-size:17px;font-weight:760}
+.page-head p{color:var(--muted);font-size:12px;margin-top:4px}
+.grid{display:grid;gap:12px;max-width:1180px}
+
+/* ---------- Naive UI 卡片近似 ---------- */
+.card{background:var(--panel-bg);border:1px solid var(--panel-line);border-radius:var(--radius)}
+.card-h{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--panel-line);
+  font-size:14px;font-weight:700}
+.card-b{padding:16px;display:grid;gap:12px}
+.card.compact .card-b{gap:10px}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.field{display:grid;gap:5px}
+.field label{font-size:12px;color:var(--muted);font-weight:600}
+.input{height:32px;padding:0 11px;border:1px solid var(--panel-line);border-radius:6px;
+  background:var(--input-bg);display:flex;align-items:center;color:var(--text);font-size:13px}
+.hint{color:var(--muted);font-size:12px}
+
+/* ---------- 按钮 ---------- */
+.btn{height:32px;padding:0 14px;border:1px solid var(--panel-line);border-radius:7px;
+  background:var(--panel-bg);font-size:13px;font-weight:560;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:640}
+.btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:#fff}
+.btn.sm{height:28px;padding:0 11px;font-size:12px}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+.btn.ghost:hover{color:var(--accent);background:var(--soft-accent)}
+.btn:disabled{cursor:not-allowed;color:var(--muted);background:var(--sidebar-bg);border-color:var(--panel-line)}
+.btn.primary:disabled{background:var(--panel-line);border-color:var(--panel-line);color:var(--muted)}
+
+/* ============================================================
+   核心组件：屏幕录制权限状态条
+   —— 一条横幅，五种形态，颜色只表达"现在别人能不能看到这块屏"
+   ============================================================ */
+.perm{border:1px solid var(--perm-line);border-left:3px solid var(--perm-color);
+  border-radius:7px;background:var(--perm-bg);padding:12px 14px;
+  display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:2px 12px;align-items:start}
+.perm.s-ok    {--perm-color:var(--ok);    --perm-bg:var(--ok-bg);    --perm-line:var(--ok-line)}
+.perm.s-trap  {--perm-color:var(--danger);--perm-bg:var(--danger-bg);--perm-line:var(--danger-line)}
+.perm.s-off   {--perm-color:var(--warn);  --perm-bg:var(--warn-bg);  --perm-line:var(--warn-line)}
+.perm.s-check {--perm-color:var(--muted); --perm-bg:transparent;     --perm-line:var(--panel-line)}
+.perm.s-unknown{--perm-color:var(--muted);--perm-bg:transparent;     --perm-line:var(--panel-line)}
+
+.perm-mark{grid-column:1;grid-row:1;width:21px;height:21px;border-radius:50%;display:grid;place-items:center;
+  color:#fff;background:var(--perm-color);flex:none;margin-top:1px}
+.perm-mark svg{width:12px;height:12px;display:block}
+.perm.s-check .perm-mark,.perm.s-unknown .perm-mark{background:transparent;border:2px solid var(--panel-line);color:var(--muted)}
+.perm.s-check .perm-mark svg{width:14px;height:14px;animation:spin 1.1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+.perm-txt{grid-column:2;grid-row:1;min-width:0;display:grid;gap:3px}
+.perm-title{font-size:14px;font-weight:700;color:var(--perm-color);letter-spacing:.1px}
+.perm.s-check .perm-title,.perm.s-unknown .perm-title{color:var(--text)}
+.perm-desc{font-size:12.5px;color:var(--text);opacity:.85;line-height:1.55;max-width:64ch}
+.perm-desc b{font-weight:680}
+.perm-acts{grid-column:3;grid-row:1;display:flex;align-items:center;gap:6px;padding-left:8px}
+
+/* 两个检测格：直接对应用户问的两件事 */
+.perm-facts{grid-column:2 / -1;display:grid;grid-template-columns:repeat(2,minmax(0,210px));gap:8px;margin-top:10px}
+.fact{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;
+  padding:6px 10px;border:1px solid var(--panel-line);border-radius:6px;background:var(--panel-bg)}
+.fact .dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--muted)}
+.fact.ok .dot{background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
+.fact.bad .dot{background:var(--perm-color);box-shadow:0 0 0 3px var(--perm-bg)}
+.fact>span:last-child{display:grid;gap:1px;min-width:0}
+.fact .k{display:block;font-size:11px;color:var(--muted);line-height:1.35;letter-spacing:.2px}
+.fact .v{display:block;font-size:12.5px;font-weight:660;line-height:1.35}
+.fact.ok .v{color:var(--ok)}
+.fact.bad .v{color:var(--perm-color)}
+.fact.pending .v{color:var(--muted);font-weight:520}
+
+/* 三步进度：把"点完开关还没好"这件事排在用户撞墙之前 */
+.perm-steps{grid-column:2 / -1;display:flex;align-items:center;flex-wrap:wrap;gap:0 7px;margin-top:3px;font-size:11.5px;color:var(--muted)}
+.perm-steps li{display:flex;align-items:center;gap:5px}
+.perm-steps li+li::before{content:"";width:13px;height:1px;background:var(--panel-line);margin-right:2px}
+.perm-steps .n{display:grid;place-items:center;width:15px;height:15px;border-radius:50%;
+  border:1px solid var(--panel-line);font-size:10px;font-weight:700;line-height:1;flex:none}
+.perm-steps .done{color:var(--ok)}
+.perm-steps .done .n{background:var(--ok);border-color:var(--ok);color:#fff}
+.perm-steps .now{color:var(--perm-color);font-weight:680}
+.perm-steps .now .n{background:var(--perm-color);border-color:var(--perm-color);color:#fff}
+
+/* 兜底排查：默认收起，只在真修不好时才展开 */
+.perm-more{grid-column:2 / -1;margin-top:2px}
+.perm-more summary{font-size:11.5px;color:var(--muted);cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:5px}
+.perm-more summary::-webkit-details-marker{display:none}
+.perm-more summary::before{content:"›";display:inline-block;transition:transform .15s;font-size:14px;line-height:1}
+.perm-more[open] summary::before{transform:rotate(90deg)}
+.perm-more summary:hover{color:var(--accent)}
+.perm-more .box{margin-top:8px;padding:10px 12px;border:1px dashed var(--panel-line);border-radius:6px;
+  background:var(--panel-bg);font-size:12px;color:var(--text);display:grid;gap:6px;max-width:66ch}
+.perm-more ol{counter-reset:q;display:grid;gap:5px}
+.perm-more li{counter-increment:q;display:grid;grid-template-columns:15px minmax(0,1fr);gap:7px;line-height:1.55}
+.perm-more li::before{content:counter(q);display:grid;place-items:center;width:15px;height:15px;margin-top:2px;
+  border-radius:50%;background:var(--sidebar-bg);border:1px solid var(--panel-line);font-size:10px;font-weight:700;color:var(--muted)}
+.perm-more .small{color:var(--muted);font-size:11.5px}
+
+/* 正常态收成一行：天天看着的东西，不该占首屏 */
+.perm.s-ok{padding:8px 14px;align-items:center;gap:0 11px}
+.perm.s-ok .perm-mark{color:var(--ok);background:transparent;border:1.5px solid var(--ok-line);width:20px;height:20px}
+.perm.s-ok .perm-txt{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.perm.s-ok .perm-title{font-size:12.5px;font-weight:640;color:var(--text)}
+.perm.s-ok .perm-acts{padding-left:6px}
+/* 正常态也把两个"✓"留在原地，回答"到底开没开"这件事 */
+.mini-facts{display:inline-flex;align-items:center;gap:10px;margin-left:8px;font-size:11.5px;color:var(--muted);font-weight:400;vertical-align:1px}
+.mini-facts span{display:inline-flex;align-items:center;gap:4px}
+.mini-facts .tick{color:var(--ok);font-weight:800}
+
+/* 检查中：骨架，不给人"已经失败了"的错觉 */
+.skel{display:inline-block;height:8px;border-radius:3px;background:var(--muted);opacity:.4;animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.28}50%{opacity:.58}}
+
+/* ---------- 一次性密码区（原卡片内容，用来看层次） ---------- */
+.pwd-row{display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:10px 12px;border:1px solid var(--panel-line);border-radius:7px;background:var(--sidebar-bg)}
+.pwd-row .lbl{display:grid;gap:3px;min-width:0}
+.pwd-row strong{font-size:12.5px;font-weight:700}
+.pwd-row .pwd{font-family:var(--mono);font-size:18px;font-weight:700;letter-spacing:2px;user-select:all}
+.meta{font-size:12px;color:var(--muted)}
+.divider{height:1px;background:var(--panel-line);margin:2px 0}
+.perm-note{display:grid;gap:2px;font-size:12px;color:var(--muted)}
+
+/* 页脚说明 */
+.foot{grid-column:1 / -1;margin-top:4px;padding:14px 16px;border:1px dashed var(--panel-line);border-radius:8px;
+  color:var(--muted);font-size:12px;display:grid;gap:6px;max-width:1180px}
+.foot b{color:var(--text)}
+</style>
+</head>
+<body>
+
+<!-- 样稿工具条 -->
+<div class="spec-bar">
+  <b>屏幕录制权限检测</b>
+  <span style="opacity:.55">设置 → 基础设置 → 远程控制（被控端）</span>
+  <span class="spacer"></span>
+  <div class="grp">
+    <i>状态</i>
+    <button data-state="ok" class="on">正常</button>
+    <button data-state="trap">已授权未生效</button>
+    <button data-state="off">未开启</button>
+    <button data-state="check">检查中</button>
+    <button data-state="unknown">读不到</button>
+  </div>
+  <div class="grp">
+    <i>主题</i>
+    <button data-theme="light" class="on">浅色</button>
+    <button data-theme="dark">深色</button>
+  </div>
+</div>
+
+<div class="app">
+  <div class="titlebar">
+    <div class="app-mark">S</div>
+    <strong>SuperTool</strong><span>局域网</span>
+    <div class="winbtns"><i>—</i><i>□</i><i>✕</i></div>
+  </div>
+
+  <div class="shell">
+    <div class="rail">
+      <button>💬</button>
+      <button class="on">⚙</button>
+      <button>📁</button>
+      <div class="gap"></div>
+      <button>👤</button>
+    </div>
+
+    <div class="settings">
+      <nav class="subnav">
+        <button class="on">基础设置 <span class="nav-dot" id="navDot" hidden></span></button>
+        <button>桌宠</button>
+        <button>管理</button>
+      </nav>
+
+      <div class="content">
+        <div class="page-head">
+          <h2>设置</h2>
+          <p>管理本机资料、网络、主题和语言。</p>
+        </div>
+
+        <div class="grid">
+
+          <!-- 本机资料：交代上下文 -->
+          <div class="card compact">
+            <div class="card-h">本机资料</div>
+            <div class="card-b">
+              <div class="row2">
+                <div class="field"><label>昵称</label><div class="input">付丰源</div></div>
+                <div class="field"><label>监听端口</label><div class="input">18145</div></div>
+              </div>
+              <div class="hint">设备标识：st-7f3d219c</div>
+            </div>
+          </div>
+
+          <!-- ===== 焦点卡片 ===== -->
+          <div class="card">
+            <div class="card-h">远程控制（被控端）</div>
+            <div class="card-b">
+
+              <!-- 权限状态条：内容由 JS 按状态表渲染 -->
+              <div class="perm" id="perm" role="status" aria-live="polite"></div>
+
+              <div class="divider"></div>
+
+              <div class="pwd-row">
+                <div class="lbl">
+                  <strong>一次性密码</strong>
+                  <span class="pwd" id="pwd">7 k m 2 9 x q</span>
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button class="btn sm">刷新</button>
+                  <button class="btn sm primary">复制</button>
+                </div>
+              </div>
+              <div class="hint" id="pwdNote">别人要远控这台电脑时，需要输入这个密码。密码只存在引擎内存里，重启 App 会换新的。</div>
+
+              <div class="meta">端口 29116 · 监听正常 · 永久密码未设置 · 验证方式 默认（两种密码都收）</div>
+
+              <div class="perm-note">
+                <span>别人第一次连进来时，这台电脑的屏幕会出现确认弹窗吗？</span>
+                <span>当前允许方式：密码或点击确认都可以。没有弹窗时，说明密码已经在上面生效了。</span>
+              </div>
+
+            </div>
+          </div>
+
+          <!-- 后续卡片：交代上下文 -->
+          <div class="card compact">
+            <div class="card-h">启动设置</div>
+            <div class="card-b">
+              <div class="hint">登录后自动启动软件。首次安装默认开启。</div>
+            </div>
+          </div>
+
+          <div class="foot">
+            <div><b>颜色只回答一件事：</b>现在别人能不能看到这台电脑的屏幕。<span style="color:var(--warn);font-weight:650">橙</span> = 还没开，一步能开；<span style="color:var(--danger);font-weight:650">红</span> = 开关看着开了、其实没生效（最费时间的一种）；<span style="color:var(--ok);font-weight:650">绿</span> = 真的能用。灰色不表达态度，只表示"现在不知道"。</div>
+            <div>右上角切换五种状态与深浅色；「正常」会自动收成一行，日常不占地方。</div>
+            <div>完整理由、文案规则与落地参数见同目录 <code>design.md</code>。</div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ============================================================
+   五种状态的内容表。
+   真实实现里这张表就是四个 if 分支；放在这里是为了让评审一眼看全。
+   文案规则：说"发生了什么 / 为什么 / 我现在能做什么"，
+   不出现 CGDisplayStream、adhoc、CDHash、TCC 这类词。
+   ============================================================ */
+const ICON = {
+  ok:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>',
+  bang:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M12 7.5v5.5"/><path d="M12 16.6v.01"/></svg>',
+  plus:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M12 5v14"/></svg>',
+  spin:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.2-8.6"/></svg>',
+  quest: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M9.2 9.2a2.9 2.9 0 1 1 3.9 2.8c-.7.3-1.1 1-1.1 1.8v.5"/><path d="M12 17.6v.01"/></svg>'
+}
+
+const STATES = {
+  /* ---------- 1. 授权 ✓ 生效 ✓ ---------- */
+  ok: {
+    cls: 's-ok',
+    icon: ICON.ok,
+    title: '屏幕共享正常',
+    desc: '',
+    acts: [['ghost', '重新检测']],
+    miniFacts: true,
+    facts: null,
+    steps: null,
+    more: null
+  },
+
+  /* ---------- 2. 授权 ✓ 生效 ✗ —— 最难解释，也是唯一给红色的 ---------- */
+  trap: {
+    cls: 's-trap',
+    icon: ICON.bang,
+    title: '系统里开着，但还没真正生效',
+    desc: '授权已经记在系统上了，可这个程序还没拿到画面。macOS 要等 App <b>完全退出（⌘Q）再重新打开</b>，才会把权限交给新的进程。所以现在别人连进来，看到的还是黑屏。',
+    acts: [['primary', '重新检测'], ['', '打开系统设置']],
+    facts: [['ok', '系统权限', '已开启'], ['bad', '实际画面', '拿不到']],
+    steps: [['done', '开启系统权限'], ['now', '退出并重开 App'], ['', '检查通过']],
+    more: {
+      q: '开关明明是开的，还是不行？',
+      items: [
+        '在系统设置里把 SuperTool 那一行的开关<b>先关掉、再打开一次</b>，然后回来点「重新检测」。',
+        '还不行，就把 App 完全退出（不是关窗口）再打开，回来再点一次「重新检测」。',
+        '仍然不行：在那一行选中 SuperTool，点列表下方的 <b>−</b> 移除，再点 <b>+</b> 把它加回来。',
+      ],
+      note: '刚更新过版本时最常见：系统还记着更新前的旧版本，认不出新版本，所以开关看着是开的。'
+    }
+  },
+
+  /* ---------- 3. 授权 ✗ 生效 ✗ ---------- */
+  off: {
+    cls: 's-off',
+    icon: ICON.plus,
+    title: '还没开启屏幕录制',
+    desc: 'macOS 默认不许任何 App 看你的屏幕。开启之后，别人连进来才看得到画面；不开启时，只能连上但一直是黑屏。',
+    acts: [['primary', '去开启'], ['', '已经开了？重新检测']],
+    facts: [['bad', '系统权限', '未开启'], ['bad', '实际画面', '拿不到']],
+    steps: [['now', '开启系统权限'], ['', '退出并重开 App'], ['', '检查通过']],
+    more: {
+      q: '找不到 SuperTool 这一行？',
+      items: [
+        '点上面的「去开启」：App 会先向系统申请一次，系统就把它加进「屏幕录制」列表。',
+        '列表里如果出现的是「终端」或某个旧名字，说明你点的是别的程序的开关，回到 App 里重来一次。',
+      ],
+      note: '系统的那次弹窗只会出现一次。之后想再看到它，只能用上面这个按钮或去系统设置里操作。'
+    }
+  },
+
+  /* ---------- 4. 探测中 ---------- */
+  check: {
+    cls: 's-check',
+    icon: ICON.spin,
+    title: '正在检查屏幕录制权限…',
+    desc: '会真的抓一帧画面来试，不只是读系统那个开关。通常一两秒。',
+    acts: [['disabled', '重新检测']],
+    facts: [['pending', '系统权限', null], ['pending', '实际画面', null]],
+    steps: null,
+    more: null
+  },
+
+  /* ---------- 5. 未知：接口失败，不是权限问题，所以不上红色 ---------- */
+  unknown: {
+    cls: 's-unknown',
+    icon: ICON.quest,
+    title: '暂时读不到权限状态',
+    desc: '没能连上后台的远控引擎，所以判断不了。这不代表权限有问题，先点「重新检测」。',
+    acts: [['primary', '重新检测'], ['', '打开系统设置']],
+    facts: [['pending', '系统权限', '未知'], ['pending', '实际画面', '未知']],
+    steps: null,
+    more: {
+      q: '一直读不到？',
+      items: [
+        '确认 App 完整启动着（不是刚双击、还在加载）。',
+        '关掉 App 再打开一次；还不行就把这次报错原文发给管理员。',
+      ],
+      note: null
+    }
+  }
+}
+
+/* -- 渲染 -- */
+const perm = document.getElementById('perm')
+const navDot = document.getElementById('navDot')
+
+function esc(s){ return String(s) }
+
+function render(name){
+  const s = STATES[name]
+  perm.className = 'perm ' + s.cls
+
+  let html = `<div class="perm-mark">${s.icon}</div>`
+
+  /* 正常态：标题旁边直接挂两个"✓"，回答"到底开没开" */
+  if (s.miniFacts){
+    html += `<div class="perm-txt"><div class="perm-title">${s.title}
+      <span class="mini-facts">
+        <span><span class="tick">✓</span>系统权限已开</span>
+        <span><span class="tick">✓</span>画面能抓到</span>
+      </span></div></div>`
+  } else {
+    html += `<div class="perm-txt"><div class="perm-title">${s.title}</div>
+      ${s.desc ? `<div class="perm-desc">${s.desc}</div>` : ''}</div>`
+  }
+
+  html += `<div class="perm-acts">` + s.acts.map(([kind, label]) => {
+    const cls = ['btn', kind === 'ghost' ? 'ghost' : kind === 'primary' ? 'primary' : '', 'sm'].filter(Boolean).join(' ')
+    const dis = kind === 'disabled' ? ' disabled' : ''
+    return `<button class="${cls}"${dis}>${label}</button>`
+  }).join('') + `</div>`
+
+  /* 两个检测格 */
+  if (s.facts){
+    html += `<div class="perm-facts">` + s.facts.map(([tone, k, v]) => `
+      <div class="fact ${tone}">
+        <span class="dot"></span>
+        <span>
+          <span class="k">${k}</span>
+          <span class="v">${v === null ? '<span class="skel" style="width:46px"></span>' : v}</span>
+        </span>
+      </div>`).join('') + `</div>`
+  }
+
+  /* 三步进度 */
+  if (s.steps){
+    html += `<ol class="perm-steps">` + s.steps.map((st, i) => {
+      const n = st[0] === 'done' ? '✓' : String(i + 1)
+      return `<li class="${st[0]}"><span class="n">${n}</span>${st[1]}</li>`
+    }).join('') + `</ol>`
+  }
+
+  /* 兜底 */
+  if (s.more){
+    html += `<details class="perm-more"><summary>${s.more.q}</summary><div class="box">
+      <ol>${s.more.items.map(t => `<li><span>${t}</span></li>`).join('')}</ol>
+      ${s.more.note ? `<div class="small">${s.more.note}</div>` : ''}
+    </div></details>`
+  }
+
+  perm.innerHTML = html
+
+  /* 导航小红点：只有"真的坏了"才提醒，检查中/读不到不打扰 */
+  navDot.hidden = !(name === 'trap' || name === 'off')
+}
+
+/* -- 交互 -- */
+const stateBtns = document.querySelectorAll('[data-state]')
+const themeBtns = document.querySelectorAll('[data-theme]')
+
+stateBtns.forEach(b => b.addEventListener('click', () => {
+  render(b.dataset.state)
+  stateBtns.forEach(x => x.classList.toggle('on', x === b))
+}))
+themeBtns.forEach(b => b.addEventListener('click', () => {
+  document.documentElement.dataset.theme = b.dataset.theme
+  themeBtns.forEach(x => x.classList.toggle('on', x === b))
+}))
+
+/* 支持 ?state=trap&theme=dark，方便截图与单独分享 */
+const q = new URLSearchParams(location.search)
+const initState = STATES[q.get('state')] ? q.get('state') : 'ok'
+const initTheme = q.get('theme') === 'dark' ? 'dark' : 'light'
+document.documentElement.dataset.theme = initTheme
+themeBtns.forEach(x => x.classList.toggle('on', x.dataset.theme === initTheme))
+stateBtns.forEach(x => x.classList.toggle('on', x.dataset.state === initState))
+render(initState)
+if (q.get('open')) { const d = perm.querySelector('.perm-more'); if (d) d.open = true }
+</script>
+</body>
+</html>

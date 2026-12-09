@@ -1,0 +1,274 @@
+[package]
+name = "rustdesk"
+version = "1.5.4"
+authors = ["rustdesk <info@rustdesk.com>"]
+edition = "2021"
+build= "build.rs"
+description = "RustDesk Remote Desktop"
+rust-version = "1.75"
+# Embedded as a library inside the SuperTool workspace (see UPSTREAM.md). RustDesk's own
+# entry points (src/main.rs, src/naming.rs, src/service.rs) are for the standalone app and must
+# not be built here: src/main.rs expects to own the process, which the Tauri host does instead.
+autobins = false
+
+[lib]
+name = "librustdesk"
+# rlib only: the engine is statically linked into SuperTool's binary. cdylib/staticlib would
+# double the build time and produce artifacts nothing in this workspace links against.
+crate-type = ["rlib"]
+
+# End-to-end proof that the headless engine delivers frames. Only meaningful with `tauri-embed`,
+# so it is gated rather than always built.
+[[example]]
+name = "embed_smoke"
+path = "examples/embed_smoke.rs"
+required-features = ["tauri-embed"]
+
+# TEMPORARY (removed after verification): proves the in-host `_cm` listener binds and accepts.
+# Reports the screen-recording permission state (authorized vs actually capturing) and can trigger
+# the system prompt. Diagnostics for the black-screen case, see `examples/README.md`.
+[[example]]
+name = "embed_screen_permission"
+path = "examples/embed_screen_permission.rs"
+required-features = ["tauri-embed"]
+
+# Prints `tauri_embed::get_server_info`. Diagnostics, not a test by itself.
+[[example]]
+name = "embed_info"
+path = "examples/embed_info.rs"
+required-features = ["tauri-embed"]
+
+[features]
+inline = []
+use_samplerate = ["samplerate", "libsamplerate-sys"]
+use_rubato = ["rubato"]
+use_dasp = ["dasp"]
+flutter = ["flutter_rust_bridge"]
+# Headless embedding for a Tauri host: engine only, no sciter UI, no Dart codegen, no tray,
+# no whiteboard. Deliberately does NOT pull `flutter_rust_bridge`.
+tauri-embed = []
+# `tray-icon` is on by default so the standalone RustDesk keeps its tray; `tauri-embed`
+# turns it off (the host owns the tray). See the dependency comment for the muda/ObjC clash.
+default = ["use_dasp", "tray-icon"]
+hwcodec = ["scrap/hwcodec"]
+vram = ["scrap/vram"]
+mediacodec = ["scrap/mediacodec"]
+drm = ["scrap/drm"]
+# The display wake, as its OWN compile gate on top of `drm`. Everything else in the drm backend
+# READS (it captures a scanout); the wake WRITES, injecting one synthetic pointer event from the
+# root service so a compositor that idle-disabled its outputs re-enables them. That is a different
+# kind of operation and deserves a switch that can remove it from the binary entirely, without
+# giving up DRM capture: `--features drm` builds the capture path with no wake code compiled in.
+drm-wake = ["drm"]
+linux-pkg-config = ["magnum-opus/linux-pkg-config", "scrap/linux-pkg-config"]
+unix-file-copy-paste = [
+    "dep:x11-clipboard",
+    "dep:x11rb",
+    "dep:percent-encoding",
+    "dep:once_cell",
+    "clipboard/unix-file-copy-paste",
+]
+screencapturekit = ["cpal/screencapturekit"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+async-trait = "0.1"
+scrap = { path = "libs/scrap", features = ["wayland"] }
+hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
+base = { path = "libs/base" }
+serde_derive = "1.0"
+serde = "1.0"
+serde_json = "1.0"
+serde_repr = "0.1"
+cfg-if = "1.0"
+lazy_static = "1.4"
+sha2 = "0.10"
+repng = "0.2"
+zstd = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+parity-tokio-ipc = { git = "https://github.com/rustdesk-org/parity-tokio-ipc", rev = "d0ae39bffe5d5a3e8d82a1b6bcb1ca5a9b2f1c01"}
+magnum-opus = { git = "https://github.com/rustdesk-org/magnum-opus", rev = "588c6e1f9ed50c3a01fa64f3bd3e7cdb0378a114"}
+dasp = { version = "0.11", features = ["signal", "interpolate-linear", "interpolate"], optional = true }
+rubato = { version = "0.12", optional = true }
+samplerate = { version = "0.2", optional = true }
+libsamplerate-sys = { version = "0.1.12", optional = true }
+uuid = { version = "1.3", features = ["v4"] }
+num_cpus = "1.15"
+bytes = { version = "1.4", features = ["serde"] }
+default-net = { git = "https://github.com/rustdesk-org/netdev", rev = "cda9ab9d65b7c9e5d455d4300187d3fb96a542ab" }
+wol-rs = "1.0"
+flutter_rust_bridge = { version = "=1.80", features = ["uuid"], optional = true}
+errno = "0.3"
+rdev = { git = "https://github.com/rustdesk-org/rdev", rev = "bfb285414f04be94a98063e645c334a9966758ea"}
+url = { version = "2.3", features = ["serde"] }
+crossbeam-queue = "0.3"
+hex = "0.4"
+chrono = "0.4"
+cidr-utils = "0.5"
+fon = "0.6"
+shutdown_hooks = "0.1"
+totp-rs = { version = "5.4", default-features = false, features = ["gen_secret", "otpauth"] }
+stunclient = "0.4"
+kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", rev = "938eda3e5e9757a612385503af7a6cb1189b2cdd" }
+reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-tls", "rustls-tls", "rustls-tls-native-roots", "gzip", "zstd"], default-features=false }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# https://github.com/rustdesk/rustdesk/discussions/10197, not use cpal on linux
+cpal = { git = "https://github.com/rustdesk-org/cpal", rev = "3361bd6aa877e110f6df6cd98dc7c7f6427cb79b" }
+ringbuf = "0.3"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+mac_address = "1.1"
+sciter-rs = { git = "https://github.com/rustdesk-org/rust-sciter", rev = "5322f3a755a0e6bf999fbc60d1efc35246c0f821" }
+sys-locale = "0.3"
+enigo = { path = "libs/enigo", features = [ "with_serde" ] }
+clipboard = { path = "libs/clipboard" }
+ctrlc = "3.2"
+# arboard = { version = "3.4", features = ["wayland-data-control"] }
+arboard = { git = "https://github.com/rustdesk-org/arboard", features = ["wayland-data-control"], rev = "c7d5781f563176df9efd8df6287e823fb1b9bed5"}
+clipboard-master = { git = "https://github.com/rustdesk-org/clipboard-master", rev = "522fafb65edfe7939cf63fa797f916569ecab595"}
+portable-pty = { git = "https://github.com/rustdesk-org/wezterm", rev = "a181db18cbd59fc797ad5f34a06569de3dfab927", package = "portable-pty" }
+
+system_shutdown = "4.0"
+qrcode-generator = "4.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winapi = { version = "0.3", features = [
+    "winuser",
+    "wincrypt",
+    "shellscalingapi",
+    "pdh",
+    "synchapi",
+    "memoryapi",
+    "shellapi",
+    "devguid",
+    "setupapi",
+    "cguid",
+    "cfgmgr32",
+    "ioapiset",
+    "winspool",
+] }
+windows = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.11"
+windows-service = "0.6"
+virtual_display = { path = "libs/virtual_display" }
+remote_printer = { path = "libs/remote_printer" }
+impersonate_system = { git = "https://github.com/rustdesk-org/impersonate-system", rev = "2f429010a5a10b1fe5eceb553c6672fd53d20167"}
+shared_memory = "0.12"
+tauri-winrt-notification = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+cocoa = "0.24"
+dispatch = "0.2"
+core-foundation = "0.9"
+core-graphics = "0.22"
+include_dir = "0.7"
+fruitbasket = "0.10"
+objc_id = "0.1"
+# If we use piet "0.7" here, we must also update core-graphics to "0.24".
+piet = "0.6"
+piet-coregraphics = "0.6"
+foreign-types = "0.3"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
+# Optional: only `src/tray.rs` uses it, and that module is not compiled under `tauri-embed`.
+# Reason it must be optional (SuperTool fork, 2026-12-08): this `tray-icon` 0.21 pulls
+# `muda` 0.17, while tauri 2.12 pulls `muda` 0.20. Both crates declare the same ObjC class
+# `MudaMenuDelegate`, so linking the host with release+LTO fails with
+# "Linking globals named '__CLASS_MudaMenuDelegate': symbol multiply defined!".
+# The embedded host owns the tray, so the engine does not need this dependency at all.
+tray-icon = { git = "https://github.com/tauri-apps/tray-icon", version = "0.21.3", rev = "0a5835b0e6828e37a1f781de9c2d671ae7a939e6", optional = true }
+tao = { git = "https://github.com/rustdesk-org/tao", rev = "74684bd8b7f565a0edf9412f7403f6433f0d5efb" }
+image = "0.24"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keepawake = { git = "https://github.com/rustdesk-org/keepawake-rs", rev = "64d568586dd16551d02120e19668d2b0fec8e3c9"}
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+wallpaper = { git = "https://github.com/rustdesk-org/wallpaper.rs", rev = "ce4a0cd3f58327c7cc44d15a63706fb0c022bacf"}
+tiny-skia = "0.11"
+softbuffer = "0.4"
+fontdb = "0.23"
+bytemuck = "1.23"
+ttf-parser = "0.25"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libxdo-sys = "0.11"
+psimple = { package = "libpulse-simple-binding", version = "2.27" }
+pulse = { package = "libpulse-binding", version = "2.27" }
+rust-pulsectl = { git = "https://github.com/rustdesk-org/pulsectl", rev = "d2ec086b5770dce934a66956364d09df8cc9484c"}
+async-process = "1.7"
+evdev = { git="https://github.com/rustdesk-org/evdev", rev = "cec616e37790293d2cd2aa54a96601ed6b1b35a9"}
+dbus = "0.9"
+dbus-crossroads = "0.5"
+x11-clipboard = {git="https://github.com/clslaid/x11-clipboard", rev = "5fc2e73bc01ada3681159b34cf3ea8f0d14cd904", optional = true}
+x11rb =  {version = "0.12", features = ["all-extensions"], optional = true}
+percent-encoding = {version = "2.3", optional = true}
+once_cell = {version = "1.18", optional = true}
+nix = { version = "0.29", features = ["term", "process"]}
+gtk = "0.18"
+termios = "0.3"
+terminfo = "0.8"
+winit = "0.30"
+wayland-client = "0.31"
+xkbcommon-dl = { version = "0.4", features = ["x11"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.13"
+jni = "0.21"
+android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock", rev = "d0292e5a367e627c4fa6f1ca6bdfad005dca7d90"}
+[package.metadata.winres]
+LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
+ProductName = "RustDesk"
+FileDescription = "RustDesk Remote Desktop"
+OriginalFilename = "rustdesk.exe"
+
+[target.'cfg(target_os="windows")'.build-dependencies]
+winres = "0.1"
+winapi = { version = "0.3", features = [ "winnt", "pdh", "synchapi" ] }
+
+[build-dependencies]
+cc = "1.0"
+hbb_common = { path = "libs/hbb_common" }
+os-version = "0.2"
+
+[dev-dependencies]
+hound = "3.5"
+docopt = "1.1"
+tokio = { version = "1.44", features = ["test-util"] }
+
+[package.metadata.bundle]
+name = "RustDesk"
+identifier = "com.carriez.rustdesk"
+icon = ["res/32x32.png", "res/128x128.png", "res/128x128@2x.png"]
+osx_minimum_system_version = "10.14"
+# View Camera needs NSCameraUsageDescription or macOS kills the process at the
+# camera permission prompt; the Flutter bundle gets it via its own Info.plist.
+osx_info_plist_exts = ["res/osx_camera_info.plist"]
+

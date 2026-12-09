@@ -431,6 +431,25 @@ fn main() {
                 }
             }
 
+            // ===== RustDesk 远控引擎 =====
+            // 独立 app name（SuperToolRD）→ 独立配置目录
+            // ~/Library/Preferences/com.carriez.SuperToolRD/、独立 IPC socket
+            // /tmp/SuperToolRD-<uid>/ipc，与本机已装的正版 RustDesk 以及
+            // supertool.db / lanchat.sqlite3 完全不相交。
+            //
+            // 固定直连端口 29116（不是 RustDesk 默认的 21118）：引擎的 listen_any 开了
+            // SO_REUSEPORT，若和正版共用 21118，连接会被内核随机分流到正版那边。
+            //
+            // 被控端在这里开机即启。若产品上改为「按需开启」，把 init_engine(false) 换掉，
+            // 由前端调 rd_start_server 触发。start_server 内部自起线程，不阻塞 setup。
+            match commands::rustdesk_bridge::init_engine(true) {
+                Ok(()) => log::info!("[RustDesk] 远控引擎就绪（监听 29116）"),
+                Err(e) => log::error!("[RustDesk] 远控引擎初始化失败（功能不可用）: {}", e),
+            }
+            // 入站「点击确认」的请求走事件推给前端。引擎的 server 与宿主同进程，
+            // 这条也顺带证明确认链路是通的。
+            commands::rustdesk_bridge::attach_incoming_events(app.handle().clone());
+
             // 内置 Web 服务：桌面端启动时顺带起本机 Web 服务（127.0.0.1），
             // 桌面端 + Web 端共用同一份数据；桌面端也借此支持多用户 IM。
             {
@@ -1350,6 +1369,33 @@ fn main() {
             commands::lanchat_bridge::lc_update_tray_attention,
             commands::lanchat_bridge::lc_quit_app,
             commands::lanchat_bridge::lc_repair_windows_firewall,
+            // ===== 局域网远程控制（RustDesk fork，桌面专属，不进 Web dispatch）=====
+            // 帧走 Channel 裸字节（BGRA，见 rustdesk_bridge.rs 模块注释），
+            // 元数据走 rd:connected / rd:closed / rd:message / rd:displays 事件。
+            commands::rustdesk_bridge::rd_get_server_info,
+            // 屏幕录制权限：三态各自独立上报（授权=系统记账，生效=流能不能开），
+            // 以及「真抓一次」/ 请求授权 / 打开设置面板三个动作。
+            commands::rustdesk_bridge::rd_probe_screen_capture,
+            commands::rustdesk_bridge::rd_request_screen_permission,
+            commands::rustdesk_bridge::rd_open_screen_permission_settings,
+            commands::rustdesk_bridge::rd_start_server,
+            commands::rustdesk_bridge::rd_start_session,
+            commands::rustdesk_bridge::rd_close_session,
+            commands::rustdesk_bridge::rd_send_key,
+            commands::rustdesk_bridge::rd_send_text,
+            commands::rustdesk_bridge::rd_send_mouse,
+            commands::rustdesk_bridge::rd_switch_display,
+            commands::rustdesk_bridge::rd_login,
+            commands::rustdesk_bridge::rd_send_2fa,
+            // 画质档位：引擎默认 balanced（码率系数 0.67），1080P 下会糊。
+            commands::rustdesk_bridge::rd_set_image_quality,
+            commands::rustdesk_bridge::rd_get_image_quality,
+            // 被控端设置：永久密码、凭据策略、入站允许方式（点击确认）。
+            commands::rustdesk_bridge::rd_set_permanent_password,
+            commands::rustdesk_bridge::rd_get_host_policy,
+            commands::rustdesk_bridge::rd_set_verification_method,
+            commands::rustdesk_bridge::rd_set_approve_mode,
+            commands::rustdesk_bridge::rd_answer_incoming,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");

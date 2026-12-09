@@ -1,6 +1,6 @@
 [package]
 name = "supertool"
-version = "7.108.3"
+version = "7.109.0"
 description = "SuperTool - Tauri 2.0 Migration"
 authors = ["fufengyuan"]
 edition = "2024"
@@ -12,6 +12,10 @@ path = "src/main.rs"
 [dependencies]
 # 局域网聊天（移植自 DumKing/lanchat，原样集成）
 lanchat = { path = "../third_party/lanchat/src-tauri" }
+# 局域网远程控制引擎（RustDesk fork，AGPL-3.0，tauri-embed feature）
+# default-features = false：关掉 use_dasp（音频重采样，远控画面不需要）。
+# tauri-embed 是纯 cfg 开关，不引入 flutter_rust_bridge / Dart codegen。
+rustdesk = { path = "../third_party/rustdesk", default-features = false, features = ["tauri-embed"] }
 tauri = { version = "=2.12.0", features = ["protocol-asset", "tray-icon", "devtools", "test", "macos-private-api"] }
 tauri-plugin-notification = "=2.5.0"
 tauri-plugin-autostart = "2"

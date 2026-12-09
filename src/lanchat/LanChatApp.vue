@@ -34,6 +34,7 @@ import {
   NModal,
   NPagination,
   NProgress,
+  NRadio,
   NRadioButton,
   NRadioGroup,
   NScrollbar,
@@ -57,6 +58,22 @@ import MonopolyRoomChat from "./components/MonopolyRoomChat.vue";
 import VisionModelCenter from "./components/VisionModelCenter.vue";
 import VisionPeoplePanel from "./components/VisionPeoplePanel.vue";
 import VisionRuntimeStatus from "./components/VisionRuntimeStatus.vue";
+import RemoteDesktopSession from "./components/RemoteDesktopSession.vue";
+import {
+  getServerInfo,
+  getHostPolicy,
+  setPermanentPassword,
+  setApproveMode,
+  answerIncoming,
+  listenIncomingRequests,
+  openScreenPermissionSettings as openScreenPermissionSettingsApi,
+  probeScreenCapturePermission,
+  type RdApproveMode,
+  type RdHostPolicy,
+  type RdIncomingRequest,
+  type RdServerInfo,
+} from "./services/remoteDesktop";
+import { isTauri } from "../utils/tauri-api";
 import LocalSendPanel from "../views/lanshare/LocalSendPanel.vue";
 import SvgIcon from "../components/ui/SvgIcon.vue";
 import { DEFAULT_GROUP_ID, useLanChatStore } from "./stores/lanchat";
@@ -937,6 +954,350 @@ const filteredPeers = computed(() => {
   });
 });
 const selectedPeerDetail = computed(() => peers.value.find((peer) => sameDeviceId(peer.device_id, selectedPeerId.value)) ?? null);
+
+// ===== 远程控制（RustDesk 引擎）=============================================
+// 桌面专属：帧走 Tauri Channel，Web 模式下没有这个能力，入口直接不渲染。
+const remoteDesktopAvailable = computed(() => isTauri());
+/** 正在远控的设备。null 表示没有会话。 */
+const remoteDesktopPeer = ref<Peer | null>(null);
+
+/**
+ * 打开远控窗口。
+ *
+ * 传整个 peer 而不是只传 address：会话窗口要显示设备名，而且后面可能要按
+ * device_id 做「同一台设备只允许一个会话」之类的约束。
+ */
+function openRemoteDesktop(peer: Peer) {
+  if (!peer.online) return;
+  remoteDesktopPeer.value = peer;
+}
+
+function closeRemoteDesktop() {
+  remoteDesktopPeer.value = null;
+}
+
+/**
+ * 本机被控端状态（RustDesk 引擎）。
+ *
+ * 存在的唯一原因：**一次性密码只在引擎进程内存里**。RustDesk 自己的窗口会显示它，
+ * 嵌入宿主没有那个窗口，用户就无从得知对面「Password Required」该填什么。
+ * 所以这里把它读出来常驻界面。
+ */
+const rdServerInfo = ref<RdServerInfo | null>(null);
+const rdServerError = ref("");
+const rdServerLoading = ref(false);
+
+async function refreshRdServerInfo() {
+  if (!remoteDesktopAvailable.value) return;
+  rdServerLoading.value = true;
+  try {
+    rdServerInfo.value = await getServerInfo();
+    rdServerError.value = "";
+    void refreshRdHostPolicy();
+  } catch (err) {
+    rdServerError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    rdServerLoading.value = false;
+  }
+}
+
+// ===== 被控端授权策略（永久密码 / 允许方式 / 入站确认）=======================
+
+/**
+ * 被控端凭据与授权策略。
+ *
+ * 与 `rdServerInfo` 分开：那个是「引擎现在什么状态」，这个是「用户配的策略」，
+ * 后者读失败不该让前者显示成错误，反之亦然。
+ */
+const rdHostPolicy = ref<RdHostPolicy | null>(null);
+const rdPolicySaving = ref(false);
+const rdPermanentDraft = ref("");
+const rdPermanentStatus = ref("");
+/** 等待用户点确认的入站连接。 */
+const rdIncoming = ref<RdIncomingRequest[]>([]);
+/** 正在回答的连接 id，用来给那条记录上 loading。 */
+const rdIncomingBusy = ref<number | null>(null);
+/** `listenIncomingRequests` 的取消函数。 */
+let rdIncomingUnlisten: (() => void) | null = null;
+
+async function refreshRdHostPolicy() {
+  if (!remoteDesktopAvailable.value) return;
+  try {
+    const policy = await getHostPolicy();
+    rdHostPolicy.value = policy;
+    // 只补本地没有的，不整体覆盖：事件可能比这次拉取先到，
+    // 覆盖会让先到的请求被抹掉（尤其是「刚好用户点开设置页」那一刻）。
+    for (const connId of policy.pendingIncoming) {
+      if (!rdIncoming.value.some((r) => r.connId === connId)) {
+        rdIncoming.value.push({
+          connId,
+          peerId: "",
+          name: "",
+          isFileTransfer: false,
+          authorized: false,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn("[rd] 读取被控端策略失败", err);
+  }
+}
+
+function pushRdIncoming(req: RdIncomingRequest) {
+  const existing = rdIncoming.value.find((r) => r.connId === req.connId);
+  if (existing) {
+    // 事件里的信息比补偿拉取时更全（那时只有 id），用新数据补上名字。
+    Object.assign(existing, req);
+    return;
+  }
+  rdIncoming.value.push(req);
+}
+
+async function resolveRdIncoming(req: RdIncomingRequest, accept: boolean) {
+  rdIncomingBusy.value = req.connId;
+  try {
+    const ok = await answerIncoming(req.connId, accept);
+    if (!ok) {
+      rdPermanentStatus.value = "这条请求已经失效了（对面取消或超时）";
+      window.setTimeout(() => { rdPermanentStatus.value = ""; }, 3200);
+    }
+    rdIncoming.value = rdIncoming.value.filter((r) => r.connId !== req.connId);
+  } catch (err) {
+    rdPermanentStatus.value = `回答失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    rdIncomingBusy.value = null;
+  }
+}
+
+async function saveRdPermanentPassword() {
+  const pwd = rdPermanentDraft.value;
+  if (!pwd) return;
+  rdPolicySaving.value = true;
+  rdPermanentStatus.value = "";
+  try {
+    const ok = await setPermanentPassword(pwd);
+    if (ok) {
+      rdPermanentStatus.value = "永久密码已保存，重启 App 也有效";
+      rdPermanentDraft.value = "";
+      await Promise.all([refreshRdHostPolicy(), refreshRdServerInfo()]);
+    } else {
+      rdPermanentStatus.value = "引擎拒绝了这次修改（可能被策略禁止改永久密码）";
+    }
+  } catch (err) {
+    rdPermanentStatus.value = `保存失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    rdPolicySaving.value = false;
+    window.setTimeout(() => { rdPermanentStatus.value = ""; }, 4000);
+  }
+}
+
+async function clearRdPermanentPassword() {
+  rdPolicySaving.value = true;
+  rdPermanentStatus.value = "";
+  try {
+    const ok = await setPermanentPassword("");
+    rdPermanentStatus.value = ok ? "已清除永久密码" : "引擎拒绝了清除操作";
+    if (ok) await Promise.all([refreshRdHostPolicy(), refreshRdServerInfo()]);
+  } catch (err) {
+    rdPermanentStatus.value = `清除失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    rdPolicySaving.value = false;
+    window.setTimeout(() => { rdPermanentStatus.value = ""; }, 4000);
+  }
+}
+
+/** 当前允许方式。空值按引擎默认 `both` 显示。 */
+const rdApproveMode = computed<RdApproveMode>(() => {
+  const v = rdHostPolicy.value?.approveMode;
+  if (v === "password" || v === "click") return v;
+  return "both";
+});
+
+const rdApproveOptions: { label: string; value: RdApproveMode; hint: string }[] = [
+  { label: "仅密码", value: "password", hint: "对面输入正确密码就能连，不需要我点确认。" },
+  { label: "仅点击确认", value: "click", hint: "对面连进来时我点一下同意，不需要密码。" },
+  { label: "两者都行", value: "both", hint: "密码正确可以直接连；没有密码则由我点确认。" },
+];
+
+const rdApproveHint = computed(
+  () => rdApproveOptions.find((o) => o.value === rdApproveMode.value)?.hint ?? "",
+);
+
+async function changeRdApproveMode(mode: RdApproveMode) {
+  if (mode === rdApproveMode.value) return;
+  // 「仅点击确认」依赖宿主内建的确认通道。通道没起来时切过去，对端会一直卡在「等待接受」
+  // 直到登录超时——把用户锁在门外，所以这里必须挡住，而不是照切再提示。
+  if (mode === "click" && !rdHostPolicy.value?.clickAcceptReady) {
+    rdPermanentStatus.value = "点击确认通道没有就绪，切过去对面会一直卡在等待。请重启 SuperTool 再试。";
+    window.setTimeout(() => { rdPermanentStatus.value = ""; }, 6000);
+    return;
+  }
+  rdPolicySaving.value = true;
+  try {
+    await setApproveMode(mode);
+    await refreshRdHostPolicy();
+    rdPermanentStatus.value = `允许方式已改为「${rdApproveOptions.find((o) => o.value === mode)?.label}」`;
+  } catch (err) {
+    rdPermanentStatus.value = `切换失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    rdPolicySaving.value = false;
+    window.setTimeout(() => { rdPermanentStatus.value = ""; }, 4000);
+  }
+}
+/** 复制到剪贴板。被控端密码是给对面念的，复制比手抄靠谱。 */
+const rdCopyStatus = ref("");
+
+async function copyRdPassword() {
+  const pwd = rdServerInfo.value?.temporaryPassword ?? "";
+  if (!pwd) return;
+  try {
+    await navigator.clipboard.writeText(pwd);
+    rdCopyStatus.value = "已复制";
+  } catch {
+    rdCopyStatus.value = "复制失败，请手动选中复制";
+  }
+  window.setTimeout(() => { rdCopyStatus.value = ""; }, 2400);
+}
+
+// ===== 屏幕录制权限检测（被控端）===========================================
+//
+// 为什么这块必须存在：macOS 15 起，没有屏幕录制授权时抓屏接口**静默返回空**，
+// 不弹窗、不报错，主控端只看到黑屏。而系统设置里那个开关可能还显示开着
+// （adhoc 签名每次打包 CDHash 都变，旧授权记录认不出新版本）。
+// 所以界面上不能只画"开关状态"，必须把「系统记账」和「真能抓到画面」分开给出来。
+//
+// 状态的判断顺序是硬要求：**先判 info 是否为空，再判授权**。
+// 把 undefined 当 falsy 用会直接掉进"没开权限"，在引擎没起来时给出一次纯误诊。
+
+type PermState = "check" | "untested" | "unknown" | "ok" | "trap" | "off";
+
+/** 真实抓屏探测结果（只在用户点「重新检测」时才跑，因为要真建一次抓屏器）。 */
+const screenCaptureProbe = ref<{ authorized: boolean; ok: boolean; detail: string } | null>(null);
+const screenCaptureProbing = ref(false);
+/**
+ * 本次 App 运行期内是否已经自动探测过。
+ *
+ * 存在的理由：真实探测要建一次抓屏器并丢弃，有极小的概率卡住（vendored 依赖的
+ * Drop 无超时）。所以自动探测只做一次，之后由用户点「重新检测」显式触发，
+ * 且每次探测都有 6 秒上限兜底。
+ */
+const screenCaptureAutoProbed = ref(false);
+
+/**
+ * 当前权限状态。
+ *
+ * `trap`（授权✓ 但生效✗）单独成一种、且用红色：用户已经做完该做的事、
+ * 系统也确认做了，结果还是不行。这是唯一会让人怀疑"软件坏了"的状态。
+ */
+const permState = computed<PermState>(() => {
+  if (screenCaptureProbing.value) return "check";
+  if (!rdServerInfo.value) return "unknown";
+  // 探测结果比 ServerInfo 新（用户可能刚在系统设置里改过），有就以它为准。
+  const authorized = screenCaptureProbe.value
+    ? screenCaptureProbe.value.authorized
+    : rdServerInfo.value.screenCaptureAuthorized;
+  if (!authorized) return "off";
+  // 还没探测过真实抓屏时：**不能默认绿**——那会把「授权了但没生效」这个最常见的坑
+  // 直接盖成正常；也**不能默认红**——健康机器一进设置页就红，比不显示更糟。
+  //
+  // 但也绝不能返回 `check`：那会把「还没测过」画成一个永远转的圈（用户实测转了
+  // 几十分钟，其实什么都没在跑）。只有真的有一次探测在飞才是 `check`，见函数首行。
+  // 用一个单独的状态 `untested`，让界面能明确说「系统里开着，但还没试过真抓」。
+  if (!screenCaptureProbe.value) return "untested";
+  return screenCaptureProbe.value.ok ? "ok" : "trap";
+});
+
+/** 平台支持标记。不能用「抓不到就隐藏」——真出问题的 mac 上正好会藏掉最该看的提示。 */
+const screenCaptureSupported = computed(() => rdServerInfo.value?.screenCaptureSupported ?? isMacPlatform());
+
+/**
+ * 界面上显示的「系统权限」答案。
+ *
+ * 探测结果比 `rdServerInfo` 新：用户可能刚在系统设置里拨过开关再回来点检测，
+ * 这时若还读进页面时的旧值，会出现「实际画面能抓到、系统权限却显示未开启」的自相矛盾。
+ */
+const screenCaptureEffectiveAuthorized = computed(() =>
+  screenCaptureProbe.value ? screenCaptureProbe.value.authorized : (rdServerInfo.value?.screenCaptureAuthorized ?? false),
+);
+
+function isMacPlatform(): boolean {
+  return typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+}
+
+/**
+ * 探测超时上限（毫秒）。
+ *
+ * 为什么必须有：界面原先靠 `screenCaptureProbing` 结束来收起转圈，可它只会在
+ * invoke 返回后清掉。抓屏器探测底层会丢弃一个 live capturer，那个 Drop 没有超时
+ * （见 docs/rustdesk-integration.md 的已知缺陷），一旦回调不来，invoke 就永远不返回，
+ * 界面就会一直转圈——用户实测转了几十分钟。有了这道闸，最坏也是 6 秒后给结论。
+ */
+const SCREEN_PROBE_TIMEOUT_MS = 6000;
+
+let screenProbeInFlight = false;
+
+async function probeScreenCapture() {
+  if (!remoteDesktopAvailable.value) return;
+  // 防重入：自动探测和用户点击可能撞在一起，并发两次会让两个 probe 互相覆盖状态。
+  if (screenProbeInFlight) return;
+  screenProbeInFlight = true;
+  screenCaptureProbing.value = true;
+  screenCaptureProbe.value = null;
+  try {
+    // 授权状态也在这一刻刷新：用户可能刚在系统设置里点过开关。
+    rdServerInfo.value = await getServerInfo();
+    const result = await Promise.race([
+      probeScreenCapturePermission(),
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), SCREEN_PROBE_TIMEOUT_MS)),
+    ]);
+    if (!result) {
+      // 超时：不假装成功，也不假装失败，把「没测出来」如实说出来，并允许再点一次。
+      screenCaptureProbe.value = {
+        authorized: rdServerInfo.value?.screenCaptureAuthorized ?? false,
+        ok: false,
+        detail: `检测 ${SCREEN_PROBE_TIMEOUT_MS / 1000} 秒没有返回，后台抓屏器可能卡住了。再点一次「重新检测」通常能出结果。`,
+      };
+      return;
+    }
+    screenCaptureProbe.value = { authorized: result.authorized, ok: result.ok, detail: result.detail };
+  } catch (err) {
+    screenCaptureProbe.value = {
+      authorized: rdServerInfo.value?.screenCaptureAuthorized ?? false,
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    screenCaptureProbing.value = false;
+    screenProbeInFlight = false;
+  }
+}
+
+async function openScreenPermissionSettings() {
+  try {
+    await openScreenPermissionSettingsApi();
+  } catch (err) {
+    rdServerError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+/**
+ * 进设置页时自动跑第一次探测（每个 App 运行期只跑一次）。
+ *
+ * 这里原来是空实现：当时担心真抓一帧会弹系统授权框。研发后来用 TCC 日志实测推翻了这个
+ * 担心——`kTCCServiceScreenCapture` 在 macOS 15 上根本不允许程序主动申请，系统直接回
+ * `does not allow prompting; returning denied`，所以探测不会弹窗。
+ *
+ * 那就不必让每台健康机器都显示「还没测过」：跑一次真实探测，用户一进页面就能看到
+ * 绿灯或红灯，而不用自己先点一下。探测本身有 6 秒上限（见 probeScreenCapture），
+ * 卡住了也会落在「没测出来」而不是永远转圈。
+ */
+async function maybeAutoProbeScreenCapture() {
+  if (screenCaptureAutoProbed.value) return;
+  if (!remoteDesktopAvailable.value) return;
+  screenCaptureAutoProbed.value = true;
+  await probeScreenCapture();
+}
+
 const selectedDeviceChannelDetail = computed(() => deviceChannelConversations.value.find((conversation) => conversation.id === selectedDeviceChannelId.value) ?? null);
 const publicChannelMembers = computed<Array<ChannelMember | Peer>>(() => {
   const remoteMembers = chatCapablePeers.value.filter((peer) => !sameDeviceId(peer.device_id, profile.value?.device_id));
@@ -1952,6 +2313,14 @@ async function openReleasePage() {
 onMounted(async () => {
   stopUiTranslation = installUiTranslation();
   void initializeAutostart();
+  // 入站「点击确认」请求：事件实时推，另外策略拉取时用 pendingIncoming 补偿。
+  if (remoteDesktopAvailable.value) {
+    void listenIncomingRequests(pushRdIncoming, (connId) => {
+      rdIncoming.value = rdIncoming.value.filter((r) => r.connId !== connId);
+    })
+      .then((unlisten) => { rdIncomingUnlisten = unlisten; })
+      .catch((err) => { console.warn("[rd] 入站确认监听注册失败", err); });
+  }
   platformInfo.value = await api.getPlatformInfo().catch(() => null);
 
   // ── 拖拽上传到聊天（2026-12-05 用户要求「聊天框也要支持」）──
@@ -2050,6 +2419,8 @@ onMounted(async () => {
 onUnmounted(() => {
   unlistenChatDragDrop?.();
   unlistenChatDragDrop = null;
+  rdIncomingUnlisten?.();
+  rdIncomingUnlisten = null;
   stopUiTranslation?.();
   stopUiTranslation = null;
   monopolyAnnouncementTimers.forEach((timer) => window.clearTimeout(timer));
@@ -5866,6 +6237,14 @@ function openSection(section: MainSection) {
     return;
   }
   activeSection.value = section;
+  if (section === "settings") {
+    // 被控端密码只在引擎内存里、且可能被轮换（连续输错 5 次会换），进设置页时刷新一次。
+    // 权限状态也随这次刷新一起读出来，它只是一次 CGPreflightScreenCaptureAccess，
+    // 不建抓屏器、不弹窗。真实抓屏探测随后自动跑一次（每个运行期一次），
+    // 否则健康机器会一直停在「还没测过」。
+    void refreshRdServerInfo();
+    void maybeAutoProbeScreenCapture();
+  }
   if (section === "chat") {
     unreadByConversation.value = { ...unreadByConversation.value, [activeConversationId.value]: 0 };
     void scrollActiveChatToBottom();
@@ -7984,6 +8363,17 @@ async function closeWindow() {
                         <span>{{ peerSubtitle(peer) }}</span>
                       </div>
                     </template>
+                    <!-- 列表行悬浮远控入口（2026-12-08）：设计师原稿的「次要入口」，
+                         第一次实现漏了。只对熟练用户提供一次点击直达，不承担发现职责。 -->
+                    <template v-if="remoteDesktopAvailable" #header-extra>
+                      <button
+                        class="rd-list-btn"
+                        type="button"
+                        :disabled="!peer.online"
+                        :title="peer.online ? '远程控制这台设备' : '设备离线'"
+                        @click.stop="openRemoteDesktop(peer)"
+                      >远控</button>
+                    </template>
                   </NThing>
                 </NListItem>
               </NList>
@@ -8021,6 +8411,21 @@ async function closeWindow() {
                     <NTag size="small" :bordered="false" :type="activePeerStatusType">{{ activePeerStatusLabel }}</NTag>
                   </p>
                 </div>
+                <!-- 单聊页顶栏的远控快捷入口（2026-12-08）：
+                     用户反馈「在聊天页看不到远程控制」，原来的唯一入口在
+                     「设备列表 → 设备详情」最底部，要滚到底才看得到。
+                     这里只放一个按钮，真正的重量级说明仍留在设备详情页。 -->
+                <NButton
+                  v-if="remoteDesktopAvailable && activeConversation?.kind === 'direct' && activePeer"
+                  class="rd-chat-header-btn"
+                  size="small"
+                  secondary
+                  :disabled="!activePeer.online"
+                  :title="activePeer.online ? '接管这台设备的屏幕和键鼠' : '设备离线，无法发起远程控制'"
+                  @click="openRemoteDesktop(activePeer)"
+                >
+                  ⤢ 远程控制
+                </NButton>
               </header>
               <div ref="messagePane" class="messages-pane" @scroll.passive="handleMessagePaneScroll">
                 <NSpin :show="loading">
@@ -8953,6 +9358,23 @@ async function closeWindow() {
                     </NButton>
                     <NButton secondary type="error" @click="deleteSelectedPeer">删除设备</NButton>
                   </div>
+                  <!-- 远程控制：单独一行，因为它是设备级操作里最「重」的一个——
+                       会接管对方整个屏幕，不该和聊天按钮挤在一排被误点。
+                       仅桌面端可用（帧走 Tauri Channel，Web 模式没这个能力）。 -->
+                  <div v-if="remoteDesktopAvailable" class="rd-entry-box">
+                    <div class="rd-entry-text">
+                      <strong>远程控制</strong>
+                      <span v-if="selectedPeerDetail.online">接管这台设备的屏幕和键鼠，对方会看到连接提示。</span>
+                      <span v-else class="rd-entry-offline">设备离线，无法发起远程控制。</span>
+                    </div>
+                    <NButton
+                      type="info"
+                      :disabled="!selectedPeerDetail.online"
+                      @click="openRemoteDesktop(selectedPeerDetail)"
+                    >
+                      ⤢ 远程控制
+                    </NButton>
+                  </div>
                 </div>
                 <div v-else-if="selectedDeviceChannelDetail" class="device-profile-panel">
                   <div class="device-detail-head large">
@@ -9177,6 +9599,270 @@ async function closeWindow() {
                     </NFormItem>
                     <NText depth="3">设备标识：{{ shortDeviceId }}</NText>
                     <NButton block secondary type="primary" @click="saveProfile">保存资料</NButton>
+                  </NSpace>
+                </NCard>
+                <NCard v-if="settingsCategory === 'basic' && remoteDesktopAvailable" title="远程控制（被控端）" size="small" class="rd-host-card">
+                  <NSpace vertical>
+                    <!-- 屏幕录制权限检测：放在卡片最上方，因为在念密码之前就得看见。
+                         权限坏了，密码念了也白念——对方连上就是黑屏。
+                         正常态收成一行，日常不占地方。 -->
+                    <div v-if="screenCaptureSupported" class="rd-perm" :class="`rd-perm-${permState}`">
+                      <div class="rd-perm-mark" aria-hidden="true">
+                        <span v-if="permState === 'ok'">✓</span>
+                        <span v-else-if="permState === 'trap'">!</span>
+                        <span v-else-if="permState === 'off'">+</span>
+                        <span v-else-if="permState === 'check'" class="rd-perm-spin"></span>
+                        <span v-else>?</span>
+                      </div>
+                      <div class="rd-perm-body">
+                        <div class="rd-perm-title">
+                          <template v-if="permState === 'ok'">
+                            屏幕共享正常
+                            <span class="rd-perm-mini">
+                              <span><b>✓</b>系统权限已开</span>
+                              <span><b>✓</b>画面能抓到</span>
+                            </span>
+                          </template>
+                          <template v-else-if="permState === 'trap'">系统里开着，但还没真正生效</template>
+                          <template v-else-if="permState === 'off'">还没开启屏幕录制</template>
+                          <template v-else-if="permState === 'untested'">系统里开着，还没试过真抓</template>
+                          <template v-else-if="permState === 'check'">正在检查屏幕录制权限…</template>
+                          <template v-else>暂时读不到权限状态</template>
+                        </div>
+                        <p v-if="permState === 'trap'" class="rd-perm-desc">
+                          授权已经记在系统上了，可这个程序还没拿到画面。macOS 要等 App
+                          <strong>完全退出（⌘Q）再重新打开</strong>，才会把权限交给新的进程。
+                          所以现在别人连进来，看到的还是黑屏。
+                        </p>
+                        <p v-else-if="permState === 'off'" class="rd-perm-desc">
+                          macOS 不会让程序自己打开这个开关，必须由你在系统设置里手动添加一次。
+                          添加之后，别人连进来才看得到画面；没添加时，连得上但一直是黑屏。
+                        </p>
+                        <p v-else-if="permState === 'check'" class="rd-perm-desc">
+                          会真的抓一帧画面来试，不只是读系统那个开关。通常一两秒。
+                        </p>
+                        <p v-else-if="permState === 'untested'" class="rd-perm-desc">
+                          系统记录里这个开关是开着的，但还没试过这个进程真能不能抓到画面。点「重新检测」跑一次真实抓屏（约一两秒）。
+                        </p>
+                        <p v-else-if="permState === 'unknown'" class="rd-perm-desc">
+                          没能连上后台的远控引擎，所以判断不了。这不代表权限有问题，先点「重新检测」。
+                        </p>
+
+                        <!-- 两个检测格：这是整套设计的骨架。
+                             「授权✓ 生效✗」的全部说服力就在左边绿右边红这一个矛盾上。 -->
+                        <div v-if="permState !== 'ok'" class="rd-perm-facts">
+                          <div class="rd-perm-fact" :class="{ bad: permState === 'off' || permState === 'trap' }">
+                            <span class="rd-perm-dot"></span>
+                            <span>
+                              <span class="rd-perm-k">系统权限</span>
+                              <span class="rd-perm-v">
+                                {{ permState === "check" || permState === "unknown" || permState === "untested" ? "未知" : (screenCaptureEffectiveAuthorized ? "已开启" : "未开启") }}
+                              </span>
+                            </span>
+                          </div>
+                          <div class="rd-perm-fact" :class="{ bad: permState === 'trap' || permState === 'off' }">
+                            <span class="rd-perm-dot"></span>
+                            <span>
+                              <span class="rd-perm-k">实际画面</span>
+                              <span class="rd-perm-v">
+                                {{ permState === "check" || permState === "unknown" ? "未知" : (screenCaptureProbe?.ok ? "能抓到" : "拿不到") }}
+                              </span>
+                            </span>
+                          </div>
+                        </div>
+
+                        <!-- 三步进度：把整条路画出来，免得用户以为"点完开关就好了" -->
+                        <ol v-if="permState === 'trap'" class="rd-perm-steps">
+                          <li class="done"><span class="n">✓</span>在系统设置里添加</li>
+                          <li class="now"><span class="n">2</span>退出并重开 App</li>
+                          <li><span class="n">3</span>检查通过</li>
+                        </ol>
+                        <ol v-else-if="permState === 'off'" class="rd-perm-steps">
+                          <li class="now"><span class="n">1</span>在系统设置里添加</li>
+                          <li><span class="n">2</span>退出并重开 App</li>
+                          <li><span class="n">3</span>检查通过</li>
+                        </ol>
+
+                        <!-- 手动添加步骤。macOS 15+ 禁止程序自己弹屏幕录制授权框，
+                             所以这里必须写清楚"用 + 号手动添加"，不能承诺一键开启。 -->
+                        <div v-if="permState === 'off'" class="rd-perm-more-box">
+                          <ol>
+                            <li>点下面的<strong>打开系统设置</strong>，进入「屏幕与系统音频录制」。</li>
+                            <li>点列表下方的 <strong>+</strong>，在文件选择框里按 <strong>⌘⇧G</strong>，粘贴
+                              <code>/Applications/SuperTool.app</code> 后回车，选中并添加。</li>
+                            <li>把 SuperTool 那一行的开关打开，然后<strong>完全退出 App（⌘Q）再重新打开</strong>。</li>
+                            <li>回到这里点「重新检测」确认。</li>
+                          </ol>
+                          <p class="rd-perm-more-note">
+                            只需要添加一次。这个版本用了固定的本地签名身份，以后更新版本不用再添加。
+                          </p>
+                        </div>
+
+                        <!-- 兜底排查，默认收起：90% 的情况在"重开 App"就解决了 -->
+                        <details v-if="permState === 'trap'" class="rd-perm-more">
+                          <summary>已经添加了，还是不行？</summary>
+                          <div class="rd-perm-more-box">
+                            <ol>
+                              <li>在系统设置里把 SuperTool 那一行的开关<strong>先关掉、再打开</strong>一次，然后回来点「重新检测」。</li>
+                              <li>还不行，就把 App <strong>完全退出</strong>（不是关窗口）再打开，回来再点一次「重新检测」。</li>
+                              <li>仍然不行：在那一行选中 SuperTool，点列表下方的 <strong>−</strong> 移除，再按上面的手动添加步骤加回来。</li>
+                            </ol>
+                            <p v-if="screenCaptureProbe?.detail" class="rd-perm-more-note">
+                              技术细节：{{ screenCaptureProbe.detail }}
+                            </p>
+                          </div>
+                        </details>
+                      </div>
+                      <div class="rd-perm-acts">
+                        <NButton
+                          v-if="permState === 'ok'"
+                          size="small"
+                          tertiary
+                          :loading="screenCaptureProbing"
+                          @click="probeScreenCapture"
+                        >重新检测</NButton>
+                        <template v-else-if="permState === 'off'">
+                          <NButton size="small" type="primary" @click="openScreenPermissionSettings">打开系统设置</NButton>
+                          <NButton size="small" tertiary :loading="screenCaptureProbing" @click="probeScreenCapture">
+                            已经添加？重新检测
+                          </NButton>
+                        </template>
+                        <template v-else-if="permState === 'trap'">
+                          <NButton size="small" type="primary" :loading="screenCaptureProbing" @click="probeScreenCapture">重新检测</NButton>
+                          <NButton size="small" tertiary @click="openScreenPermissionSettings">打开系统设置</NButton>
+                        </template>
+                        <template v-else-if="permState === 'check'">
+                          <NButton size="small" disabled>重新检测</NButton>
+                        </template>
+                        <template v-else>
+                          <NButton size="small" type="primary" :loading="screenCaptureProbing" @click="probeScreenCapture">重新检测</NButton>
+                          <NButton size="small" tertiary @click="openScreenPermissionSettings">打开系统设置</NButton>
+                        </template>
+                      </div>
+                    </div>
+
+                    <!-- 等待确认的入站连接：放在最前，因为对面就卡在这里等，用户必须第一眼看到。 -->
+                    <NAlert v-if="rdIncoming.length > 0" type="warning" :bordered="false">
+                      <NSpace vertical :size="6">
+                        <strong>有设备请求控制这台电脑</strong>
+                        <div v-for="req in rdIncoming" :key="req.connId" class="rd-incoming-row">
+                          <span class="rd-incoming-name">
+                            {{ req.name || req.peerId || `连接 #${req.connId}` }}
+                          </span>
+                          <NText depth="3" class="rd-incoming-ask">
+                            {{ req.isFileTransfer ? "请求传文件" : "请求远程控制这台设备" }}
+                          </NText>
+                          <NSpace :size="6">
+                            <NButton
+                              size="tiny"
+                              type="primary"
+                              :loading="rdIncomingBusy === req.connId"
+                              @click="resolveRdIncoming(req, true)"
+                            >接受</NButton>
+                            <NButton
+                              size="tiny"
+                              secondary
+                              :disabled="rdIncomingBusy === req.connId"
+                              @click="resolveRdIncoming(req, false)"
+                            >拒绝</NButton>
+                          </NSpace>
+                        </div>
+                      </NSpace>
+                    </NAlert>
+
+                    <NText depth="3">
+                      别人要远控这台电脑时，需要输入下面的一次性密码。密码只存在引擎进程内存里，重启 App 会换新的。
+                    </NText>
+                    <div class="rd-host-row">
+                      <div class="rd-host-label">
+                        <strong>一次性密码</strong>
+                        <NText v-if="rdServerInfo" depth="3" class="rd-host-pwd">
+                          {{ rdServerInfo.temporaryPassword || "（引擎未就绪）" }}
+                        </NText>
+                        <NText v-else depth="3" class="rd-host-pwd">{{ rdServerError || "读取中…" }}</NText>
+                      </div>
+                      <NSpace :size="6">
+                        <NButton size="small" secondary :loading="rdServerLoading" @click="refreshRdServerInfo">刷新</NButton>
+                        <NButton size="small" type="primary" :disabled="!rdServerInfo?.temporaryPassword" @click="copyRdPassword">复制</NButton>
+                      </NSpace>
+                    </div>
+                    <NText v-if="rdCopyStatus" depth="3" class="rd-host-copy-status">{{ rdCopyStatus }}</NText>
+                    <NAlert v-if="rdServerInfo && !rdServerInfo.listening" type="warning" :bordered="false">
+                      被控端没有在 {{ rdServerInfo.directPort }} 端口监听，别人连不上。请确认 App 已完整启动。
+                    </NAlert>
+
+                    <!-- 永久密码：固定密码，重启不变。 -->
+                    <div class="rd-host-row rd-permanent-row">
+                      <div class="rd-host-label">
+                        <strong>永久密码</strong>
+                        <NText depth="3" class="rd-host-pwd">
+                          {{ rdHostPolicy?.permanentPasswordSet ? "已设置" : "未设置" }}
+                        </NText>
+                      </div>
+                      <NSpace :size="6" align="center">
+                        <NInput
+                          v-model:value="rdPermanentDraft"
+                          type="password"
+                          size="small"
+                          show-password-on="click"
+                          class="rd-permanent-input"
+                          :placeholder="rdHostPolicy?.permanentPasswordSet ? '输入新密码可覆盖' : '设置后对方可用固定密码连进来'"
+                          @keyup.enter="saveRdPermanentPassword"
+                        />
+                        <NButton
+                          size="small"
+                          type="primary"
+                          :loading="rdPolicySaving"
+                          :disabled="!rdPermanentDraft"
+                          @click="saveRdPermanentPassword"
+                        >保存</NButton>
+                        <NButton
+                          v-if="rdHostPolicy?.permanentPasswordSet"
+                          size="small"
+                          secondary
+                          :disabled="rdPolicySaving"
+                          @click="clearRdPermanentPassword"
+                        >清除</NButton>
+                      </NSpace>
+                    </div>
+                    <NText depth="3" class="rd-host-meta">
+                      永久密码存在本机，重启 App 不会变；一次性密码每次重启会换。
+                    </NText>
+                    <NText v-if="rdPermanentStatus" depth="3" class="rd-host-copy-status">{{ rdPermanentStatus }}</NText>
+
+                    <NText depth="3" class="rd-host-meta">
+                      端口 {{ rdServerInfo?.directPort ?? 29116 }}
+                      · 监听{{ rdServerInfo?.listening ? "正常" : "未启动" }}
+                      · 验证方式 {{ rdServerInfo?.verificationMethod || "默认（两种密码都收）" }}
+                    </NText>
+
+                    <!-- 允许方式：密码 / 点击确认 / 两者都可以。 -->
+                    <div class="rd-approve-block">
+                      <strong>对方怎么被允许连进来</strong>
+                      <NRadioGroup
+                        :value="rdApproveMode"
+                        size="small"
+                        :disabled="rdPolicySaving"
+                        @update:value="changeRdApproveMode"
+                      >
+                        <NSpace :size="12">
+                          <NRadio
+                            v-for="opt in rdApproveOptions"
+                            :key="opt.value"
+                            :value="opt.value"
+                          >{{ opt.label }}</NRadio>
+                        </NSpace>
+                      </NRadioGroup>
+                      <NText depth="3" class="rd-host-hint-text">{{ rdApproveHint }}</NText>
+                      <NText
+                        v-if="!rdHostPolicy?.clickAcceptReady"
+                        depth="3"
+                        class="rd-host-hint-text"
+                      >
+                        这台电脑的「点击确认」通道没就绪，所以现在只能用密码连。
+                        重启 SuperTool 后再看这里，仍然这样说明引擎没起来。
+                      </NText>
+                    </div>
                   </NSpace>
                 </NCard>
                 <NCard v-if="settingsCategory === 'basic'" title="启动设置" size="small">
@@ -10271,6 +10957,12 @@ async function closeWindow() {
             </div>
           </div>
         </NModal>
+        <!-- 远程控制会话（全屏遮罩）。桌面专属，v-if 保证 Web 模式永不渲染。 -->
+        <RemoteDesktopSession
+          v-if="remoteDesktopPeer"
+          :peer="remoteDesktopPeer"
+          @close="closeRemoteDesktop"
+        />
       </NMessageProvider>
   </NConfigProvider>
 </template>

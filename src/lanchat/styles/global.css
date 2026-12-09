@@ -1867,3 +1867,491 @@
 .delete-conversation-modal.n-card { width: min(420px, calc(100vw - 40px)); }
 .delete-conversation-modal .n-card__content { display: grid; gap: 20px; }
 .delete-conversation-modal p { color: var(--muted); line-height: 1.7; }
+
+/* ===== 远程控制入口（设备详情页）=====
+   单独一行而不是并进 device-detail-actions：它会接管对方整个屏幕，
+   是设备级操作里最重的一个，不该和「发起单聊」挤在一排被误点。 */
+.rd-entry-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--panel-line);
+  border-radius: 8px;
+  background: var(--panel-bg);
+}
+
+.rd-entry-text {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rd-entry-text strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 720;
+}
+
+.rd-entry-text span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.rd-entry-text .rd-entry-offline {
+  color: var(--warn, #d48806);
+}
+
+/* ===== 远程控制：被控端密码卡片（设置 → 基本）=====
+   一次性密码只在引擎进程内存里，RustDesk 自己的窗口会显示它，
+   嵌入宿主没有那个窗口，所以必须在这里给用户一个能读到的地方。 */
+.rd-host-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--panel-line);
+  border-radius: 8px;
+  background: var(--panel-bg);
+}
+
+.rd-host-label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rd-host-label strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.rd-host-pwd {
+  /* 密码要能一眼读出来，且等宽，避免 0/O、1/l 混淆。 */
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: var(--text);
+  user-select: all;
+}
+
+.rd-host-copy-status,
+.rd-host-meta {
+  font-size: 12px;
+}
+
+.rd-host-hint {
+  display: grid;
+  gap: 2px;
+}
+
+/* 永久密码行：输入框 + 保存/清除按钮横排。 */
+.rd-permanent-row {
+  align-items: flex-end;
+}
+
+.rd-permanent-input {
+  width: 190px;
+}
+
+/* 允许方式区块：标题 + 三个单选 + 一句解释。 */
+.rd-approve-block {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--panel-line);
+  border-radius: 8px;
+  background: var(--panel-bg);
+}
+
+.rd-approve-block strong {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.rd-host-hint-text {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* 入站确认：一行一个请求，名字在左、动作在右。 */
+.rd-incoming-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rd-incoming-name {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rd-incoming-ask {
+  flex: 1 1 auto;
+  font-size: 12px;
+}
+
+/* ===== 远程控制：屏幕录制权限检测条 =====
+   设计取舍：颜色只表达一件事——现在别人能不能看到这块屏幕。
+   正常态收成一行 46px，日常是背景噪音；坏掉时才展开成完整诊断。
+
+   为什么不能用单一开关状态：macOS 15 起无授权时抓屏接口静默返回空，
+   而系统设置里那个开关可能还显示开着（adhoc 签名每次打包 CDHash 都变）。
+   所以「系统权限」和「实际画面」必须分开给两个答案。 */
+.rd-perm {
+  --perm-color: var(--muted);
+  --perm-bg: transparent;
+  --perm-line: var(--panel-line);
+  display: grid;
+  grid-template-columns: 21px minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--perm-line);
+  border-left: 3px solid var(--perm-color);
+  border-radius: 7px;
+  background: var(--perm-bg);
+}
+
+.rd-perm-ok {
+  --perm-color: #15803d;
+  --perm-bg: rgba(21, 128, 61, 0.05);
+  --perm-line: rgba(21, 128, 61, 0.28);
+  padding: 8px 14px;
+}
+
+.rd-perm-trap {
+  --perm-color: #c62828;
+  --perm-bg: rgba(198, 40, 40, 0.05);
+  --perm-line: rgba(198, 40, 40, 0.28);
+}
+
+.rd-perm-off {
+  --perm-color: #b45309;
+  --perm-bg: rgba(180, 83, 9, 0.05);
+  --perm-line: rgba(180, 83, 9, 0.28);
+}
+
+/* 深色下三个语义色提亮降饱和一档，否则在深背景上会糊成一块。 */
+.dark .rd-perm-ok { --perm-color: #4ac26b; }
+.dark .rd-perm-trap { --perm-color: #f0736c; }
+.dark .rd-perm-off { --perm-color: #e0a33a; }
+
+.rd-perm-mark {
+  display: grid;
+  place-items: center;
+  grid-column: 1;
+  grid-row: 1;
+  width: 21px;
+  height: 21px;
+  margin-top: 1px;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--perm-color);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.rd-perm-check .rd-perm-mark,
+.rd-perm-untested .rd-perm-mark,
+.rd-perm-unknown .rd-perm-mark {
+  border: 2px solid var(--panel-line);
+  color: var(--muted);
+  background: transparent;
+}
+
+.rd-perm-spin {
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--panel-line);
+  border-top-color: var(--muted);
+  border-radius: 50%;
+  animation: rd-perm-rotate 0.9s linear infinite;
+}
+
+@keyframes rd-perm-rotate {
+  to { transform: rotate(360deg); }
+}
+
+.rd-perm-body {
+  display: grid;
+  gap: 4px;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.rd-perm-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--perm-color);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+}
+
+.rd-perm-check .rd-perm-title,
+.rd-perm-untested .rd-perm-title,
+.rd-perm-unknown .rd-perm-title {
+  color: var(--text);
+}
+
+.rd-perm-ok .rd-perm-title {
+  font-size: 12.5px;
+  font-weight: 640;
+}
+
+/* 正常态的两个小勾：回答「到底开没开」，去掉就退回只有一个绿灯的信息量。 */
+.rd-perm-mini {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.rd-perm-mini b {
+  margin-right: 3px;
+  color: var(--perm-color);
+  font-weight: 900;
+}
+
+.rd-perm-desc {
+  max-width: 64ch;
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.55;
+  opacity: 0.85;
+}
+
+.rd-perm-desc strong {
+  font-weight: 680;
+}
+
+.rd-perm-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  grid-column: 3;
+  grid-row: 1;
+  gap: 6px;
+  padding-left: 8px;
+}
+
+/* 两个检测格是骨架：五种状态都保留，因为「授权✓生效✗」的说服力就在左边绿右边红。 */
+.rd-perm-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 210px));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.rd-perm-fact {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--panel-line);
+  border-radius: 6px;
+}
+
+.rd-perm-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #15803d;
+}
+
+.rd-perm-fact.bad .rd-perm-dot {
+  background: var(--perm-color);
+  box-shadow: 0 0 0 3px var(--perm-bg);
+}
+
+.rd-perm-k {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.rd-perm-v {
+  display: block;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 680;
+}
+
+.rd-perm-fact.bad .rd-perm-v {
+  color: var(--perm-color);
+}
+
+/* 三步进度：把「开权限 → 重开 App → 通过」整条路画出来，
+   免得用户以为点完开关就完事。第 2 步用红实心圆不是惩罚，只是「还没走到」。 */
+.rd-perm-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 7px;
+  margin: 2px 0 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  list-style: none;
+}
+
+.rd-perm-steps li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rd-perm-steps li + li::before {
+  content: "";
+  width: 13px;
+  height: 1px;
+  margin-right: 2px;
+  background: var(--panel-line);
+}
+
+.rd-perm-steps .n {
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--panel-line);
+  border-radius: 50%;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.rd-perm-steps .done {
+  color: #15803d;
+}
+
+.rd-perm-steps .done .n {
+  border-color: #15803d;
+  color: #fff;
+  background: #15803d;
+}
+
+.rd-perm-steps .now {
+  color: var(--perm-color);
+  font-weight: 680;
+}
+
+.rd-perm-steps .now .n {
+  border-color: var(--perm-color);
+  color: #fff;
+  background: var(--perm-color);
+}
+
+/* 兜底排查默认收起：90% 的情况在「重开 App」就解决了，
+   默认展开只会让最常见的情况显得比实际更复杂。 */
+.rd-perm-more {
+  margin-top: 2px;
+}
+
+.rd-perm-more summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.rd-perm-more summary::-webkit-details-marker {
+  display: none;
+}
+
+.rd-perm-more summary::before {
+  content: "›";
+  font-size: 14px;
+  line-height: 1;
+  transition: transform 0.15s;
+}
+
+.rd-perm-more[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.rd-perm-more summary:hover {
+  color: var(--accent);
+}
+
+.rd-perm-more-box {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--panel-line);
+  border-radius: 6px;
+}
+
+.rd-perm-more-box ol {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.rd-perm-more-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 手动添加路径里出现的字面路径，必须一眼能认出来、能对上 <code> 的等宽样式 */
+.rd-perm-more-box code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--panel-soft, rgba(127, 127, 127, 0.14));
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+}
+
+/* ===== 远程控制：单聊顶栏按钮 + 列表行悬浮按钮（2026-12-08 补）=====
+   原实现只有设备详情页最底部一个入口，用户反馈在聊天页根本找不到。
+   顶栏按钮是主发现路径，列表悬浮按钮是熟练用户的捷径。 */
+.rd-chat-header-btn {
+  flex: 0 0 auto;
+  margin-left: 12px;
+}
+
+.rd-list-btn {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--panel-line);
+  border-radius: 6px;
+  color: var(--accent);
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .15s ease, color .15s ease, background .15s ease;
+}
+.device-item:hover .rd-list-btn,
+.rd-list-btn:focus-visible { opacity: 1; }
+.rd-list-btn:hover:not(:disabled) { color: #fff; background: var(--accent); border-color: var(--accent); }
+.rd-list-btn:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0;
+}
+.device-item:hover .rd-list-btn:disabled { opacity: .45; }

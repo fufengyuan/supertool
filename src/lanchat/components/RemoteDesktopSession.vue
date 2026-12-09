@@ -1,0 +1,1124 @@
+<script setup lang="ts">
+/**
+ * 远程控制会话窗口。
+ *
+ * 一个全屏遮罩 + 顶部工具条 + 画面区 + 状态提示层。
+ * 负责把浏览器输入事件翻译成引擎调用，画面渲染交给 `RemoteDesktopCanvas`。
+ *
+ * # 坐标
+ * 鼠标事件的 `clientX/clientY` 交给画布组件换算成对端坐标（它知道缩放比与留白）。
+ *
+ * # 键盘
+ * 可打印字符走 `rd_send_text`（一次调用，快且不会丢字符），控制键走 `rd_send_key`。
+ * 这是有意的取舍：逐键模拟中文输入法会出错，而引擎的输入框语义走 text 通道。
+ */
+
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { NButton, NSelect, NSpin, NTag, NText } from 'naive-ui'
+import RemoteDesktopCanvas from './RemoteDesktopCanvas.vue'
+import {
+  RdSession,
+  setImageQuality,
+  type RdDisplay,
+  type RdImageQualityTier,
+  type RdSessionState,
+} from '../services/remoteDesktop'
+import { peerDisplayName } from '../utils/peerPresentation'
+import type { Peer } from '../types/lanchat'
+
+const props = defineProps<{
+  peer: Peer
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+}>()
+
+const canvas = ref<InstanceType<typeof RemoteDesktopCanvas> | null>(null)
+/** 画面缩放比，由画布组件算出（对端分辨率先进容器）。 */
+const canvasScale = ref(0)
+/** 对端分辨率，用于底栏角标。 */
+const peerResolution = ref<{ width: number; height: number } | null>(null)
+
+const state = ref<RdSessionState>({ kind: 'idle' })
+const displays = ref<RdDisplay[]>([])
+const activeDisplay = ref(0)
+const lastMessage = ref<string>('')
+
+/**
+ * 画质档位。
+ *
+ * 默认 `best` 而不是引擎的 `balanced`：`balanced` 的码率系数只有 0.67，1920×1080 下喂不满
+ * 编码器，画面是块的（用户报的「糊」）。切档立即生效，不需要重连。
+ */
+const quality = ref<RdImageQualityTier>('best')
+const qualityOptions: { label: string; value: RdImageQualityTier }[] = [
+  { label: '高清', value: 'best' },
+  { label: '标准', value: 'balanced' },
+  { label: '流畅', value: 'low' },
+]
+const qualityBusy = ref(false)
+
+/**
+ * 1:1 原始像素显示。
+ *
+ * 缩放显示无论采样多好都是有损的，小字一定变软。这个开关让画面按对端真实像素显示，
+ * 容器出现滚动条——「想看清细节」时用，日常浏览用缩放视图更省眼。
+ */
+const oneToOne = ref(false)
+
+/**
+ * 缩成悬浮小窗。
+ *
+ * 为什么要这个：远控是 `position: fixed; inset: 0` 的全屏遮罩，用户在远控期间没法去用
+ * SuperTool 其它功能。但不能真的卸载这个组件（会话跟着死），所以只是把遮罩缩小并保留渲染。
+ */
+const minimized = ref(false)
+/** 小窗位置。用 inline style 控制，因为 CSS 的 `inset` 和 left/bottom 混用会互相打架。 */
+const minimizedPos = ref({ left: 20, bottom: 20 })
+let dragging = false
+let dragStart = { x: 0, y: 0, left: 0, bottom: 0 }
+const passwordDraft = ref('')
+const showPasswordPrompt = ref(false)
+const twoFactorDraft = ref('')
+/** 已连上但对方还没点「接受」（点击确认模式）。 */
+const waitingAccept = ref(false)
+const show2faPrompt = ref(false)
+const errorText = ref('')
+/** 本次会话是否已经收到过至少一帧画面。 */
+const hasReceivedFrame = ref(false)
+/**
+ * 连上之后等首帧的秒数。
+ *
+ * 这个计数的存在理由：**「连上了但没画面」是一条完全静默的失败路径**。
+ * 对端没有屏幕录制授权时，引擎那边 `Capturer::new` 直接失败、不会有错误传到主控端，
+ * 状态一直是 `connected`，于是用户对着黑屏干等，没有任何线索。
+ * 超过这个时间还没帧，就按「对方权限问题」指路——这是 macOS 上最常见的原因。
+ */
+const FIRST_FRAME_TIMEOUT_SEC = 8
+const firstFrameWaited = ref(0)
+/** 等首帧超时后的提示（null 表示还没超时或已有画面）。 */
+const firstFrameStalled = ref(false)
+let firstFrameTimer: ReturnType<typeof setInterval> | null = null
+
+function startFirstFrameWatch() {
+  stopFirstFrameWatch()
+  if (hasReceivedFrame.value) return
+  firstFrameWaited.value = 0
+  firstFrameStalled.value = false
+  firstFrameTimer = setInterval(() => {
+    if (hasReceivedFrame.value) {
+      stopFirstFrameWatch()
+      return
+    }
+    // 等对方点「接受」的这段时间不算超时：不是链路坏了，是人在那边还没点。
+    if (waitingAccept.value) {
+      firstFrameWaited.value = 0
+      return
+    }
+    firstFrameWaited.value += 1
+    if (firstFrameWaited.value >= FIRST_FRAME_TIMEOUT_SEC) {
+      firstFrameStalled.value = true
+      stopFirstFrameWatch()
+    }
+  }, 1000)
+}
+
+function stopFirstFrameWatch() {
+  if (firstFrameTimer) {
+    clearInterval(firstFrameTimer)
+    firstFrameTimer = null
+  }
+}
+
+let session: RdSession | null = null
+let keyDownHandler: ((e: KeyboardEvent) => void) | null = null
+
+/** 意外断开后自动重连的尝试次数。设计稿建议 5 次，间隔递增。 */
+const RECONNECT_LIMIT = 5
+const reconnectAttempt = ref(0)
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+const reconnecting = ref(false)
+
+function scheduleReconnect() {
+  if (reconnectAttempt.value >= RECONNECT_LIMIT) {
+    reconnecting.value = false
+    return
+  }
+  reconnectAttempt.value += 1
+  reconnecting.value = true
+  // 1s, 2s, 4s, 8s, 16s —— 抖动通常是瞬时的，指数退避比固定间隔更容易命中。
+  const delay = Math.min(1000 * 2 ** (reconnectAttempt.value - 1), 16000)
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null
+    await connect()
+  }, delay)
+}
+
+function cancelReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  reconnectAttempt.value = 0
+  reconnecting.value = false
+}
+
+const isConnected = computed(() => state.value.kind === 'connected')
+/**
+ * 「正在连接…」遮罩。
+ *
+ * 弹出密码/验证码框时不再显示：那一刻连接已经通了，只是等用户输入。
+ * 继续盖着遮罩会让用户以为「还在转圈」，而他其实该去填密码。
+ */
+const busy = computed(() =>
+  state.value.kind === 'connecting' && !showPasswordPrompt.value && !show2faPrompt.value,
+)
+
+/** 状态栏文字。用大白话，不要出现内部术语。 */
+const statusText = computed(() => {
+  switch (state.value.kind) {
+    case 'idle': return '准备连接'
+    case 'connecting': return `正在连接 ${props.peer.nickname || state.value.peerId}…`
+    case 'awaiting-credential': return '对方需要密码'
+    case 'connected': return '已连接'
+    case 'closed': return '对方结束了这次远程控制'
+    case 'failed': return state.value.error
+  }
+})
+
+const statusType = computed<'default' | 'info' | 'success' | 'error' | 'warning'>(() => {
+  switch (state.value.kind) {
+    case 'connected': return 'success'
+    case 'connecting': return 'info'
+    case 'awaiting-credential': return 'warning'
+    case 'closed': return 'default'
+    case 'failed': return 'error'
+    default: return 'default'
+  }
+})
+
+/**
+ * 失败时的标题。
+ *
+ * 设计稿点出的关键：最常见的真实故障不是「网络问题」，而是对方没给 macOS 的
+ * 屏幕录制权限。那种情况下引擎收不到帧，错误信息里通常带 capture / permission
+ * 字样。要单独识别出来，因为解法完全不同（去对方电脑授权，不是重试）。
+ */
+const needsScreenPermission = computed(() =>
+  /screen.?record|capture|permission|denied|辅助|录制/i.test(errorText.value),
+)
+
+const failureTitle = computed(() =>
+  needsScreenPermission.value ? '对方需要开启「屏幕录制」权限' : '没能连上这台设备',
+)
+
+/**
+ * 画面缩放比。
+ *
+ * 设计稿强调这必须常驻显示：1080p 的对端屏幕在 1440px 窗口里必然是缩放的，
+ * 用户看到鼠标位置和视觉位置有偏差时，会以为是 bug。明确告知「不是 1:1」
+ * 比事后解释便宜得多。
+ */
+const zoomPercent = computed(() => {
+  const s = canvasScale.value
+  if (!s || s <= 0) return null
+  return Math.round(s * 100)
+})
+
+function onState(next: RdSessionState) {
+  state.value = next
+  if (next.kind !== 'connected') stopFirstFrameWatch()
+  if (next.kind === 'failed') {
+    errorText.value = next.error
+    // 权限问题重连也没用——要人去对方电脑点授权，别做无意义的指数退避。
+    if (!/screen.?record|capture|permission|denied|辅助|录制/i.test(next.error) && reconnectAttempt.value < RECONNECT_LIMIT) {
+      scheduleReconnect()
+    }
+  }
+  if (next.kind === 'connected') {
+    // 连上了就重置计数，下次断了重新从第 1 次算。
+    cancelReconnect()
+    // 连上不等于有画面：开始等首帧，超时就明确指路而不是让用户对着黑屏干等。
+    startFirstFrameWatch()
+    // 画质选项只能在会话建立后下发（`save_image_quality` 走会话消息）。
+    void syncQualityOnConnect()
+  }  // 有些引擎版本只发 "Password Required" 消息、不切状态；反过来也有。
+  // 两个入口都收口到同一个弹框，避免漏掉其中一条路径。
+  if (next.kind === 'awaiting-credential') {
+    openPasswordPrompt()
+  }
+}
+
+function onFrame(frame: Parameters<NonNullable<InstanceType<typeof RemoteDesktopCanvas>['pushFrame']>>[0]) {
+  // 首帧到达即视为这条链路真的通了；等帧计时可以收工。
+  if (!hasReceivedFrame.value) {
+    hasReceivedFrame.value = true
+    firstFrameStalled.value = false
+    waitingAccept.value = false
+    stopFirstFrameWatch()
+  }
+  if (frame.display !== activeDisplay.value && displays.value.length > 1) return
+  canvas.value?.pushFrame(frame)
+  // 画布内部会在首帧时确定尺寸并算出缩放比，这里同步过来给底栏角标用。
+  const f = canvas.value?.frameSize
+  if (f && (f.width !== peerResolution.value?.width || f.height !== peerResolution.value?.height)) {
+    peerResolution.value = { width: f.width, height: f.height }
+  }
+  canvasScale.value = canvas.value?.scale ?? 0
+}
+
+function onMessage(level: string, text: string) {
+  lastMessage.value = text
+  // 引擎用 level='event' 传内部事件 JSON，界面上不展示原始 JSON。
+  if (level === 'event') return
+  // 点击确认模式：对方要先点「接受」，这期间主控端收到的是一条普通消息
+  // （LOGIN_MSG_NO_PASSWORD_ACCESS → "Prompt: Please wait for the remote side to accept..."）。
+  // 不单独识别的话，界面会一直停在「正在连接」，用户以为卡死了。
+  if (/wait.*accept|等待.*接受|accept your session/i.test(text)) {
+    waitingAccept.value = true
+    return
+  }
+  if (/password/i.test(text)) {
+    openPasswordPrompt()
+  }
+  if (/2fa|two.?factor|verification code/i.test(text)) {
+    show2faPrompt.value = true
+  }
+}
+
+/**
+ * 显示密码框并聚焦输入。
+ *
+ * 引擎的提示文案是英文的 "Password Required"，顶栏用户未必读到；
+ * 弹出来就自动聚焦，用户能直接开始输入，省一次点击。
+ */
+function openPasswordPrompt() {
+  showPasswordPrompt.value = true
+  // 等一帧让 v-if 渲染出 input 再聚焦。
+  void nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('.rd-prompt .rd-input')
+    el?.focus()
+    el?.select()
+  })
+}
+
+function onDisplays(list: RdDisplay[]) {
+  displays.value = list
+  if (list.length > 0 && !list.some((d) => d.id === activeDisplay.value)) {
+    activeDisplay.value = list[0].id
+  }
+  syncDisplayOrigin()
+}
+
+/**
+ * 把当前显示器的原点告诉画布。
+ *
+ * 引擎的鼠标坐标是全局桌面坐标（见画布组件里 toPeerCoords 的说明），
+ * 不加上这块屏的原点，连副屏时鼠标会落到主屏。
+ */
+function syncDisplayOrigin() {
+  const d = displays.value.find((x) => x.id === activeDisplay.value)
+  canvas.value?.setDisplayOrigin(d?.x ?? 0, d?.y ?? 0)
+}
+
+async function connect() {
+  errorText.value = ''
+  // 重连时上一个会话可能还挂着；先清干净再建新的，否则会同时收两路帧。
+  if (session) {
+    await session.close().catch(() => {})
+    session = null
+  }
+  canvas.value?.clear()
+  hasReceivedFrame.value = false
+  waitingAccept.value = false
+  stopFirstFrameWatch()
+  session = new RdSession({
+    onFrame,
+    onState,
+    onMessage,
+    onDisplays,
+  })
+  try {
+    await session.start(props.peer.address)
+  } catch (e) {
+    const msg = String(e)
+    state.value = { kind: 'failed', peerId: props.peer.address, error: msg }
+    errorText.value = msg
+    if (!/screen.?record|capture|permission|denied|辅助|录制/i.test(msg)) {
+      scheduleReconnect()
+    }
+  }
+}
+
+async function disconnect() {
+  cancelReconnect()
+  stopFirstFrameWatch()
+  await session?.close()
+  session = null
+  canvas.value?.clear()
+}
+
+function close() {
+  void disconnect()
+  emit('close')
+}
+
+async function submitPassword() {
+  if (!session) return
+  await session.login(passwordDraft.value)
+  passwordDraft.value = ''
+  showPasswordPrompt.value = false
+}
+
+async function submit2fa() {
+  if (!session) return
+  await session.send2fa(twoFactorDraft.value)
+  twoFactorDraft.value = ''
+  show2faPrompt.value = false
+}
+
+async function switchDisplay(id: number) {
+  activeDisplay.value = id
+  canvas.value?.clear()
+  syncDisplayOrigin()
+  await session?.switchDisplay(id)
+}
+
+// ── 画质 ────────────────────────────────────────────────────────────────
+
+/**
+ * 把画质切到指定档位。
+ *
+ * 用引擎返回值回填，不假设它一定接受入参：`custom:<n>` 在公网会话上会被夹到 50，
+ * 界面必须显示真实生效的档位，否则用户会以为设了 100 却还是糊。
+ */
+async function applyQuality(tier: RdImageQualityTier) {
+  const sid = session?.sessionId
+  if (!sid) return
+  qualityBusy.value = true
+  try {
+    quality.value = await setImageQuality(sid, tier)
+    // 记住用户这次的选择，下次连上沿用。写失败（隐私模式）只影响记忆，不影响本次会话。
+    try {
+      localStorage.setItem(QUALITY_STORAGE_KEY, quality.value)
+    } catch { /* 忽略 */ }
+  } catch (e) {
+    // 画质是体验优化，失败不该打断会话——记日志，保持 UI 的旧值。
+    console.warn('[rd] 画质切换失败', tier, e)
+  } finally {
+    qualityBusy.value = false
+  }
+}
+
+/**
+ * 连上后把画质档位推到引擎。
+ *
+ * 为什么连上才推：`save_image_quality` 要把选项发给对端，会话没建立时无处可发。
+ *
+ * 为什么用本地记住的偏好、而不是读引擎的当前值：引擎那边「未设置」和「显式设成标准」
+ * 都是 `balanced`，分不出来。读回来再判断就会每次都把用户主动选的「标准」改回「高清」。
+ * 本地记一份用户的显式选择，没记过才用默认高清。
+ */
+const QUALITY_STORAGE_KEY = 'rd.imageQuality'
+
+async function syncQualityOnConnect() {
+  const sid = session?.sessionId
+  if (!sid) return
+  let saved: RdImageQualityTier = 'best'
+  try {
+    const raw = localStorage.getItem(QUALITY_STORAGE_KEY)
+    if (raw && (raw === 'best' || raw === 'balanced' || raw === 'low' || raw.startsWith('custom:'))) {
+      saved = raw as RdImageQualityTier
+    }
+  } catch {
+    // 隐私模式下 localStorage 可能抛，用默认值即可，不影响会话。
+  }
+  await applyQuality(saved)
+}
+
+// ── 1:1 原始像素 ─────────────────────────────────────────────────────────
+
+/**
+ * 切换 1:1 原始像素显示。
+ *
+ * 切换时清空画布并重置缩放比缓存：尺寸变了，画布的 ResizeObserver 要重新量一遍，
+ * 不清的话角标会在下一帧前显示上一次的缩放比。
+ */
+function toggleOneToOne() {
+  oneToOne.value = !oneToOne.value
+  canvas.value?.clear()
+  canvasScale.value = 0
+  void nextTick(() => {
+    const f = canvas.value?.frameSize
+    if (f) peerResolution.value = { width: f.width, height: f.height }
+    canvasScale.value = canvas.value?.scale ?? 0
+  })
+}
+
+// ── 悬浮小窗拖拽 ─────────────────────────────────────────────────────────
+//
+// 顶栏同时是拖拽把手和按钮容器（还原 / 断开）。在按钮上按下时**不能**当成拖拽：
+// 拖拽会 `preventDefault()`，而 pointerdown 的默认行为被取消后，浏览器不再派发
+// 与之配对的 click，按钮就彻底点不动了——小窗里唯一能把画面还原回去的按钮失效，
+// 用户只能强退。所以命中可交互元素时直接放行，交给元素自己的 click。
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  if (!el || typeof el.closest !== 'function') return false
+  return el.closest('button, a, input, select, textarea, [role="button"]') !== null
+}
+
+function startDrag(e: PointerEvent) {
+  if (!minimized.value) return
+  if (isInteractiveTarget(e.target)) return
+  dragging = true
+  dragStart = {
+    x: e.clientX,
+    y: e.clientY,
+    left: minimizedPos.value.left,
+    bottom: minimizedPos.value.bottom,
+  }
+  e.preventDefault()
+  window.addEventListener('pointermove', onDragMove)
+  window.addEventListener('pointerup', stopDrag)
+}
+
+function onDragMove(e: PointerEvent) {
+  if (!dragging) return
+  const dx = e.clientX - dragStart.x
+  // 屏幕坐标向下为正，而 bottom 向上增大，所以要取反。
+  const dy = e.clientY - dragStart.y
+  const maxLeft = Math.max(0, window.innerWidth - 420)
+  const maxBottom = Math.max(0, window.innerHeight - 300)
+  minimizedPos.value = {
+    left: Math.min(maxLeft, Math.max(0, dragStart.left + dx)),
+    bottom: Math.min(maxBottom, Math.max(0, dragStart.bottom - dy)),
+  }
+}
+
+function stopDrag() {
+  dragging = false
+  window.removeEventListener('pointermove', onDragMove)
+  window.removeEventListener('pointerup', stopDrag)
+}
+
+// ── 输入转发 ────────────────────────────────────────────────────────────
+//
+// 小窗状态下**全部输入都要挡掉**：小窗的用途是切去用 SuperTool 自己的功能，如果还在把
+// 鼠标键盘转发给对端，用户点自己的界面就会误操作远端电脑。这不是可选的防御，是功能前提。
+
+function onMouseMove(e: MouseEvent) {
+  if (minimized.value || !isConnected.value) return
+  const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
+  if (p) void session?.sendMouseMove(p.x, p.y)
+}
+
+function onMouseDown(e: MouseEvent) {
+  if (minimized.value || !isConnected.value) return
+  const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
+  if (!p) return
+  const button = e.button === 2 ? 'right' : e.button === 1 ? 'wheel' : 'left'
+  void session?.sendMouseButton(button, true, p.x, p.y)
+}
+
+function onMouseUp(e: MouseEvent) {
+  if (minimized.value || !isConnected.value) return
+  const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
+  if (!p) return
+  const button = e.button === 2 ? 'right' : e.button === 1 ? 'wheel' : 'left'
+  void session?.sendMouseButton(button, false, p.x, p.y)
+}
+
+function onWheel(e: WheelEvent) {
+  if (minimized.value || !isConnected.value) return
+  e.preventDefault()
+  void session?.sendWheel(e.deltaX, e.deltaY)
+}
+
+/** 控制键映射，与 `remoteDesktop.ts` 的 `mapKeyboardEvent` 同一套词汇。 */
+function keyNameFromEvent(e: KeyboardEvent): string | null {
+  const code = e.code
+  if (/^Key[A-Z]$/.test(code) || /^Digit[0-9]$/.test(code)) return code
+  const map: Record<string, string> = {
+    Enter: 'Enter', NumpadEnter: 'Enter', Escape: 'Escape', Tab: 'Tab',
+    Backspace: 'Backspace', Delete: 'Delete', Home: 'Home', End: 'End',
+    PageUp: 'PageUp', PageDown: 'PageDown',
+    ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
+    Space: 'Space', Minus: 'Minus', Equal: 'Equal',
+    BracketLeft: 'BracketLeft', BracketRight: 'BracketRight', Backslash: 'Backslash',
+    Semicolon: 'Semicolon', Quote: 'Quote', Comma: 'Comma', Period: 'Period',
+    Slash: 'Slash', Backquote: 'Backquote',
+  }
+  return map[code] ?? null
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (minimized.value || !isConnected.value) return
+  const name = keyNameFromEvent(e)
+  if (!name) return
+  e.preventDefault()
+  void session?.sendKey(name, true, false, {
+    alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
+  })
+}
+
+function onKeyUp(e: KeyboardEvent) {
+  if (minimized.value || !isConnected.value) return
+  const name = keyNameFromEvent(e)
+  if (!name) return
+  e.preventDefault()
+  void session?.sendKey(name, false, false, {
+    alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
+  })
+}
+
+/**
+ * 输入法/粘贴：把字符一次性发过去。
+ *
+ * `beforeinput` 里拿到的 `data` 就是本次要插入的文本，比监听 keypress 可靠
+ * （keypress 在中文输入法下拿到的是拼音，不是汉字）。
+ */
+function onBeforeInput(e: Event) {
+  if (minimized.value || !isConnected.value) return
+  const data = (e as InputEvent).data
+  if (!data) return
+  e.preventDefault()
+  void session?.sendText(data)
+}
+
+onMounted(async () => {
+  keyDownHandler = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || showPasswordPrompt.value || show2faPrompt.value) return
+    // 小窗时 Escape 先还原，而不是直接断开——用户按 Escape 的意图大概率是「退出小窗」，
+    // 直接断会话会把他的操作变成一次意外终止。
+    if (minimized.value) {
+      minimized.value = false
+      return
+    }
+    close()
+  }
+  window.addEventListener('keydown', keyDownHandler)
+  await connect()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', keyDownHandler!)
+  // 拖拽中卸载（用户拖着小窗时退出会话）会把 window 上的监听留到页面结束。
+  stopDrag()
+  stopFirstFrameWatch()
+  void disconnect()
+})
+</script>
+
+<template>
+  <div
+    class="rd-overlay"
+    :class="{ 'rd-overlay-minimized': minimized }"
+    :style="minimized ? { left: `${minimizedPos.left}px`, bottom: `${minimizedPos.bottom}px` } : undefined"
+  >
+    <header
+      class="rd-toolbar"
+      :class="{ 'rd-toolbar-drag': minimized }"
+      @pointerdown="startDrag"
+    >
+      <div class="rd-title">
+        <strong>{{ peerDisplayName(peer) }}</strong>
+        <NTag size="small" :type="statusType" round>{{ statusText }}</NTag>
+        <NText
+          v-if="!minimized && lastMessage && state.kind !== 'failed'"
+          depth="3"
+          class="rd-last-msg"
+        >
+          {{ lastMessage }}
+        </NText>
+      </div>
+
+      <div class="rd-actions">
+        <template v-if="!minimized">
+          <template v-if="displays.length > 1">
+            <NButton
+              v-for="d in displays"
+              :key="d.id"
+              size="small"
+              :secondary="d.id !== activeDisplay"
+              :type="d.id === activeDisplay ? 'primary' : 'default'"
+              :title="`切换到 ${d.width}×${d.height} 这块屏`"
+              @click="switchDisplay(d.id)"
+            >
+              {{ d.width }}×{{ d.height }}
+            </NButton>
+          </template>
+          <!-- 画质档位：引擎默认 balanced（码率系数 0.67），1080P 下会糊。 -->
+          <NSelect
+            v-model:value="quality"
+            class="rd-quality"
+            size="small"
+            :options="qualityOptions"
+            :disabled="!isConnected || qualityBusy"
+            :consistent-menu-width="false"
+            @update:value="applyQuality"
+          />
+          <!-- 1:1 原始像素：彻底消除缩放带来的模糊，代价是要滚动。 -->
+          <NButton
+            size="small"
+            :secondary="!oneToOne"
+            :type="oneToOne ? 'primary' : 'default'"
+            :title="oneToOne ? '当前按原始像素显示（可滚动），点此改为整屏缩放' : '按原始像素显示，不缩放，画面可滚动，细节最清楚'"
+            :disabled="!isConnected"
+            @click="toggleOneToOne"
+          >1:1</NButton>
+          <span v-if="zoomPercent" class="rd-zoom">{{ zoomPercent }}%</span>
+        </template>
+        <NButton v-if="minimized" size="small" secondary @click="minimized = false">还原</NButton>
+        <NButton v-else size="small" secondary @click="minimized = true">缩小</NButton>
+        <NButton size="small" secondary @click="close">断开</NButton>
+      </div>
+    </header>
+
+    <!-- 断线重连：顶部条而不是模态框，因为用户可能只是网络抖一下，
+         不应该被打断操作。见设计稿「⑥ 中途断线」。 -->
+    <div v-if="reconnecting" class="rd-reconnect-bar">
+      <span class="rd-reconnect-dot"></span>
+      连接中断，正在重连…（第 {{ reconnectAttempt }} / {{ RECONNECT_LIMIT }} 次）
+      <button type="button" class="rd-reconnect-cancel" @click="cancelReconnect">停止重连</button>
+    </div>
+
+    <div
+      class="rd-stage"
+      tabindex="0"
+      @mousemove="onMouseMove"
+      @mousedown="onMouseDown"
+      @mouseup="onMouseUp"
+      @wheel="onWheel"
+      @contextmenu.prevent
+      @keydown="onKeyDown"
+      @keyup="onKeyUp"
+      @beforeinput="onBeforeInput"
+    >
+      <RemoteDesktopCanvas ref="canvas" :one-to-one="oneToOne" />
+
+      <!-- 已连接但还没收到第一帧：先说「在等画面」，超时后再明确指路。
+           这一条覆盖的是**完全静默的失败路径**——对端没有屏幕录制授权时，
+           引擎不会把错误传过来，状态一直是「已连接」，用户只看到黑屏。
+           所以这里既不是遮蔽式 loading（会挡住可能刚到的一帧），
+           也不是模态框（用户可能想先等等看）。 -->
+      <div v-if="state.kind === 'connected' && !hasReceivedFrame && !firstFrameStalled" class="rd-wait-frame">
+        <NSpin size="small" />
+        <span v-if="waitingAccept">
+          已连上，等待对方在电脑上点「接受」…（对方可以在设置 → 远程控制里同意）
+        </span>
+        <span v-else>已连接，正在等待对方画面…（{{ firstFrameWaited }}s）</span>
+      </div>
+
+      <div v-else-if="state.kind === 'connected' && firstFrameStalled" class="rd-wait-frame rd-wait-frame-stalled">
+        <strong>连上了，但 {{ FIRST_FRAME_TIMEOUT_SEC }} 秒没有收到任何画面</strong>
+        <span class="rd-wait-frame-detail">
+          最常见的原因是对方电脑没有给 SuperTool「屏幕录制」权限。这种情况下对方界面上
+          可能显示已授权，但实际抓不到画面。
+        </span>
+        <span class="rd-wait-frame-hint">
+          让对方打开「设置 → 基本 → 远程控制（被控端）」，看权限检测那一栏；
+          没有授予就点里面的按钮去开，然后重启 SuperTool 再重试。
+        </span>
+        <div class="rd-wait-frame-actions">
+          <NButton size="small" type="primary" @click="connect">重新连接</NButton>
+          <NButton size="small" secondary @click="firstFrameStalled = false">继续等待</NButton>
+        </div>
+      </div>
+
+      <div v-if="busy" class="rd-mask">
+        <NSpin size="large" />
+        <span>正在连接…</span>
+      </div>
+
+      <div v-else-if="state.kind === 'failed'" class="rd-mask rd-mask-error">
+        <strong>{{ failureTitle }}</strong>
+        <span class="rd-mask-detail">{{ errorText }}</span>
+        <span v-if="needsScreenPermission" class="rd-mask-hint">
+          请在对方电脑上打开「系统设置 → 隐私与安全性 → 屏幕录制」，勾选 SuperTool，然后点重试。
+        </span>
+        <div class="rd-mask-actions">
+          <NButton size="small" type="primary" @click="connect">重试</NButton>
+          <NButton size="small" secondary @click="close">返回设备列表</NButton>
+        </div>
+      </div>
+
+      <div v-else-if="state.kind === 'closed'" class="rd-mask">
+        <strong>对方结束了这次远程控制</strong>
+        <span class="rd-mask-detail">
+          {{ peer.nickname || peer.address }} 的使用者点了断开，你的鼠标键盘操作已停止发送。
+        </span>
+        <div class="rd-mask-actions">
+          <NButton size="small" type="primary" @click="connect">重新连接</NButton>
+          <NButton size="small" secondary @click="close">返回设备列表</NButton>
+        </div>
+      </div>
+
+      <div v-if="showPasswordPrompt" class="rd-prompt">
+        <div class="rd-prompt-text">
+          <strong>{{ peer.nickname || peer.address }} 需要访问密码</strong>
+          <small>在对方电脑的「设置 → 基本 → 远程控制（被控端）」里能看到这个一次性密码。</small>
+        </div>
+        <input
+          v-model="passwordDraft"
+          type="password"
+          class="rd-input"
+          placeholder="输入对方的一次性密码"
+          autocomplete="off"
+          @keyup.enter="submitPassword"
+        >
+        <NButton size="small" type="primary" :disabled="!passwordDraft" @click="submitPassword">确定</NButton>
+        <NButton size="small" secondary @click="showPasswordPrompt = false">取消</NButton>
+      </div>
+
+      <div v-if="show2faPrompt" class="rd-prompt">
+        <strong>需要两步验证码</strong>
+        <input
+          v-model="twoFactorDraft"
+          type="text"
+          class="rd-input"
+          placeholder="6 位验证码"
+          @keyup.enter="submit2fa"
+        >
+        <NButton size="small" type="primary" @click="submit2fa">确定</NButton>
+      </div>
+
+      <!-- 左下角角标：明确告诉用户画面不是 1:1，鼠标位置会按比例换算。
+           设计稿强调这一条——不写清楚，用户会把正常的坐标缩放当成 bug。 -->
+      <div v-if="!minimized && isConnected && peerResolution && zoomPercent" class="rd-corner-badge">
+        {{ peerResolution.width }}×{{ peerResolution.height }} → 缩放到 {{ zoomPercent }}% · 鼠标自动换算
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.rd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  background: #0b1220;
+}
+
+/* 为什么用 flex 而不是 grid-template-rows:
+   重连条是 v-if 条件渲染，grid 写死 3 行时，它不显示就只剩 2 个子元素，
+   画面被塞进 `auto` 那行 → 高度塌成 0，用户看到的是一片空白，
+   密码框（absolute bottom）也就跑到顶栏上面去了。
+   flex 下 stage 用 `flex: 1` 自动吃掉剩余高度，有没有重连条都成立。 */
+.rd-toolbar {
+  flex: 0 0 48px;
+}
+
+.rd-reconnect-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid #ffffff1a;
+  color: #ffd8a3;
+  background: #3a2a0f;
+  font-size: 12px;
+}
+
+.rd-reconnect-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ffb020;
+  animation: rd-pulse 1.1s ease-in-out infinite;
+}
+
+.rd-reconnect-cancel {
+  margin-left: auto;
+  padding: 3px 9px;
+  border: 1px solid #ffffff2e;
+  border-radius: 5px;
+  color: inherit;
+  background: transparent;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.rd-reconnect-cancel:hover {
+  background: #ffffff14;
+}
+
+@keyframes rd-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.rd-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 14px;
+  border-bottom: 1px solid #ffffff1f;
+  color: #e5edff;
+  background: #111a2c;
+}
+
+.rd-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rd-title strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.rd-last-msg {
+  overflow: hidden;
+  max-width: 420px;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* 缩放比例常驻顶栏：让用户随时知道画面不是 1:1。 */
+.rd-zoom {
+  padding: 2px 8px;
+  border: 1px solid #ffffff26;
+  border-radius: 999px;
+  color: #c8d7f0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 画质下拉，和 .rd-zoom 同级的小控件。宽度固定，避免切换档位时工具条跳动。 */
+.rd-quality {
+  width: 92px;
+  font-size: 12px;
+}
+
+/* ── 悬浮小窗 ────────────────────────────────────────────────────────────
+   必须写在小窗类规则之前说的那样，靠后写才能覆盖 .rd-overlay 的 inset。
+   位置交给 inline style（left/bottom），这里只写尺寸与外观：
+   CSS 的 inset 与 inline 的 left 同时存在时，具体值会互相打架，分工会更清楚。 */
+.rd-overlay-minimized {
+  inset: auto;
+  width: 420px;
+  height: 300px;
+  overflow: hidden;
+  border: 1px solid #ffffff26;
+  border-radius: 10px;
+  box-shadow: 0 12px 40px #000a;
+}
+
+.rd-overlay-minimized .rd-toolbar {
+  flex: 0 0 36px;
+  padding: 0 10px;
+  gap: 8px;
+}
+
+.rd-overlay-minimized .rd-title strong {
+  overflow: hidden;
+  max-width: 130px;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 小窗顶栏是拖拽把手：用 grab 光标告诉用户可以拖。 */
+.rd-toolbar-drag {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.rd-toolbar-drag:active {
+  cursor: grabbing;
+}
+
+/* 顶栏里的按钮不是把手：保持普通箭头光标，否则用户以为按下就会拖动，不敢点。 */
+.rd-toolbar-drag :is(button, a, input, select, textarea, [role='button']) {
+  cursor: default;
+}
+
+.rd-overlay-minimized .rd-stage {
+  cursor: default;
+}
+
+/* 左下角角标，说明分辨率与缩放关系。 */
+.rd-corner-badge {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  color: #b9cbe6;
+  background: #0b1220b8;
+  font-size: 11px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.rd-stage {
+  position: relative;
+  outline: none;
+  /* 关键：flex 容器里必须让它吃掉剩余高度，否则高度塌成 0。
+     画面、遮罩、密码框全部相对它定位，它没有高度就什么都看不见。 */
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.rd-mask {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  color: #c8d7f0;
+  background: #0b1220cc;
+  backdrop-filter: blur(2px);
+}
+
+/* 已连接但没画面：贴在画面区上方居中，不用 inset:0 全屏遮罩。
+   全屏遮罩会让用户以为「还在连」，而事实是连接已通、只是没帧；
+   而且用户还要能看见自己是在对着黑屏等,而不是在连。 */
+.rd-wait-frame {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(92%, 620px);
+  padding: 10px 14px;
+  transform: translateX(-50%);
+  border: 1px solid #ffffff26;
+  border-radius: 10px;
+  color: #c8d7f0;
+  background: #0b1220e6;
+  font-size: 13px;
+  box-shadow: 0 8px 24px #00000059;
+}
+
+.rd-wait-frame-stalled {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  border-color: #f0a0204d;
+  background: #1a1206f2;
+}
+
+.rd-wait-frame-stalled strong {
+  color: #ffd08a;
+  font-size: 14px;
+}
+
+.rd-wait-frame-detail {
+  color: #c8d7f0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.rd-wait-frame-hint {
+  color: #93a7c9;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.rd-wait-frame-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.rd-mask strong {
+  font-size: 16px;
+}
+
+.rd-mask-detail {
+  max-width: 520px;
+  color: #93a7c9;
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.rd-mask-hint {
+  max-width: 520px;
+  padding: 8px 12px;
+  border: 1px solid #ffffff1f;
+  border-radius: 8px;
+  color: #c8d7f0;
+  background: #ffffff0d;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: left;
+}
+
+.rd-mask-error strong {
+  color: #ffb4b4;
+}
+
+.rd-mask-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.rd-prompt {
+  position: absolute;
+  /* 居中而不是贴底：贴底时一旦 stage 高度异常就会顶出可视区（用户实测踩过），
+     而且密码是必须回答的阻塞操作，应该在画面正中最显眼的位置。 */
+  top: 50%;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  transform: translate(-50%, -50%);
+  border: 1px solid #ffffff26;
+  border-radius: 10px;
+  color: #e5edff;
+  background: #1a2437;
+  box-shadow: 0 16px 40px #00000059;
+  /* 必须盖过连接遮罩（同一层级的 mask），否则密码框会被「正在连接…」挡住。 */
+  z-index: 5;
+}
+
+.rd-prompt strong {
+  font-size: 13px;
+}
+
+.rd-prompt-text {
+  display: grid;
+  gap: 2px;
+}
+
+.rd-prompt-text small {
+  color: #93a7c9;
+  font-size: 11px;
+}
+
+.rd-input {
+  width: 200px;
+  padding: 6px 9px;
+  border: 1px solid #ffffff2e;
+  border-radius: 6px;
+  color: #e5edff;
+  background: #0b1220;
+  font-size: 13px;
+}
+
+.rd-input::placeholder {
+  color: #6b7c99;
+}
+</style>

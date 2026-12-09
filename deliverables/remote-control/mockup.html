@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>局域网远程控制 · 界面方案</title>
+<style>
+/* ============================================================
+   说明：本文件是设计样稿，不是产品代码。
+   颜色变量刻意对齐 SuperTool 现有主题（theme-dingtalk / theme-lan），
+   换主题时只要替换 :root 上的几个变量即可。
+   ============================================================ */
+:root{
+  --accent:#1677ff; --accent-hover:#4096ff; --accent-press:#0958d9;
+  --app-bg:#f3f6fb; --text:#172033; --muted:#6e7b91;
+  --line:#dce3ee; --panel-bg:#ffffff; --panel-line:#e1e7f0;
+  --sidebar-bg:#f7f9fd; --item-active:#eaf3ff; --soft-accent:#e8f2ff;
+  --rail-bg:#183153; --rail-fg:#c8d6ec;
+  --ok:#16a34a; --ok-bg:#e9f9ef; --warn:#d48806; --warn-bg:#fff7e6;
+  --danger:#dc2626; --danger-bg:#fef2f2;
+  --radius:8px; --radius-lg:12px;
+  --shadow:0 16px 36px rgba(15,23,42,.07);
+  --font:Inter,"Segoe UI","PingFang SC","Microsoft YaHei",Arial,sans-serif;
+  --mono:"SF Mono",Consolas,"Cascadia Mono",monospace;
+}
+html[data-theme="dark"]{
+  --accent:#3b8cff; --accent-hover:#5aa0ff; --accent-press:#2a6fd6;
+  --app-bg:#0f1419; --text:#e6edf3; --muted:#8b98a8;
+  --line:#232b36; --panel-bg:#171d25; --panel-line:#252e3a;
+  --sidebar-bg:#121820; --item-active:#1b2733; --soft-accent:#16273d;
+  --rail-bg:#0a0f15; --rail-fg:#93a4b8;
+  --ok:#3fb950; --ok-bg:#12261a; --warn:#d29922; --warn-bg:#2a2113;
+  --danger:#f85149; --danger-bg:#2a1517;
+  --shadow:0 16px 36px rgba(0,0,0,.45);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{
+  background:var(--app-bg); color:var(--text);
+  font-family:var(--font); font-size:13px; line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+}
+button{font:inherit;color:inherit;cursor:pointer}
+h1,h2,h3,h4,p{margin:0}
+
+/* ---------- 样稿自身的说明条（不属于产品界面） ---------- */
+.spec-bar{
+  position:sticky; top:0; z-index:60;
+  display:flex; align-items:center; gap:14px;
+  padding:9px 18px;
+  background:var(--rail-bg); color:var(--rail-fg);
+  font-size:12px;
+}
+.spec-bar b{color:#fff;font-weight:640}
+.spec-bar .spacer{flex:1}
+.spec-bar button{
+  border:1px solid rgba(255,255,255,.22); background:rgba(255,255,255,.06);
+  color:inherit; border-radius:6px; padding:4px 10px; font-size:12px;
+}
+.spec-bar button.on{background:#fff;color:#183153;border-color:#fff;font-weight:640}
+
+/* ---------- 应用外壳 ---------- */
+.app{
+  height:calc(100vh - 38px); min-height:600px;
+  display:grid; grid-template-rows:36px minmax(0,1fr);
+}
+.titlebar{
+  display:flex; align-items:center; gap:10px;
+  padding:0 14px; border-bottom:1px solid var(--line);
+  background:var(--panel-bg);
+}
+.app-mark{
+  display:grid;place-items:center;width:22px;height:22px;border-radius:6px;
+  background:var(--accent); color:#fff; font-size:12px; font-weight:800;
+}
+.titlebar strong{font-size:13px;font-weight:700}
+.titlebar span{color:var(--muted);font-size:12px}
+.winbtns{margin-left:auto;display:flex;gap:3px}
+.winbtns i{width:26px;height:22px;border-radius:5px;display:grid;place-items:center;
+  color:var(--muted);font-style:normal;font-size:11px}
+
+.shell{display:grid;grid-template-columns:52px 268px minmax(0,1fr);min-height:0}
+
+/* 左侧图标栏 */
+.rail{
+  background:var(--rail-bg); color:var(--rail-fg);
+  display:flex; flex-direction:column; align-items:center; gap:6px; padding:10px 0;
+}
+.rail button{
+  width:36px;height:36px;border:0;border-radius:8px;background:transparent;
+  color:inherit;display:grid;place-items:center;font-size:15px;
+}
+.rail button.on{background:rgba(255,255,255,.14);color:#fff}
+.rail .gap{flex:1}
+
+/* 设备列表 */
+.list-pane{
+  background:var(--sidebar-bg); border-right:1px solid var(--line);
+  display:flex; flex-direction:column; min-height:0;
+}
+.list-head{padding:14px;border-bottom:1px solid var(--line)}
+.list-head h2{font-size:16px;font-weight:760;margin-bottom:2px}
+.list-head p{color:var(--muted);font-size:12px}
+.list-body{padding:10px;overflow:auto;flex:1}
+.device{
+  display:flex;gap:10px;align-items:center;
+  padding:9px 10px;border-radius:8px;border-left:3px solid transparent;
+  margin-bottom:6px;cursor:pointer;position:relative;
+}
+.device:hover{background:var(--item-active)}
+.device.on{border-left-color:var(--accent);background:var(--item-active)}
+.device .av{
+  width:34px;height:34px;border-radius:9px;flex:none;display:grid;place-items:center;
+  background:var(--soft-accent);color:var(--accent);font-weight:760;font-size:13px;
+}
+.device .av.off{background:var(--panel-line);color:var(--muted)}
+.device .meta{min-width:0;flex:1}
+.device .nm{font-weight:640;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.device .sub{color:var(--muted);font-size:12px;display:flex;align-items:center;gap:5px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--muted);flex:none}
+.dot.live{background:var(--ok);box-shadow:0 0 0 3px rgba(22,163,74,.14)}
+/* 列表项悬浮的快捷入口 —— 方案里作为次要入口 */
+.device .quick{
+  border:1px solid var(--panel-line);background:var(--panel-bg);
+  border-radius:6px;padding:3px 8px;font-size:11.5px;color:var(--accent);
+  opacity:0;transition:opacity .12s;
+}
+.device:hover .quick,.device.on .quick{opacity:1}
+.device .quick:disabled{color:var(--muted);cursor:not-allowed;opacity:.55}
+
+/* 内容区 */
+.content{min-height:0;overflow:auto;background:var(--app-bg);position:relative}
+.view{padding:22px 24px}
+.view-head{margin-bottom:16px}
+.view-head h1{font-size:18px;font-weight:760}
+.view-head p{color:var(--muted);font-size:12.5px;margin-top:3px}
+
+.panel{
+  background:var(--panel-bg);border:1px solid var(--panel-line);
+  border-radius:10px;box-shadow:var(--shadow);
+  width:min(760px,100%);padding:22px;display:grid;gap:16px;
+}
+.profile{display:flex;gap:12px;align-items:center;padding-bottom:14px;border-bottom:1px solid var(--line)}
+.profile .av{width:56px;height:56px;border-radius:12px;display:grid;place-items:center;
+  background:var(--soft-accent);color:var(--accent);font-size:22px;font-weight:800}
+.profile h3{font-size:19px;line-height:1.3;margin-bottom:3px}
+.profile .st{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12.5px}
+
+.kv{
+  display:grid;grid-template-columns:88px minmax(0,1fr);gap:8px 12px;
+  padding:12px;border:1px solid var(--panel-line);border-radius:8px;
+  background:var(--sidebar-bg);
+}
+.kv span{color:var(--muted)}
+.kv strong{font-weight:560;overflow-wrap:anywhere}
+.kv code{font-family:var(--mono);font-size:12px}
+
+.actions{display:flex;gap:10px;justify-content:flex-end;align-items:center}
+.btn{
+  border-radius:8px;border:1px solid var(--panel-line);background:var(--panel-bg);
+  padding:0 14px;height:32px;display:inline-flex;align-items:center;gap:6px;
+  font-size:13px;font-weight:560;
+}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:640}
+.btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:#fff}
+.btn.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,transparent)}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+.btn:disabled{
+  cursor:not-allowed;color:var(--muted);border-color:var(--panel-line);
+  background:var(--sidebar-bg);opacity:1;
+}
+.btn.primary:disabled{
+  background:var(--panel-line);border-color:var(--panel-line);
+  color:var(--muted);font-weight:640;
+}
+
+/* 主按钮上的副标题（说明这一步会发生什么） */
+.cta-wrap{display:grid;gap:6px;justify-items:end}
+.cta-hint{color:var(--muted);font-size:11.5px}
+.cta-hint b{color:var(--accent);font-weight:600}
+
+/* ---------- 远程控制画面 ---------- */
+.remote{position:absolute;inset:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;
+  background:#0b0f14;color:#e6edf3}
+.remote[hidden]{display:none}
+
+.rbar{
+  display:flex;align-items:center;gap:10px;padding:8px 12px;
+  background:#121821;border-bottom:1px solid #222c38;
+}
+.rbar .who{display:flex;align-items:center;gap:8px;min-width:0}
+.rbar .who .n{font-weight:640;font-size:13px;white-space:nowrap}
+.rbar .who .dot.live{box-shadow:0 0 0 3px rgba(63,185,80,.18)}
+.chip{
+  display:inline-flex;align-items:center;gap:5px;
+  height:22px;padding:0 8px;border-radius:5px;
+  background:#1b2430;border:1px solid #2a3644;color:#a7b6c7;
+  font-size:11.5px;white-space:nowrap;
+}
+.chip.ok{color:#7ee2a8;border-color:#1f4d33;background:#10251a}
+.chip.warn{color:#e3b341;border-color:#4a3a12;background:#231c0e}
+.rbar .spacer{flex:1}
+
+/* 多屏切换：分段控件 + 屏幕缩略图 */
+.displays{display:flex;gap:4px;padding:2px;border-radius:7px;background:#161d26;border:1px solid #232e3c}
+.displays button{
+  border:0;background:transparent;color:#9fb0c0;border-radius:5px;
+  height:24px;padding:0 9px;font-size:11.5px;display:flex;align-items:center;gap:5px;
+}
+.displays button.on{background:#2b3a4d;color:#fff;font-weight:600}
+.displays button small{opacity:.7;font-size:10.5px}
+
+.zoom{display:flex;align-items:center;gap:2px;background:#161d26;border:1px solid #232e3c;border-radius:7px;padding:2px}
+.zoom button{border:0;background:transparent;color:#9fb0c0;width:24px;height:24px;border-radius:5px;font-size:13px}
+.zoom button:hover{background:#22303f;color:#fff}
+.zoom .val{min-width:52px;text-align:center;font-family:var(--mono);font-size:11.5px;color:#dbe6f2}
+.zoom .fit{border-left:1px solid #232e3c;border-radius:0 5px 5px 0;width:auto;padding:0 8px;font-size:11.5px}
+
+/* 舞台：画面居中，四周留黑边；角标显示真实分辨率 */
+.stage{
+  position:relative;min-height:0;overflow:hidden;
+  background:
+    radial-gradient(120% 90% at 50% 0%,#151d27 0%,#0b0f14 62%);
+  display:grid;place-items:center;padding:16px;
+  container-type:size;
+}
+.screen{
+  position:relative;border-radius:6px;overflow:hidden;
+  box-shadow:0 0 0 1px #2a3644, 0 24px 60px rgba(0,0,0,.55);
+  background:#1a2230;
+  /* 在舞台内按 16:9 取最大可用尺寸：宽高都不溢出 */
+  width:min(100%, calc(177.78cqh - 60px));
+  aspect-ratio:16/9;
+}
+/* 假的对方桌面 —— 用 CSS 画出来，样稿里扮演"收到的画面" */
+.fake-desktop{position:absolute;inset:0;overflow:hidden;
+  background:linear-gradient(150deg,#2a3a52,#1a2434 55%,#141b26)}
+.fake-desktop .menu{height:22px;background:rgba(10,14,20,.55);display:flex;align-items:center;gap:12px;padding:0 10px;font-size:10px;color:#c9d6e4}
+.fake-desktop .menu b{font-weight:700}
+.fake-desktop .menur{margin-left:auto;display:flex;gap:10px}
+.win{
+  position:absolute;border-radius:7px;overflow:hidden;display:flex;flex-direction:column;
+  background:#f7f9fc;color:#182033;box-shadow:0 18px 44px rgba(0,0,0,.42);
+}
+.win .bar{height:22px;background:#e8eef7;display:flex;align-items:center;gap:5px;padding:0 8px;font-size:9.5px;color:#4d5c72;border-bottom:1px solid #dbe4ef}
+.win .bar i{width:7px;height:7px;border-radius:50%;background:#cfdae8}
+.win .body{padding:9px;font-size:9.5px;line-height:1.5;color:#3a4a60;flex:1;overflow:hidden}
+.win .body .ln{height:5px;border-radius:3px;background:#e2e9f3;margin-bottom:5px}
+.win .body .ln.s{width:62%}
+.win .body .ln.m{width:84%}
+.fake-dock{
+  position:absolute;left:50%;bottom:8px;transform:translateX(-50%);
+  display:flex;gap:7px;padding:5px 9px;border-radius:11px;
+  background:rgba(255,255,255,.14);backdrop-filter:blur(6px);
+}
+.fake-dock i{width:19px;height:19px;border-radius:5px;background:rgba(255,255,255,.55)}
+
+/* 画面角标：告诉用户"你看到的不是 1:1" */
+.screen-badge{
+  position:absolute;left:12px;bottom:10px;z-index:6;
+  display:flex;align-items:center;gap:6px;
+  padding:3px 8px;border-radius:5px;
+  background:rgba(10,14,20,.72);border:1px solid rgba(255,255,255,.14);
+  color:#cfe0f0;font-size:10.5px;font-family:var(--mono);
+  backdrop-filter:blur(4px);
+}
+.screen-badge b{color:#fff;font-weight:600}
+
+/* 底部状态条：延迟 / 帧率 / 分辨率 / 提示 */
+.rfoot{
+  display:flex;align-items:center;gap:14px;padding:6px 12px;
+  background:#121821;border-top:1px solid #222c38;color:#8fa0b2;font-size:11.5px;
+}
+.rfoot .k{font-family:var(--mono);color:#c9d6e4}
+.rfoot .sep{width:1px;height:12px;background:#25303d}
+.rfoot .spacer{flex:1}
+.rfoot .hint{color:#8fa0b2}
+.rfoot .hint b{color:#e3b341;font-weight:600}
+
+/* ---------- 各种状态的浮层 ---------- */
+.overlay{
+  position:absolute;inset:0;z-index:20;display:grid;place-items:center;
+  background:rgba(8,11,16,.72);backdrop-filter:blur(3px);
+}
+.dialog{
+  width:min(404px,calc(100% - 36px));
+  background:var(--panel-bg);color:var(--text);
+  border:1px solid var(--panel-line);border-radius:12px;
+  box-shadow:0 24px 64px rgba(0,0,0,.4);
+  padding:18px 20px;display:grid;gap:12px;text-align:center;justify-items:center;
+}
+.dialog h3{font-size:16px;font-weight:720}
+.dialog p{color:var(--muted);font-size:12.5px;line-height:1.6;max-width:340px}
+.dialog .icon{
+  width:44px;height:44px;border-radius:50%;display:grid;place-items:center;
+  font-size:20px;background:var(--soft-accent);color:var(--accent);
+}
+.dialog .icon.warn{background:var(--warn-bg);color:var(--warn)}
+.dialog .icon.bad{background:var(--danger-bg);color:var(--danger)}
+.dialog .icon.ok{background:var(--ok-bg);color:var(--ok)}
+.dialog .acts{display:flex;gap:8px;width:100%;justify-content:center;margin-top:2px}
+.dialog input{
+  width:100%;height:34px;border-radius:8px;border:1px solid var(--panel-line);
+  background:var(--sidebar-bg);color:var(--text);padding:0 10px;font:inherit;
+}
+.dialog .field{width:100%;text-align:left;display:grid;gap:6px}
+.dialog .field label{font-size:12px;color:var(--muted)}
+
+/* 连接中的进度（不是无限转圈的假动画，是分步骤的真实阶段） */
+.steps{width:100%;display:grid;gap:9px;text-align:left;margin:2px 0}
+.step{display:flex;align-items:center;gap:9px;font-size:12.5px;color:var(--muted)}
+.step .b{width:16px;height:16px;border-radius:50%;flex:none;border:1.5px solid var(--panel-line);
+  display:grid;place-items:center;font-size:9px;color:transparent}
+.step.done{color:var(--text)}
+.step.done .b{background:var(--ok);border-color:var(--ok);color:#fff}
+.step.now{color:var(--text);font-weight:600}
+.step.now .b{border-color:var(--accent);border-top-color:transparent;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* 断线重连条（非阻塞，贴在画面顶部） */
+.reconnect{
+  position:relative;z-index:15;
+  display:flex;align-items:center;gap:10px;
+  padding:7px 12px;background:#4a3a12;color:#f0d494;
+  border-bottom:1px solid #6b5418;font-size:12px;
+}
+.reconnect .bar{height:3px;border-radius:2px;background:#6b5418;flex:1;overflow:hidden}
+.reconnect .bar i{display:block;height:100%;background:#e3b341;width:38%}
+
+/* ---------- 状态总览页 ---------- */
+.gallery{display:grid;gap:18px}
+.gcard{
+  background:var(--panel-bg);border:1px solid var(--panel-line);border-radius:10px;
+  overflow:hidden;
+}
+.gcard .gh{
+  display:flex;align-items:baseline;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);
+}
+.gcard .gh h3{font-size:14px;font-weight:700}
+.gcard .gh span{color:var(--muted);font-size:12px}
+.gcard .gb{padding:0;position:relative;height:246px;background:#0b0f14}
+
+/* 小屏适配：列表收窄 */
+@media (max-width:1180px){
+  .shell{grid-template-columns:52px 220px minmax(0,1fr)}
+}
+</style>
+</head>
+<body>
+
+<div class="spec-bar">
+  <b>局域网远程控制 · 界面样稿</b>
+  <span>设计预览，非产品界面</span>
+  <span class="spacer"></span>
+  <button data-page="entry">①入口</button>
+  <button data-page="remote" class="on">②远控中</button>
+  <button data-page="states">③异常状态</button>
+  <button id="theme">切换深色</button>
+</div>
+
+<div class="app">
+  <div class="titlebar">
+    <div class="app-mark">S</div>
+    <strong>SuperTool</strong><span>· 消息</span>
+    <div class="winbtns"><i>—</i><i>▢</i><i>✕</i></div>
+  </div>
+
+  <div class="shell">
+    <!-- 图标栏 -->
+    <nav class="rail">
+      <button title="项目">◧</button>
+      <button class="on" title="消息">✉</button>
+      <button title="终端">▶</button>
+      <button title="服务">◎</button>
+      <div class="gap"></div>
+      <button title="设置">⚙</button>
+    </nav>
+
+    <!-- 设备列表 -->
+    <aside class="list-pane">
+      <div class="list-head">
+        <h2>设备通讯录</h2>
+        <p>同网段的电脑会自动出现</p>
+      </div>
+      <div class="list-body">
+        <div class="device on">
+          <div class="av">会</div>
+          <div class="meta">
+            <div class="nm">会议室 iMac</div>
+            <div class="sub"><span class="dot live"></span>在线 · 192.168.1.24</div>
+          </div>
+          <button class="quick" title="远程控制">远控</button>
+        </div>
+        <div class="device">
+          <div class="av">财</div>
+          <div class="meta">
+            <div class="nm">财务部-小王的MacBook</div>
+            <div class="sub"><span class="dot live"></span>在线 · 192.168.1.31</div>
+          </div>
+          <button class="quick">远控</button>
+        </div>
+        <div class="device">
+          <div class="av">前</div>
+          <div class="meta">
+            <div class="nm">前台工位</div>
+            <div class="sub"><span class="dot live"></span>在线 · 192.168.1.18</div>
+          </div>
+          <button class="quick">远控</button>
+        </div>
+        <div class="device">
+          <div class="av off">备</div>
+          <div class="meta">
+            <div class="nm">备用机-2F</div>
+            <div class="sub"><span class="dot"></span>离线 · 2 小时前</div>
+          </div>
+          <button class="quick" disabled title="设备离线，无法远控">远控</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 内容区：三个页面切换 -->
+    <main class="content">
+
+      <!-- ========== ① 入口：设备详情 ========== -->
+      <section class="view" id="page-entry">
+        <div class="view-head">
+          <h1>设备通讯录</h1>
+          <p>左侧选择设备，在这里查看信息并操作。远程控制放在这里，因为「对这台机器能做什么」就归这一屏。</p>
+        </div>
+
+        <div class="panel">
+          <div class="profile">
+            <div class="av">会</div>
+            <div>
+              <h3>会议室 iMac</h3>
+              <div class="st"><span class="dot live"></span>在线 · 刚刚活动</div>
+            </div>
+          </div>
+
+          <div class="kv">
+            <span>IP 地址</span><strong><code>192.168.1.24</code></strong>
+            <span>端口</span><strong><code>47821</code></strong>
+            <span>MAC 地址</span><strong><code>A4:83:E7:2B:9C:10</code></strong>
+            <span>客户端</span><strong>SuperTool 桌面版 · macOS 14.4</strong>
+            <span>软件版本</span><strong>2.9.4 (build 1027)</strong>
+            <span>支持能力</span><strong>告警、聊天、频道、文件、远程控制</strong>
+            <span>最近在线</span><strong>当前在线</strong>
+          </div>
+
+          <div class="actions">
+            <button class="btn ghost">删除设备</button>
+            <button class="btn">发起单聊</button>
+            <div class="cta-wrap">
+              <button class="btn primary">⤢ 远程控制</button>
+              <div class="cta-hint">将在本窗口打开，<b>需要对方同意</b></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:16px;width:min(760px,100%)">
+          <div style="font-weight:700;font-size:13.5px">离线时这个按钮长什么样</div>
+          <div class="kv" style="background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn) 30%,transparent)">
+            <span>备用机-2F</span><strong style="color:var(--warn)">离线 2 小时，无法发起远程控制</strong>
+          </div>
+          <div class="actions">
+            <button class="btn" disabled>发起单聊</button>
+            <div class="cta-wrap">
+              <button class="btn primary" disabled>⤢ 远程控制</button>
+              <div class="cta-hint">设备离线，<b style="color:var(--muted)">按钮置灰并给出原因</b>，不用点开才看到失败</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== ② 远控画面 ========== -->
+      <section class="remote" id="page-remote" hidden>
+        <div class="rbar">
+          <div class="who">
+            <span class="dot live"></span>
+            <span class="n">会议室 iMac</span>
+            <span class="chip ok">已连接 · 直连</span>
+          </div>
+          <span class="spacer"></span>
+
+          <!-- 多屏：分段控件直接切换，不用下拉 -->
+          <div class="displays" role="group" aria-label="切换显示器">
+            <button class="on">屏幕 1 <small>1920×1080</small></button>
+            <button>屏幕 2 <small>2560×1440</small></button>
+          </div>
+
+          <div class="zoom">
+            <button title="缩小">−</button>
+            <span class="val">76%</span>
+            <button title="放大">+</button>
+            <button class="fit" title="缩放到适应窗口">适应</button>
+          </div>
+
+          <button class="btn" style="height:28px;font-size:12px">全屏</button>
+          <button class="btn danger" style="height:28px;font-size:12px">断开</button>
+        </div>
+
+        <div class="stage">
+          <!-- 假画面：扮演 rt_start_session 收到的第一帧 -->
+          <div class="screen">
+            <div class="fake-desktop">
+              <div class="menu"><b></b><span>Finder</span><span>文件</span><span>编辑</span><span class="menur"><span>🔊</span><span>▮</span><span>周三 15:42</span></span></div>
+              <div class="win" style="left:6%;top:14%;width:46%;height:58%">
+                <div class="bar"><i></i><i></i><i></i><span style="margin-left:6px">访达 — 项目文件</span></div>
+                <div class="body">
+                  <div class="ln m"></div><div class="ln"></div><div class="ln m"></div>
+                  <div class="ln s"></div><div class="ln"></div><div class="ln m"></div>
+                  <div class="ln s"></div>
+                </div>
+              </div>
+              <div class="win" style="right:5%;top:22%;width:38%;height:46%">
+                <div class="bar"><i></i><i></i><i></i><span style="margin-left:6px">终端</span></div>
+                <div class="body" style="background:#1c2430;color:#9fe8b4">
+                  <div class="ln" style="background:#2a3644;width:70%"></div>
+                  <div class="ln" style="background:#2a3644;width:44%"></div>
+                  <div class="ln" style="background:#2a3644;width:82%"></div>
+                  <div class="ln" style="background:#2a3644;width:56%"></div>
+                </div>
+              </div>
+              <div class="fake-dock"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            </div>
+          </div>
+          <!-- 关键：明确告诉用户当前不是 1:1 -->
+          <div class="screen-badge">1920×1080 → <b>缩放到 76%</b> · 鼠标自动换算</div>
+        </div>
+
+        <div class="rfoot">
+          <span>延迟 <span class="k">18 ms</span></span>
+          <span class="sep"></span>
+          <span>帧率 <span class="k">42 fps</span></span>
+          <span class="sep"></span>
+          <span>画面 <span class="k">1920×1080</span></span>
+          <span class="sep"></span>
+          <span>编码 <span class="k">H.264 / 直连</span></span>
+          <span class="spacer"></span>
+          <span class="hint">按 <b>Esc</b> 退出全屏，<b>Ctrl+Alt+Del</b> 会被转给对方</span>
+        </div>
+      </section>
+
+      <!-- ========== ③ 异常状态 ========== -->
+      <section class="view" id="page-states" hidden>
+        <div class="view-head">
+          <h1>六种异常状态</h1>
+          <p>每一种都回答三个问题：发生了什么、为什么、我现在能做什么。下面按用户碰到它们的顺序排。</p>
+        </div>
+
+        <div class="gallery">
+
+          <!-- 1 连接中 -->
+          <div class="gcard">
+            <div class="gh"><h3>① 连接中</h3><span>点了按钮到出画面前，通常 1-3 秒；超过 10 秒要能给出口</span></div>
+            <div class="gb">
+              <div class="stage" style="height:100%">
+                <div class="dialog">
+                  <div class="icon">Ⓐ</div>
+                  <h3>正在连接「会议室 iMac」</h3>
+                  <div class="steps">
+                    <div class="step done"><span class="b">✓</span>在局域网中找到这台设备</div>
+                    <div class="step done"><span class="b">✓</span>建立加密通道</div>
+                    <div class="step now"><span class="b"></span>等待对方确认…</div>
+                  </div>
+                  <div class="acts"><button class="btn">取消</button></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2 需要密码 -->
+          <div class="gcard">
+            <div class="gh"><h3>② 对方设了固定密码</h3><span>不等对方点确认，直接输密码；输错要说清还能试几次</span></div>
+            <div class="gb">
+              <div class="stage" style="height:100%">
+                <div class="dialog">
+                  <div class="icon">🔒</div>
+                  <h3>这台设备需要密码</h3>
+                  <p>「会议室 iMac」设置了访问密码，请输入后继续。密码由对方的设备主人保管。</p>
+                  <div class="field">
+                    <label>访问密码</label>
+                    <input type="password" value="••••••••" readonly>
+                  </div>
+                  <div class="acts">
+                    <button class="btn">取消</button>
+                    <button class="btn primary">连接</button>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--warn)">还可以尝试 2 次</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3 连接失败 -->
+          <div class="gcard">
+            <div class="gh"><h3>③ 连不上</h3><span>给原因，不只说"失败"。有可操作的建议，不是让用户自己猜</span></div>
+            <div class="gb">
+              <div class="stage" style="height:100%">
+                <div class="dialog">
+                  <div class="icon bad">!</div>
+                  <h3>没能连上这台设备</h3>
+                  <p>对方拒绝了这次连接，或者已经离线。刚才还能看到它在线，可能刚关机。</p>
+                  <div class="acts">
+                    <button class="btn">返回设备列表</button>
+                    <button class="btn primary">重试</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4 对方主动断开 -->
+          <div class="gcard">
+            <div class="gh"><h3>④ 对方主动断开</h3><span>不报错，只说事实；顺带给一次重连，避免用户回列表重找</span></div>
+            <div class="gb">
+              <div class="stage" style="height:100%">
+                <div class="dialog">
+                  <div class="icon">◼</div>
+                  <h3>对方结束了这次远程控制</h3>
+                  <p>「会议室 iMac」的使用者点了断开。你的鼠标键盘操作已停止发送。</p>
+                  <div class="acts">
+                    <button class="btn">返回设备列表</button>
+                    <button class="btn primary">再次请求</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5 macOS 权限 -->
+          <div class="gcard">
+            <div class="gh"><h3>⑤ 对方没给屏幕录制权限</h3><span>最常见的真实故障。不能只报错，要能一键把对方带到设置页</span></div>
+            <div class="gb">
+              <div class="stage" style="height:100%">
+                <div class="dialog">
+                  <div class="icon warn">⚠</div>
+                  <h3>对方需要开启「屏幕录制」权限</h3>
+                  <p>macOS 要求手动授权。对方电脑上会弹出提示，请让使用者在<b>系统设置 → 隐私与安全性 → 屏幕录制</b>里勾选 SuperTool，然后我们自动重连。</p>
+                  <div class="acts">
+                    <button class="btn">稍后再说</button>
+                    <button class="btn primary">通知对方打开设置</button>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--muted)">开启后通常需要重启对方的 SuperTool 才会生效</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 6 断线重连 -->
+          <div class="gcard">
+            <div class="gh"><h3>⑥ 中途断线</h3><span>网络抖动很常见。不弹模态框打断，用顶部条 + 自动重连</span></div>
+            <div class="gb">
+              <div class="reconnect">
+                <span>连接中断，正在重连…</span>
+                <span class="bar"><i></i></span>
+                <span style="color:#a8904f">第 2 / 5 次</span>
+                <button class="btn ghost" style="color:#f0d494;height:22px;font-size:11.5px">立刻断开</button>
+              </div>
+              <div class="stage" style="height:100%;padding-top:44px">
+                <div class="screen" style="opacity:.55;filter:saturate(.4)">
+                  <div class="fake-desktop" style="background:#22303f">
+                    <div class="menu"><b></b><span>Finder</span></div>
+                    <div class="fake-dock"><i></i><i></i><i></i></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<script>
+// 只做三件事：切页、切主题。无数据、无外部依赖。
+const pages = { entry: 'page-entry', remote: 'page-remote', states: 'page-states' };
+document.querySelectorAll('.spec-bar button[data-page]').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.spec-bar button[data-page]').forEach(b => b.classList.toggle('on', b === btn));
+    Object.entries(pages).forEach(([k, id]) => {
+      const el = document.getElementById(id);
+      if (el) el.hidden = k !== btn.dataset.page;
+    });
+  };
+});
+const tbtn = document.getElementById('theme');
+tbtn.onclick = () => {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'light' : 'dark';
+  tbtn.textContent = dark ? '切换深色' : '切换浅色';
+};
+</script>
+</body>
+</html>

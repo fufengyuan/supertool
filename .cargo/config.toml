@@ -17,3 +17,18 @@ linker = "cc"
 
 [target.x86_64-apple-darwin]
 linker = "cc"
+
+# ─── RustDesk 引擎（third_party/rustdesk）───────────────────────────────────
+#
+# 成员 crate 自己的 .cargo/config.toml 会被 Cargo 忽略，只有 workspace 根的生效，
+# 所以 RustDesk 这两项必须搬到这里，否则 macOS 上会缺 section、git 依赖不走镜像。
+
+# RustDesk 在登录界面（用户会话尚未建立）也要能抓屏，需要这个 Mach-O section。
+# 对 SuperTool 自身无副作用：只是多一个空的 section。
+[target.'cfg(target_os="macos")']
+rustflags = ["-C", "link-args=-sectcreate __CGPreLoginApp __cgpreloginapp /dev/null"]
+
+# RustDesk 有十几个 rustdesk-org 的 git fork 依赖（tao/tray-icon/arboard/rdev/cpal 等），
+# 本机全局 git config 已把 github.com 映射到 ghfast.top 镜像。走 git CLI 才会用上该映射。
+[net]
+git-fetch-with-cli = true

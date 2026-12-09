@@ -4,11 +4,26 @@ members = [
   "tauri", "cli", "core", "webserver",
   # 局域网聊天（移植自 DumKing/lanchat，原样集成，不改其实现）
   "third_party/lanchat/src-tauri",
+  # 局域网远程控制引擎（RustDesk fork，AGPL-3.0，tauri-embed feature，无 GUI/tray/whiteboard）
+  # 说明见 third_party/rustdesk/UPSTREAM.md 与 docs/rustdesk-integration.md
+  "third_party/rustdesk",
+  "third_party/rustdesk/libs/scrap",
+  "third_party/rustdesk/libs/hbb_common",
+  "third_party/rustdesk/libs/base",
+  "third_party/rustdesk/libs/enigo",
+  "third_party/rustdesk/libs/clipboard",
+  "third_party/rustdesk/libs/virtual_display",
+  "third_party/rustdesk/libs/remote_printer",
+]
+exclude = [
+  # 缺 data.bin，是独立发布产物，不参与 workspace 构建
+  "third_party/rustdesk/libs/portable",
+  "third_party/rustdesk/libs/virtual_display/dylib",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "7.108.3"
+version = "7.109.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/fufengyuan/supertool"
@@ -75,6 +90,29 @@ tui-textarea = "0.7"
 [profile.dev]
 incremental = true
 codegen-units = 256
+
+# RustDesk：sciter-rs 把 OR'ed flags transmute 成无载荷 enum，rustc 在 debug 构建的
+# enum 检查会 abort（release 无此检查）。上游 RustDesk 的 profile 段在成为 workspace
+# member 后被忽略，所以必须搬到这里。
+[profile.dev.package.sciter-rs]
+debug-assertions = false
+
+# ===== RustDesk fork 必需的 patch（2026-12-08）=====
+# 上游 RustDesk 的 [patch.crates-io] 在成为 workspace member 后会被 Cargo 忽略
+# （只有 workspace 根的 patch 生效）。不搬过来的后果不是编译失败，而是静默降级：
+# RustDesk 会回退到 registry 的未修复版，丢失上游的 DoS 与 IPv6/ICE 修复。
+# 详见 third_party/rustdesk/UPSTREAM.md。
+[patch.crates-io]
+# 上游一收到帧头就按它声明的整个长度预分配，一个 header 就能买到它指定大小的内存，
+# 只受 max_frame_size 限制。这个 fork 改成按 read_buffer_size 分块增长。
+tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "efce47e5364f00a63302cf07ab1fb13ded478914" }
+# 同一分支，修 webrtc 的 IPv6/ICE/拥塞控制问题。只命中 RustDesk 的依赖，
+# SuperTool 侧的 axum tungstenite ^0.24 不满足 ^0.29，不会被替换（Cargo 会报 patch unused，无害）。
+webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+# 让 RustDesk 在没有 libxdo 的系统（Wayland-only / macOS）上也能编。
+libxdo-sys = { path = "third_party/rustdesk/libs/libxdo-sys-stub" }
 
 [profile.release]
 # 只剥 DWARF 调试信息，**保留符号表**。

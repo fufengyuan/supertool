@@ -20,5 +20,13 @@
     <array>
         <string>_lanchat._tcp</string>
     </array>
+    <!--
+      macOS 强制要求：调用麦克风/摄像头之前，App 必须声明用途，否则系统直接拒绝
+      （不弹窗、不报错，getUserMedia 立刻 reject）。局域网语音消息、视频通话都会中招。
+    -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>SuperTool 需要使用麦克风，用于发送语音消息和进行语音、视频通话。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>SuperTool 需要使用摄像头，用于视频通话和人脸识别（仅在你开启相关功能时）。</string>
 </dict>
 </plist>
