@@ -207,6 +207,57 @@ pub fn play_confirm_sound() -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// Bind the notification identity to this app's own bundle identifier.
+///
+/// Without this, `notify-rust` falls through to `mac-notification-sys`, which asks LaunchServices
+/// for the id of the literal app name `"use_default"` (see `ensure_application_set`). That is a
+/// fuzzy AppleScript lookup, so it resolves to *whatever unrelated app happens to match* — on this
+/// machine it returned 豆包's id. The banner then arrives under a different app's name, the user
+/// never finds SuperTool in 设置 → 通知, and can neither allow nor silence it.
+///
+/// `LSCopyApplicationURLsForBundleIdentifier` only accepts a real, registered id, so we read our
+/// own from the running bundle and hand it over once. Failure is non-fatal: notifications still
+/// work, they just stay attributed to the wrong app.
+pub fn init_notification_identity() {
+    #[cfg(target_os = "macos")]
+    {
+        let id = current_bundle_identifier();
+        match id {
+            Some(id) => match notify_rust::set_application(&id) {
+                Ok(()) => log::info!("[Notification] 通知身份已绑定到 {id}"),
+                Err(e) => log::warn!("[Notification] 绑定通知身份失败（{id}）：{e}"),
+            },
+            None => log::warn!("[Notification] 读不到本 App 的 bundle id，通知会沿用系统默认身份"),
+        }
+    }
+}
+
+/// The running app's own `CFBundleIdentifier`.
+///
+/// Read from the bundle rather than hardcoded: the id lives in `Info.plist`, and a second copy of
+/// this string in Rust would silently drift the day it changes.
+#[cfg(target_os = "macos")]
+fn current_bundle_identifier() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    // .../SuperTool.app/Contents/MacOS/supertool -> .../SuperTool.app
+    let bundle = exe.parent()?.parent()?.parent()?;
+    let plist = bundle.join("Contents/Info.plist");
+    let out = std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleIdentifier"])
+        .arg(&plist)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
 /// 播放系统提示音
 pub fn play_notification_sound() {
     log::info!("[Notification] play_notification_sound() called");
@@ -290,6 +341,48 @@ pub fn show_lan_message_notification(from_name: &str, content: &str) {
     }
 }
 
+/// 通知正文的预览文本。
+///
+/// 系统通知只显示一两行，所以先按**字符**截断再处理换行：按字节截断会把一个汉字切成
+/// 半个码点（`&s[..120]` 遇到多字节边界直接 panic），而按字符截断永远落在边界上。
+fn lan_message_preview(content: &str) -> String {
+    // `chars().take(120)` 之后再 replace 是有意的：先截断再替换换行，
+    // 替换出来的空格不会占掉本该留给正文的字符预算。
+    content.chars().take(120).collect::<String>().replace(['\n', '\r'], " ")
+}
+
+/// 通知标题里的人名。空名字退回一个通用称呼，否则通知会以「: 正文」开头。
+fn lan_message_sender(from_name: &str) -> &str {
+    let trimmed = from_name.trim();
+    if trimmed.is_empty() {
+        "局域网联系人"
+    } else {
+        trimmed
+    }
+}
+
+/// 局域网新消息通知（前端 IPC 入口）。
+///
+/// 与 CICD 部署成功通知走同一条路径（`play_notification_sound` + `notify_rust`），
+/// 所以两者的表现、权限要求和失败降级完全一致——**包括一定会响铃**。
+///
+/// 这里刻意没有「前台就不响」的开关：要静音就静音那个会话，那是用户的明确意图；
+/// 而「窗口在前台所以不响」是替他猜意图，代价是他可能根本没注意到有新消息。
+/// 前台的弱提醒交给未读角标，声音只跟「这个会话要不要提醒我」走。
+///
+/// **节流放在前端**：一屏里连收 20 条消息时逐条弹系统通知会把通知中心刷爆，
+/// 也听不清提示音。前端按会话合并并在 2 秒窗口内只发一次，这里保持无状态。
+#[tauri::command(rename_all = "camelCase")]
+pub fn notify_lan_message(
+    from_name: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    let preview = lan_message_preview(&content);
+    let name = lan_message_sender(&from_name);
+    show_lan_message_notification(name, &preview);
+    Ok(serde_json::json!({ "success": true }))
+}
+
 /// 启动后台通知检查定时器（每 5 分钟检查一次到期任务）
 pub fn start_notification_timer(app_handle: tauri::AppHandle) {
     use std::sync::Arc;
@@ -367,5 +460,51 @@ impl TrayManager {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod lan_message_tests {
+    //! Tests for the LAN-message notification surface.
+    //!
+    //! `notify_lan_message` cannot be asserted on its return value alone: it returns
+    //! `{"success": true}` even when the OS silently drops the banner (macOS does that when
+    //! the app is not allowed in System Settings, and there is no error). What *is* worth
+    //! pinning is the part a refactor can break without anyone noticing — the preview that
+    //! ends up in the notification body.
+
+    use super::{lan_message_preview, lan_message_sender};
+
+    #[test]
+    fn preview_collapses_newlines() {
+        // A multi-line message must not make the banner grow: `notify-rust` passes the body
+        // straight through, and some shells render only the first line.
+        assert_eq!(lan_message_preview("第一行\n第二行\r\n第三行"), "第一行 第二行  第三行");
+    }
+
+    #[test]
+    fn preview_truncates_on_char_boundary() {
+        // 120 Chinese chars are 360 bytes; slicing by bytes would panic mid-codepoint.
+        let long: String = "微".repeat(400);
+        let out = lan_message_preview(&long);
+        assert_eq!(out.chars().count(), 120);
+        // Proof it is valid UTF-8 by construction (it is a String) and did not panic.
+        assert!(out.chars().all(|c| c == '微'));
+    }
+
+    #[test]
+    fn preview_keeps_short_text_verbatim() {
+        assert_eq!(lan_message_preview("在吗"), "在吗");
+    }
+
+    #[test]
+    fn sender_falls_back_when_blank() {
+        assert_eq!(lan_message_sender("   "), "局域网联系人");
+        assert_eq!(lan_message_sender(""), "局域网联系人");
+    }
+
+    #[test]
+    fn sender_is_trimmed() {
+        assert_eq!(lan_message_sender("  张三 "), "张三");
     }
 }

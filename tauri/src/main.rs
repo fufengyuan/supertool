@@ -668,6 +668,10 @@ fn main() {
                 let _ = main_window.set_focus();
             }
 
+            // 把通知身份钉到本 App 自己的 bundle id。必须在第一条通知之前调用：
+            // 否则 notify-rust 会拿 "use_default" 去模糊查 LaunchServices，被匹配成
+            // 机器上某个无关应用（本机实测匹配到豆包），通知以别人的名义弹出。
+            crate::tray_notification::init_notification_identity();
             // 启动后台通知检查定时器（每 5 分钟检查到期任务）
             crate::tray_notification::start_notification_timer(app.handle().clone());
 
@@ -804,6 +808,8 @@ fn main() {
             commands::settings::notification_test,
             tray_notification::play_sound,
             tray_notification::play_confirm_sound,
+            // 局域网新消息的系统通知 + 提示音（与 CICD 部署通知同一实现路径）。
+            tray_notification::notify_lan_message,
             // Notes commands
             commands::notes::get_all_notes,
             commands::notes::add_note,
