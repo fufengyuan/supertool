@@ -24,6 +24,11 @@ test_tokenizer
 # AI agent 本地记忆/工作目录，勿入库
 .workbuddy/
 
+# 本地自签证书（含私钥），只在打包机上存在，绝不入版本控制
+*.p12
+signing/
+*.key.pem
+
 # Python
 __pycache__/
 *.pyc
@@ -37,3 +42,10 @@ third_party/lanchat/node_modules/
 
 # Docker 构建 deb 的输出目录（构建产物，不入库）
 dist-deb/
+
+# dev-shell 运行期文件锁（含 PID，每人每机不同，不入库）
+.dsh-file-claim.lock
+
+# RustDesk C 依赖 shim（libyuv/libvpx/aom/opus/libvmaf 静态库，约 12MB）
+# 生成方式：./third_party/rustdesk/scripts/build-vcpkg-shim.sh --prefix vcpkg-shim
+/vcpkg-shim/

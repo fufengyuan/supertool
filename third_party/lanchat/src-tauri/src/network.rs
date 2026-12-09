@@ -164,68 +164,56 @@ impl Network {
 
     pub fn start(&self, app: AppHandle) -> Result<(), String> {
         emit_debug_log(&app, "info", "network", "启动网络模块", None);
+
+        // ⚠️ 2026-12-08 实测教训：这些后台任务原先只用 `if let Err` 捕获错误，
+        // **panic 不属于 Err** —— 任何一处 unwrap/断言失败都会让整条任务静默死掉，
+        // 而 TCP 监听仍在（socket 早已 bind），界面照常显示「运行中」，
+        // 症状就是「设备明明在线，但永远发现不了 peer」。
+        // 所以每个任务都要 catch_unwind 兜底，并把 panic 明确写进日志和前端。
         let network = self.clone();
         let app_for_listener = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(err) = network.start_tcp_listener(app_for_listener.clone()).await {
-                emit_debug_log(
-                    &app_for_listener,
-                    "error",
-                    "tcp",
-                    "TCP 监听失败",
-                    Some(err.clone()),
-                );
-                eprintln!("LanChat TCP listener failed: {err}");
-            }
+            guard_task(&app_for_listener, "tcp", "TCP 监听任务异常终止", || async {
+                network.start_tcp_listener(app_for_listener.clone()).await
+            })
+            .await;
         });
 
         let network_for_mdns = self.clone();
         let app_for_mdns = app.clone();
         std::thread::spawn(move || {
-            if let Err(err) = start_mdns(app_for_mdns.clone(), network_for_mdns) {
-                emit_debug_log(
-                    &app_for_mdns,
-                    "error",
-                    "mdns",
-                    "mDNS 启动失败",
-                    Some(err.clone()),
-                );
-                eprintln!("LanChat mDNS failed: {err}");
-            }
+            guard_blocking(&app_for_mdns, "mdns", "mDNS 任务异常终止", || {
+                start_mdns(app_for_mdns.clone(), network_for_mdns)
+            });
         });
 
         let network_for_udp = self.clone();
         let app_for_udp = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(err) = network_for_udp
-                .start_udp_presence_listener(app_for_udp.clone())
-                .await
-            {
-                emit_debug_log(
-                    &app_for_udp,
-                    "error",
-                    "udp",
-                    "UDP 在线监听失败",
-                    Some(err.clone()),
-                );
-                eprintln!("LanChat UDP presence failed: {err}");
-            }
+            guard_task(&app_for_udp, "udp", "UDP 在线监听任务异常终止", || async {
+                network_for_udp.start_udp_presence_listener(app_for_udp.clone()).await
+            })
+            .await;
         });
 
         let network_for_status = self.clone();
         let app_for_status = app.clone();
         tauri::async_runtime::spawn(async move {
-            network_for_status
-                .start_status_broadcast(app_for_status)
-                .await;
+            guard_task(&app_for_status, "presence", "UDP 在线广播任务异常终止", || async {
+                network_for_status.start_status_broadcast(app_for_status.clone()).await;
+                Ok(())
+            })
+            .await;
         });
 
         let network_for_offline = self.clone();
         let app_for_offline = app.clone();
         tauri::async_runtime::spawn(async move {
-            network_for_offline
-                .start_offline_sweeper(app_for_offline)
-                .await;
+            guard_task(&app_for_offline, "peer", "设备离线巡检任务异常终止", || async {
+                network_for_offline.start_offline_sweeper(app_for_offline.clone()).await;
+                Ok(())
+            })
+            .await;
         });
         Ok(())
     }
@@ -2529,6 +2517,90 @@ fn mdns_instance_name(device_id: &str) -> String {
         "lanchat-node".to_string()
     } else {
         format!("lc-{compact}")
+    }
+}
+
+/// 后台任务统一兜底：既捕获 `Err`，也捕获 **panic**。
+///
+/// 为什么必须捕 panic：2026-12-08 实测，任务代码路径里有 `unwrap`/断言，
+/// 一旦 panic，原来的 `if let Err` 完全看不到 —— 任务静默消亡，但 socket 还开着，
+/// 界面显示「运行中」，用户看到的就是「设备都在线却全是离线状态」。
+pub(crate) async fn guard_task<F, Fut>(
+    app: &AppHandle,
+    scope: &'static str,
+    panic_msg: &'static str,
+    run: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let outcome = CatchUnwind::new(run()).await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => emit_debug_log(app, "error", scope, "后台任务退出", Some(err)),
+        Err(reason) => {
+            emit_debug_log(app, "error", scope, panic_msg, Some(reason.clone()));
+            eprintln!("LanChat {scope} task panicked: {panic_msg}: {reason}");
+        }
+    }
+}
+
+/// 把每次 `poll` 包进 `catch_unwind`，让 panic 变成 `Err` 而不是杀死任务。
+struct CatchUnwind<Fut> {
+    fut: std::pin::Pin<Box<Fut>>,
+}
+
+impl<Fut> CatchUnwind<Fut> {
+    fn new(fut: Fut) -> Self {
+        Self {
+            fut: Box::pin(fut),
+        }
+    }
+}
+
+impl<Fut: std::future::Future> std::future::Future for CatchUnwind<Fut> {
+    type Output = Result<Fut::Output, String>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let inner = self.get_mut().fut.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => std::task::Poll::Ready(Err(panic_payload_to_string(&payload))),
+        }
+    }
+}
+
+/// 同步线程版兜底（mDNS 跑在独立 std::thread 上，不能用 async）。
+pub(crate) fn guard_blocking<F>(
+    app: &AppHandle,
+    scope: &'static str,
+    panic_msg: &'static str,
+    run: F,
+) where
+    F: FnOnce() -> Result<(), String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => emit_debug_log(app, "error", scope, "后台任务退出", Some(err)),
+        Err(payload) => {
+            let reason = panic_payload_to_string(&payload);
+            emit_debug_log(app, "error", scope, panic_msg, Some(reason.clone()));
+            eprintln!("LanChat {scope} thread panicked: {panic_msg}: {reason}");
+        }
+    }
+}
+
+fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "非字符串 panic".to_string()
     }
 }
 

@@ -13,6 +13,29 @@ fi
 echo "📦 版本: $VERSION"
 PKG_OUTPUT="target/release"
 
+# ─── RustDesk 引擎的 C 依赖（libyuv/libvpx/aom/opus/libvmaf）───
+#
+# SuperTool 现在把 RustDesk 编进来做局域网远程控制，它的 scrap crate 需要这些库。
+# 走自建 shim 而不是完整 vcpkg：本机无 cmake，vcpkg bootstrap 装不动；
+# Homebrew 也已移除 libyuv。
+#
+# shim 产物约 10MB 静态库，不进版本控制，首次构建要先跑一次：
+#   ./third_party/rustdesk/scripts/build-vcpkg-shim.sh --prefix vcpkg-shim
+# 之后 VCPKG_ROOT 指向它即可（这里的默认值就是这个位置）。
+if [[ -z "${VCPKG_ROOT:-}" ]]; then
+    if [[ -d "$(dirname "$0")/vcpkg-shim/installed/arm64-osx/lib" ]]; then
+        export VCPKG_ROOT="$(cd "$(dirname "$0")" && pwd)/vcpkg-shim"
+        echo "🔧 VCPKG_ROOT=$VCPKG_ROOT（RustDesk C 依赖 shim）"
+    else
+        echo "❌ 找不到 RustDesk 的 C 依赖 shim: vcpkg-shim/installed/arm64-osx/lib"
+        echo "   先跑一次：./third_party/rustdesk/scripts/build-vcpkg-shim.sh --prefix vcpkg-shim"
+        echo "   （或显式设 VCPKG_ROOT 指向已有的 shim）"
+        exit 1
+    fi
+else
+    echo "🔧 VCPKG_ROOT=$VCPKG_ROOT（外部指定）"
+fi
+
 # ═══════════════════════════════════════════
 # CLI 编译（跨平台）
 # ═══════════════════════════════════════════
@@ -142,6 +165,135 @@ locate_macos_app() {
     return 1
 }
 
+# ─── macOS: 本地自签证书身份（比 adhoc 稳定）───
+#
+# 为什么从 adhoc 换成自签证书（2026-12-09 实测）：
+# adhoc 签名的 designated requirement 是 `cdhash H"..."`，**每次重新打包 CDHash 都变**。
+# 后果是系统里的「屏幕录制 / 本地网络」授权记录指向一个已经不存在的旧构建：
+#   - 系统设置列表里看不到 App → 用户无从开启
+#   - 就算勾上了，重新打包立刻失效
+# 换成自签证书后，designated requirement 变成：
+#   identifier "com.fufengyuan.supertool.tauri" and certificate leaf = H"<证书指纹>"
+# 这个组合与构建无关，重新打包签名身份**完全不变**，授权一次长期有效。
+#
+# 不需要 Apple 开发者账号：证书由 openssl 本机生成，导入专用 keychain 即可。
+# 唯一手工步骤是本机信任该证书（zsh install-signing-cert.sh 会做）。
+SIGN_IDENTITY="SuperTool Local Signing"
+SIGN_KEYCHAIN="$HOME/.supertool/SuperToolLocal.keychain-db"
+SIGN_KEYCHAIN_PASS_FILE="$HOME/.supertool/.signkeychain-pass"
+
+# 解锁专用 keychain。密码存在 ~/.supertool/.signkeychain-pass（chmod 600）。
+unlock_sign_keychain() {
+    [ -f "$SIGN_KEYCHAIN" ] || return 1
+    [ -f "$SIGN_KEYCHAIN_PASS_FILE" ] || return 1
+    local pass
+    pass="$(cat "$SIGN_KEYCHAIN_PASS_FILE")"
+    security unlock-keychain -p "$pass" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# 自签证书可用吗：必须能查到 identity，且已在用户 keychain 搜索列表里。
+have_sign_identity() {
+    [ -f "$SIGN_KEYCHAIN" ] || return 1
+    unlock_sign_keychain || return 1
+    security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null \
+        | grep -q "$SIGN_IDENTITY" || return 1
+    return 0
+}
+
+# ─── macOS: 用自签证书签 .app（首选）───
+#
+# 与 resign_adhoc 的区别只在证书：都带同一份 entitlements。
+# 签名后校验 designated requirement 里出现 `certificate leaf`——那才说明身份稳定。
+# 若仍是 cdhash，说明证书没生效，直接失败，不要静默出一个会失效的包。
+sign_macos_app() {
+    local app="$1"
+    local ent="${2:-tauri/SuperTool.entitlements}"
+    [ -d "$app" ] || return 0
+
+    local -a extra=()
+    if [ -f "$ent" ]; then
+        extra=(--entitlements "$ent")
+    else
+        echo "⚠️ 未找到 entitlements: $ent（签名后可能缺网络权限）"
+    fi
+
+    if ! codesign --force --deep \
+            --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" \
+            "${extra[@]}" "$app" 2>/dev/null; then
+        echo "❌ 自签证书签名失败: $app"
+        return 1
+    fi
+
+    local req
+    req="$(codesign -d -r- "$app" 2>&1 | grep 'designated =>')"
+    if ! echo "$req" | grep -q "certificate leaf"; then
+        echo "❌ 签名后 designated requirement 仍不是证书身份，权限会随打包失效"
+        echo "   实际: ${req:-（读不到）}"
+        return 1
+    fi
+
+    echo "✅ 自签证书签名完成（身份稳定）: $(echo "$req" | sed 's/.*designated => //')"
+    return 0
+}
+
+# ─── macOS: 统一入口，优先自签证书，缺失才回退 adhoc ───
+sign_macos_bundle() {
+    local app="$1"
+    local ent="${2:-tauri/SuperTool.entitlements}"
+    if have_sign_identity; then
+        sign_macos_app "$app" "$ent" && return 0
+        echo "⚠️ 自签证书签名失败，回退 adhoc（授权会随打包失效）"
+    else
+        echo "⚠️ 未找到自签证书「$SIGN_IDENTITY」，回退 adhoc"
+        echo "   一次性修复：./install-signing-cert.sh"
+    fi
+    resign_adhoc "$app" "$ent"
+}
+
+# ─── macOS: 把 Tauri 产出的 .app 重签成有效 adhoc 签名 ───
+#
+# 为什么必须重签（2026-12-09 实测）：
+# Tauri/linker 产出的 bundle 带的是 **linker-signed** 临时签名
+# （`flags=0x20002(adhoc,linker-signed)`）。这种签名只是链接器顺手打的时间戳，
+# 没有真正的 CodeDirectory 主哈希，**macOS 不把它当作可信任签名**。
+# 后果是「本地网络」隐私权限永远不会按这个 App 记账，于是：
+#   - UDP 广播 / 组播 / 局域网单播全部失败：`No route to host (os error 65)`
+#   - 读网卡 MAC 被脱敏成占位值 `02:00:00:00:00:00`
+#   - 局域网发现彻底失效（设备全离线），且错误只 emit 到前端，不落盘
+# 用 `codesign --force --sign -` 重新签成 `flags=0x2(adhoc)` 后，同一份二进制
+# 从 Finder 启动立刻能发广播（实测 5/5 成功，重启 3 次稳定）。
+#
+# 必须带 --entitlements：不带的裸重签会丢掉 network.client/server/multicast。
+resign_adhoc() {
+    local app="$1"
+    local ent="${2:-tauri/SuperTool.entitlements}"
+    [ -d "$app" ] || return 0
+
+    local before
+    before=$(codesign -dv --verbose=2 "$app" 2>&1 | grep -oE 'flags=0x[0-9a-f]+[^ ]*' | head -1)
+
+    local -a extra=()
+    if [ -f "$ent" ]; then
+        extra=(--entitlements "$ent")
+    else
+        echo "⚠️ 未找到 entitlements: $ent（重签后可能缺网络权限）"
+    fi
+
+    if ! codesign --force --sign - "${extra[@]}" "$app" 2>/dev/null; then
+        echo "❌ 重签失败: $app"
+        return 1
+    fi
+
+    local after
+    after=$(codesign -dv --verbose=2 "$app" 2>&1 | grep -oE 'flags=0x[0-9a-f]+[^ ]*' | head -1)
+    if echo "$after" | grep -q "linker-signed"; then
+        echo "⚠️ 重签后仍是 linker-signed: $app（本地网络权限可能仍失效）"
+        return 1
+    fi
+    echo "✅ 重签为 adhoc 有效签名: ${before:-?} → ${after:-?}"
+}
+
 # ─── macOS: 用 hdiutil 自建 dmg（含 .app + /Applications 软链，可拖拽安装）───
 # 不走 Tauri 的 bundle_dmg.sh —— 它依赖一段 Finder 美化 AppleScript，
 # 在无 GUI 会话 / 慢 Finder 的环境下会 AppleEvent 超时(-1712)导致整个打包失败。
@@ -203,6 +355,9 @@ tauri_build() {
             # 避免 Tauri 的 bundle_dmg.sh 依赖 Finder 美化 AppleScript 超时导致打包失败
             # shellcheck disable=SC2086
             pnpm tauri build --bundles app $target_flag || pnpm tauri build --bundles app $target_flag
+            # 关键：把 linker-signed 重签成有效 adhoc，否则本地网络权限不生效
+            local built_app
+            built_app="$(locate_macos_app "$arch")" && sign_macos_bundle "$built_app"
             ;;
         Linux)
             # Linux: deb + rpm
@@ -620,6 +775,10 @@ build_pkg_one() {
         echo "❌ .app bundle not found"; exit 1
     fi
     echo "📱 Found app: $APP_PATH"
+
+    # 关键：linker-signed 让本地网络权限永久失效（详见 resign_adhoc 注释）。
+    # 必须在 pkgbuild 之前重签，否则装到用户机器上的仍是无效签名。
+    sign_macos_bundle "$APP_PATH" || exit 1
 
     # 最终交付物校验：app bundle 内嵌的 CLI 必须与目标架构一致。
     # tauri.conf.json 的 resources 把 ../target/release/stool 打进
