@@ -810,6 +810,28 @@ pub fn start_session(
         &options.login_method,
     );
 
+    // 打开「文件复制粘贴」。这是**每位对端单独存**的偏好（PeerConfig，默认全是 N），
+    // 不是全局开关，所以要在这里按 peer id 预置，否则下面这条链路全通也没用：
+    //
+    //   peer 支持 ≥1.3.8 → is_file_supported=true → 文件通道建立
+    //   但 is_file_clipboard_required() 里还要 `enable_file_copy_paste.v == true`
+    //   才肯把本地剪贴板里的文件发出去。默认 N，等于「我有这个能力但我不用」。
+    //
+    // 原生 GUI 让用户在设置里勾选；嵌入式层没有那个设置界面，直接预置。
+    //
+    // 注意顺序：`initialize` 已经把 PeerConfig 读进内存（`self.config`），只写盘的话
+    // 本次会话仍用旧的内存值。两份都要改，且只在确实是关的时候动，避免每次连接重写配置。
+    #[cfg(all(feature = "unix-file-copy-paste", not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let mut lc = session.lc.write().unwrap();
+        let mut cfg = lc.load_config();
+        if !cfg.enable_file_copy_paste.v {
+            cfg.enable_file_copy_paste.v = true;
+            lc.save_config(cfg);
+            log::info!("tauri-embed: 已为对端 {} 打开文件复制粘贴", options.peer_id);
+        }
+    }
+
     let session: SessionRef = Arc::new(session);
     sessions::insert_session(session_id, conn_type, session.clone());
     start_session_io_loop(session);

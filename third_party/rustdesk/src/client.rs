@@ -4345,7 +4345,15 @@ pub fn send_mouse(
     if command {
         mouse_event.modifiers.push(ControlKey::Meta.into());
     }
-    #[cfg(all(target_os = "macos", not(feature = "flutter")))]
+    // 这段「把滚轮改写成触控板并乘 3」是给 macOS 原生 GUI 用的：
+    // 原生 GUI 收到的是 NSEvent 的 ±1 滚轮符号，语义太弱，所以放大成触控板像素事件。
+    //
+    // 但嵌入式（tauri-embed）场景里，前端给的是**已经折算好的步数**（±1..±3），
+    // 语义和原生 GUI 完全不同。原样命中这段特例的后果是：滚一格 → ±1 命中 `y == 1`
+    // 分支 → 乘 3 → 对端按 Pixel 只滚 3 像素，用户看到的就是「滚轮完全没反应」。
+    // 滚 2 步以上又走另一条分支（Line 模式），于是表现为「时有时无」。
+    // 嵌入式路径不需要这层换算，排除掉。
+    #[cfg(all(target_os = "macos", not(feature = "flutter"), not(feature = "tauri-embed")))]
     if check_scroll_on_mac(mask, x, y) {
         let factor = 3;
         mouse_event.mask = crate::input::MOUSE_TYPE_TRACKPAD;

@@ -1,6 +1,6 @@
 [package]
 name = "supertool"
-version = "7.109.10"
+version = "7.110.0"
 description = "SuperTool - Tauri 2.0 Migration"
 authors = ["fufengyuan"]
 edition = "2024"
@@ -15,7 +15,14 @@ lanchat = { path = "../third_party/lanchat/src-tauri" }
 # 局域网远程控制引擎（RustDesk fork，AGPL-3.0，tauri-embed feature）
 # default-features = false：关掉 use_dasp（音频重采样，远控画面不需要）。
 # tauri-embed 是纯 cfg 开关，不引入 flutter_rust_bridge / Dart codegen。
-rustdesk = { path = "../third_party/rustdesk", default-features = false, features = ["tauri-embed"] }
+#
+# unix-file-copy-paste：**文件**复制粘贴（不只文本）。
+# 名字带 unix 是历史原因，x11 相关依赖都在 Linux 的 target 段，
+# macOS 上走的是 libs/clipboard 里 objc2/NSPasteboard 那套实现
+# （临时文件 + fsevent 观察粘贴动作，绕开 macOS 默认不装 macFuse 的限制）。
+# 官方 flutter 版的 macOS CI 就是带这个 feature 编的，属标准能力，不是实验代码。
+# 不加的后果：整块文件剪贴板代码在编译期就不存在，前端再怎么调都没有通道。
+rustdesk = { path = "../third_party/rustdesk", default-features = false, features = ["tauri-embed", "unix-file-copy-paste"] }
 tauri = { version = "=2.12.0", features = ["protocol-asset", "tray-icon", "devtools", "test", "macos-private-api"] }
 tauri-plugin-notification = "=2.5.0"
 tauri-plugin-autostart = "2"

@@ -50,6 +50,24 @@ describe('引擎键名表本身可读（防止空表让下面的断言空转）'
   })
 })
 
+describe('引擎的 macOS 滚轮特例不能吞掉嵌入式路径', () => {
+  it('client.rs 里那段「改写成触控板并乘 3」必须排除 tauri-embed', () => {
+    // 背景：macOS 原生 GUI 收到的滚轮是 ±1 的弱语义符号，引擎因此把它改写成
+    // 触控板事件并乘 3。但嵌入式路径给的是**已折算好的步数**，再乘 3 会让
+    // 对端只滚 3 个像素，表现就是「滚轮完全没反应」（2026-12-10 实测）。
+    // 这条断言锁住 cfg 里的 `not(feature = "tauri-embed")`，防止被改回去。
+    const idx = (ENGINE_SRC ?? '').indexOf('fn check_scroll_on_mac')
+    expect(idx, '找不到 check_scroll_on_mac（源码结构变了？）').toBeGreaterThan(-1)
+    const call = (ENGINE_SRC ?? '').indexOf('if check_scroll_on_mac(mask, x, y)')
+    expect(call, '找不到 check_scroll_on_mac 的调用点').toBeGreaterThan(-1)
+    // 取调用点往上 300 字符内的 cfg 属性。
+    const cfg = (ENGINE_SRC ?? '').slice(Math.max(0, call - 400), call)
+    expect(cfg, '滚轮特例的 cfg 没有排除 tauri-embed，嵌入式的步数会被乘 3 变成 3 像素').toContain(
+      'not(feature = "tauri-embed")',
+    )
+  })
+})
+
 describe('mapKeyboardEvent 产出引擎认识的键名', () => {
   it('回车、方向键、功能键都映射到 VK_ 名字', () => {
     expect(mapKeyboardEvent(keyEvent('Enter'))).toBe('VK_RETURN')
