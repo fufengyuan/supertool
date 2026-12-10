@@ -140,6 +140,27 @@ function stopFirstFrameWatch() {
 
 let session: RdSession | null = null
 let keyDownHandler: ((e: KeyboardEvent) => void) | null = null
+/**
+ * 挂到 window 上的输入转发监听。
+ *
+ * 必须有：按键事件只沿有焦点的那条链冒泡，焦点一旦离开会话窗口（双击选词、
+ * 右键系统菜单、弹窗关闭），绑在会话内部的监听就收不到任何键。
+ * 这两个是「焦点丢了也还能打字」的兜底。
+ */
+let winKeyDownHandler: ((e: KeyboardEvent) => void) | null = null
+let winKeyUpHandler: ((e: KeyboardEvent) => void) | null = null
+/** 焦点自愈：焦点掉到 body 时把中转框抢回来。 */
+let focusGuard: ((ev: Event) => void) | null = null
+/**
+ * 指针最后一次是否落在会话窗口内。
+ *
+ * 会话常驻（挂在 App.vue，路由切换不卸载），所以「焦点在 body」不能单独作为
+ * 「用户正在操作远控」的证据：用户在消息页点空白、焦点也会落到 body。
+ * 用指针位置区分两种情况——刚在远控画面上点过，才是真的要操作远端。
+ */
+let pointerInSession = false
+/** 用于把 pointerdown 记进 pointerInSession，卸载时摘掉。 */
+let pointerTracker: ((ev: PointerEvent) => void) | null = null
 
 /** 意外断开后自动重连的尝试次数。设计稿建议 5 次，间隔递增。 */
 const RECONNECT_LIMIT = 5
@@ -561,21 +582,30 @@ function syncLiveMods(e: KeyboardEvent) {
 }
 
 function onMouseMove(e: MouseEvent) {
+  pointerInSession = true
   if (!shouldForwardInput()) return
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
   if (p) void session?.sendMouseMove(p.x, p.y)
 }
 
 function onMouseDown(e: MouseEvent) {
+  pointerInSession = true
   if (!shouldForwardInput()) return
-  // 点击画面即认为「接下来要操作远端」：把焦点收回中转框，
-  // 否则用户点过工具栏按钮后焦点留在按钮上，键盘又静默失效。
+  // 点击画面即认为「接下来要操作远端」：把焦点收回中转框。
   //
-  // 必须 preventDefault：textarea 是 `pointer-events: none`，浏览器拿到 mousedown
-  // 后会把焦点移给最近的焦点容器（这里是 div/body），刚 focus() 来的焦点当场丢。
-  // 表现就是「点一下画面，键盘又没反应了」——和键名错是完全独立的一处故障。
+  // 必须 preventDefault，理由和「双击选词」不冲突：
+  // 1) 画面区 `tabindex="0"` 是可聚焦的，mousedown 的**默认动作**会在事件派发
+  //    结束后把焦点交给它（或交给 body）。我们的 `focus()` 在派发期间执行，
+  //    紧接着就被默认动作覆盖掉——中转框当场失焦，之后字母类字符（走 `input`）
+  //    全部落空。用户看到的是「点了一下就再也打不了字」。
+  // 2) 曾经担心 preventDefault 会连带吃掉双击选词，所以去掉过；结果选词倒是能用了，
+  //    但它选中的是**本机页面的文字**，对操作远端毫无用处，反而把焦点带走。
+  //    现在整体禁选（`.rd-overlay { user-select: none }`），选词这条路本来就不需要。
+  // 3) mousedown 的 preventDefault 不影响 click 的派发，顶栏按钮照常可点。
   e.preventDefault()
   sinkRef.value?.focus()
+  const sel = window.getSelection()
+  if (sel && sel.rangeCount > 0) sel.removeAllRanges()
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
   if (!p) return
   const button = e.button === 2 ? 'right' : e.button === 1 ? 'wheel' : 'left'
@@ -588,6 +618,18 @@ function onMouseUp(e: MouseEvent) {
   if (!p) return
   const button = e.button === 2 ? 'right' : e.button === 1 ? 'wheel' : 'left'
   void session?.sendMouseButton(button, false, p.x, p.y)
+}
+
+/**
+ * 右键。
+ *
+ * 默认菜单一弹出来，焦点就离开会话进入系统菜单，关掉菜单后浏览器把焦点交给 body：
+ * 按键从此全部落空，用户看到的是「右键点了一下就再也打不了字」。
+ * 所以必须自己接管，并且把右键本身作为一次远端点击发过去——
+ * 用户按右键就是要在**对端**弹菜单，不是在本机弹。
+ */
+function onContextMenu(e: MouseEvent) {
+  e.preventDefault()
 }
 
 function onWheel(e: WheelEvent) {
@@ -605,23 +647,80 @@ function onWheel(e: WheelEvent) {
 }
 
 
-function onKeyDown(e: KeyboardEvent) {
+/**
+ * 按键是否落在远控会话内。
+ *
+ * 为什么需要这个：输入转发现在挂在 window 上（理由见 onMounted 里的说明）。
+ * 挂 window 之后，用户在**别的页面**打字也会进到这两个函数，所以必须自己判断
+ * 「这个键是不是该由远控处理」，不能靠事件冒泡天然过滤。
+ *
+ * 命中任一即算在会话内：
+ * - 焦点在整个会话窗口里（中转框、顶栏按钮都算）；
+ * - 焦点在 body / 空，**且**指针最后落在会话窗口内（双击选词、右键系统菜单、
+ *   弹窗关闭后浏览器会把焦点丢给 body，这些情况焦点离开了窗口但用户仍在操作远控）。
+ *
+ * 两条排除：
+ * - 焦点在别的可交互元素上：用户真的去点别的地方了；
+ * - 焦点在 body 但指针不在会话内：会话常驻（挂在 App.vue），用户在**别的页面**
+ *   点空白也会让焦点落到 body，那显然不该把按键转发到远端。
+ */
+function isSessionInputActive(): boolean {
+  const overlay = overlayRef.value
+  if (!overlay) return false
+  const active = document.activeElement
+  // 焦点在会话窗口里：正常路径。
+  if (active && overlay.contains(active)) return true
+  // 焦点在别的可交互元素上：用户真的去点别的地方了，不劫持。
+  if (active && active !== document.body && active !== document.documentElement) return false
+  // 焦点在 body / 空（双击选词、右键系统菜单、点空白之后）。
+  // 会话常驻，单凭「焦点在 body」分不清用户是在操作远控还是别的页面，
+  // 所以再看指针最后一次落在哪：刚点过画面才算。
+  return pointerInSession
+}
+
+function onKeyDown(e: KeyboardEvent, fromWindow = false) {
   syncLiveMods(e)
+  // 从 window 收到的事件要自己判断是否属于本次会话。
+  // 组件内绑定的那条路径已经由 DOM 结构限定范围，不需要再判断。
+  if (fromWindow && !isSessionInputActive()) return
   if (!shouldForwardInput()) return
   // 输入法组合期间的键不能转发：中文输入时按回车是「确认候选词」，
   // 转发出去等于在对端凭空敲一次回车。keyCode 229 是 Safari/Chrome 的组合期标记。
   if (e.isComposing || e.keyCode === 229) return
+  // 单独的修饰键：值已经记进 liveMods 了，但键本身不发给对端
+  // （修饰位随每次按键作为标志位带上，单独发一份会和对方状态互相打结）。
+  // 顺序很关键：必须放在 syncLiveMods **之后**，否则粘贴时判断不出是 Cmd 还是 Ctrl。
+  if (isBareModifierKey(e)) {
+    e.preventDefault()
+    return
+  }
   const name = mapKeyboardEvent(e)
-  if (!name) return
+  if (name) {
+    e.preventDefault()
+    void session?.sendKey(name, true, false, {
+      alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
+    })
+    return
+  }
+  // 走到这里说明是「可打印字符」，正常路径靠中转框的 `input` 事件取字符。
+  // 但如果这次按键的 target 不是中转框（焦点被双击选词/系统菜单抢走，
+  // 事件是从 body 发出来的），`input` 永远不会触发，这个字符就丢了。
+  // 用户看到的是「按了没反应」。所以直接从按键本身补发一次。
+  if (e.target === sinkRef.value) return
+  const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey
+  if (!printable) return
   e.preventDefault()
-  void session?.sendKey(name, true, false, {
-    alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
-  })
+  void session?.sendText(e.key)
 }
 
-function onKeyUp(e: KeyboardEvent) {
+function onKeyUp(e: KeyboardEvent, fromWindow = false) {
   syncLiveMods(e)
+  if (fromWindow && !isSessionInputActive()) return
   if (!shouldForwardInput()) return
+  if (isBareModifierKey(e)) {
+    e.preventDefault()
+    return
+  }
   if (e.isComposing || e.keyCode === 229) return
   const name = mapKeyboardEvent(e)
   if (!name) return
@@ -629,6 +728,22 @@ function onKeyUp(e: KeyboardEvent) {
   void session?.sendKey(name, false, false, {
     alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
   })
+}
+
+/**
+ * 单独的修饰键（按下 Cmd / Shift / Alt / Ctrl 本身）。
+ *
+ * 这些键不发给对端：修饰位随每次按键作为标志位带上，单独发一份会和对端状态互相打结。
+ * 但仍然要 `preventDefault`，否则浏览器会拿它们触发宿主窗口的快捷键
+ * （比如单独按 Cmd 之后松手，某些情况下会激活菜单栏），把焦点从会话里扯走。
+ */
+function isBareModifierKey(e: KeyboardEvent): boolean {
+  return (
+    e.code === 'MetaLeft' || e.code === 'MetaRight' ||
+    e.code === 'ControlLeft' || e.code === 'ControlRight' ||
+    e.code === 'AltLeft' || e.code === 'AltRight' ||
+    e.code === 'ShiftLeft' || e.code === 'ShiftRight'
+  )
 }
 
 /**
@@ -706,13 +821,13 @@ function onPaste(e: ClipboardEvent) {
 onMounted(async () => {
   keyDownHandler = (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || showPasswordPrompt.value || show2faPrompt.value) return
-    // 只在自己有焦点时响应。
+    // 只在本会话负责键盘时响应。
     //
     // 这个会话现在挂在 App.vue（router-view 之外），路由怎么切都不卸载——好处是
     // 缩成小窗去别的页面，连接还在。代价是全局 Escape 会一直挂着：用户在别的页面
-    // 按 Esc 关弹窗，会顺手把远控也断掉。所以要求焦点在会话窗口内。
-    const overlay = overlayRef.value
-    if (!overlay || !overlay.contains(document.activeElement)) return
+    // 按 Esc 关弹窗，会顺手把远控也断掉。所以要求焦点在会话内（含掉到 body 的情况，
+    // 那仍是「正在操作远控」，见 isSessionInputActive）。
+    if (!isSessionInputActive()) return
     // 小窗时 Escape 先还原，而不是直接断开——用户按 Escape 的意图大概率是「退出小窗」，
     // 直接断会话会把他的操作变成一次意外终止。
     if (minimized.value) {
@@ -722,7 +837,51 @@ onMounted(async () => {
     close()
   }
   window.addEventListener('keydown', keyDownHandler)
-  // 打开会话就把焦点交给中转框：键盘事件（含 beforeinput / 输入法）只会落到可编辑元素上。
+
+  // ── 键盘转发挂在 window 上 ────────────────────────────────────────────
+  //
+  // 为什么不绑在画面区的 div / textarea 上：按键事件只沿着**有焦点的那条链**冒泡。
+  // 只要焦点一离开会话窗口（双击选中文本、右键弹系统菜单、弹窗关闭），
+  // 绑在会话内部的监听就一个事件都收不到——表现是「刚才还能打字，突然全没了」。
+  // 而焦点丢失在浏览器里防不住（系统菜单、选词、输入法都可能把焦点挪走），
+  // 所以监听必须在 window 上，再用 isSessionInputActive() 判断该不该处理。
+  winKeyDownHandler = (e: KeyboardEvent) => onKeyDown(e, true)
+  winKeyUpHandler = (e: KeyboardEvent) => onKeyUp(e, true)
+  window.addEventListener('keydown', winKeyDownHandler)
+  window.addEventListener('keyup', winKeyUpHandler)
+
+  // 焦点一旦跑到 body（不是任何元素），说明用户可能正要打字，立刻收回中转框。
+  // 这是「自愈」：即使系统菜单、选词、点空白把焦点弄丢了，下一次点/敲就补回来。
+  focusGuard = (ev: Event) => {
+    if (!shouldForwardInput()) return
+    // 只在真实用户输入（按下鼠标 / 按下普通键）时抢焦点。
+    // 双击选词、右键系统菜单都会先把焦点丢给 body，这里立刻收回，
+    // 下一次按键（含输入法与粘贴，它们只对可编辑元素生效）才有落点。
+    if (ev.type === 'keydown') {
+      const ke = ev as KeyboardEvent
+      // 纯修饰键不抢：用户可能正在用 Cmd+Tab 之类切走。
+      if (isBareModifierKey(ke)) return
+    }
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) return
+    // 焦点在 body 但指针不在会话里（用户在别的页面点空白）：不要抢。
+    // 会话常驻，抢了会把用户正在用的页面变成「打字进远端」。
+    if (!pointerInSession) return
+    sinkRef.value?.focus()
+  }
+  window.addEventListener('mousedown', focusGuard, true)
+  window.addEventListener('keydown', focusGuard, true)
+
+  // 指针离开会话窗口就清掉标记：用户在别的页面操作时，键盘不该再被劫持。
+  pointerTracker = (ev: PointerEvent) => {
+    const overlay = overlayRef.value
+    if (!overlay) return
+    const t = ev.target as Node | null
+    pointerInSession = !!t && overlay.contains(t)
+  }
+  window.addEventListener('pointerdown', pointerTracker, true)
+
+  // 打开会话就把焦点交给中转框：键盘事件（含输入法）只会落到可编辑元素上。
   // 它铺满画面区且不可见，用户感知不到，但打字、粘贴、Esc 都因此才有反应。
   void nextTick(() => sinkRef.value?.focus())
   await connect()
@@ -730,6 +889,13 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', keyDownHandler!)
+  if (winKeyDownHandler) window.removeEventListener('keydown', winKeyDownHandler)
+  if (winKeyUpHandler) window.removeEventListener('keyup', winKeyUpHandler)
+  if (focusGuard) {
+    window.removeEventListener('mousedown', focusGuard, true)
+    window.removeEventListener('keydown', focusGuard, true)
+  }
+  if (pointerTracker) window.removeEventListener('pointerdown', pointerTracker, true)
   // 拖拽中卸载（用户拖着小窗时退出会话）会把 window 上的监听留到页面结束。
   stopDrag()
   stopFirstFrameWatch()
@@ -842,18 +1008,19 @@ onBeforeUnmount(() => {
 
     <div
       class="rd-stage"
-      tabindex="0"
       @mousemove="onMouseMove"
       @mousedown="onMouseDown"
       @mouseup="onMouseUp"
       @wheel="onWheel"
-      @contextmenu.prevent
-      @keydown="onKeyDown"
-      @keyup="onKeyUp"
+      @contextmenu="onContextMenu"
     >
       <!-- 键盘中转框：不可见、但真实可编辑。
            `beforeinput` / 中文输入法 / 粘贴都只对可编辑元素生效，绑在 div 上收不到任何事件。
-           用户点击画面时把焦点交给它（见 onMouseDown），键盘事件随即落到这里。 -->
+           用户点击画面时把焦点交给它（见 onMouseDown），键盘事件随即落到这里。
+
+           注意外层 `.rd-stage` 故意**没有** tabindex：带 tabindex 的 div 是可聚焦的，
+           浏览器会把「点击」的默认动作解释成「把焦点给这个 div」，我们刚 focus() 的中转框
+           立刻被顶掉，字母类字符（走 input 事件）从此全部落空。 -->
       <textarea
         ref="sinkRef"
         class="rd-input-sink"
@@ -973,6 +1140,18 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   background: #0b1220;
+  /* 远控画面里双击、拖拽是用来操作对端的，不该在本机选出文字来。
+     选中还会连带把键盘焦点从中转框带走（浏览器把选区当作「用户想操作这段文本」），
+     表现是「双击之后打不了字」。这里整体禁选，需要选文本请在**对端**选。 */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 但密码 / 2FA 输入框要能正常选中、拖选、双击取词——
+   禁选是为了画面区，不是为了这些真正的输入框。 */
+.rd-overlay :is(input, textarea):not(.rd-input-sink) {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 /* 为什么用 flex 而不是 grid-template-rows:

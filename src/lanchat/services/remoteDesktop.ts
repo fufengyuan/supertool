@@ -573,10 +573,9 @@ export function mapKeyboardEvent(e: KeyboardEvent): string | null {
 
   // 字母与数字：KeyA → VK_A，Digit5 → VK_5（KEY_MAP 里两种写法都存在）。
   if (/^Key[A-Z]$/.test(e.code)) {
-    // V 是唯一例外：粘贴由本地 paste 事件走 sendText 送达（见 onPaste），
-    // 这里再发一个 VK_V 会让对端粘两次——一次它自己的剪贴板、一次我们推过去的文本。
-    // 其余组合键（C / X / A / Z…）必须发给对端，因为「复制哪个选区」只有对端知道，
-    // 本机没法代它做。
+    // V 是唯一例外：粘贴由本地 paste 事件显式下发一次 Cmd/Ctrl+V（见 onPaste），
+    // 这里再发一个 VK_V 会让对端粘两次。其余组合键（C / X / A / Z…）必须发给对端，
+    // 因为「复制哪个选区」只有对端知道，本机没法代它做。
     if (e.code === 'KeyV') return null
     return `VK_${e.code.slice(3)}`
   }

@@ -17,6 +17,7 @@ const start = vi.fn(async () => 'session-under-test')
 const closeSession = vi.fn(async () => undefined)
 const sendWheel = vi.fn()
 const sendKey = vi.fn()
+const sendText = vi.fn()
 
 vi.mock('../services/remoteDesktop', async () => {
   const actual = await vi.importActual<typeof import('../services/remoteDesktop')>(
@@ -46,7 +47,9 @@ vi.mock('../services/remoteDesktop', async () => {
       sendKey(name: string, down: boolean, press: boolean, mods: unknown) {
         sendKey(name, down, press, mods)
       }
-      sendText() {}
+      sendText(t: string) {
+        sendText(t)
+      }
       switchDisplay() {}
       login() {}
     },
@@ -69,8 +72,17 @@ const peer: Peer = {
 
 /** 挂载并等连接建立 + 首次画质同步完成（两次 await 不够，连接是异步的）。 */
 async function mountSession() {
+  // attachTo: document.body 是必须的。
+  //
+  // 默认 mount 出来的组件是**游离**的（不在 document 里），而测试运行环境 jsdom
+  // 的窗口事件分发规则是：事件只沿 document 树冒泡，离树节点派发的事件到不了 window。
+  // 组件在真机上必然挂在 document 里，键盘转发的兜底逻辑（挂 window）才有意义；
+  // 不 attachTo 就等于在测一个真实环境里不存在的场景，兜底逻辑永远测不到。
+  const host = document.createElement('div')
+  document.body.appendChild(host)
   const w = mount(RemoteDesktopSession, {
     props: { peer },
+    attachTo: host,
     global: {
       stubs: {
         // 画布要真实 canvas 尺寸才有意义，这里不关心渲染，只关心输入与按钮。
@@ -241,6 +253,113 @@ describe('滚轮：缩放模式转发给对端，1:1 模式留给本地平移', 
     await w.find('.rd-stage').trigger('wheel', { deltaY: 120, deltaMode: 0 })
     await nextTick()
     expect(sendWheel).not.toHaveBeenCalled()
+    w.unmount()
+  })
+})
+
+describe('焦点丢了也要能继续打字（双击选词、右键菜单之后）', () => {
+  beforeEach(() => {
+    sendKey.mockClear()
+    sendText.mockClear()
+  })
+
+  it('画面区不可聚焦：点击的默认动作不会把焦点从中转框顶掉', async () => {
+    const w = await mountSession()
+    // `.rd-stage` 一旦带 tabindex，浏览器会在 mousedown 默认动作里把焦点给它，
+    // 我们刚 focus() 的中转框立刻失焦，字母（走 input 事件）全部落空。
+    expect(w.find('.rd-stage').attributes('tabindex')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('焦点落在 body 时，普通字符仍被送达对端，并把焦点收回中转框', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+    expect(document.activeElement).toBe(sink)
+
+    // 场景：用户在画面上双击（指针进过会话），随后选词 / 右键把焦点丢到 body。
+    // 指针先落在画面区，是「用户正在操作远控」的证据（见 isSessionInputActive）。
+    w.find('.rd-stage').element.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true }),
+    )
+    sink.blur()
+    expect(document.activeElement).not.toBe(sink)
+
+    // 关键：事件从 body 发出来，target 不是中转框，所以 input 事件永远不会触发。
+    // 若不在这里补发，用户看到的就是「按了没反应」。
+    ;(document.activeElement ?? document.body).dispatchEvent(
+      new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
+    )
+    await nextTick()
+    expect(sendText).toHaveBeenCalledWith('b')
+    // 焦点自愈：下一次按键要有落点，否则输入法与粘贴还是用不了。
+    expect(document.activeElement).toBe(sink)
+    w.unmount()
+  })
+
+  it('在别的页面点空白后，不把按键劫持到远控', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+
+    // 会话常驻：用户切到消息页，在空白处点一下（指针不在会话窗口内）。
+    const elsewhere = document.createElement('div')
+    document.body.appendChild(elsewhere)
+    elsewhere.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
+    sink.blur()
+    sendText.mockClear()
+    sendKey.mockClear()
+
+    elsewhere.dispatchEvent(
+      new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
+    )
+    await nextTick()
+    expect(sendText).not.toHaveBeenCalled()
+    expect(sendKey).not.toHaveBeenCalled()
+    // 也不该把焦点抢到会话里，否则用户就再也点不动那个页面了。
+    expect(document.activeElement).not.toBe(sink)
+    elsewhere.remove()
+    w.unmount()
+  })
+
+  it('焦点在中转框时**不**重复发送字符（input 事件已经发过）', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+
+    sink.dispatchEvent(
+      new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
+    )
+    await nextTick()
+    // target 就是中转框，字符由 input 事件负责，这里补发会导致对端出现两个 b。
+    expect(sendText).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('右键不再弹系统菜单（那会把焦点带走）', async () => {
+    const w = await mountSession()
+    const stage = w.find('.rd-stage').element as HTMLElement
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    stage.dispatchEvent(ev)
+    await nextTick()
+    // 默认动作被取消 = 系统菜单不会出现 = 焦点不会跑到菜单里。
+    expect(ev.defaultPrevented).toBe(true)
+    w.unmount()
+  })
+
+  it('焦点在别的输入框里时不劫持按键', async () => {
+    const w = await mountSession()
+    const outside = document.createElement('input')
+    document.body.appendChild(outside)
+    outside.focus()
+    sendKey.mockClear()
+
+    outside.dispatchEvent(
+      new KeyboardEvent('keydown', { code: 'KeyD', key: 'd', bubbles: true }),
+    )
+    await nextTick()
+    // 用户在别的界面上打字，不该被转发到远端。
+    expect(sendKey).not.toHaveBeenCalled()
+    outside.remove()
     w.unmount()
   })
 })
