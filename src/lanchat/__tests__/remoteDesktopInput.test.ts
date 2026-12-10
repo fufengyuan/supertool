@@ -9,8 +9,6 @@
  * 2. 滚轮：引擎要的是「步数」而不是像素。触控板的小数会在 Tauri 反序列化成 i32 时
  *    整条丢掉，鼠标的 100+ 则会让远端一滚到底。
  */
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { mapKeyboardEvent, wheelSteps } from '../services/remoteDesktop'
 
@@ -19,21 +17,38 @@ import { mapKeyboardEvent, wheelSteps } from '../services/remoteDesktop'
  *
  * 之前是手工抄一份在这里，等于「测试和被测代码各记一份事实」，两边会各自漂移：
  * 引擎升级删了某个键名，测试照样通过，线上键盘照样静默失效。
- * 源码是唯一事实来源，这里直接解析它。
+ * 源码是唯一事实来源。
+ *
+ * 用 `import.meta.glob('?raw')` 而不是 `node:fs`：tsconfig 未启用 node 类型，
+ * `node:fs` 会报 TS2591 并让构建失败（仓库既有范式，见
+ * `src/views/logs/__tests__/searchFailureState.test.ts`）。
  */
-// 用 cwd 而不是 import.meta.url：jsdom 环境下 import.meta.url 不是 file 协议。
-// vitest 的根目录就是仓库根，所以相对路径直接落在源码上。
-const ENGINE_SRC = readFileSync(
-  resolve(process.cwd(), 'third_party/rustdesk/src/client.rs'),
-  'utf-8',
-)
+const ENGINE_SRC = Object.values(
+  import.meta.glob('../../../third_party/rustdesk/src/client.rs', {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+  }) as Record<string, string>,
+)[0]
+
 const ENGINE_KEYS = new Set(
-  [...ENGINE_SRC.matchAll(/\("(VK_[A-Z0-9_]+)",/g)].map((m) => m[1]),
+  [...(ENGINE_SRC ?? '').matchAll(/\("(VK_[A-Z0-9_]+)",/g)].map((m) => m[1]),
 )
 
 function keyEvent(code: string, mods: Partial<KeyboardEvent> = {}): KeyboardEvent {
   return { code, ctrlKey: false, metaKey: false, altKey: false, ...mods } as KeyboardEvent
 }
+
+describe('引擎键名表本身可读（防止空表让下面的断言空转）', () => {
+  it('从 client.rs 解析出了完整的 110 个键名', () => {
+    // 这条是整套键名断言的地基：如果 glob 路径写错、解析正则失效，
+    // ENGINE_KEYS 会是空集合，那么「所有键名都在表里」会无条件通过，
+    // 测试看着全绿，实际什么都没验证。
+    expect(ENGINE_KEYS.size, '没读到引擎键名表（glob 路径或正则失效？）').toBe(110)
+    expect(ENGINE_KEYS.has('VK_RETURN')).toBe(true)
+    expect(ENGINE_KEYS.has('VK_UP')).toBe(true)
+  })
+})
 
 describe('mapKeyboardEvent 产出引擎认识的键名', () => {
   it('回车、方向键、功能键都映射到 VK_ 名字', () => {
@@ -145,8 +160,14 @@ describe('wheelSteps 把像素增量折成步数，并翻成协议方向', () =>
   })
 
   it('水平滚动独立折算', () => {
-    expect(wheelSteps(100, 0, 0).x).toBe(-1)
-    expect(wheelSteps(-100, 50, 0)).toEqual({ x: 1, y: -1 })
+    expect(wheelSteps(100, 0, 0)).toEqual({ x: -1, y: 0 })
+    expect(wheelSteps(-100, 0, 0)).toEqual({ x: 1, y: 0 })
+  })
+
+  it('斜向滑动只发主导轴（两轴同发会让对端画面乱窜）', () => {
+    // 与官方 Flutter 端一致：谁的绝对值大就只发谁，另一个清零。
+    expect(wheelSteps(-100, 50, 0)).toEqual({ x: 1, y: 0 })
+    expect(wheelSteps(50, -100, 0)).toEqual({ x: 0, y: 1 })
   })
 
   it('零增量不产生事件', () => {

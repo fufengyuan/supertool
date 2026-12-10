@@ -629,5 +629,12 @@ export function wheelSteps(
     // 浏览器正方向（向下/向右）对应协议负方向。
     return v > 0 ? -mag : mag
   }
-  return { x: step(deltaX), y: step(deltaY) }
+
+  // 只保留主导轴，另一轴清零。
+  //
+  // 触控板斜着滑时 deltaX 和 deltaY 同时非零，两轴都发会让对端在水平和垂直方向
+  // 同时滚动，观感是「画面乱窜」。官方 Flutter 端也是这么做的
+  // （input_model.dart：`if (rawDx.abs() > rawDy.abs()) dy = 0; else dx = 0;`）。
+  if (Math.abs(deltaX) > Math.abs(deltaY)) return { x: step(deltaX), y: 0 }
+  return { x: 0, y: step(deltaY) }
 }
