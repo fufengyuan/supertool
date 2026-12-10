@@ -293,9 +293,14 @@ export class RdSession {
   /**
    * 键盘事件。
    *
-   * `name` 用 RustDesk 键汇：字母数字是 `KeyA`～`KeyZ` / `Digit0`～`Digit9`，
-   * 特殊键是 `Enter` / `Escape` / `Tab` / `Backspace` / `ArrowUp` 等。
-   * 调用方负责把浏览器 `KeyboardEvent.code` 映射过去。
+   * `name` 必须是**引擎键名表里的名字**（`client.rs` 的 `KEY_MAP`，110 项），
+   * 即 `VK_A` / `VK_1` / `VK_RETURN` / `VK_UP` / `VK_F5` 这种 Windows 风格写法。
+   *
+   * 不要传浏览器 `KeyboardEvent.code`（`KeyA` / `Enter` / `ArrowUp`）：
+   * 引擎查不到就 `if let Some(key)` 静默跳过，不报错、不提示，
+   * 表现是键盘完全没反应（2026-12-10 踩过）。转换用 `mapKeyboardEvent`。
+   *
+   * 修饰键通过 `mods` 作为标志位随每次按键带上，不要单独发 Shift/Control 键名。
    */
   async sendKey(
     name: string,

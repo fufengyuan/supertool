@@ -9,21 +9,27 @@
  * 2. 滚轮：引擎要的是「步数」而不是像素。触控板的小数会在 Tauri 反序列化成 i32 时
  *    整条丢掉，鼠标的 100+ 则会让远端一滚到底。
  */
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { mapKeyboardEvent, wheelSteps } from '../services/remoteDesktop'
 
-/** 引擎 KEY_MAP 里真实存在的键名（从 third_party/rustdesk/src/client.rs 摘录）。 */
-const ENGINE_KEYS = new Set([
-  'VK_RETURN', 'VK_ESCAPE', 'VK_TAB', 'VK_BACK', 'VK_DELETE', 'VK_HOME', 'VK_END',
-  'VK_PRIOR', 'VK_NEXT', 'VK_UP', 'VK_DOWN', 'VK_LEFT', 'VK_RIGHT', 'VK_INSERT',
-  'VK_F1', 'VK_F2', 'VK_F3', 'VK_F4', 'VK_F5', 'VK_F6', 'VK_F7', 'VK_F8',
-  'VK_F9', 'VK_F10', 'VK_F11', 'VK_F12',
-  // 组合键用到的字母、数字与标点（KEY_MAP 里逐项存在，见 client.rs:5131-5149）。
-  'VK_A', 'VK_C', 'VK_V', 'VK_X', 'VK_Z',
-  'VK_0', 'VK_1',
-  'VK_MINUS', 'VK_PLUS', 'VK_COMMA', 'VK_SLASH', 'VK_SEMICOLON',
-  'VK_QUOTE', 'VK_LBRACKET', 'VK_RBRACKET', 'VK_BACKSLASH', 'VK_SPACE',
-])
+/**
+ * 引擎键名表，**直接从源码读**。
+ *
+ * 之前是手工抄一份在这里，等于「测试和被测代码各记一份事实」，两边会各自漂移：
+ * 引擎升级删了某个键名，测试照样通过，线上键盘照样静默失效。
+ * 源码是唯一事实来源，这里直接解析它。
+ */
+// 用 cwd 而不是 import.meta.url：jsdom 环境下 import.meta.url 不是 file 协议。
+// vitest 的根目录就是仓库根，所以相对路径直接落在源码上。
+const ENGINE_SRC = readFileSync(
+  resolve(process.cwd(), 'third_party/rustdesk/src/client.rs'),
+  'utf-8',
+)
+const ENGINE_KEYS = new Set(
+  [...ENGINE_SRC.matchAll(/\("(VK_[A-Z0-9_]+)",/g)].map((m) => m[1]),
+)
 
 function keyEvent(code: string, mods: Partial<KeyboardEvent> = {}): KeyboardEvent {
   return { code, ctrlKey: false, metaKey: false, altKey: false, ...mods } as KeyboardEvent
