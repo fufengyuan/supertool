@@ -15,6 +15,8 @@ import type { Peer } from '../types/lanchat'
 const setImageQuality = vi.fn(async (_sid: string, tier: string) => tier)
 const start = vi.fn(async () => 'session-under-test')
 const closeSession = vi.fn(async () => undefined)
+const sendWheel = vi.fn()
+const sendKey = vi.fn()
 
 vi.mock('../services/remoteDesktop', async () => {
   const actual = await vi.importActual<typeof import('../services/remoteDesktop')>(
@@ -38,8 +40,12 @@ vi.mock('../services/remoteDesktop', async () => {
       async close() {}
       sendMouseMove() {}
       sendMouseButton() {}
-      sendWheel() {}
-      sendKey() {}
+      sendWheel(x: number, y: number) {
+        sendWheel(x, y)
+      }
+      sendKey(name: string, down: boolean, press: boolean, mods: unknown) {
+        sendKey(name, down, press, mods)
+      }
       sendText() {}
       switchDisplay() {}
       login() {}
@@ -164,10 +170,85 @@ describe('顶栏按钮：缩小 / 还原 / 断开都要有图标', () => {
   })
 })
 
+describe('粘贴：下发一次 Cmd/Ctrl+V，而不是推本地文本', () => {
+  beforeEach(() => {
+    sendKey.mockClear()
+  })
+
+  it('按住 Cmd 再粘贴：转成对端的一次 VK_V（带 Cmd 修饰位）', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink')
+    expect(sink.exists()).toBe(true)
+    // 真实时序：先按修饰键，再按 V，浏览器才派发 paste。
+    // 中间转发的 V 键由 mapKeyboardEvent 有意丢弃，所以这里只应该看到粘贴那一次。
+    await sink.trigger('keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true })
+    await sink.trigger('paste', {
+      clipboardData: { getData: () => '本机剪贴板中的文字' },
+    })
+    await nextTick()
+    expect(sendKey).toHaveBeenCalledTimes(2)
+    expect(sendKey.mock.calls[0][0]).toBe('VK_V')
+    expect(sendKey.mock.calls[0][3]).toMatchObject({ command: true, ctrl: false })
+    w.unmount()
+  })
+
+  it('没有任何修饰键信息时（右键菜单粘贴）退回平台默认', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink')
+    await sink.trigger('paste', { clipboardData: { getData: () => 'x' } })
+    await nextTick()
+    // 不知道用户按了什么时按平台默认：本机是 mac → Cmd+V。
+    // 这条断言同时锁住「不能把 command 和 ctrl 都置 true」——两个修饰位同时带
+    // 会让对端收到一个双修饰组合键，落到系统快捷键上可能是别的动作。
+    expect(sendKey).toHaveBeenCalledTimes(2)
+    expect(sendKey.mock.calls[0][0]).toBe('VK_V')
+    const mods = sendKey.mock.calls[0][3] as Record<string, boolean>
+    expect(mods.command !== mods.ctrl).toBe(true)
+    w.unmount()
+  })
+})
+
+describe('滚轮：缩放模式转发给对端，1:1 模式留给本地平移', () => {
+  beforeEach(() => {
+    sendWheel.mockClear()
+  })
+
+  /** 造一个浏览器风格的滚轮事件（deltaMode 0 = 像素）。 */
+  function wheelEvent(deltaY: number): WheelEvent {
+    return {
+      deltaX: 0,
+      deltaY,
+      deltaMode: 0,
+      preventDefault: vi.fn(),
+    } as unknown as WheelEvent
+  }
+
+  it('缩放模式下滚轮按协议步数发出去（向下滚 → 负值）', async () => {
+    const w = await mountSession()
+    await w.find('.rd-stage').trigger('wheel', { deltaY: 120, deltaMode: 0 })
+    await nextTick()
+    // 向下滚 120 像素 → 1 步，且方向按协议取负。
+    expect(sendWheel).toHaveBeenCalledWith(0, -1)
+    w.unmount()
+  })
+
+  it('1:1 模式下滚轮不转发（否则本地视口无法平移，1:1 就没意义了）', async () => {
+    const w = await mountSession()
+    const oneToOneBtn = w.findAll('.rd-actions button').find((b) => b.text() === '1:1')!
+    await oneToOneBtn.trigger('click')
+    await nextTick()
+    sendWheel.mockClear()
+    await w.find('.rd-stage').trigger('wheel', { deltaY: 120, deltaMode: 0 })
+    await nextTick()
+    expect(sendWheel).not.toHaveBeenCalled()
+    w.unmount()
+  })
+})
+
 describe('小窗状态下不把输入转发给对端', () => {
   it('滚轮增量在折算后才会发出（像素不被当成步数）', () => {
     // 鼠标一格典型值 100 → 1 步；触控板小数 → 至少 1 步，不会是 0 被丢弃。
-    expect(wheelSteps(0, 100, 0)).toEqual({ x: 0, y: 1 })
-    expect(wheelSteps(0, 3.5, 0).y).toBe(1)
+    expect(wheelSteps(0, 100, 0)).toEqual({ x: 0, y: -1 })
+    expect(wheelSteps(0, 3.5, 0).y).toBe(-1)
   })
 })

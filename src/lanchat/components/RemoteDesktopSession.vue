@@ -13,7 +13,7 @@
  * 这是有意的取舍：逐键模拟中文输入法会出错，而引擎的输入框语义走 text 通道。
  */
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { NButton, NSpin, NTag, NText } from 'naive-ui'
 import RemoteDesktopCanvas from './RemoteDesktopCanvas.vue'
 import SvgIcon from '../../components/ui/SvgIcon.vue'
@@ -543,6 +543,23 @@ function shouldForwardInput(): boolean {
   return !minimized.value && isConnected.value && !showPasswordPrompt.value && !show2faPrompt.value
 }
 
+/**
+ * 实时修饰键状态。
+ *
+ * `ClipboardEvent` 不带修饰键信息（它继承 Event，不是 MouseEvent），但粘贴需要知道
+ * 用户按的是 Cmd 还是 Ctrl。这里靠 keydown/keyup 自己记一份，比猜平台更准：
+ * Windows 键盘插在 macOS 上、或用户改过系统快捷键时，按实际按下的那个才是对的。
+ */
+const liveMods = reactive({ alt: false, ctrl: false, shift: false, command: false })
+const isMac = computed(() => navigator.platform.toUpperCase().includes('MAC'))
+
+function syncLiveMods(e: KeyboardEvent) {
+  liveMods.alt = e.altKey
+  liveMods.ctrl = e.ctrlKey
+  liveMods.shift = e.shiftKey
+  liveMods.command = e.metaKey
+}
+
 function onMouseMove(e: MouseEvent) {
   if (!shouldForwardInput()) return
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
@@ -570,6 +587,10 @@ function onMouseUp(e: MouseEvent) {
 
 function onWheel(e: WheelEvent) {
   if (!shouldForwardInput()) return
+  // 1:1 原始像素模式下，画面比容器大，滚轮用来**本地平移画面**。
+  // 这里不能 preventDefault，否则滚轮被吃掉、视口动不了，而该模式的意义正是
+  // 「不缩放、靠滚动看细节」。此时也不转发给对端：一个滚轮不能既是本地平移又是远端滚动。
+  if (oneToOne.value) return
   e.preventDefault()
   // 浏览器的 delta 是像素量级且可能是小数，引擎要的是「步数」。
   // 直接原样传会因 i32 反序列化失败被整条丢掉（触控板），或因量级过大滚过头（鼠标）。
@@ -580,7 +601,11 @@ function onWheel(e: WheelEvent) {
 
 
 function onKeyDown(e: KeyboardEvent) {
+  syncLiveMods(e)
   if (!shouldForwardInput()) return
+  // 输入法组合期间的键不能转发：中文输入时按回车是「确认候选词」，
+  // 转发出去等于在对端凭空敲一次回车。keyCode 229 是 Safari/Chrome 的组合期标记。
+  if (e.isComposing || e.keyCode === 229) return
   const name = mapKeyboardEvent(e)
   if (!name) return
   e.preventDefault()
@@ -590,7 +615,9 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
+  syncLiveMods(e)
   if (!shouldForwardInput()) return
+  if (e.isComposing || e.keyCode === 229) return
   const name = mapKeyboardEvent(e)
   if (!name) return
   e.preventDefault()
@@ -602,9 +629,9 @@ function onKeyUp(e: KeyboardEvent) {
 /**
  * 隐藏输入框的输入事件。
  *
- * 为什么必须有一个真的输入框：`beforeinput` 只在可编辑元素上派发。之前直接把它绑在
- * 画面区的 `div`（`tabindex=0` 但不是可编辑元素）上，浏览器永远不会发这个事件，
- * 于是「打字没反应」——和键名映射错是两处独立的故障，只修一处仍然打不出字。
+ * 为什么必须有一个真的输入框：`beforeinput` / 输入法 / 粘贴只对可编辑元素派发。
+ * 之前直接把这些绑在画面区的 `div`（`tabindex=0` 但不是可编辑元素）上，
+ * 浏览器永远不会发这些事件，于是「打字没反应」——这和键名映射错是两处独立故障。
  *
  * 用 textarea 而不是 contenteditable：textarea 原生支持中文输入法与 Cmd+V，
  * 且不会把富文本（样式/图片）混进来。
@@ -612,6 +639,12 @@ function onKeyUp(e: KeyboardEvent) {
 function onTextareaInput(e: Event) {
   const el = e.target as HTMLTextAreaElement | null
   if (!el) return
+  // 中文输入法组合期间**不能**取走内容。
+  //
+  // 实测踩到：拼音还没上屏时浏览器也会派发 input，此时把 value 清空等于把
+  // 输入法的组合串抹掉，接下来打什么都被吃掉，用户看到的是「中文根本打不进去」。
+  // `isComposing` 期间直接返回，等 compositionend 之后再统一取。
+  if (e instanceof InputEvent && e.isComposing) return
   const value = el.value
   // 立刻清空：这个框只是中转站，留着内容会让下一次输入带上旧文字。
   el.value = ''
@@ -620,16 +653,49 @@ function onTextareaInput(e: Event) {
 }
 
 /**
- * 粘贴。单独处理而不只靠 input 事件：
- * 粘贴进来的是「一次性多字符」，走 sendText 一次送达最准；同时阻止默认行为，
- * 免得文本落进中转框又被 input 事件重复发送一遍。
+ * 中文输入法上屏。
+ *
+ * 有些浏览器在 compositionend 之后才更新 value，且不再补发 input——只靠 input 会漏字。
+ * 这里补一次，顺手清空中转框。
+ */
+function onCompositionEnd() {
+  const el = sinkRef.value
+  if (!el) return
+  const value = el.value
+  el.value = ''
+  if (!shouldForwardInput() || !value) return
+  void session?.sendText(value)
+}
+
+/**
+ * 粘贴。
+ *
+ * 这里**不**把本地文本推过去，而是显式下发一次「Cmd/Ctrl + V」，让对端用它自己的
+ * 剪贴板粘贴。理由：
+ *
+ * - 剪贴板是双向同步的（我们已把 `server_clipboard_enabled` 打开），本机复制的
+ *   内容会同步到对端，对端自己粘出来的就是正确内容；
+ * - 推文本会丢掉格式（富文本、表格、图片全都变成纯文字），而且遇到「远端复制的
+ *   内容再粘到远端」这种场景，推本地文本反而是错的。
+ *
+ * 之所以不靠 keydown 转发 V 键：`mapKeyboardEvent` 对 KeyV 有意返回 null
+ * （否则会和对端自己的粘贴叠成两份）。两条路只能留一条，这里留显式的这一条，
+ * 时序也更可控——paste 事件先于 keyup 到达，不会出现「粘完才松开修饰键」。
  */
 function onPaste(e: ClipboardEvent) {
   if (!shouldForwardInput()) return
-  const text = e.clipboardData?.getData('text')
-  if (!text) return
+  // 阻止浏览器把内容塞进中转框；否则 input 事件会再走一次 sendText，变成粘两份。
   e.preventDefault()
-  void session?.sendText(text)
+  // `ClipboardEvent` 不带修饰键信息（它继承的是 Event，不是 MouseEvent），
+  // 所以用 keydown/keyup 记下来的实时状态；两者都没按住时（例如从右键菜单选粘贴）
+  // 退回平台默认：macOS 是 Cmd，其他是 Ctrl。
+  const held = liveMods
+  const noneHeld = !held.alt && !held.ctrl && !held.shift && !held.command
+  const mods = noneHeld
+    ? { alt: false, shift: false, command: isMac.value, ctrl: !isMac.value }
+    : { alt: held.alt, shift: held.shift, command: held.command, ctrl: held.ctrl }
+  void session?.sendKey('VK_V', true, false, mods)
+  void session?.sendKey('VK_V', false, false, mods)
 }
 
 onMounted(async () => {
@@ -793,6 +859,7 @@ onBeforeUnmount(() => {
         spellcheck="false"
         aria-hidden="true"
         @input="onTextareaInput"
+        @compositionend="onCompositionEnd"
         @paste="onPaste"
       ></textarea>
 

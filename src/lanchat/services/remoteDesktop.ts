@@ -516,8 +516,17 @@ export async function probeScreenCapturePermission(): Promise<ScreenCaptureProbe
 /**
  * 把浏览器 `KeyboardEvent` 映射成 RustDesk 的键名。
  *
- * 只覆盖远控里真正用得到的键：能打印的字符走 `rd_send_text` 更快也更准，
- * 这里只管控制键与组合键。
+ * 分两种情况，判据是**有没有按下 Ctrl / Cmd / Alt**：
+ *
+ * - **无修饰键**：只发控制键（Enter / Tab / 方向键 / 功能键…）。可打印字符一律返回
+ *   `null`，交给 textarea 的 input 事件走 `sendText` —— 那条路对中文输入法、大小写、
+ *   键盘布局都对，而逐键模拟会因为这些细节算错字符。
+ *
+ * - **有修饰键**：字母、数字、标点也必须发下去，而且必须是**键名**而不是文本。
+ *   因为 Cmd+C / Cmd+V / Ctrl+Z 这类组合键对端认的是物理键 + 修饰位，
+ *   发文本「c」过去只会打出一个字母，不会触发复制。
+ *   这正是「复制粘贴完全没反应」的原因之一：原先这类键一律返回 null，
+ *   本机浏览器吃掉组合键（甚至可能触发自己的快捷键），对端什么也收不到。
  */
 export function mapKeyboardEvent(e: KeyboardEvent): string | null {
   // 返回的是**引擎认识的键名**，不是浏览器 code。
@@ -527,11 +536,10 @@ export function mapKeyboardEvent(e: KeyboardEvent): string | null {
   // 如 VK_A / VK_RETURN / VK_UP。查不到就 `if let Some(key)` 直接跳过——
   // 不报错、不提示，键盘于是「完全没反应」，而鼠标左右键正常（走的是另一条通道）。
   //
-  // 可打印字符不在这里处理：它们走 textarea 的 beforeinput → rd_send_text，
-  // 那条路对中文输入法和粘贴都对，且不会因为 shift 状态算出错误字符。
-  // 修饰键同样不发：每次按键都把 alt/ctrl/shift/command 作为标志位带给引擎，
-  // 单独发一份修饰键会和对端状态互相打结。
-  const map: Record<string, string> = {
+  // 修饰键本身（ShiftLeft / ControlRight / MetaLeft…）不单独发送：
+  // 每次按键都把 alt/ctrl/shift/command 作为标志位带给引擎，单独发一份修饰键
+  // 会和对端状态互相打结。
+  const controlKeys: Record<string, string> = {
     Enter: 'VK_RETURN',
     NumpadEnter: 'VK_RETURN',
     Escape: 'VK_ESCAPE',
@@ -551,21 +559,56 @@ export function mapKeyboardEvent(e: KeyboardEvent): string | null {
     F5: 'VK_F5', F6: 'VK_F6', F7: 'VK_F7', F8: 'VK_F8',
     F9: 'VK_F9', F10: 'VK_F10', F11: 'VK_F11', F12: 'VK_F12',
   }
-  return map[e.code] ?? null
+  const control = controlKeys[e.code]
+  if (control) return control
+
+  // 以下只处理「按住了修饰键」的组合键。没有修饰键时返回 null，字符交给 sendText。
+  const hasModifier = e.ctrlKey || e.metaKey || e.altKey
+  if (!hasModifier) return null
+
+  // 字母与数字：KeyA → VK_A，Digit5 → VK_5（KEY_MAP 里两种写法都存在）。
+  if (/^Key[A-Z]$/.test(e.code)) {
+    // V 是唯一例外：粘贴由本地 paste 事件走 sendText 送达（见 onPaste），
+    // 这里再发一个 VK_V 会让对端粘两次——一次它自己的剪贴板、一次我们推过去的文本。
+    // 其余组合键（C / X / A / Z…）必须发给对端，因为「复制哪个选区」只有对端知道，
+    // 本机没法代它做。
+    if (e.code === 'KeyV') return null
+    return `VK_${e.code.slice(3)}`
+  }
+  if (/^Digit[0-9]$/.test(e.code)) return `VK_${e.code.slice(5)}`
+
+  // 标点：KEY_MAP 用的名字和浏览器 code 完全对不上，逐项列出。
+  // 注意 KEY_MAP 里没有 VK_PERIOD / VK_EQUAL / VK_BACKQUOTE，
+  // 这三者由服务端按字符处理，所以这里返回 null 不算是漏发。
+  const punctuation: Record<string, string> = {
+    Minus: 'VK_MINUS',
+    Equal: 'VK_PLUS',
+    Comma: 'VK_COMMA',
+    Slash: 'VK_SLASH',
+    Semicolon: 'VK_SEMICOLON',
+    Quote: 'VK_QUOTE',
+    BracketLeft: 'VK_LBRACKET',
+    BracketRight: 'VK_RBRACKET',
+    Backslash: 'VK_BACKSLASH',
+    Space: 'VK_SPACE',
+  }
+  return punctuation[e.code] ?? null
 }
 
 /**
- * 把浏览器的滚轮增量换算成引擎要的「滚动步数」。
+ * 把浏览器的滚轮增量换算成引擎要的「滚动步数 + 协议方向」。
  *
- * 引擎那边收到的是**步数**而不是像素：服务端 `for _ in 0..length` 逐次投递事件
- * （见 enigo 的 mouse_scroll_impl）。浏览器的 `deltaY` 是像素量级（一格常见 100 上下），
- * macOS 触控板还会给小数。原样传过去有两个后果：
+ * 两件事都不做就会坏，而且都是静默的：
  *
- * - 触控板的小数 → Tauri 反序列化成 i32 失败 → 整个滚轮事件被丢掉，表现为「滚轮无效」；
- * - 鼠标的大整数 → 一格滚 100 步，远端直接飞到页面尽头。
+ * 1. **量级**：引擎收的是「步数」不是像素（服务端 `for _ in 0..length` 逐次投递，
+ *    见 enigo 的 `mouse_scroll_impl`）。浏览器 `deltaY` 是像素量级（一格常见 100 上下），
+ *    触控板还会给小数。小数在 Tauri 反序列化成 i32 时直接失败 → 整条事件被丢掉。
  *
- * 所以这里做两件事：吃掉小数（累积到下个事件），并把像素折算成 1~3 步。
- * 3 步封顶与官方 Flutter 端一致（input_model.dart 的 accel 上限）。
+ * 2. **方向**：服务端对滚轮又取了一次反（`input_service.rs` 的 `y = -evt.y`），
+ *    而官方 Flutter 端在发送前就把方向翻好了（`input_model.dart`：`dy > 0 → dy = -accel`）。
+ *    我们照着浏览器的符号直接发，等于漏翻一次，结果上下颠倒。
+ *
+ * 返回值的符号遵循**引擎协议**：`y = -1` 表示远端向下滚。3 步封顶与官方 Flutter 端一致。
  */
 export function wheelSteps(
   deltaX: number,
@@ -577,8 +620,9 @@ export function wheelSteps(
   const step = (v: number) => {
     if (!Number.isFinite(v) || v === 0) return 0
     const n = Math.round(v / unit)
-    if (n === 0) return v > 0 ? 1 : -1
-    return Math.max(-3, Math.min(3, n))
+    const mag = n === 0 ? 1 : Math.min(3, Math.abs(n))
+    // 浏览器正方向（向下/向右）对应协议负方向。
+    return v > 0 ? -mag : mag
   }
   return { x: step(deltaX), y: step(deltaY) }
 }
