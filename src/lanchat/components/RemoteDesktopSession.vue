@@ -376,6 +376,7 @@ async function submitPassword() {
   await session.login(passwordDraft.value)
   passwordDraft.value = ''
   showPasswordPrompt.value = false
+  restoreInputFocus()
 }
 
 async function submit2fa() {
@@ -383,6 +384,23 @@ async function submit2fa() {
   await session.send2fa(twoFactorDraft.value)
   twoFactorDraft.value = ''
   show2faPrompt.value = false
+  restoreInputFocus()
+}
+
+/**
+ * 弹窗关掉后把焦点还给键盘中转框。
+ *
+ * 不还的话焦点落在被移除的元素上，浏览器会把它交给 body——键盘从此又静默失效，
+ * 用户会以为「刚才还能打字，怎么突然不行了」。
+ */
+function restoreInputFocus() {
+  void nextTick(() => sinkRef.value?.focus())
+}
+
+/** 用户在密码框点「取消」：关掉弹窗并把焦点还给中转框。 */
+function dismissPasswordPrompt() {
+  showPasswordPrompt.value = false
+  restoreInputFocus()
 }
 
 async function switchDisplay(id: number) {
@@ -514,14 +532,25 @@ function stopDrag() {
 // 小窗状态下**全部输入都要挡掉**：小窗的用途是切去用 SuperTool 自己的功能，如果还在把
 // 鼠标键盘转发给对端，用户点自己的界面就会误操作远端电脑。这不是可选的防御，是功能前提。
 
+/**
+ * 是否应当把本机的输入转发给对端。
+ *
+ * 除了「小窗」和「未连接」，还必须排除**密码框/验证码框打开期间**：
+ * 那时键盘输入的是本机的访问密码，转给对端等于把密码打到别人屏幕上。
+ * 这个判断集中在一处，避免将来加新输入通道时漏掉其中一种。
+ */
+function shouldForwardInput(): boolean {
+  return !minimized.value && isConnected.value && !showPasswordPrompt.value && !show2faPrompt.value
+}
+
 function onMouseMove(e: MouseEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
   if (p) void session?.sendMouseMove(p.x, p.y)
 }
 
 function onMouseDown(e: MouseEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   // 点击画面即认为「接下来要操作远端」：把焦点收回中转框，
   // 否则用户点过工具栏按钮后焦点留在按钮上，键盘又静默失效。
   sinkRef.value?.focus()
@@ -532,7 +561,7 @@ function onMouseDown(e: MouseEvent) {
 }
 
 function onMouseUp(e: MouseEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
   if (!p) return
   const button = e.button === 2 ? 'right' : e.button === 1 ? 'wheel' : 'left'
@@ -540,7 +569,7 @@ function onMouseUp(e: MouseEvent) {
 }
 
 function onWheel(e: WheelEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   e.preventDefault()
   // 浏览器的 delta 是像素量级且可能是小数，引擎要的是「步数」。
   // 直接原样传会因 i32 反序列化失败被整条丢掉（触控板），或因量级过大滚过头（鼠标）。
@@ -551,7 +580,7 @@ function onWheel(e: WheelEvent) {
 
 
 function onKeyDown(e: KeyboardEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   const name = mapKeyboardEvent(e)
   if (!name) return
   e.preventDefault()
@@ -561,7 +590,7 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   const name = mapKeyboardEvent(e)
   if (!name) return
   e.preventDefault()
@@ -586,7 +615,7 @@ function onTextareaInput(e: Event) {
   const value = el.value
   // 立刻清空：这个框只是中转站，留着内容会让下一次输入带上旧文字。
   el.value = ''
-  if (minimized.value || !isConnected.value || !value) return
+  if (!shouldForwardInput() || !value) return
   void session?.sendText(value)
 }
 
@@ -596,7 +625,7 @@ function onTextareaInput(e: Event) {
  * 免得文本落进中转框又被 input 事件重复发送一遍。
  */
 function onPaste(e: ClipboardEvent) {
-  if (minimized.value || !isConnected.value) return
+  if (!shouldForwardInput()) return
   const text = e.clipboardData?.getData('text')
   if (!text) return
   e.preventDefault()
@@ -840,7 +869,7 @@ onBeforeUnmount(() => {
           @keyup.enter="submitPassword"
         >
         <NButton size="small" type="primary" :disabled="!passwordDraft" @click="submitPassword">确定</NButton>
-        <NButton size="small" secondary @click="showPasswordPrompt = false">取消</NButton>
+        <NButton size="small" secondary @click="dismissPasswordPrompt">取消</NButton>
       </div>
 
       <div v-if="show2faPrompt" class="rd-prompt">
