@@ -976,6 +976,15 @@ pub fn codec_thread_num(limit: usize) -> usize {
     let info;
     let mut s = System::new();
     s.refresh_memory();
+    // 内存只用来「向下限流」，读数为 0 时必须当作「不知道」而不是「没内存」。
+    //
+    // 踩坑（macOS，2026-12-10）：sysinfo 这个 fork 的 available_memory() 算的是
+    // free + inactive + purgeable - compressor_page_count。压缩内存大的机器
+    // （16G / 已用很久，compressor 53 万页）减完就变负，被 saturating_sub 夹成 0，
+    // 于是这里读出 0G → `min(res, 0/2)` = 0 → 兜底成 1 个编码线程。
+    // 单线程 AV1 编 1080p 在满载机器上出不了帧，表现就是「已连接，等待画面」。
+    //
+    // 所以：只有拿到可信的正数才用它限流，否则完全跳过这一项。
     let memory = s.available_memory() / 1024 / 1024 / 1024;
     #[cfg(windows)]
     {
@@ -997,7 +1006,11 @@ pub fn codec_thread_num(limit: usize) -> usize {
         res = (((max as f64) - avg.one) * 0.5).round() as usize;
     }
     res = std::cmp::min(res, max / 2);
-    res = std::cmp::min(res, memory as usize / 2);
+    if memory > 0 {
+        res = std::cmp::min(res, memory as usize / 2);
+    }
+    // 至少留 1 个线程，但别让一个读不到的内存值把并发压成 1。
+    res = res.max(1);
     //  Use common thread count
     res = match res {
         _ if res >= 64 => 64,

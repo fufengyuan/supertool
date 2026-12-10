@@ -319,6 +319,18 @@ impl RdSink {
 
 impl EmbedEventSink for RdSink {
     fn on_frame(&self, frame: FrameBuffer) {
+        // 首帧记一条：这是分辨「对端没出帧」和「帧到了但没送到前端」的唯一分界点。
+        // 没有这条，用户看到「已连接，等待画面」时只能靠猜——实测就是这么卡的。
+        static FIRST_FRAME_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !FIRST_FRAME_LOGGED.swap(true, Ordering::Relaxed) {
+            log::info!(
+                "[RustDesk] 收到首帧 {}x{} ({} 字节)，链路已出图",
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            );
+        }
         if let Ok(mut slot) = self.frames.lock() {
             *slot = Some(frame);
         }
