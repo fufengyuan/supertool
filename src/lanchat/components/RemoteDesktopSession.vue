@@ -570,6 +570,11 @@ function onMouseDown(e: MouseEvent) {
   if (!shouldForwardInput()) return
   // 点击画面即认为「接下来要操作远端」：把焦点收回中转框，
   // 否则用户点过工具栏按钮后焦点留在按钮上，键盘又静默失效。
+  //
+  // 必须 preventDefault：textarea 是 `pointer-events: none`，浏览器拿到 mousedown
+  // 后会把焦点移给最近的焦点容器（这里是 div/body），刚 focus() 来的焦点当场丢。
+  // 表现就是「点一下画面，键盘又没反应了」——和键名错是完全独立的一处故障。
+  e.preventDefault()
   sinkRef.value?.focus()
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
   if (!p) return
