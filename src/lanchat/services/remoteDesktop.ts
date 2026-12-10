@@ -520,34 +520,65 @@ export async function probeScreenCapturePermission(): Promise<ScreenCaptureProbe
  * 这里只管控制键与组合键。
  */
 export function mapKeyboardEvent(e: KeyboardEvent): string | null {
-  const code = e.code
-  if (/^Key[A-Z]$/.test(code) || /^Digit[0-9]$/.test(code)) return code
-  switch (code) {
-    case 'Enter': case 'NumpadEnter': return 'Enter'
-    case 'Escape': return 'Escape'
-    case 'Tab': return 'Tab'
-    case 'Backspace': return 'Backspace'
-    case 'Delete': return 'Delete'
-    case 'Home': return 'Home'
-    case 'End': return 'End'
-    case 'PageUp': return 'PageUp'
-    case 'PageDown': return 'PageDown'
-    case 'ArrowUp': return 'ArrowUp'
-    case 'ArrowDown': return 'ArrowDown'
-    case 'ArrowLeft': return 'ArrowLeft'
-    case 'ArrowRight': return 'ArrowRight'
-    case 'Space': return 'Space'
-    case 'Minus': return 'Minus'
-    case 'Equal': return 'Equal'
-    case 'BracketLeft': return 'BracketLeft'
-    case 'BracketRight': return 'BracketRight'
-    case 'Backslash': return 'Backslash'
-    case 'Semicolon': return 'Semicolon'
-    case 'Quote': return 'Quote'
-    case 'Comma': return 'Comma'
-    case 'Period': return 'Period'
-    case 'Slash': return 'Slash'
-    case 'Backquote': return 'Backquote'
-    default: return null
+  // 返回的是**引擎认识的键名**，不是浏览器 code。
+  //
+  // 踩坑（2026-12-10）：这里原先直接返回浏览器的 `e.code`（KeyA / Enter / ArrowUp），
+  // 而引擎的键名表（client.rs 的 KEY_MAP，110 项）只有 VK_ 开头的 Windows 风格名字，
+  // 如 VK_A / VK_RETURN / VK_UP。查不到就 `if let Some(key)` 直接跳过——
+  // 不报错、不提示，键盘于是「完全没反应」，而鼠标左右键正常（走的是另一条通道）。
+  //
+  // 可打印字符不在这里处理：它们走 textarea 的 beforeinput → rd_send_text，
+  // 那条路对中文输入法和粘贴都对，且不会因为 shift 状态算出错误字符。
+  // 修饰键同样不发：每次按键都把 alt/ctrl/shift/command 作为标志位带给引擎，
+  // 单独发一份修饰键会和对端状态互相打结。
+  const map: Record<string, string> = {
+    Enter: 'VK_RETURN',
+    NumpadEnter: 'VK_RETURN',
+    Escape: 'VK_ESCAPE',
+    Tab: 'VK_TAB',
+    Backspace: 'VK_BACK',
+    Delete: 'VK_DELETE',
+    Home: 'VK_HOME',
+    End: 'VK_END',
+    PageUp: 'VK_PRIOR',
+    PageDown: 'VK_NEXT',
+    ArrowUp: 'VK_UP',
+    ArrowDown: 'VK_DOWN',
+    ArrowLeft: 'VK_LEFT',
+    ArrowRight: 'VK_RIGHT',
+    Insert: 'VK_INSERT',
+    F1: 'VK_F1', F2: 'VK_F2', F3: 'VK_F3', F4: 'VK_F4',
+    F5: 'VK_F5', F6: 'VK_F6', F7: 'VK_F7', F8: 'VK_F8',
+    F9: 'VK_F9', F10: 'VK_F10', F11: 'VK_F11', F12: 'VK_F12',
   }
+  return map[e.code] ?? null
+}
+
+/**
+ * 把浏览器的滚轮增量换算成引擎要的「滚动步数」。
+ *
+ * 引擎那边收到的是**步数**而不是像素：服务端 `for _ in 0..length` 逐次投递事件
+ * （见 enigo 的 mouse_scroll_impl）。浏览器的 `deltaY` 是像素量级（一格常见 100 上下），
+ * macOS 触控板还会给小数。原样传过去有两个后果：
+ *
+ * - 触控板的小数 → Tauri 反序列化成 i32 失败 → 整个滚轮事件被丢掉，表现为「滚轮无效」；
+ * - 鼠标的大整数 → 一格滚 100 步，远端直接飞到页面尽头。
+ *
+ * 所以这里做两件事：吃掉小数（累积到下个事件），并把像素折算成 1~3 步。
+ * 3 步封顶与官方 Flutter 端一致（input_model.dart 的 accel 上限）。
+ */
+export function wheelSteps(
+  deltaX: number,
+  deltaY: number,
+  deltaMode: number,
+): { x: number; y: number } {
+  // deltaMode: 0 = 像素, 1 = 行, 2 = 页。行/页本来就接近「步」，不需要再除。
+  const unit = deltaMode === 0 ? 100 : 1
+  const step = (v: number) => {
+    if (!Number.isFinite(v) || v === 0) return 0
+    const n = Math.round(v / unit)
+    if (n === 0) return v > 0 ? 1 : -1
+    return Math.max(-3, Math.min(3, n))
+  }
+  return { x: step(deltaX), y: step(deltaY) }
 }

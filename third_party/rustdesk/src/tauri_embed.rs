@@ -783,8 +783,16 @@ pub fn start_session(
         (options.password.clone(), None)
     };
 
+    // These three flags gate *inbound* capability negotiation, and `Session` derives `Default`,
+    // so leaving them out means `false` — the peer is then told this client cannot do keyboard,
+    // clipboard or file transfer, and silently stops sending those. Native UIs set all three
+    // explicitly (see `flutter.rs` and `ui/remote.rs`); the embed layer did not, which is why
+    // typing and copy/paste did nothing while mouse buttons worked.
     let session: Session<TauriHandler> = Session {
         password: preset_password,
+        server_keyboard_enabled: Arc::new(RwLock::new(true)),
+        server_file_transfer_enabled: Arc::new(RwLock::new(true)),
+        server_clipboard_enabled: Arc::new(RwLock::new(true)),
         ui_handler: handler,
         ..Default::default()
     };

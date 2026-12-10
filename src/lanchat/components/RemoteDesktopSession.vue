@@ -19,7 +19,9 @@ import RemoteDesktopCanvas from './RemoteDesktopCanvas.vue'
 import SvgIcon from '../../components/ui/SvgIcon.vue'
 import {
   RdSession,
+  mapKeyboardEvent,
   setImageQuality,
+  wheelSteps,
   type RdDisplay,
   type RdImageQualityTier,
   type RdSessionState,
@@ -38,8 +40,8 @@ const emit = defineEmits<{
 const canvas = ref<InstanceType<typeof RemoteDesktopCanvas> | null>(null)
 /** 会话窗口根节点：判断键盘焦点是否落在会话内（见 keyDownHandler）。 */
 const overlayRef = ref<HTMLElement | null>(null)
-/** 画面区：打开会话时主动聚焦，否则键盘（含 Esc）在这之前不生效。 */
-const stageRef = ref<HTMLElement | null>(null)
+/** 键盘中转框：真正接收 beforeinput / 输入法 / 粘贴的可编辑元素。 */
+const sinkRef = ref<HTMLTextAreaElement | null>(null)
 /** 画面缩放比，由画布组件算出（对端分辨率先进容器）。 */
 const canvasScale = ref(0)
 /** 对端分辨率，用于底栏角标。 */
@@ -520,6 +522,9 @@ function onMouseMove(e: MouseEvent) {
 
 function onMouseDown(e: MouseEvent) {
   if (minimized.value || !isConnected.value) return
+  // 点击画面即认为「接下来要操作远端」：把焦点收回中转框，
+  // 否则用户点过工具栏按钮后焦点留在按钮上，键盘又静默失效。
+  sinkRef.value?.focus()
   const p = canvas.value?.toPeerCoords(e.clientX, e.clientY)
   if (!p) return
   const button = e.button === 2 ? 'right' : e.button === 1 ? 'wheel' : 'left'
@@ -537,29 +542,17 @@ function onMouseUp(e: MouseEvent) {
 function onWheel(e: WheelEvent) {
   if (minimized.value || !isConnected.value) return
   e.preventDefault()
-  void session?.sendWheel(e.deltaX, e.deltaY)
+  // 浏览器的 delta 是像素量级且可能是小数，引擎要的是「步数」。
+  // 直接原样传会因 i32 反序列化失败被整条丢掉（触控板），或因量级过大滚过头（鼠标）。
+  const { x, y } = wheelSteps(e.deltaX, e.deltaY, e.deltaMode)
+  if (x === 0 && y === 0) return
+  void session?.sendWheel(x, y)
 }
 
-/** 控制键映射，与 `remoteDesktop.ts` 的 `mapKeyboardEvent` 同一套词汇。 */
-function keyNameFromEvent(e: KeyboardEvent): string | null {
-  const code = e.code
-  if (/^Key[A-Z]$/.test(code) || /^Digit[0-9]$/.test(code)) return code
-  const map: Record<string, string> = {
-    Enter: 'Enter', NumpadEnter: 'Enter', Escape: 'Escape', Tab: 'Tab',
-    Backspace: 'Backspace', Delete: 'Delete', Home: 'Home', End: 'End',
-    PageUp: 'PageUp', PageDown: 'PageDown',
-    ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
-    Space: 'Space', Minus: 'Minus', Equal: 'Equal',
-    BracketLeft: 'BracketLeft', BracketRight: 'BracketRight', Backslash: 'Backslash',
-    Semicolon: 'Semicolon', Quote: 'Quote', Comma: 'Comma', Period: 'Period',
-    Slash: 'Slash', Backquote: 'Backquote',
-  }
-  return map[code] ?? null
-}
 
 function onKeyDown(e: KeyboardEvent) {
   if (minimized.value || !isConnected.value) return
-  const name = keyNameFromEvent(e)
+  const name = mapKeyboardEvent(e)
   if (!name) return
   e.preventDefault()
   void session?.sendKey(name, true, false, {
@@ -569,7 +562,7 @@ function onKeyDown(e: KeyboardEvent) {
 
 function onKeyUp(e: KeyboardEvent) {
   if (minimized.value || !isConnected.value) return
-  const name = keyNameFromEvent(e)
+  const name = mapKeyboardEvent(e)
   if (!name) return
   e.preventDefault()
   void session?.sendKey(name, false, false, {
@@ -578,17 +571,36 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 /**
- * 输入法/粘贴：把字符一次性发过去。
+ * 隐藏输入框的输入事件。
  *
- * `beforeinput` 里拿到的 `data` 就是本次要插入的文本，比监听 keypress 可靠
- * （keypress 在中文输入法下拿到的是拼音，不是汉字）。
+ * 为什么必须有一个真的输入框：`beforeinput` 只在可编辑元素上派发。之前直接把它绑在
+ * 画面区的 `div`（`tabindex=0` 但不是可编辑元素）上，浏览器永远不会发这个事件，
+ * 于是「打字没反应」——和键名映射错是两处独立的故障，只修一处仍然打不出字。
+ *
+ * 用 textarea 而不是 contenteditable：textarea 原生支持中文输入法与 Cmd+V，
+ * 且不会把富文本（样式/图片）混进来。
  */
-function onBeforeInput(e: Event) {
+function onTextareaInput(e: Event) {
+  const el = e.target as HTMLTextAreaElement | null
+  if (!el) return
+  const value = el.value
+  // 立刻清空：这个框只是中转站，留着内容会让下一次输入带上旧文字。
+  el.value = ''
+  if (minimized.value || !isConnected.value || !value) return
+  void session?.sendText(value)
+}
+
+/**
+ * 粘贴。单独处理而不只靠 input 事件：
+ * 粘贴进来的是「一次性多字符」，走 sendText 一次送达最准；同时阻止默认行为，
+ * 免得文本落进中转框又被 input 事件重复发送一遍。
+ */
+function onPaste(e: ClipboardEvent) {
   if (minimized.value || !isConnected.value) return
-  const data = (e as InputEvent).data
-  if (!data) return
+  const text = e.clipboardData?.getData('text')
+  if (!text) return
   e.preventDefault()
-  void session?.sendText(data)
+  void session?.sendText(text)
 }
 
 onMounted(async () => {
@@ -610,9 +622,9 @@ onMounted(async () => {
     close()
   }
   window.addEventListener('keydown', keyDownHandler)
-  // 打开会话就把焦点放到画面区：键盘转发与 Esc 都依赖焦点在这里。
-  // 光靠用户点一下画面才聚焦是不够的——刚连上时按 Esc 会毫无反应。
-  void nextTick(() => stageRef.value?.focus())
+  // 打开会话就把焦点交给中转框：键盘事件（含 beforeinput / 输入法）只会落到可编辑元素上。
+  // 它铺满画面区且不可见，用户感知不到，但打字、粘贴、Esc 都因此才有反应。
+  void nextTick(() => sinkRef.value?.focus())
   await connect()
 })
 
@@ -693,18 +705,30 @@ onBeforeUnmount(() => {
           >1:1</NButton>
           <span v-if="zoomPercent" class="rd-zoom">{{ zoomPercent }}%</span>
         </template>
-        <NButton v-if="minimized" size="small" secondary @click="minimized = false">还原</NButton>
-        <!-- 「缩小」是回到其他功能的唯一入口。纯文字小按钮夹在一排控件里实测被直接漏看，
-             所以给它实心主色 + 图标 + 悬停提示：icon 负责「一眼看到」，title 负责「看懂」。 -->
+        <!-- 顶栏按钮统一「图标 + 文字 + 实心配色」。
+             纯文字 secondary 按钮压在深色顶栏上对比度太低，实测被用户漏看
+             （原话：只有缩小看得清，断开、还原都看不清）。三个按钮同一套规格：
+             icon 负责「一眼看到」，文字负责「看懂」，实心色负责「在深色上跳出来」。 -->
+        <NButton
+          v-if="minimized"
+          size="small"
+          class="rd-btn rd-btn-restore"
+          title="还原成完整会话窗口"
+          @click="minimized = false"
+        ><SvgIcon name="maximize" size="15" /> 还原</NButton>
         <NButton
           v-else
           size="small"
-          secondary
-          class="rd-minimize"
+          class="rd-btn rd-btn-shrink"
           title="收成小窗，继续用 SuperTool 的其他功能（Esc 也可以还原）"
           @click="minimized = true"
         ><SvgIcon name="shrinkWindow" size="15" /> 缩小</NButton>
-        <NButton size="small" secondary @click="close">断开</NButton>
+        <NButton
+          size="small"
+          class="rd-btn rd-btn-disconnect"
+          title="断开这次远程控制"
+          @click="close"
+        ><SvgIcon name="x" size="15" /> 断开</NButton>
       </div>
     </header>
 
@@ -717,7 +741,6 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      ref="stageRef"
       class="rd-stage"
       tabindex="0"
       @mousemove="onMouseMove"
@@ -727,8 +750,23 @@ onBeforeUnmount(() => {
       @contextmenu.prevent
       @keydown="onKeyDown"
       @keyup="onKeyUp"
-      @beforeinput="onBeforeInput"
     >
+      <!-- 键盘中转框：不可见、但真实可编辑。
+           `beforeinput` / 中文输入法 / 粘贴都只对可编辑元素生效，绑在 div 上收不到任何事件。
+           用户点击画面时把焦点交给它（见 onMouseDown），键盘事件随即落到这里。 -->
+      <textarea
+        ref="sinkRef"
+        class="rd-input-sink"
+        tabindex="-1"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        aria-hidden="true"
+        @input="onTextareaInput"
+        @paste="onPaste"
+      ></textarea>
+
       <RemoteDesktopCanvas ref="canvas" :one-to-one="oneToOne" />
 
       <!-- 已连接但还没收到第一帧：先说「在等画面」，超时后再明确指路。
@@ -922,20 +960,54 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
 }
 
-/* 「缩小」用自带配色，不依赖主题：本组件已搬到 App.vue（router-view 之外），
-   离开了 LanChatApp 的 NConfigProvider，`type="primary"` 会退回 naive-ui 默认绿，
-   压在深色顶栏上既突兀又和应用主色不一致。这里直接写死一套亮色，主题怎么换都成立。 */
-.rd-minimize {
+/* 顶栏三个按钮（缩小 / 还原 / 断开）自带配色，不依赖主题。
+   本组件已搬到 App.vue（router-view 之外），离开了 LanChatApp 的 NConfigProvider，
+   `type="primary"` 会退回 naive-ui 默认绿。
+
+   为什么不用 secondary 的默认灰：深色顶栏（#111a2c）配半透明灰底，实测对比度太低，
+   用户原话是「只有缩小看得清，断开、还原都看不清」——那三处正是纯文字 + 默认灰。
+
+   为什么用 background !important 而不是改 --n-color：naive-ui 把配色以 inline
+   CSS 变量下发（见 Button.mjs 的 colorProps），类选择器赢不了 inline 样式。
+   直接压 background-color 并显式补 :hover，行为可预测，也不受主题变量语义影响。 */
+.rd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-weight: 600;
-  color: #0b1220;
-  background: #7db4ff;
-  border-color: #7db4ff;
+  border: 1px solid #ffffff26;
+  color: #f2f7ff !important;
 }
 
-.rd-minimize:hover {
-  color: #0b1220;
-  background: #a3caff;
-  border-color: #a3caff;
+.rd-btn-shrink {
+  background-color: #3b82f6 !important;
+  border-color: #3b82f6 !important;
+}
+
+.rd-btn-shrink:hover {
+  background-color: #60a5fa !important;
+  border-color: #60a5fa !important;
+}
+
+.rd-btn-restore {
+  background-color: #1f9d63 !important;
+  border-color: #1f9d63 !important;
+}
+
+.rd-btn-restore:hover {
+  background-color: #26b673 !important;
+  border-color: #26b673 !important;
+}
+
+/* 断开会结束会话，给一个明确的危险色，但不是刺眼的鲜红。 */
+.rd-btn-disconnect {
+  background-color: #b93843 !important;
+  border-color: #b93843 !important;
+}
+
+.rd-btn-disconnect:hover {
+  background-color: #d24551 !important;
+  border-color: #d24551 !important;
 }
 
 /* 画质档位：当前档实心高亮，其余描边。同样不依赖主题。 */
@@ -959,6 +1031,33 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+/* 键盘中转框。
+   必须「完全看不见」但「真实可聚焦可编辑」：
+   - opacity:0 + 1px 尺寸会被某些浏览器跳过输入法，所以用 inset 铺满画面区；
+   - 透明、无边框、无背景，用户看不到；
+   - caret-color 透明，避免出现一根闪烁光标；
+   - pointer-events: none 让鼠标事件照常落到下面的画布（点击由 onMouseDown 主动 focus 它）。
+   这样 beforeinput / 输入法 / 粘贴都能工作，而观感和交互和之前一模一样。 */
+.rd-input-sink {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+  z-index: 1;
 }
 
 /* 缩放比例常驻顶栏：让用户随时知道画面不是 1:1。 */
