@@ -321,17 +321,100 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     w.unmount()
   })
 
-  it('焦点在中转框时**不**重复发送字符（input 事件已经发过）', async () => {
+  it('可打印字符在 keydown 里发出，且**不**调用 preventDefault（否则输入法被打坏）', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+
+    const ev = new KeyboardEvent('keydown', {
+      code: 'KeyB',
+      key: 'b',
+      bubbles: true,
+      cancelable: true,
+    })
+    sink.dispatchEvent(ev)
+    await nextTick()
+    // 旧行为是「焦点在中转框就把字符交给 input 事件」，但那条通道一旦失灵
+    // （右键菜单、选词、输入法、隐藏文本框在 WebView 里的差异），字母数字符号就
+    // 永久打不进去，而回车/退格/粘贴走键码通道照常工作——用户看到的就是
+    // 「只有字母数字符号打不出来」。现在 keydown 必须自己发出去。
+    expect(sendText).toHaveBeenCalledWith('b')
+    // 关键：绝不 preventDefault。本机 WKWebView 实测（微信拼音）：
+    // preventDefault 会让同一个 keydown 派发两次，组合串被搅乱，中文彻底打不进去。
+    expect(ev.defaultPrevented).toBe(false)
+    w.unmount()
+  })
+
+  it('keydown 发过的字符，随后 input 回显不会重复发送', async () => {
     const w = await mountSession()
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
     sink.focus()
 
     sink.dispatchEvent(
-      new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
+      new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true, cancelable: true }),
     )
     await nextTick()
-    // target 就是中转框，字符由 input 事件负责，这里补发会导致对端出现两个 b。
+    expect(sendText).toHaveBeenCalledTimes(1)
+
+    // 不 preventDefault 的真实后果：浏览器确实会把这个字符插进中转框并触发 input。
+    sink.value = 'b'
+    sink.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'b' }))
+    await nextTick()
+    // 同一个字符只应到达对端一次。
+    expect(sendText).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('中文上屏走 compositionend，且不会被随后的 input 回显多推一份', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+
+    // 拼音组合期间：浏览器会派发 isComposing=true 的 input，这时绝不能取走内容
+    // （取走等于抹掉输入法组合串，用户看到「中文根本打不进去」）。
+    sink.value = 'nihao'
+    sink.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+    await nextTick()
     expect(sendText).not.toHaveBeenCalled()
+
+    // 上屏：compositionend 拿到最终结果。
+    sink.value = '你好'
+    sink.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }))
+    await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendText).toHaveBeenLastCalledWith('你好')
+
+    // Chromium/WKWebView 在 compositionend 之后通常还会补一次 input（同一字符串）。
+    sink.value = '你好'
+    sink.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    await nextTick()
+    // 不能推第二份，否则对端会「你好你好」。
+    expect(sendText).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('连打多个字符时回显按顺序逐个配对，不会互相吞掉', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+
+    // 三个 keydown 连续到达（真实高速打字）。
+    for (const ch of ['a', 'b', 'a']) {
+      const code = `Key${ch.toUpperCase()}`
+      sink.dispatchEvent(
+        new KeyboardEvent('keydown', { code, key: ch, bubbles: true, cancelable: true }),
+      )
+    }
+    await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(3)
+
+    // 回显随后逐个到达。若用「只记最后一个字符」的实现，第二个 a 会被漏判。
+    for (const ch of ['a', 'b', 'a']) {
+      sink.value = ch
+      sink.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    }
+    await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(3)
     w.unmount()
   })
 

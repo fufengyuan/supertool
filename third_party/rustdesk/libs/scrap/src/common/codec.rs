@@ -976,16 +976,8 @@ pub fn codec_thread_num(limit: usize) -> usize {
     let info;
     let mut s = System::new();
     s.refresh_memory();
-    // 内存只用来「向下限流」，读数为 0 时必须当作「不知道」而不是「没内存」。
-    //
-    // 踩坑（macOS，2026-12-10）：sysinfo 这个 fork 的 available_memory() 算的是
-    // free + inactive + purgeable - compressor_page_count。压缩内存大的机器
-    // （16G / 已用很久，compressor 53 万页）减完就变负，被 saturating_sub 夹成 0，
-    // 于是这里读出 0G → `min(res, 0/2)` = 0 → 兜底成 1 个编码线程。
-    // 单线程 AV1 编 1080p 在满载机器上出不了帧，表现就是「已连接，等待画面」。
-    //
-    // 所以：只有拿到可信的正数才用它限流，否则完全跳过这一项。
-    let memory = s.available_memory() / 1024 / 1024 / 1024;
+    let total_memory = s.total_memory() / 1024 / 1024 / 1024;
+    let available_memory = s.available_memory() / 1024 / 1024 / 1024;
     #[cfg(windows)]
     {
         res = 0;
@@ -1006,10 +998,26 @@ pub fn codec_thread_num(limit: usize) -> usize {
         res = (((max as f64) - avg.one) * 0.5).round() as usize;
     }
     res = std::cmp::min(res, max / 2);
-    if memory > 0 {
-        res = std::cmp::min(res, memory as usize / 2);
+    // 给实时编码留一个下限：软件 AV1/VP9 编 1080p 至少要 4 个线程，
+    // 少于这个数一定跟不上 30fps。多核机器保底 min(4, max/2)，
+    // 单核机器仍然只给 1，不要把单核压垮。
+    //
+    // 顺序很重要：下限必须在内存限流**之前**，否则小内存机器的 1 线程会被下限
+    // 重新抬回 4，限流等于没做（第一版就写反了）。
+    res = std::cmp::max(res, std::cmp::min(4, std::cmp::max(1, max / 2)));
+    // 内存只用来防「小内存机器」被编码线程拖进 swap，CPU 并行度才是编码速度的主因。
+    //
+    // 这里必须用**总内存**，不能用 available（2026-12-10 实测踩到）：
+    // macOS 的 available 算法扣掉了 compressor_page_count，而压缩内存**仍然可读**，
+    // 16G 机器跑上一天就读出 1~2G。原来的写法 `min(res, memory/2)` 于是把
+    // 编码线程压成 1 —— 单线程软件 AV1 编 1080p 出不了 30fps，表现就是
+    // 「连上了但画面卡顿」（日志实证：`available memory: 2G, codec thread: 1`）。
+    // 总内存是稳定值，不会随压缩页数漂移。
+    if total_memory > 0 && total_memory < 4 {
+        // 真的小内存机器（<4G）才限流，避免编码线程把整机压进 swap。
+        res = std::cmp::min(res, 1);
     }
-    // 至少留 1 个线程，但别让一个读不到的内存值把并发压成 1。
+    // 至少留 1 个线程。
     res = res.max(1);
     //  Use common thread count
     res = match res {
@@ -1037,7 +1045,10 @@ pub fn codec_thread_num(limit: usize) -> usize {
         None => true,
     };
     if log {
-        log::info!("cpu num: {max}, {info}, available memory: {memory}G, codec thread: {res}");
+        log::info!(
+            "cpu num: {max}, {info}, total memory: {total_memory}G, available memory: \
+             {available_memory}G, codec thread: {res}"
+        );
         *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
     }
     res

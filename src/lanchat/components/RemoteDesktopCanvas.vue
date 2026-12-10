@@ -14,7 +14,7 @@
 
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { RdFrame } from '../services/remoteDesktop'
-import { bgraToRgba } from '../services/remoteDesktop'
+import { bgraToRgbaBytewise, bgraToRgbaInto } from '../services/remoteDesktop'
 
 const props = defineProps<{
   /**
@@ -43,6 +43,18 @@ const origin = ref({ x: 0, y: 0 })
 const frameCount = ref(0)
 /** 最近一次帧的接收时间，用来判断是否卡住。 */
 const lastFrameAt = ref(0)
+/**
+ * 帧率诊断：每 5 秒把实测帧率与单帧渲染耗时写进日志。
+ *
+ * 为什么必须有：用户报「卡顿」时，可能是**对端编码跟不上**（帧率本身就只有 3fps），
+ * 也可能是**本端渲染太重**（帧率 30 但主线程被拷贝吃满）。两者修法完全不同，
+ * 没有这条日志就只能靠猜——上一轮就是这么走弯路的。
+ * 频率很低（5s 一行），不会自己造成卡顿。
+ */
+const FPS_WINDOW_MS = 5000
+let fpsWindowStart = 0
+let fpsWindowFrames = 0
+let drawCostMsTotal = 0
 
 /** 离屏 canvas 做 BGRA→RGBA 转换，避免每次分配新数组。 */
 const scratch = shallowRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; image: ImageData } | null>(null)
@@ -89,15 +101,39 @@ function pushFrame(frame: RdFrame) {
   const s = ensureScratch(width, height)
   if (!s) return
 
-  const rgba = bgraToRgba(frame.bgra)
-  s.image.data.set(rgba)
+  const t0 = performance.now()
+  // 直接转进 ImageData 的底层缓冲：省掉「先建临时数组、再 set 拷一遍」的
+  // 每帧 8.3MB 拷贝（1080p）。见 bgraToRgbaInto 的性能表。
+  const target = s.image.data as Uint8ClampedArray
+  if (!bgraToRgbaInto(frame.bgra, target)) {
+    bgraToRgbaBytewise(frame.bgra, target)
+  }
   s.ctx.putImageData(s.image, 0, 0, 0, 0, width, height)
 
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   ctx.drawImage(s.canvas, 0, 0)
+  const cost = performance.now() - t0
+
   frameCount.value += 1
   lastFrameAt.value = Date.now()
+
+  // 帧率与渲染耗时统计（5 秒一次，见 FPS_WINDOW_MS 的说明）。
+  fpsWindowFrames += 1
+  drawCostMsTotal += cost
+  const now = performance.now()
+  if (fpsWindowStart === 0) fpsWindowStart = now
+  if (now - fpsWindowStart >= FPS_WINDOW_MS) {
+    const seconds = (now - fpsWindowStart) / 1000
+    const fps = fpsWindowFrames / seconds
+    const avgDraw = drawCostMsTotal / fpsWindowFrames
+    console.log(
+      `[rd] 帧率 ${fps.toFixed(1)}fps (${width}x${height})，单帧渲染 ${avgDraw.toFixed(2)}ms`,
+    )
+    fpsWindowStart = now
+    fpsWindowFrames = 0
+    drawCostMsTotal = 0
+  }
 }
 
 /** 清空画面（会话结束时用）。 */

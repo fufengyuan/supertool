@@ -10,7 +10,12 @@
  *    整条丢掉，鼠标的 100+ 则会让远端一滚到底。
  */
 import { describe, expect, it } from 'vitest'
-import { mapKeyboardEvent, wheelSteps } from '../services/remoteDesktop'
+import {
+  bgraToRgbaBytewise,
+  bgraToRgbaInto,
+  mapKeyboardEvent,
+  wheelSteps,
+} from '../services/remoteDesktop'
 
 /**
  * 引擎键名表，**直接从源码读**。
@@ -65,6 +70,57 @@ describe('引擎的 macOS 滚轮特例不能吞掉嵌入式路径', () => {
     expect(cfg, '滚轮特例的 cfg 没有排除 tauri-embed，嵌入式的步数会被乘 3 变成 3 像素').toContain(
       'not(feature = "tauri-embed")',
     )
+  })
+})
+
+/**
+ * 帧像素通道（BGRA → RGBA）。
+ *
+ * 这条通道每帧都要跑一遍，1080p 一帧 207 万像素。它坏了不是「报错」而是
+ * 「颜色不对」或「画面卡」——两种都很难从用户描述里定位，所以用断言钉死：
+ * 颜色顺序必须正确，且**不能**每帧分配新数组（那是卡顿的来源之一）。
+ */
+describe('BGRA→RGBA：颜色顺序正确，且不额外分配缓冲', () => {
+  /** 造一个只有 2 个像素的画面：纯红、纯蓝（BGRA 存储）。 */
+  function twoPixels() {
+    // 纯红 RGB(255,0,0) 在 BGRA 里是 [0,0,255,255]；
+    // 纯蓝 RGB(0,0,255) 在 BGRA 里是 [255,0,0,255]。
+    return new Uint8Array([0, 0, 255, 255, 255, 0, 0, 255])
+  }
+
+  it('写出 RGBA 顺序（红仍是红，蓝仍是蓝，不能红蓝互换）', () => {
+    const out = new Uint8ClampedArray(8)
+    expect(bgraToRgbaInto(twoPixels(), out)).toBe(true)
+    // 红：R=255,G=0,B=0,A=255
+    expect([...out.slice(0, 4)]).toEqual([255, 0, 0, 255])
+    // 蓝：R=0,G=0,B=255,A=255
+    expect([...out.slice(4, 8)]).toEqual([0, 0, 255, 255])
+  })
+
+  it('Uint32 快路径与逐字节慢路径结果完全一致', () => {
+    // 覆盖各种 alpha / 通道组合，避免掩码写错只在某些值上暴露。
+    const n = 64
+    const src = new Uint8Array(n * 4)
+    for (let i = 0; i < src.length; i++) src[i] = (i * 37 + 11) & 0xff
+    const fast = new Uint8ClampedArray(n * 4)
+    const slow = new Uint8ClampedArray(n * 4)
+    expect(bgraToRgbaInto(src, fast)).toBe(true)
+    bgraToRgbaBytewise(src, slow)
+    expect([...fast]).toEqual([...slow])
+  })
+
+  it('输出缓冲不够长时拒绝写入（返回 false，由调用方兜底）', () => {
+    expect(bgraToRgbaInto(twoPixels(), new Uint8ClampedArray(4))).toBe(false)
+  })
+
+  it('1080p 转换不新分配大数组（每帧分配 8.3MB 会直接拖慢主线程）', () => {
+    // 只看写法：函数体里不能出现 `new Uint8ClampedArray(` / `new Uint8Array(`。
+    // 一旦有人「顺手」改回返回新数组的实现，这条会失败。
+    const src = bgraToRgbaInto.toString()
+    expect(src).not.toMatch(/new Uint8ClampedArray\(/)
+    expect(src).not.toMatch(/new Uint8Array\(/)
+    // 同时也要求别再逐字节跑 4 次赋值（1/4 的循环次数是这次优化的核心）。
+    expect(src).not.toMatch(/i \+= 4/)
   })
 })
 

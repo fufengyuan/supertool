@@ -28,7 +28,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use librustdesk::tauri_embed::{
     self as embed, EmbedConnType as ConnType, EmbedSessionID as SessionID, EmbedEventSink,
@@ -260,10 +260,25 @@ impl FramePump {
             latest: latest.clone(),
             stop: stop.clone(),
         };
-        // 发送循环：每 FRAME_INTERVAL 取一次，没有新帧就跳过。
+        // 发送循环。
+        //
+        // 节拍用「睡到下一个截止时刻」而不是「睡固定 33ms」：
+        // 原写法是 `sleep(33ms)` → 取帧 → 发送，于是**每一帧都额外多出最多 33ms 延迟**
+        // （帧在 sleep 期间到达也要等这一觉睡完）。实测这是「鼠标动一下要等半拍」的来源。
+        // 改成睡到 `next_tick` 之后，帧一到的最坏等待仍是一帧间隔，但不会累积漂移；
+        // 同时 `on_frame` 是「覆盖」语义，睡过头的帧直接丢，不会排队补发。
         std::thread::spawn(move || {
+            let mut next_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(FRAME_INTERVAL);
+                next_tick += FRAME_INTERVAL;
+                let now = Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else {
+                    // 落后了（宿主机被挂起、或被别的线程饿过）：不要连续 burst 补发，
+                    // 直接对齐到当前时刻，避免「一次发十几帧」把前端和编码器一起压住。
+                    next_tick = now;
+                }
                 let frame = { latest.lock().ok().and_then(|mut slot| slot.take()) };
                 let Some(frame) = frame else { continue };
                 let expected = frame.width * frame.height * 4;
