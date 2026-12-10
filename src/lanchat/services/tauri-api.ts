@@ -188,10 +188,11 @@ export const api = {
   showFromTray: () => invoke<void>("lc_show_from_tray"),
   updateTrayAttention: (items: TrayAttentionItem[]) => invoke<void>("lc_update_tray_attention", { items }),
   quitApp: () => invoke<void>("lc_quit_app"),
-  // 局域网新消息的系统通知 + 提示音。与 CICD 部署成功通知同一实现路径
-  // （tray_notification.rs 的 play_notification_sound + notify_rust）。
-  notifyLanMessage: (fromName: string, content: string) =>
-    invoke<{ success: boolean }>("notify_lan_message", { fromName, content }),
+  // 告诉宿主「用户正在看哪个会话」，宿主据此跳过对当前会话的通知。
+  // 通知本身不再由前端发：局域网消息的后台监听在 Rust 侧（`lan_message_notify`），
+  // 不依赖聊天页是否挂载，所以前端这一份已经移除。
+  setActiveConversation: (conversationId: string) =>
+    invoke<void>("lc_set_active_conversation", { conversationId }),
 };
 
 

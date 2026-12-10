@@ -7,6 +7,18 @@ use lanchat_lib::types_export::*;
 use std::collections::HashMap;
 use tauri;
 
+/// 前端声明「用户当前正在看哪个会话」。
+///
+/// 只影响宿主侧的新消息通知：正在看的那个会话不再弹系统通知（眼前已经看到了），
+/// 其他会话照弹。传空串表示离开聊天界面，之后所有会话都会提醒。
+///
+/// 为什么要前端告诉宿主：通知的判断已经整个搬到宿主侧（`lan_message_notify`），
+/// 宿主并不知道用户此刻停在哪个会话上；而这个信息只有界面知道。
+#[tauri::command]
+pub fn lc_set_active_conversation(conversation_id: String) {
+    crate::lan_message_notify::set_active_conversation(conversation_id);
+}
+
 #[tauri::command]
 pub fn lc_refresh_update_proxy() -> Result<(), String> {
     lanchat_lib::outer::refresh_update_proxy_outer()

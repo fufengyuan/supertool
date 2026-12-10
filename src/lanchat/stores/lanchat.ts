@@ -82,49 +82,19 @@ export const useLanChatStore = defineStore("lanchat", () => {
     return !!selfMember && selfMember.muted !== true;
   });
 
-  // ===== 新消息的系统通知 + 提示音 =====
+  // ===== 新消息的提醒：由宿主（Rust）负责，这里只上报「用户在看的会话」=====
   //
-  // 与 CICD 部署成功通知同一实现路径（Rust 侧 tray_notification.rs 的
-  // play_notification_sound + notify_rust），所以表现、权限要求、失败降级都一致。
+  // 为什么不在前端弹通知：通知逻辑原先挂在这里，而这个 store 的 `initialize()`
+  // 由 LanChatApp 调用，LanChatApp 又是 `/messages` 的懒加载路由组件。
+  // 结果是「不进聊天页就永远不注册监听」，而通知的意义正是人不在那个页面的时候。
+  // 现在监听搬到了宿主（`tauri/src/lan_message_notify.rs`），开机即生效，
+  // 与界面在哪个页面无关。
   //
-  // 什么时候**不**弹：
-  // - 自己发的（sender 是本机）；
-  // - 系统消息（不是人写的，弹出来没有信息量）；
-  // - 当前正在看的那个会话（用户眼前已经看到了）；
-  // - 被免打扰的会话（这是用户明确的意图，尊重它）。
-  //
-  // 除此之外**一律弹且响铃**，包括窗口在前台的时候。理由见下面 `api.notifyLanMessage` 处。
-  //
-  // 节流：一屏里连收十几条时逐条弹会把通知中心刷爆。按会话合并，2 秒窗口内只弹一次，
-  // 正文用最新那条——用户要的是「谁在找我」，不是完整流水账。
-  const NOTIFY_THROTTLE_MS = 2000;
-  const notifyLastAt = new Map<string, number>();
-
-  function maybeNotifyIncoming(message: Message) {
-    if (message.message_type === "system") return;
-    if (message.sender_device_id && message.sender_device_id === profile.value?.device_id) return;
-    if (message.conversation_id === activeConversationId.value) return;
-    // 免打扰：群聊的静音状态不在 conversation 上（单独查，见 refreshChannelMute），
-    // 这里只能读到已经查过的那个会话。没查过的会话按不静音处理——宁可多弹一次，
-    // 也不要因为漏查而让用户错过消息。
-    if (channelMutedByConversation.value[message.conversation_id] === true) return;
-
-    const now = Date.now();
-    const last = notifyLastAt.get(message.conversation_id) ?? 0;
-    if (now - last < NOTIFY_THROTTLE_MS) return;
-    notifyLastAt.set(message.conversation_id, now);
-
-    const peer = peers.value.find((p) => sameDeviceId(p.device_id, message.sender_device_id));
-    const name = peer?.nickname || "局域网联系人";
-    const body = message.message_type === "file"
-      ? "发来了一个文件"
-      : message.message_type === "voice"
-        ? "发来一条语音"
-        : message.content;
-    // 一定响铃，与 CICD 部署通知一致。要静音用会话的免打扰——那是用户明确的意图；
-    // 「窗口在前台所以不响」是在替他猜，代价是漏掉消息。
-    void api.notifyLanMessage(name, body).catch((err) => {
-      console.warn("[lanchat] 系统通知发送失败", err);
+  // 前端只剩一个职责：告诉宿主用户此刻停在哪个会话上，那个会话不用弹。
+  // 其余判断（自己发的、系统消息、免打扰、节流）都在宿主侧做。
+  function reportActiveConversation() {
+    void api.setActiveConversation(activeConversationId.value).catch((err) => {
+      console.warn("[lanchat] 上报当前会话失败", err);
     });
   }
 
@@ -162,7 +132,6 @@ export const useLanChatStore = defineStore("lanchat", () => {
           }
         },
         onMessageReceived(message) {
-          maybeNotifyIncoming(message);
           appendOrUpdateMessage(message);
           latestIncomingMessage.value = message;
           if (message.conversation_id !== activeConversationId.value) {
@@ -1091,6 +1060,7 @@ export const useLanChatStore = defineStore("lanchat", () => {
     repairNetwork,
     setDebugEnabled,
     clearDebugLogs,
+    reportActiveConversation,
   };
 });
 

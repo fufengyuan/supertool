@@ -345,14 +345,14 @@ pub fn show_lan_message_notification(from_name: &str, content: &str) {
 ///
 /// 系统通知只显示一两行，所以先按**字符**截断再处理换行：按字节截断会把一个汉字切成
 /// 半个码点（`&s[..120]` 遇到多字节边界直接 panic），而按字符截断永远落在边界上。
-fn lan_message_preview(content: &str) -> String {
+pub(crate) fn lan_message_preview(content: &str) -> String {
     // `chars().take(120)` 之后再 replace 是有意的：先截断再替换换行，
     // 替换出来的空格不会占掉本该留给正文的字符预算。
     content.chars().take(120).collect::<String>().replace(['\n', '\r'], " ")
 }
 
 /// 通知标题里的人名。空名字退回一个通用称呼，否则通知会以「: 正文」开头。
-fn lan_message_sender(from_name: &str) -> &str {
+pub(crate) fn lan_message_sender(from_name: &str) -> &str {
     let trimmed = from_name.trim();
     if trimmed.is_empty() {
         "局域网联系人"

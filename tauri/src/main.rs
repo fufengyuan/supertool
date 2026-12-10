@@ -5,6 +5,7 @@ mod acme_renew;
 mod auto_backup;
 mod commands;
 mod embedded_web;
+mod lan_message_notify;
 mod system_logger;
 mod tray_notification;
 #[cfg(test)]
@@ -672,6 +673,9 @@ fn main() {
             // 否则 notify-rust 会拿 "use_default" 去模糊查 LaunchServices，被匹配成
             // 机器上某个无关应用（本机实测匹配到豆包），通知以别人的名义弹出。
             crate::tray_notification::init_notification_identity();
+            // 后台监听局域网新消息并直接发系统通知。
+            // 不能指望前端：聊天页是懒加载路由，不进那个页面就收不到事件。
+            crate::lan_message_notify::start_lan_message_listener(app.handle());
             // 启动后台通知检查定时器（每 5 分钟检查到期任务）
             crate::tray_notification::start_notification_timer(app.handle().clone());
 
@@ -1263,6 +1267,7 @@ fn main() {
             commands::localsend::localsend_send_folder,
             commands::localsend::localsend_send_text,
             // ===== lanchat（移植自 DumKing/lanchat，112 个命令）=====
+            commands::lanchat_bridge::lc_set_active_conversation,
             commands::lanchat_bridge::lc_refresh_update_proxy,
             commands::lanchat_bridge::lc_get_platform_info,
             commands::lanchat_bridge::lc_get_face_monitor_status,
