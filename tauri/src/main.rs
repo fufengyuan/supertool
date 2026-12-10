@@ -308,6 +308,31 @@ fn main() {
         }
     }
 
+    // ── --check-hwcodec-config 模式：硬件编解码探测子进程 ──
+    //
+    // 引擎的 `scrap::hwcodec::start_check_process` 会 `Command::new(current_exe)
+    // .arg("--check-hwcodec-config")` 拉起第二个自己，由它在**干净进程**里枚举
+    // VideoToolbox 的可用编解器，再经 IPC 把结果交回主进程。
+    //
+    // 这个分支必须存在，且必须**早于 single_instance 插件**：否则子进程会被
+    // 单实例插件判定为「重复启动」，聚焦一下主窗口就以 0 退出，一个编码器都探测不到。
+    // 后果是 `HwCodecConfig` 始终为空 → `h265_useable` 恒 false → hwcodec 编进二进制
+    // 也永远不生效（实测日志只有一条 `Check hwcodec config, exit with: exit status: 0`）。
+    //
+    // 顺序同 `core_main`：set_app_name 必须先于 global_init，因为 app name 决定
+    // 配置目录与 IPC socket 路径，两者都在初始化时解析并缓存。
+    if args.iter().any(|a| a == "--check-hwcodec-config") {
+        commands::rustdesk_bridge::init_engine_app_name();
+        if !librustdesk::tauri_embed::global_init() {
+            eprintln!("[check-hwcodec-config] global_init 失败");
+            std::process::exit(1);
+        }
+        // `hwcodec_process` 自带 `#[tokio::main]`，是同步函数（内部自建 runtime），
+        // 不要在这里 block_on，否则会「runtime 里套 runtime」。
+        librustdesk::ipc::hwcodec_process();
+        std::process::exit(0);
+    }
+
     tauri::Builder::default()
         // ★ 必须**第一个**注册：第二个实例启动时由它检测到已有实例、把参数转发过去
         //   然后直接退出，避免后续插件/窗口/后台服务被初始化第二次

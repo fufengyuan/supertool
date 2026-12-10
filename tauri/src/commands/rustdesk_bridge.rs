@@ -61,6 +61,15 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// `~/Library/Preferences/com.carriez.RustDesk/` 与 `/tmp/RustDesk-<uid>/ipc`。
 const APP_NAME: &str = "SuperToolRD";
 
+/// 只设置 app name，不做 `global_init`。
+///
+/// 供 `main()` 的 `--check-hwcodec-config` 探测子进程复用：那里要先设 name 再
+/// `global_init`，但不想连带 `start_server`。与 [`init_engine`] 共用同一常量，
+/// 避免两处 app name 漂移导致子进程写到别的配置目录。
+pub fn init_engine_app_name() {
+    embed::set_app_name(APP_NAME);
+}
+
 /// 在 `setup` 里调用一次：设置独立 app name、初始化引擎、按需启动被控端。
 ///
 /// 顺序有硬要求：`set_app_name` 必须先于 `global_init`，因为 app name 决定配置目录
