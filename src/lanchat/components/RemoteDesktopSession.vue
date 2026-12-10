@@ -14,8 +14,9 @@
  */
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { NButton, NSelect, NSpin, NTag, NText } from 'naive-ui'
+import { NButton, NSpin, NTag, NText } from 'naive-ui'
 import RemoteDesktopCanvas from './RemoteDesktopCanvas.vue'
+import SvgIcon from '../../components/ui/SvgIcon.vue'
 import {
   RdSession,
   setImageQuality,
@@ -35,6 +36,8 @@ const emit = defineEmits<{
 }>()
 
 const canvas = ref<InstanceType<typeof RemoteDesktopCanvas> | null>(null)
+/** 会话窗口根节点：判断键盘焦点是否落在会话内（见 keyDownHandler）。 */
+const overlayRef = ref<HTMLElement | null>(null)
 /** 画面缩放比，由画布组件算出（对端分辨率先进容器）。 */
 const canvasScale = ref(0)
 /** 对端分辨率，用于底栏角标。 */
@@ -52,10 +55,10 @@ const lastMessage = ref<string>('')
  * 编码器，画面是块的（用户报的「糊」）。切档立即生效，不需要重连。
  */
 const quality = ref<RdImageQualityTier>('best')
-const qualityOptions: { label: string; value: RdImageQualityTier }[] = [
-  { label: '高清', value: 'best' },
-  { label: '标准', value: 'balanced' },
-  { label: '流畅', value: 'low' },
+const qualityOptions: { label: string; value: RdImageQualityTier; hint: string }[] = [
+  { label: '高清', value: 'best', hint: '码率 1.5 倍，画面最清楚，占用带宽最高' },
+  { label: '标准', value: 'balanced', hint: '码率 0.67 倍，画质与带宽折中' },
+  { label: '流畅', value: 'low', hint: '码率 0.5 倍，弱网优先保证不卡' },
 ]
 const qualityBusy = ref(false)
 
@@ -589,6 +592,13 @@ function onBeforeInput(e: Event) {
 onMounted(async () => {
   keyDownHandler = (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || showPasswordPrompt.value || show2faPrompt.value) return
+    // 只在自己有焦点时响应。
+    //
+    // 这个会话现在挂在 App.vue（router-view 之外），路由怎么切都不卸载——好处是
+    // 缩成小窗去别的页面，连接还在。代价是全局 Escape 会一直挂着：用户在别的页面
+    // 按 Esc 关弹窗，会顺手把远控也断掉。所以要求焦点在会话窗口内。
+    const overlay = overlayRef.value
+    if (!overlay || !overlay.contains(document.activeElement)) return
     // 小窗时 Escape 先还原，而不是直接断开——用户按 Escape 的意图大概率是「退出小窗」，
     // 直接断会话会把他的操作变成一次意外终止。
     if (minimized.value) {
@@ -612,6 +622,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
+    ref="overlayRef"
     class="rd-overlay"
     :class="{ 'rd-overlay-minimized': minimized }"
     :style="minimized ? { left: `${minimizedPos.left}px`, bottom: `${minimizedPos.bottom}px` } : undefined"
@@ -648,16 +659,24 @@ onBeforeUnmount(() => {
               {{ d.width }}×{{ d.height }}
             </NButton>
           </template>
-          <!-- 画质档位：引擎默认 balanced（码率系数 0.67），1080P 下会糊。 -->
-          <NSelect
-            v-model:value="quality"
-            class="rd-quality"
-            size="small"
-            :options="qualityOptions"
-            :disabled="!isConnected || qualityBusy"
-            :consistent-menu-width="false"
-            @update:value="applyQuality"
-          />
+          <!-- 画质档位：写成平铺按钮，不用 NSelect。
+               原因（实测）：naive-ui 的 Select 菜单由 VFollower 渲染到 body，
+               而 VFollower 默认**不挂 z-index**；本遮罩 `.rd-overlay` 是 z-index:3000，
+               于是下拉菜单整个被压在遮罩下面——点得到、看不见，表现就是「点了没反应」。
+               三个档位平铺出来既躲开层级问题，也让用户一眼看到有哪些选择。 -->
+          <div class="rd-quality-group" role="group" aria-label="画质">
+            <NButton
+              v-for="opt in qualityOptions"
+              :key="opt.value"
+              size="small"
+              secondary
+              class="rd-q"
+              :class="{ 'rd-q-active': quality === opt.value }"
+              :disabled="!isConnected || qualityBusy"
+              :title="opt.hint"
+              @click="applyQuality(opt.value)"
+            >{{ opt.label }}</NButton>
+          </div>
           <!-- 1:1 原始像素：彻底消除缩放带来的模糊，代价是要滚动。 -->
           <NButton
             size="small"
@@ -670,7 +689,16 @@ onBeforeUnmount(() => {
           <span v-if="zoomPercent" class="rd-zoom">{{ zoomPercent }}%</span>
         </template>
         <NButton v-if="minimized" size="small" secondary @click="minimized = false">还原</NButton>
-        <NButton v-else size="small" secondary @click="minimized = true">缩小</NButton>
+        <!-- 「缩小」是回到其他功能的唯一入口。纯文字小按钮夹在一排控件里实测被直接漏看，
+             所以给它实心主色 + 图标 + 悬停提示：icon 负责「一眼看到」，title 负责「看懂」。 -->
+        <NButton
+          v-else
+          size="small"
+          secondary
+          class="rd-minimize"
+          title="收成小窗，继续用 SuperTool 的其他功能（Esc 也可以还原）"
+          @click="minimized = true"
+        ><SvgIcon name="shrinkWindow" size="15" /> 缩小</NButton>
         <NButton size="small" secondary @click="close">断开</NButton>
       </div>
     </header>
@@ -888,6 +916,45 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
 }
 
+/* 「缩小」用自带配色，不依赖主题：本组件已搬到 App.vue（router-view 之外），
+   离开了 LanChatApp 的 NConfigProvider，`type="primary"` 会退回 naive-ui 默认绿，
+   压在深色顶栏上既突兀又和应用主色不一致。这里直接写死一套亮色，主题怎么换都成立。 */
+.rd-minimize {
+  font-weight: 600;
+  color: #0b1220;
+  background: #7db4ff;
+  border-color: #7db4ff;
+}
+
+.rd-minimize:hover {
+  color: #0b1220;
+  background: #a3caff;
+  border-color: #a3caff;
+}
+
+/* 画质档位：当前档实心高亮，其余描边。同样不依赖主题。 */
+.rd-q {
+  color: #c8d7f0;
+  border-color: #ffffff33;
+}
+
+.rd-q-active,
+.rd-q-active:hover {
+  color: #0b1220;
+  background: #7db4ff;
+  border-color: #7db4ff;
+  font-weight: 600;
+}
+
+/* 画质按钮组：三档平铺，当前档高亮。
+   不用下拉框是因为 naive-ui 的菜单挂在 body 且默认无 z-index，会被本遮罩压住
+   （见模板里的说明）。 */
+.rd-quality-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 /* 缩放比例常驻顶栏：让用户随时知道画面不是 1:1。 */
 .rd-zoom {
   padding: 2px 8px;
@@ -896,12 +963,6 @@ onBeforeUnmount(() => {
   color: #c8d7f0;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-}
-
-/* 画质下拉，和 .rd-zoom 同级的小控件。宽度固定，避免切换档位时工具条跳动。 */
-.rd-quality {
-  width: 92px;
-  font-size: 12px;
 }
 
 /* ── 悬浮小窗 ────────────────────────────────────────────────────────────

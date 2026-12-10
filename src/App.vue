@@ -12,6 +12,15 @@
       <ToolCommandPalette ref="toolPaletteRef" />
       <!-- 首次启动：未配置 AI 模型时全屏引导 -->
       <FirstRunWizard v-if="showFirstRun" @done="onFirstRunDone" />
+      <!-- 远控会话：必须渲染在 router-view 之外。
+           会话原先挂在 /messages 页面里，而那个页面没有 keep-alive，切到其他功能
+           就被卸载 → onBeforeUnmount 里 disconnect() → 小窗消失、连接断开，回到
+           消息页也找不回来。放在这里，路由怎么切都不影响正在进行的远控。 -->
+      <RemoteDesktopSession
+        v-if="remoteDesktopPeer"
+        :peer="remoteDesktopPeer"
+        @close="remoteDesktopStore.close()"
+      />
     </template>
     <!-- 启动过渡页：等 webview 初始化（菜单监听器注册等）完成后淡出 -->
     <Transition name="splash-fade">
@@ -27,7 +36,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { getTauriAPI } from '@/utils/tauri-api'
 import ToastContainer from '@/components/ui/ToastContainer.vue'
@@ -39,11 +48,16 @@ import ToolCommandPalette from '@/components/ToolCommandPalette.vue'
 import FloatingTodoPanel from '@/components/FloatingTodoPanel.vue'
 import FloatingAssistantPanel from '@/components/FloatingAssistantPanel.vue'
 import FirstRunWizard from '@/components/FirstRunWizard.vue'
+import RemoteDesktopSession from '@/lanchat/components/RemoteDesktopSession.vue'
+import { useRemoteDesktopStore } from '@/lanchat/stores/remoteDesktop'
 import { useAppStore } from '@/stores/appStore'
 import { useTheme } from '@/utils/theme'
 
 const isFloatingTodo = ref(false)
 const isFloatingAssistant = ref(false)
+// 远控会话：窗口渲染在 router-view 之外，路由切换不会拆掉正在进行的会话。
+const remoteDesktopStore = useRemoteDesktopStore()
+const remoteDesktopPeer = computed(() => remoteDesktopStore.peer)
 const { toggleTheme: toggleThemeSetting } = useTheme()
 const showAboutDialog = ref(false)
 // 启动引导：未配置 AI 模型时全屏弹出，帮助用户快速接入助手。

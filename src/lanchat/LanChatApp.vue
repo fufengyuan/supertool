@@ -58,7 +58,6 @@ import MonopolyRoomChat from "./components/MonopolyRoomChat.vue";
 import VisionModelCenter from "./components/VisionModelCenter.vue";
 import VisionPeoplePanel from "./components/VisionPeoplePanel.vue";
 import VisionRuntimeStatus from "./components/VisionRuntimeStatus.vue";
-import RemoteDesktopSession from "./components/RemoteDesktopSession.vue";
 import {
   getServerInfo,
   getHostPolicy,
@@ -78,6 +77,7 @@ import LocalSendPanel from "../views/lanshare/LocalSendPanel.vue";
 import SvgIcon from "../components/ui/SvgIcon.vue";
 import { DEFAULT_GROUP_ID, useLanChatStore } from "./stores/lanchat";
 import { useDesktopPetStore } from "./stores/desktopPet";
+import { useRemoteDesktopStore } from "./stores/remoteDesktop";
 import type { DesktopPetPackage, DesktopPetRegistrySnapshot, DesktopPetSettings, ExternalPushConfig, ExternalPushKind, PetPackageSource, PetStateKind, PetStatePlaybackConfig } from "./types/desktop-pet";
 import type { AdminAlertMode, AdminAlertPushPolicy, AdminDiscoMode, AdminNotification, AdminRemoteUpdate, AdminRemoteUpdateDispatchTarget, AdminRemoteUpdateProgress, AppVersionInfo, CallSignal, ChannelMember, Conversation, DesktopPetRuntimeState, GameFrame, Message, Nudge, Peer, PetAlertMode, PlatformInfo, PreviewMediaCacheInfo, PrivateChannelInvitePayload, QuickAlert, QuickAlertFeedback, QuickAlertTrustReset, SimulationMeta, TrayAttentionItem, UpdateCheckResult, UpdateGithubTokenInfo } from "./types/lanchat";
 import { DDZ_TURN_TIMEOUT_MS, canBeat, dealHands, evaluatePlay, isTurnTimedOut, playLabel, sortCards, turnRemainingSeconds, type DdzCard, type DdzPhase, type DdzPlay } from "./games/doudizhu";
@@ -355,6 +355,7 @@ const DEFAULT_CHANNEL_NOTICE = "欢迎来到频道，公告可以由超管维护
 const QUICK_ALERT_TRUST_RESET_ALL_TARGET = "__all__";
 const store = useLanChatStore();
 const desktopPetStore = useDesktopPetStore();
+const remoteDesktopStore = useRemoteDesktopStore();
 const {
   settings: desktopPetSettings,
   packages: desktopPetPackages,
@@ -958,23 +959,22 @@ const selectedPeerDetail = computed(() => peers.value.find((peer) => sameDeviceI
 // ===== 远程控制（RustDesk 引擎）=============================================
 // 桌面专属：帧走 Tauri Channel，Web 模式下没有这个能力，入口直接不渲染。
 const remoteDesktopAvailable = computed(() => isTauri());
-/** 正在远控的设备。null 表示没有会话。 */
-const remoteDesktopPeer = ref<Peer | null>(null);
 
 /**
  * 打开远控窗口。
  *
+ * 会话状态存在 store 里、窗口渲染在 `App.vue`（router-view 之外）——本页没有被
+ * keep-alive 缓存，切走就卸载；会话挂在本页会被连带拆掉，连接随之中断。
+ * 这就是「缩成小窗换个功能回来就没了」的根因。
+ *
  * 传整个 peer 而不是只传 address：会话窗口要显示设备名，而且后面可能要按
  * device_id 做「同一台设备只允许一个会话」之类的约束。
+ * `open` 内部已经拦了离线设备，这里不再重复判断。
  */
 function openRemoteDesktop(peer: Peer) {
-  if (!peer.online) return;
-  remoteDesktopPeer.value = peer;
+  remoteDesktopStore.open(peer);
 }
 
-function closeRemoteDesktop() {
-  remoteDesktopPeer.value = null;
-}
 
 /**
  * 本机被控端状态（RustDesk 引擎）。
@@ -2346,6 +2346,10 @@ onMounted(async () => {
   appVersionInfo.value = await api.getAppVersionInfo().catch(() => null);
   updateGithubTokenInfo.value = await api.getUpdateGithubTokenInfo().catch(() => null);
   await store.initialize();
+  // 首次进入聊天页就上报当前会话，宿主不必等用户切换会话才知道。
+  syncActiveConversationForNotify();
+  // 窗口切到后台/从后台回来时也要更新：人离开窗口就该对当前会话也提醒。
+  window.addEventListener("visibilitychange", syncActiveConversationForNotify);
   await initializeLeaderboardPersistence();
   await restoreSavedSuperAdminSession();
   previewMediaCacheInfo.value = await api.getPreviewMediaCacheInfo().catch(() => null);
@@ -2417,6 +2421,9 @@ onMounted(async () => {
   }
 });
 onUnmounted(() => {
+  // 离开聊天页：告诉宿主我不在看任何会话，之后所有消息都该提醒。
+  window.removeEventListener("visibilitychange", syncActiveConversationForNotify);
+  void api.setActiveConversation("").catch(() => {});
   unlistenChatDragDrop?.();
   unlistenChatDragDrop = null;
   rdIncomingUnlisten?.();
@@ -2522,11 +2529,33 @@ watch(() => activeConversationId.value, () => {
   visibleMessageEnd.value = activeMessages.value.length;
   void scrollActiveChatToBottom();
 });
+
+/**
+ * 上报表「用户是否正停在聊天会话上」。
+ *
+ * 只有真的在聊天区、且窗口可见时才上报会话 id；其他情况一律上报空串，
+ * 让宿主对所有会话都提醒。判断放在这里而不是宿主的理由：宿主不知道用户
+ * 在看哪个界面，只知道消息在哪个会话里。
+ */
+function syncActiveConversationForNotify() {
+  const viewing = activeSection.value === "chat"
+    && typeof document !== "undefined"
+    && document.visibilityState === "visible";
+  if (viewing) {
+    store.reportActiveConversation();
+  } else {
+    // 空串 = 我不在看任何会话，全都该提醒。
+    void api.setActiveConversation("").catch(() => {});
+  }
+}
 watch(activeSection, (section) => {
   if (section === "chat") {
     void scrollActiveChatToBottom();
   }
+  syncActiveConversationForNotify();
 });
+
+watch(activeConversationId, syncActiveConversationForNotify);
 watch(activeRoomChatMessages, async () => {
   await nextTick();
   if (roomChatPane.value) {
@@ -10957,12 +10986,6 @@ async function closeWindow() {
             </div>
           </div>
         </NModal>
-        <!-- 远程控制会话（全屏遮罩）。桌面专属，v-if 保证 Web 模式永不渲染。 -->
-        <RemoteDesktopSession
-          v-if="remoteDesktopPeer"
-          :peer="remoteDesktopPeer"
-          @close="closeRemoteDesktop"
-        />
       </NMessageProvider>
   </NConfigProvider>
 </template>
