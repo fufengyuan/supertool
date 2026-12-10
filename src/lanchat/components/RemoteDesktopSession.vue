@@ -38,6 +38,8 @@ const emit = defineEmits<{
 const canvas = ref<InstanceType<typeof RemoteDesktopCanvas> | null>(null)
 /** 会话窗口根节点：判断键盘焦点是否落在会话内（见 keyDownHandler）。 */
 const overlayRef = ref<HTMLElement | null>(null)
+/** 画面区：打开会话时主动聚焦，否则键盘（含 Esc）在这之前不生效。 */
+const stageRef = ref<HTMLElement | null>(null)
 /** 画面缩放比，由画布组件算出（对端分辨率先进容器）。 */
 const canvasScale = ref(0)
 /** 对端分辨率，用于底栏角标。 */
@@ -608,6 +610,9 @@ onMounted(async () => {
     close()
   }
   window.addEventListener('keydown', keyDownHandler)
+  // 打开会话就把焦点放到画面区：键盘转发与 Esc 都依赖焦点在这里。
+  // 光靠用户点一下画面才聚焦是不够的——刚连上时按 Esc 会毫无反应。
+  void nextTick(() => stageRef.value?.focus())
   await connect()
 })
 
@@ -712,6 +717,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div
+      ref="stageRef"
       class="rd-stage"
       tabindex="0"
       @mousemove="onMouseMove"
