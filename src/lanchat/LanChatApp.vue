@@ -11547,6 +11547,13 @@ async function closeWindow() {
   line-height: 1.68 !important;
   border-radius: 14px !important;
   font-size: 13.5px !important;
+  /* 2026-12-13: 短消息（如 "111"）被拆成多行。
+     根因：文本 p 的 overflow-wrap:anywhere 把 min-content 压到 1 个字符，
+     而 .message-stack 是 shrink-to-fit 的 grid，宽度被同排 message-meta
+     （昵称+时间，nowrap）限制到约 58px，气泡内容区只剩 ~14px → 逐字符折行。
+     给气泡一个下限，短消息完整显示在单行；超长无空格串仍由 anywhere 正常折行。
+     实测：min-width 下 "111" 1 行，超长 URL 3 行不溢出。 */
+  min-width: 72px !important;
 }
 
 /* 2) 消息之间留呼吸感 */
