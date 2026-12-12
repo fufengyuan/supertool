@@ -1,8 +1,7 @@
 # 局域网远程控制（RustDesk 引擎）
 
-> 状态：**第二阶段完成**（引擎接入 + 桥接层 + 编译验证通过）
-> 第三阶段（界面）未开始
-> 最后更新：2026-12-08
+> 状态：**第三阶段完成**（引擎接入 + 桥接层 + 界面 + 编译验证通过）
+> 最后更新：2026-12-11
 
 在「消息」页的局域网设备卡片上提供「远程控制」入口，点击后看到对端屏幕并操作鼠标键盘。
 **只走局域网**，不需要公网穿透、不需要自建 relay 服务器。
@@ -207,6 +206,17 @@ EMBED_SMOKE_PORT=29116 ./target/debug/examples/embed_smoke client --mouse   # �
   **adhoc 签名每次打包身份都变，授权会失效**。见下一节「签名身份」。
 - **未签名分发**：`~/Library/Preferences/com.carriez.SuperToolRD/` 是明文配置，暂无敏感信息
 
+### P3 硬化进展（2026-12-11 起，一步一步做）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 公网 rendezvous 噪声硬化 | 代码已改 + 已进 7.111.1 包，待实机验证 LAN 直连 | `tauri_embed::start_server` 在 `custom-rendezvous-server` 未设置时写 `127.0.0.1`，杜绝后台连 `rs-ny.rustdesk.com` 的无效探测；不碰 LAN 直连（29116 与 direct-server 独立）。不覆盖用户已有配置。 |
+| GPU 纹理直传 `RenderKind::Texture` | 未做 | macOS 下 `use_texture_render()` 恒 false（需 `feature=flutter`），接线要深度改 fork；当前 CPU 拷贝实测 1.93ms/帧，收益不足，暂不做。 |
+| 裁 webrtc | 未做 | 需给 RD 源码加 cfg 门控，属 fork 增量，风险高，暂不做。 |
+| 多会话焦点 `rd_set_cur_session` | 未做 | 单会话场景用不到，多开远控窗口时再补。 |
+| Web 端 rd dispatch | 不做 | GUI 专属（`Channel` 在 Web 模式不存在），对齐 AGENTS.md 边界。 |
+| 签名/公证/开机自启 | 未做 | 第四阶段；签名公证需 Apple 开发者账号、属对外不可逆操作，须用户确认后再动。 |
+
 ### 签名身份（决定权限能不能长期记住）
 
 系统记账看的是「签名身份」，不是文件路径：
@@ -238,7 +248,6 @@ allow prompting`）。实测自签证书签的 App 调用它仍返回 `false` �
 - **GPU 纹理直传**：未接线，当前走 CPU 拷贝（PixelBuffer）。1080p 每帧 8.3MB，CPU 占用可接受
 
 ### 已知缺陷（vendored 依赖，本轮未修）
-
 - **抓屏探测的 `Drop` 没有超时**。`probe_screen_capture` 结束时丢弃 `scrap` 的 capturer，
   而 `libs/scrap/src/quartz/capturer.rs:97` 的 `Drop` 会 `loop { sleep(30ms) }` 等流的
   `Stopped` 回调，**没有任何超时或退出条件**。实测这条回调总会到达（0.18s～1.7s 内返回），
@@ -285,9 +294,9 @@ allow prompting`）。实测自签证书签的 App 调用它仍返回 `false` �
 RustDesk 是 **AGPL-3.0**。把它编进 SuperTool 后，整个产品必须按 AGPL-3.0 分发，并按
 §13 向网络使用者提供完整源码。
 
-- 仓库根 `LICENSE` 需改为 AGPL-3.0
-- 历史 MIT 版本保留声明于 `LICENSES/`
+- 仓库根 `LICENSE` 已改为 AGPL-3.0（2026-12-11）
+- 历史 MIT 版本保留声明于 `LICENSES/MIT.txt`
 - `third_party/rustdesk/LICENCE` 保留上游原文
-- README 需加「上游 RustDesk (AGPL-3.0)」署名与源码获取方式
+- README.md / README_CN.md 已加「上游 RustDesk (AGPL-3.0)」署名与源码获取方式
 
-**这一项尚未完成**，发布前必须处理。
+**此项已完成**，发布前合规阻塞已消除（2026-12-11）。

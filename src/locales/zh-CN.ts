@@ -452,7 +452,7 @@ export default {
     nativeApiOnly: '更新功能仅在原生环境中可用',
     updateDownloaded: '更新已下载，请点击"安装并重启"',
     license: '许可证',
-    copyright: 'Copyright © 2024 fufengyuan',
+    copyright: 'Copyright © 2026 fufengyuan',
   },
 
   // 更新对话框

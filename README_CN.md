@@ -355,4 +355,10 @@ stool backup export           # 导出所有数据
 
 ## 许可证
 
-MIT License — 详见 [LICENSE](LICENSE)
+AGPL-3.0 — 详见 [LICENSE](LICENSE)。历史 MIT 许可文本保留在 [LICENSES/MIT.txt](LICENSES/MIT.txt)。
+
+本产品内嵌 [RustDesk](https://github.com/rustdesk/rustdesk) 作为局域网远程控制引擎。RustDesk 采用 **GNU Affero 通用公共许可证 v3.0（AGPL-3.0）**；按其条款，合并后的作品同样以 AGPL-3.0 分发，通过网络使用本产品的用户有权获取相应源码。
+
+- 上游 RustDesk：https://github.com/rustdesk/rustdesk （AGPL-3.0，见 [third_party/rustdesk/LICENCE](third_party/rustdesk/LICENCE)）
+- 本 fork 的改动与上游同步说明：[third_party/rustdesk/UPSTREAM.md](third_party/rustdesk/UPSTREAM.md)
+- 本产品完整对应源码：与提供本构建的仓库同源获取；网络用户可通过下载页随附的源码链接取得。

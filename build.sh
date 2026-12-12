@@ -165,6 +165,30 @@ locate_macos_app() {
     return 1
 }
 
+# ─── 交付物版本一致性校验（2026-12-11 事故后加）───
+# 事故：交叉编译 arm64 时 pkg 误选了 target/release/bundle/macos/ 下上一次 native 构建的
+# 旧 .app，打出「文件名 7.111.1、内容 7.110.7」的包，用户装完版本号和许可证都是旧的。
+# 这里在选中 .app 后核对 Info.plist 短版本号必须等于 package.json 的 VERSION，
+# 不符立即失败，绝不再交付名实不符的包。
+verify_app_version() {
+    local app="$1"
+    local plist="${app}/Contents/Info.plist"
+    if [ ! -f "$plist" ]; then
+        echo "❌ 版本校验失败：找不到 $plist"; return 1
+    fi
+    local built
+    built=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || echo "")
+    if [ "$built" != "$VERSION" ]; then
+        echo "❌ 版本校验失败：选中的 .app 是 $built，但本次要打的是 $VERSION"
+        echo "   app: $app"
+        echo "   这通常意味着选中了旧构建产物（交叉编译时 target/release/bundle/ 下的残留）。"
+        echo "   请确认 tauri build 用的是 --target 对应目录，且没有被 fallback 到 native 产物。"
+        return 1
+    fi
+    echo "✅ 版本校验通过：.app = $built = VERSION $VERSION"
+    return 0
+}
+
 # ─── macOS: 本地自签证书身份（比 adhoc 稳定）───
 #
 # 为什么从 adhoc 换成自签证书（2026-12-09 实测）：
@@ -379,6 +403,19 @@ build_macos_all() {
     build_cli "$arch"
     tauri_build "$arch"
 
+    # FIX 2026-12-11: 下方 pkg 打包用 target_flag 决定去哪个 bundle 目录找 .app。
+    # 此前这里从未定义 target_flag，导致 `if [ -n "$target_flag" ]` 恒为假，
+    # pkg 永远选中 target/release/bundle/macos/ 下的旧 app（交叉编译时那是上一次 native
+    # 构建的残留），打进旧二进制与新文件名不符的包。与 tauri_build 保持同一判据。
+    local target_flag=""
+    if [ "$arch" != "native" ] && [ "$arch" != "all" ]; then
+        if [ "$arch" = "x64" ] || [ "$arch" = "x86_64" ]; then
+            target_flag="--target x86_64-apple-darwin"
+        elif [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then
+            target_flag="--target aarch64-apple-darwin"
+        fi
+    fi
+
     mkdir -p "$PKG_OUTPUT"
 
     # 清理上次打包残留的临时 DMG 文件（rw.*.dmg 是 create-dmg 的临时文件）
@@ -423,6 +460,7 @@ build_macos_all() {
         echo "❌ .app bundle not found"; return
     fi
     echo "📱 Found app: $APP_PATH"
+    verify_app_version "$APP_PATH" || return
 
     # 最终交付物校验：app bundle 内嵌的 CLI 必须与目标架构一致。
     # tauri.conf.json 的 resources 把 ../target/release/stool 打进
@@ -775,6 +813,7 @@ build_pkg_one() {
         echo "❌ .app bundle not found"; exit 1
     fi
     echo "📱 Found app: $APP_PATH"
+    verify_app_version "$APP_PATH" || exit 1
 
     # 关键：linker-signed 让本地网络权限永久失效（详见 resign_adhoc 注释）。
     # 必须在 pkgbuild 之前重签，否则装到用户机器上的仍是无效签名。

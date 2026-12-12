@@ -104,6 +104,12 @@ async function mountSession() {
   return w
 }
 
+/** 等一个宏任务：可打印字符的 keydown 发送被推迟到 setTimeout(0)（为让 compositionstart 抢断）。 */
+async function flushMacros() {
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  await nextTick()
+}
+
 describe('画质档位：平铺按钮，点一下就切', () => {
   beforeEach(() => {
     setImageQuality.mockClear()
@@ -290,7 +296,7 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     ;(document.activeElement ?? document.body).dispatchEvent(
       new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
     )
-    await nextTick()
+    await flushMacros()
     expect(sendText).toHaveBeenCalledWith('b')
     // 焦点自愈：下一次按键要有落点，否则输入法与粘贴还是用不了。
     expect(document.activeElement).toBe(sink)
@@ -333,7 +339,7 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
       cancelable: true,
     })
     sink.dispatchEvent(ev)
-    await nextTick()
+    await flushMacros()
     // 旧行为是「焦点在中转框就把字符交给 input 事件」，但那条通道一旦失灵
     // （右键菜单、选词、输入法、隐藏文本框在 WebView 里的差异），字母数字符号就
     // 永久打不进去，而回车/退格/粘贴走键码通道照常工作——用户看到的就是
@@ -353,7 +359,7 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     sink.dispatchEvent(
       new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true, cancelable: true }),
     )
-    await nextTick()
+    await flushMacros()
     expect(sendText).toHaveBeenCalledTimes(1)
 
     // 不 preventDefault 的真实后果：浏览器确实会把这个字符插进中转框并触发 input。
@@ -393,6 +399,58 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     w.unmount()
   })
 
+  it('拼音 keydown 后 compositionstart 到达：拼音字母不发送，只发中文（主控端输入法时序修复）', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+
+    // 模拟那台主控端：拼音字母 keydown 的 isComposing=false、keyCode 非 229。
+    // 老代码会在 keydown 当下把 n/i/h/a/o 当英文发出去——正是日志里的现象。
+    for (const ch of ['n', 'i', 'h', 'a', 'o']) {
+      sink.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          code: `Key${ch.toUpperCase()}`,
+          key: ch,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    }
+    // 输入法组合开始（真实输入法在几毫秒后才派发，这里紧接着模拟）。
+    sink.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    await flushMacros()
+    // 关键：拼音字母一个都不能发出去。
+    expect(sendText).not.toHaveBeenCalled()
+
+    // 上屏中文：compositionend 发中文，待发的拼音已被取消。
+    sink.value = '你好'
+    const endEvt = new CompositionEvent('compositionend', { bubbles: true })
+    Object.defineProperty(endEvt, 'data', { value: '你好' })
+    sink.dispatchEvent(endEvt)
+    await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendText).toHaveBeenLastCalledWith('你好')
+    w.unmount()
+  })
+
+  it('compositionend 时 value 还没同步，用事件 data 兜底也能上屏（远端机器输入法时序差异）', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+
+    // 某些输入法/内核：compositionend 先到，textarea.value 仍是空的。
+    // 此时只能用 CompositionEvent.data 取到上屏文本——否则中文整段丢失。
+    // （happy-dom 不实现 data 属性，手动补上以模拟真实浏览器行为。）
+    sink.value = ''
+    const endEvt = new CompositionEvent('compositionend', { bubbles: true })
+    Object.defineProperty(endEvt, 'data', { value: '中文' })
+    sink.dispatchEvent(endEvt)
+    await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendText).toHaveBeenLastCalledWith('中文')
+    w.unmount()
+  })
+
   it('连打多个字符时回显按顺序逐个配对，不会互相吞掉', async () => {
     const w = await mountSession()
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
@@ -405,7 +463,7 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
         new KeyboardEvent('keydown', { code, key: ch, bubbles: true, cancelable: true }),
       )
     }
-    await nextTick()
+    await flushMacros()
     expect(sendText).toHaveBeenCalledTimes(3)
 
     // 回显随后逐个到达。若用「只记最后一个字符」的实现，第二个 a 会被漏判。

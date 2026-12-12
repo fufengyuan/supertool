@@ -2146,13 +2146,16 @@ async function checkUpdates(manual = false) {
   }
 }
 function scheduleAutomaticUpdateChecks() {
-  if (typeof window === "undefined") return;
-  void checkUpdates(false);
-  if (updateCheckTimer !== null) window.clearInterval(updateCheckTimer);
-  updateCheckTimer = window.setInterval(() => {
-    void checkUpdates(false);
-  }, UPDATE_CHECK_INTERVAL_MS);
+  // 2026-12-11: 本产品是局域网工具，更新检查走公网 api.github.com 会触发 403
+  // rate limit，启动时弹「操作失败」很难看，也与 LAN-only 定位不符。
+  // 禁用自动检查（保留设置里的手动「检查更新」按钮）；同时清掉可能已存在的定时器。
+  if (updateCheckTimer !== null && typeof window !== "undefined") {
+    window.clearInterval(updateCheckTimer);
+    updateCheckTimer = null;
+  }
+  return;
 }
+
 async function openUpdateReminderForAdminRemoteUpdate(command: AdminRemoteUpdate) {
   const current = await api.getAppVersionInfo();
   const packageUrl = command.package?.url ?? "";

@@ -50,7 +50,7 @@
               <!-- License -->
               <div class="flex flex-col gap-1">
                 <p class="m-0 text-xs font-semibold uppercase text-base-content/60 tracking-wider">{{ $t('about.license') }}</p>
-                <p class="m-0 text-sm font-medium text-base-content">MIT License</p>
+                <p class="m-0 text-sm font-medium text-base-content">AGPL-3.0</p>
                 <p class="m-0 text-xs text-base-content/60">{{ $t('about.copyright') }}</p>
               </div>
 

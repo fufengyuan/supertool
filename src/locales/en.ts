@@ -452,7 +452,7 @@ export default {
     nativeApiOnly: 'Update feature is only available in native environment',
     updateDownloaded: 'Update downloaded, please click "Install & Restart"',
     license: 'License',
-    copyright: 'Copyright © 2024 fufengyuan',
+    copyright: 'Copyright © 2026 fufengyuan',
   },
 
   // Update dialog

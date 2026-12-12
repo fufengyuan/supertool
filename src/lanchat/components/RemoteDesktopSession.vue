@@ -42,6 +42,32 @@ const canvas = ref<InstanceType<typeof RemoteDesktopCanvas> | null>(null)
 const overlayRef = ref<HTMLElement | null>(null)
 /** 键盘中转框：真正接收 beforeinput / 输入法 / 粘贴的可编辑元素。 */
 const sinkRef = ref<HTMLTextAreaElement | null>(null)
+
+/**
+ * 输入法组合状态（2026-12-11 加固）。
+ *
+ * 不能只靠 keydown 的 `e.isComposing` / `keyCode === 229` 判断组合期：
+ * 实测有的输入法/内核在拼音组合的 keydown 上这两个标志都是 false，
+ * 于是拼音字母被当成普通英文直接 sendText 发走，中文永远上不了屏——
+ * 表现正是「输入结果只有英文拼音、似乎没调起输入法」。
+ * 自己维护 compositionstart→true / compositionend→false 才可靠。
+ */
+let composing = false
+/** keydown 待发字符的定时器：compositionstart 时全部取消，避免拼音字母当英文发出去。 */
+const pendingCharTimers: number[] = []
+
+function cancelPendingChars() {
+  for (const t of pendingCharTimers) clearTimeout(t)
+  pendingCharTimers.length = 0
+}
+
+function onCompositionStart(e?: CompositionEvent) {
+  composing = true
+  logCharForward('compositionstart', (e?.data as string) || '')
+  // 拼音第一键的 keydown 可能已登记了待发字符；组合既然已开始，就取消它，
+  // 让这几个拼音字母交给 compositionend 统一发中文，而不是拆成英文发出去。
+  cancelPendingChars()
+}
 /** 画面缩放比，由画布组件算出（对端分辨率先进容器）。 */
 const canvasScale = ref(0)
 /** 对端分辨率，用于底栏角标。 */
@@ -775,8 +801,9 @@ function onKeyDown(e: KeyboardEvent, fromWindow = false) {
   if (fromWindow && !isSessionInputActive()) return
   if (!shouldForwardInput()) return
   // 输入法组合期间的键不能转发：中文输入时按回车是「确认候选词」，
-  // 转发出去等于在对端凭空敲一次回车。keyCode 229 是 Safari/Chrome 的组合期标记。
-  if (e.isComposing || e.keyCode === 229) return
+  // 转发出去等于在对端凭空敲一次回车。keyCode 229 是 Safari/Chrome 的组合期标记，
+  // `composing` 是自维护的状态机（见上），覆盖那些不设 isComposing/229 的输入法。
+  if (composing || e.isComposing || e.keyCode === 229) return
   // 单独的修饰键：值已经记进 liveMods 了，但键本身不发给对端
   // （修饰位随每次按键作为标志位带上，单独发一份会和对方状态互相打结）。
   // 顺序很关键：必须放在 syncLiveMods **之后**，否则粘贴时判断不出是 Cmd 还是 Ctrl。
@@ -816,8 +843,17 @@ function onKeyDown(e: KeyboardEvent, fromWindow = false) {
   const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey
   if (!printable) return
   noteEchoExpected(e.key)
-  logCharForward('keydown', e.key)
-  void session?.sendText(e.key)
+  // 2026-12-11 加固：推迟一个宏任务发送。若这期间 compositionstart 到达（中文拼音），
+  // composing 会置真并取消待发，拼音交给 compositionend 出中文；英文无组合，照常发送。
+  const ch = e.key
+  const timer = window.setTimeout(() => {
+    const i = pendingCharTimers.indexOf(timer)
+    if (i >= 0) pendingCharTimers.splice(i, 1)
+    if (composing) return
+    logCharForward('keydown', ch)
+    void session?.sendText(ch)
+  }, 25)
+  pendingCharTimers.push(timer)
 }
 
 function onKeyUp(e: KeyboardEvent, fromWindow = false) {
@@ -831,7 +867,6 @@ function onKeyUp(e: KeyboardEvent, fromWindow = false) {
   if (e.isComposing || e.keyCode === 229) return
   const name = mapKeyboardEvent(e)
   if (!name) return
-  e.preventDefault()
   void session?.sendKey(name, false, false, {
     alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
   })
@@ -890,19 +925,28 @@ function onTextareaInput(e: Event) {
  * 有些浏览器在 compositionend 之后才更新 value，且不再补发 input——只靠 input 会漏字。
  * 这里补一次，顺手清空中转框。
  *
+ * ⚠️ 关键（2026-12-11 加固）：不同输入法/内核对「compositionend 时 textarea.value
+ * 是否已更新」的时序不一致。本机 WKWebView + 微信拼音实测是 value 已更新；但远端机器
+ * 可能相反——事件先到、value 还是空的。此时若只读 el.value 会拿到空串，中文整段丢失，
+ * 表现正是「装了新包还是打不出中文」。因此优先用事件的 `data`（compositionend 规范里
+ * 它就是本次上屏的最终文本），value 仅作 data 缺失时的兜底，两者取更可信的那个。
+ *
  * 注意寄存器要登记：`compositionend` 之后浏览器**通常还会**再派发一次 `input`
  * （带同一个最终字符串）。登记之后那一次 `input` 会被认领，
  * 否则中文每上屏一次对端就收到两份。
  */
-function onCompositionEnd() {
+function onCompositionEnd(e: CompositionEvent) {
+  composing = false
   const el = sinkRef.value
-  if (!el) return
-  const value = el.value
-  el.value = ''
-  if (!shouldForwardInput() || !value) return
-  noteEchoExpected(value)
-  logCharForward('composition', value)
-  void session?.sendText(value)
+  // data 是规范保证的「本次提交文本」；value 可能还没同步（见上）。
+  // 优先 data，其次 value；两者都空就没什么可发。
+  const committed = e?.data || el?.value || ''
+  if (el) el.value = ''
+  if (!committed) return
+  if (!shouldForwardInput()) return
+  noteEchoExpected(committed)
+  logCharForward('composition', committed)
+  void session?.sendText(committed)
 }
 
 /**
@@ -1016,6 +1060,9 @@ onBeforeUnmount(() => {
   if (pointerTracker) window.removeEventListener('pointerdown', pointerTracker, true)
   // 拖拽中卸载（用户拖着小窗时退出会话）会把 window 上的监听留到页面结束。
   stopDrag()
+  // 中文输入法的待发字符定时器同样要清：会话已关，别再往失效会话发拼音。
+  cancelPendingChars()
+  composing = false
   // 节流的补发定时器同样要清：会话已关，回调里再发鼠标只会命中已失效的会话。
   if (mouseMoveTimer) {
     clearTimeout(mouseMoveTimer)
@@ -1155,6 +1202,7 @@ onBeforeUnmount(() => {
         spellcheck="false"
         aria-hidden="true"
         @input="onTextareaInput"
+        @compositionstart="onCompositionStart"
         @compositionend="onCompositionEnd"
         @paste="onPaste"
       ></textarea>
@@ -1455,7 +1503,8 @@ onBeforeUnmount(() => {
   outline: none;
   resize: none;
   overflow: hidden;
-  opacity: 0;
+  /* 不用 opacity:0 —— 部分 WKWebView 对完全透明的输入框不激活输入法。
+     用透明色保持视觉隐形，元素对浏览器仍是可见可编辑的，输入法才正常工作。 */
   pointer-events: none;
   background: transparent;
   color: transparent;

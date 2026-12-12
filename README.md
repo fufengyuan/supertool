@@ -355,4 +355,10 @@ stool backup export           # Export all data
 
 ## License
 
-MIT License — see [LICENSE](LICENSE)
+AGPL-3.0 — see [LICENSE](LICENSE). The previous MIT license text is preserved in [LICENSES/MIT.txt](LICENSES/MIT.txt).
+
+This product embeds [RustDesk](https://github.com/rustdesk/rustdesk) as its LAN remote-control engine. RustDesk is licensed under the **GNU Affero General Public License v3.0**; under its terms the combined work is distributed under AGPL-3.0 as well, and users interacting with it over a network are entitled to the corresponding source.
+
+- Upstream RustDesk: https://github.com/rustdesk/rustdesk (AGPL-3.0, see [third_party/rustdesk/LICENCE](third_party/rustdesk/LICENCE))
+- Our fork's modifications and upstream sync notes: [third_party/rustdesk/UPSTREAM.md](third_party/rustdesk/UPSTREAM.md)
+- Complete corresponding source of this product: available from the same repository that provided this build; network users may obtain it via the source link published alongside the download.

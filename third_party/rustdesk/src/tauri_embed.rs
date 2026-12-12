@@ -705,6 +705,19 @@ pub fn start_server() -> hbb_common::ResultType<()> {
             "tauri-embed: enabled direct-server (LAN direct connections on {EMBED_DIRECT_PORT})"
         );
     }
+    // P3 hardening (2026-12-11): this product is LAN-only. The upstream rendezvous mediator
+    // otherwise starts all() against rs-ny.rustdesk.com and retries NAT probes in the background
+    // forever — pointless public traffic plus log noise, and it can look like a connectivity
+    // failure. Point rendezvous at loopback so it fails fast. This does NOT touch the LAN direct
+    // server: get_rendezvous_servers() is a separate option from `direct-server`/29116, and a
+    // peer is reached purely by `ip:29116` (qualify_peer_id on the host side).
+    // Never overwrite an operator-supplied value: if they set their own
+    // `custom-rendezvous-server`, that is deliberate and we respect it.
+    let current_rendezvous = Config::get_option("custom-rendezvous-server");
+    if current_rendezvous.is_empty() {
+        Config::set_option("custom-rendezvous-server".to_owned(), "127.0.0.1".to_owned());
+        log::info!("tauri-embed: LAN-only — custom-rendezvous-server set to 127.0.0.1 (no public probe)");
+    }
     log::info!("tauri-embed: starting host server (rendezvous mediator + direct server)");
     // The `_cm` listener must exist before the server accepts anything. Otherwise an incoming
     // connection under `approve-mode=click` makes the server try to spawn a separate connection

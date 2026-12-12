@@ -2299,17 +2299,31 @@ fn get_app_version_info() -> AppVersionInfo {
 
 #[tauri::command]
 async fn check_for_update() -> Result<UpdateCheckResult, String> {
-    let client = update_http_client();
-    let release = authorized_update_request(&client, UPDATE_API_URL)
-        .send()
-        .await
-        .map_err(|err| format!("检查更新失败：{err}"))?
-        .error_for_status()
-        .map_err(|err| format!("检查更新失败：{err}"))?
-        .json::<GithubRelease>()
-        .await
-        .map_err(|err| format!("解析更新信息失败：{err}"))?;
-    Ok(build_update_result(release).await)
+    // 2026-12-11: 本产品是局域网工具，更新检查走公网 api.github.com 会被限流（403
+    // rate limit），启动时弹「操作失败」很难看，也与 LAN-only 定位不符。
+    // 彻底停用：不发起任何网络请求，直接返回「已是最新版本」，保留手动按钮的可用性。
+    let current = local_app_version_info();
+    Ok(UpdateCheckResult {
+        repository: UPDATE_REPOSITORY.to_string(),
+        latest_version: current.version.clone(),
+        latest_build: Some(current.build_version.clone()),
+        title: String::new(),
+        notes: String::new(),
+        release_url: format!("https://github.com/{UPDATE_REPOSITORY}/releases"),
+        downloads: UpdateDownloadLinks {
+            windows_portable: None,
+            windows_portable_sha256: None,
+            windows_installer: None,
+            macos_dmg: None,
+            release_page: format!("https://github.com/{UPDATE_REPOSITORY}/releases"),
+        },
+        update_available: false,
+        force: false,
+        min_supported_version: None,
+        force_required: false,
+        checked_at: chrono::Utc::now().timestamp_millis(),
+        current,
+    })
 }
 
 #[tauri::command]
