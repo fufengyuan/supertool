@@ -291,15 +291,19 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     sink.blur()
     expect(document.activeElement).not.toBe(sink)
 
-    // 关键：事件从 body 发出来，target 不是中转框，所以 input 事件永远不会触发。
-    // 若不在这里补发，用户看到的就是「按了没反应」。
+    // keydown 触发焦点自愈：下一次 input（含输入法/粘贴）才有落点。
     ;(document.activeElement ?? document.body).dispatchEvent(
       new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
     )
     await flushMacros()
-    expect(sendText).toHaveBeenCalledWith('b')
-    // 焦点自愈：下一次按键要有落点，否则输入法与粘贴还是用不了。
     expect(document.activeElement).toBe(sink)
+    // 回退后字符只走 input，不在 keydown 发送（keydown 抢发会破坏中文拼音）。
+    expect(sendText).not.toHaveBeenCalled()
+    // 焦点回到中转框后，浏览器插入字符触发 input，正常送达。
+    sink.value = 'b'
+    sink.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'b' }))
+    await nextTick()
+    expect(sendText).toHaveBeenCalledWith('b')
     w.unmount()
   })
 
@@ -327,7 +331,7 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     w.unmount()
   })
 
-  it('可打印字符在 keydown 里发出，且**不**调用 preventDefault（否则输入法被打坏）', async () => {
+  it('可打印字符不在 keydown 发送（回退到只走 input，避免破坏中文拼音），且不 preventDefault', async () => {
     const w = await mountSession()
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
     sink.focus()
@@ -340,18 +344,19 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     })
     sink.dispatchEvent(ev)
     await flushMacros()
+    // 回退后：keydown 不发送可打印字符，交给 input；这样输入法组合串不被搅乱。
+    expect(sendText).not.toHaveBeenCalled()
     // 旧行为是「焦点在中转框就把字符交给 input 事件」，但那条通道一旦失灵
     // （右键菜单、选词、输入法、隐藏文本框在 WebView 里的差异），字母数字符号就
     // 永久打不进去，而回车/退格/粘贴走键码通道照常工作——用户看到的就是
-    // 「只有字母数字符号打不出来」。现在 keydown 必须自己发出去。
-    expect(sendText).toHaveBeenCalledWith('b')
+    // 「只有字母数字符号打不出来」——靠焦点自愈保证 input 可靠，而不是 keydown 抢发。
     // 关键：绝不 preventDefault。本机 WKWebView 实测（微信拼音）：
     // preventDefault 会让同一个 keydown 派发两次，组合串被搅乱，中文彻底打不进去。
     expect(ev.defaultPrevented).toBe(false)
     w.unmount()
   })
 
-  it('keydown 发过的字符，随后 input 回显不会重复发送', async () => {
+  it('可打印字符只经 input 送达对端一次', async () => {
     const w = await mountSession()
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
     sink.focus()
@@ -360,14 +365,15 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
       new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true, cancelable: true }),
     )
     await flushMacros()
-    expect(sendText).toHaveBeenCalledTimes(1)
+    // keydown 不再抢发。
+    expect(sendText).not.toHaveBeenCalled()
 
-    // 不 preventDefault 的真实后果：浏览器确实会把这个字符插进中转框并触发 input。
+    // 浏览器把字符插进中转框触发 input —— 这里才真正发送。
     sink.value = 'b'
     sink.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'b' }))
     await nextTick()
-    // 同一个字符只应到达对端一次。
     expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendText).toHaveBeenLastCalledWith('b')
     w.unmount()
   })
 
@@ -399,13 +405,14 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     w.unmount()
   })
 
-  it('拼音 keydown 后 compositionstart 到达：拼音字母不发送，只发中文（主控端输入法时序修复）', async () => {
+  it('拼音字母 keydown 不发送，中文只经 compositionend 上屏（回退 keydown 抢发）', async () => {
     const w = await mountSession()
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
     sink.focus()
 
     // 模拟那台主控端：拼音字母 keydown 的 isComposing=false、keyCode 非 229。
-    // 老代码会在 keydown 当下把 n/i/h/a/o 当英文发出去——正是日志里的现象。
+    // 回退前的代码在 keydown 当下把 n/i/h/a/o 当英文发出去——正是日志里的现象；
+    // 回退后 keydown 不碰可打印字符，从根上避免破坏输入法。
     for (const ch of ['n', 'i', 'h', 'a', 'o']) {
       sink.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -416,13 +423,11 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
         }),
       )
     }
-    // 输入法组合开始（真实输入法在几毫秒后才派发，这里紧接着模拟）。
-    sink.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
     await flushMacros()
     // 关键：拼音字母一个都不能发出去。
     expect(sendText).not.toHaveBeenCalled()
 
-    // 上屏中文：compositionend 发中文，待发的拼音已被取消。
+    // 上屏中文：compositionend 发中文。
     sink.value = '你好'
     const endEvt = new CompositionEvent('compositionend', { bubbles: true })
     Object.defineProperty(endEvt, 'data', { value: '你好' })
@@ -451,27 +456,18 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     w.unmount()
   })
 
-  it('连打多个字符时回显按顺序逐个配对，不会互相吞掉', async () => {
+  it('连打多个字符时每个 input 都送达，不会互相吞掉', async () => {
     const w = await mountSession()
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
     sink.focus()
 
-    // 三个 keydown 连续到达（真实高速打字）。
-    for (const ch of ['a', 'b', 'a']) {
-      const code = `Key${ch.toUpperCase()}`
-      sink.dispatchEvent(
-        new KeyboardEvent('keydown', { code, key: ch, bubbles: true, cancelable: true }),
-      )
-    }
-    await flushMacros()
-    expect(sendText).toHaveBeenCalledTimes(3)
-
-    // 回显随后逐个到达。若用「只记最后一个字符」的实现，第二个 a 会被漏判。
+    // 三个字符经 input 连续到达（真实高速打字）。
     for (const ch of ['a', 'b', 'a']) {
       sink.value = ch
-      sink.dispatchEvent(new InputEvent('input', { bubbles: true }))
+      sink.dispatchEvent(new InputEvent('input', { bubbles: true, data: ch }))
     }
     await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(3)
     expect(sendText).toHaveBeenCalledTimes(3)
     w.unmount()
   })
