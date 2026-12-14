@@ -42,6 +42,20 @@ const canvas = ref<InstanceType<typeof RemoteDesktopCanvas> | null>(null)
 const overlayRef = ref<HTMLElement | null>(null)
 /** 键盘中转框：真正接收 beforeinput / 输入法 / 粘贴的可编辑元素。 */
 const sinkRef = ref<HTMLTextAreaElement | null>(null)
+
+/**
+ * 输入法组合状态机（最小修复，2026-12-14）。
+ *
+ * 根因：有的输入法在拼音组合的 keydown 上既不设 isComposing 也不是 keyCode 229，
+ * 老代码只靠这两个标志判断组合期，于是 n/i/h/a/o 被当英文 keydown 发走，
+ * 输入法组合串被破坏，中文永远上不了屏。
+ * 修法：监听 compositionstart/end 自维护 composing，keydown/keyup 组合期直接拦截。
+ * 英文 keydown 发送路径保持不变（否则又退回「字母打不出来」）。
+ */
+let composing = false
+function onCompositionStart() {
+  composing = true
+}
 /** 画面缩放比，由画布组件算出（对端分辨率先进容器）。 */
 const canvasScale = ref(0)
 /** 对端分辨率，用于底栏角标。 */
@@ -709,15 +723,47 @@ function onWheel(e: WheelEvent) {
  *   点空白也会让焦点落到 body，那显然不该把按键转发到远端。
  */
 /**
+ * 回显去重：keydown 已经把字符发走了，浏览器随后会把它插进中转框并触发 `input`。
+ *
+ * 为什么需要这层：为了不破坏输入法，keydown 里**不能** `preventDefault()`
+ * （实测见 onKeyDown 里的注释）。而不拦默认动作就意味着字符会真的进框，
+ * `input` 必然再来一次。如果 `input` 也发一遍，用户每敲一个字母对端就收到两个。
+ *
+ * 所以：keydown 发字符时登记一次「应当到来的回显」，`input` 来了就消费掉。
+ * 用队列而不是单个变量，是因为快速连打时 keydown/input 可能交错；
+ * 用 200ms 窗口是因为回显一定紧跟按键，超过这个时间就不是回显了。
+ */
+const echoQueue: { value: string; at: number }[] = []
+const ECHO_WINDOW_MS = 200
+
+function noteEchoExpected(value: string) {
+  const now = Date.now()
+  echoQueue.push({ value, at: now })
+  // 队列只用于短窗口内的配对，过期项没有任何价值，顺手清掉防止无限增长。
+  while (echoQueue.length > 0 && now - echoQueue[0].at > ECHO_WINDOW_MS) echoQueue.shift()
+}
+
+/**
+ * 这条 `input` 是不是刚才 keydown 发出去的那个字符的回显。
+ *
+ * 命中的是**最早一条**匹配项：如果键序是 a→b，回显也一定是 a→b，
+ * 只删掉命中的那一条才不会把后面 b 的回显也一起吞掉。
+ */
+function claimEchoOfKeydown(value: string): boolean {
+  const now = Date.now()
+  while (echoQueue.length > 0 && now - echoQueue[0].at > ECHO_WINDOW_MS) echoQueue.shift()
+  const i = echoQueue.findIndex((e) => e.value === value)
+  if (i < 0) return false
+  echoQueue.splice(i, 1)
+  return true
+}
+
+/**
  * 字符转发诊断日志。
  *
  * 只在真的发字符时打一行，量很小（一次按键一行），但能直接回答
  * 「前端有没有发出去」这个问题——这是排查「打不出字」时一直缺的那一环。
  */
-/** 中文上屏去重：compositionend 后浏览器常补发同串 input，别让对端收到两份。 */
-let lastComposition = ''
-let lastCompositionAt = 0
-
 function logCharForward(path: string, value: string) {
   console.log(`[rd] 字符转发 path=${path} value=${JSON.stringify(value)}`)
 }
@@ -744,7 +790,7 @@ function onKeyDown(e: KeyboardEvent, fromWindow = false) {
   if (!shouldForwardInput()) return
   // 输入法组合期间的键不能转发：中文输入时按回车是「确认候选词」，
   // 转发出去等于在对端凭空敲一次回车。keyCode 229 是 Safari/Chrome 的组合期标记。
-  if (e.isComposing || e.keyCode === 229) return
+  if (composing || e.isComposing || e.keyCode === 229) return
   // 单独的修饰键：值已经记进 liveMods 了，但键本身不发给对端
   // （修饰位随每次按键作为标志位带上，单独发一份会和对方状态互相打结）。
   // 顺序很关键：必须放在 syncLiveMods **之后**，否则粘贴时判断不出是 Cmd 还是 Ctrl。
@@ -760,7 +806,32 @@ function onKeyDown(e: KeyboardEvent, fromWindow = false) {
     })
     return
   }
-
+  // 可打印字符：在 keydown 里发一次，**并且绝不 preventDefault**。
+  //
+  // ── 为什么必须在 keydown 里发 ────────────────────────────────────────────
+  // 只靠中转框的 `input` 事件是脆弱的：一旦焦点不在中转框（双击选词、右键系统
+  // 菜单、输入法抢焦点），`input` 就永远不触发，而回车/退格/粘贴走 `sendKey`
+  // 键码通道照常工作——现象正好是「只有字母数字符号打不出来」。
+  //
+  // ── 为什么绝不能 preventDefault（这是我 7.110.3 引入的回归）─────────────
+  // 本机 WKWebView 实测（微信拼音 weType）：
+  //   不 preventDefault → keydown/229 → compositionstart → ... → compositionend
+  //                       → 提交 "nihao"，正常上屏
+  //   preventDefault   → **同一个 keydown 被派发两次**（`keydown:i` ×2），
+  //                      组合串被搅乱，compositionend 拿不到内容，中文彻底打不进去。
+  // 也就是说：`preventDefault()` 只对「英文按键默认插入文字」这一件事有效，
+  // 代价却是把输入法弄坏。而「防止重复」这件事有更好的解法：回显去重。
+  //
+  // 所以这里只发送、不拦截：字符仍会进中转框并触发 `input`，
+  // 由 `claimEchoOfKeydown` 认作回显并消费掉，保证同一个字符只到对端一次。
+  //
+  // 中文输入法组合期间的键在函数开头已经 return（`isComposing || keyCode === 229`），
+  // 不会走进这里；中文走 compositionend / input 那条通道（实测可正常上屏）。
+  const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey
+  if (!printable) return
+  noteEchoExpected(e.key)
+  logCharForward('keydown', e.key)
+  void session?.sendText(e.key)
 }
 
 function onKeyUp(e: KeyboardEvent, fromWindow = false) {
@@ -771,9 +842,10 @@ function onKeyUp(e: KeyboardEvent, fromWindow = false) {
     e.preventDefault()
     return
   }
-  if (e.isComposing || e.keyCode === 229) return
+  if (composing || e.isComposing || e.keyCode === 229) return
   const name = mapKeyboardEvent(e)
   if (!name) return
+  e.preventDefault()
   void session?.sendKey(name, false, false, {
     alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey, command: e.metaKey,
   })
@@ -817,14 +889,11 @@ function onTextareaInput(e: Event) {
   const value = el.value
   // 立刻清空：这个框只是中转站，留着内容会让下一次输入带上旧文字。
   el.value = ''
-  // compositionend 刚发过同一串，紧随的 input 是浏览器补发的回显，跳过（防「你好你好」）。
-  if (value && value === lastComposition && Date.now() - lastCompositionAt < 300) {
-    lastComposition = ''
-    return
-  }
   if (!shouldForwardInput() || !value) return
-  // 可打印字符（英文/中文上屏）都从这里发送。keydown 刻意不抢发可打印字符，
-  // 否则会搅乱输入法组合串、把拼音字母当英文发出去（7.110.4 引入的回归）。
+  // 英文字符已经由 keydown 发走了（见 onKeyDown：为了不破坏输入法，
+  // 那里不能 preventDefault，所以这里一定会收到回显），认领掉，别发第二遍。
+  // 中文上屏走的是 compositionend，不经过这里。
+  if (claimEchoOfKeydown(value)) return
   logCharForward('input', value)
   void session?.sendText(value)
 }
@@ -835,28 +904,20 @@ function onTextareaInput(e: Event) {
  * 有些浏览器在 compositionend 之后才更新 value，且不再补发 input——只靠 input 会漏字。
  * 这里补一次，顺手清空中转框。
  *
- * ⚠️ 关键（2026-12-11 加固）：不同输入法/内核对「compositionend 时 textarea.value
- * 是否已更新」的时序不一致。本机 WKWebView + 微信拼音实测是 value 已更新；但远端机器
- * 可能相反——事件先到、value 还是空的。此时若只读 el.value 会拿到空串，中文整段丢失，
- * 表现正是「装了新包还是打不出中文」。因此优先用事件的 `data`（compositionend 规范里
- * 它就是本次上屏的最终文本），value 仅作 data 缺失时的兜底，两者取更可信的那个。
- *
  * 注意寄存器要登记：`compositionend` 之后浏览器**通常还会**再派发一次 `input`
  * （带同一个最终字符串）。登记之后那一次 `input` 会被认领，
  * 否则中文每上屏一次对端就收到两份。
  */
 function onCompositionEnd(e: CompositionEvent) {
+  composing = false
   const el = sinkRef.value
-  // data 是规范保证的「本次提交文本」；value 可能还没同步（见上）。
-  // 优先 data，其次 value；两者都空就没什么可发。
-  const committed = e?.data || el?.value || ''
+  // data 是规范保证的本次上屏文本；value 可能尚未同步，取更可信的那个。
+  const value = (e && e.data) || (el && el.value) || ''
   if (el) el.value = ''
-  if (!committed) return
-  if (!shouldForwardInput()) return
-  lastComposition = committed
-  lastCompositionAt = Date.now()
-  logCharForward('composition', committed)
-  void session?.sendText(committed)
+  if (!shouldForwardInput() || !value) return
+  noteEchoExpected(value)
+  logCharForward('composition', value)
+  void session?.sendText(value)
 }
 
 /**
@@ -1109,6 +1170,7 @@ onBeforeUnmount(() => {
         spellcheck="false"
         aria-hidden="true"
         @input="onTextareaInput"
+        @compositionstart="onCompositionStart"
         @compositionend="onCompositionEnd"
         @paste="onPaste"
       ></textarea>
@@ -1409,8 +1471,6 @@ onBeforeUnmount(() => {
   outline: none;
   resize: none;
   overflow: hidden;
-  /* 回到最初能正常输入中文的配置：opacity:0 + inset 铺满画面区。
-     1px+opacity:0 才会被某些浏览器跳过输入法；铺满尺寸的那版实测中文可用。 */
   opacity: 0;
   pointer-events: none;
   background: transparent;

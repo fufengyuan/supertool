@@ -705,18 +705,14 @@ pub fn start_server() -> hbb_common::ResultType<()> {
             "tauri-embed: enabled direct-server (LAN direct connections on {EMBED_DIRECT_PORT})"
         );
     }
-    // P3 hardening (2026-12-11): this product is LAN-only. The upstream rendezvous mediator
-    // otherwise starts all() against rs-ny.rustdesk.com and retries NAT probes in the background
-    // forever — pointless public traffic plus log noise, and it can look like a connectivity
-    // failure. Point rendezvous at loopback so it fails fast. This does NOT touch the LAN direct
-    // server: get_rendezvous_servers() is a separate option from `direct-server`/29116, and a
-    // peer is reached purely by `ip:29116` (qualify_peer_id on the host side).
-    // Never overwrite an operator-supplied value: if they set their own
-    // `custom-rendezvous-server`, that is deliberate and we respect it.
+    // 2026-12-14: 撤销此前的 "LAN-only rendezvous=127.0.0.1" 硬化。那会把后台探测、
+    // NAT 测试、heartbeat 全指向本机不存在的服务，日志刷 connection refused，看起来像故障。
+    // 若旧版本把该选项写成了 127.0.0.1，这里清掉恢复上游默认，消除那些报错。
+    // 用户的 LAN 直连完全走 ip:29116 + direct-server，与 rendezvous 无关，不受影响。
     let current_rendezvous = Config::get_option("custom-rendezvous-server");
-    if current_rendezvous.is_empty() {
-        Config::set_option("custom-rendezvous-server".to_owned(), "127.0.0.1".to_owned());
-        log::info!("tauri-embed: LAN-only — custom-rendezvous-server set to 127.0.0.1 (no public probe)");
+    if current_rendezvous == "127.0.0.1" {
+        Config::set_option("custom-rendezvous-server".to_owned(), String::new());
+        log::info!("tauri-embed: cleared stale custom-rendezvous-server=127.0.0.1 (restored upstream default)");
     }
     log::info!("tauri-embed: starting host server (rendezvous mediator + direct server)");
     // The `_cm` listener must exist before the server accepts anything. Otherwise an incoming
