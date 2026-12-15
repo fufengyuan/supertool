@@ -49,3 +49,6 @@ dist-deb/
 # RustDesk C 依赖 shim（libyuv/libvpx/aom/opus/libvmaf 静态库，约 12MB）
 # 生成方式：./third_party/rustdesk/scripts/build-vcpkg-shim.sh --prefix vcpkg-shim
 /vcpkg-shim/
+
+# DSH 工具审计文件（本机状态，不入版本库）
+.dsh-file-claim.audit.jsonl
