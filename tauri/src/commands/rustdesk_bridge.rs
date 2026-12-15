@@ -403,6 +403,13 @@ impl EmbedEventSink for RdSink {
             }),
         );
     }
+
+    fn on_privacy_mode_changed(&self) {
+        let _ = self.app.emit(
+            "rd:privacy-mode",
+            serde_json::json!({ "sessionId": self.label() }),
+        );
+    }
 }
 
 /// 打开一个远控会话，帧从 `on_frame` 通道推给前端。
@@ -605,6 +612,24 @@ pub fn rd_get_image_quality(session_id: String) -> Result<String, String> {
     let id = parse_session_id(&session_id)?;
     embed::get_image_quality(id).ok_or_else(|| format!("会话不存在：{session_id}"))
 }
+
+/// 查询被控端隐私模式（本地黑屏）能力、授权与当前状态。
+#[tauri::command]
+pub fn rd_get_privacy_mode(session_id: String) -> Result<PrivacyModeInfo, String> {
+    let id = parse_session_id(&session_id)?;
+    embed::get_privacy_mode_status(id).map_err(|e| e.to_string())
+}
+
+/// 开关被控端隐私模式。连接断开时引擎会自动关闭并恢复显示。
+#[tauri::command]
+pub fn rd_set_privacy_mode(session_id: String, on: bool) -> Result<(), String> {
+    let id = parse_session_id(&session_id)?;
+    embed::set_privacy_mode(id, on).map_err(|e| e.to_string())?;
+    log::info!("[RustDesk] 隐私模式请求 {session_id} -> {on}");
+    Ok(())
+}
+
+pub type PrivacyModeInfo = embed::PrivacyModeStatus;
 
 // ---------------------------------------------------------------------------------------------
 // 被控端设置：永久密码 / 验证方式 / 允许方式

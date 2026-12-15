@@ -184,6 +184,8 @@ pub trait EmbedEventSink: Send + Sync + 'static {
     fn on_message(&self, level: &str, text: &str);
     /// Peer display geometry changed: `(display_id, x, y, width, height)`.
     fn on_displays(&self, displays: Vec<(i32, i32, i32, i32, i32)>);
+    /// Privacy mode state or permission changed; the host should re-query it.
+    fn on_privacy_mode_changed(&self) {}
 }
 
 /// A sink that drops everything. Used for `Default`, so a `Session<TauriHandler>` can be built
@@ -206,6 +208,7 @@ impl Default for TauriHandler {
             sink: Arc::new(NopSink),
             sender: Default::default(),
             connected: Arc::new(AtomicBool::new(false)),
+            privacy_mode_permission: Arc::new(AtomicBool::new(true)),
             render_kind: RenderKind::PixelBuffer,
         }
     }
@@ -254,6 +257,7 @@ pub struct TauriHandler {
     /// Outgoing protocol data, drained by the session's `io_loop`.
     sender: Arc<RwLock<Option<mpsc::UnboundedSender<crate::client::Data>>>>,
     connected: Arc<AtomicBool>,
+    privacy_mode_permission: Arc<AtomicBool>,
     render_kind: RenderKind,
 }
 
@@ -292,6 +296,10 @@ impl SessionUiHandler for TauriHandler {
 }
 
 impl TauriHandler {
+    fn allow_privacy_mode(&self) -> bool {
+        self.privacy_mode_permission.load(Ordering::SeqCst)
+    }
+
     /// Serialise the event once, then hand it to the sink for each matching window.
     ///
     /// The payload shape matches what the Flutter side emits (`{"name": ..., ...}`) so a host
@@ -385,8 +393,15 @@ impl crate::ui_session_interface::InvokeUiSession for TauriHandler {
     fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _c: bool, _s: f64) {}
     fn switch_display(&self, _d: &base::message_proto::SwitchDisplay) {}
     fn set_platform_additions(&self, _data: &str) {}
-    fn update_privacy_mode(&self) {}
-    fn set_permission(&self, _n: &str, _v: bool) {}
+    fn update_privacy_mode(&self) {
+        self.sink.on_privacy_mode_changed();
+    }
+    fn set_permission(&self, name: &str, value: bool) {
+        if name == "privacy_mode" {
+            self.privacy_mode_permission.store(value, Ordering::SeqCst);
+            self.sink.on_privacy_mode_changed();
+        }
+    }
     fn close_success(&self) {}
     fn update_quality_status(&self, _qs: crate::client::QualityStatus) {}
     fn set_connection_type(&self, _s: bool, _d: bool, _t: &str) {}
@@ -783,6 +798,7 @@ pub fn start_session(
         sink,
         sender: Default::default(),
         connected: Arc::new(AtomicBool::new(false)),
+        privacy_mode_permission: Arc::new(AtomicBool::new(true)),
         render_kind: RenderKind::PixelBuffer,
     };
 
@@ -872,8 +888,42 @@ pub fn send_key(
     command: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        if press && !alt && !ctrl && !shift && !command && name.len() == 1 {
+            if let Some(events) = mapped_ime_tap(&session.peer_platform(), name.as_bytes()[0]) {
+                for event in events {
+                    session.send_key_event(&event);
+                }
+                return;
+            }
+        }
         session.input_key(name, down, press, alt, ctrl, shift, command);
     }
+}
+
+fn mapped_ime_tap(peer: &str, key: u8) -> Option<[base::message_proto::KeyEvent; 2]> {
+    use base::message_proto::{KeyEvent, KeyboardMode};
+
+    let hid = match key {
+        b'a'..=b'z' => key - b'a' + 4,
+        b'1'..=b'9' => key - b'1' + 30,
+        b'0' => 39,
+        b' ' => 44,
+        b'\'' => 52,
+        _ => return None,
+    };
+    let code = match peer.to_ascii_lowercase().as_str() {
+        "windows" => rdev::usb_hid_code_to_win_scancode(hid as _)? as u32,
+        "mac os" | "macos" => rdev::usb_hid_code_to_macos_code(hid as _)? as u32,
+        "linux" => rdev::usb_hid_code_to_linux_code(hid as _)? as u32,
+        _ => return None,
+    };
+    Some([true, false].map(|down| {
+        let mut event = KeyEvent::new();
+        event.mode = KeyboardMode::Map.into();
+        event.down = down;
+        event.set_chr(code);
+        event
+    }))
 }
 
 /// Type a literal string to the peer.
@@ -1014,6 +1064,87 @@ pub fn close_session(session_id: SessionID) {
         session.ui_handler.close_event_stream(session_id);
         session.close();
     }
+}
+
+/// Current privacy-mode capability, permission and active implementation for a session.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyModeStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub allowed: bool,
+    pub impl_key: Option<String>,
+}
+
+fn peer_privacy_mode_impls(session: &SessionRef) -> Vec<String> {
+    let lc = session.lc.read().unwrap();
+    let Some(pi) = lc.peer_info.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(additions) =
+        serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
+    else {
+        return Vec::new();
+    };
+    additions
+        .get("supported_privacy_mode_impl")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_array()?.first()?.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Query whether this session can toggle the controlled device's screen blackout.
+pub fn get_privacy_mode_status(
+    session_id: SessionID,
+) -> hbb_common::ResultType<PrivacyModeStatus> {
+    let session = sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("session {session_id} not found"))?;
+    let impl_keys = peer_privacy_mode_impls(&session);
+    let supported = session.is_privacy_mode_supported() || !impl_keys.is_empty();
+    let enabled = session.get_toggle_option("privacy-mode".to_owned());
+    let stored = session.get_option("privacy-mode-impl-key".to_owned());
+    let impl_key = if !supported {
+        None
+    } else if enabled && !stored.is_empty() {
+        Some(stored)
+    } else if let Some(first) = impl_keys.first() {
+        Some(first.clone())
+    } else if !stored.is_empty() {
+        Some(stored)
+    } else {
+        Some("privacy_mode_impl_mag".to_owned())
+    };
+    Ok(PrivacyModeStatus {
+        supported,
+        enabled,
+        allowed: session.ui_handler.allow_privacy_mode(),
+        impl_key,
+    })
+}
+
+/// Ask the controlled device to black out its local display (`on = true`) or restore it.
+pub fn set_privacy_mode(session_id: SessionID, on: bool) -> hbb_common::ResultType<()> {
+    let session = sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("session {session_id} not found"))?;
+    let status = get_privacy_mode_status(session_id)?;
+    if on && !status.supported {
+        return Err(hbb_common::anyhow::anyhow!(
+            "对端不支持隐私模式（仅 Windows / macOS 被控端支持）"
+        ));
+    }
+    if on && !status.allowed {
+        return Err(hbb_common::anyhow::anyhow!("对方未允许隐私模式"));
+    }
+    if status.enabled == on {
+        return Ok(());
+    }
+    session.toggle_privacy_mode(status.impl_key.unwrap_or_default(), on);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

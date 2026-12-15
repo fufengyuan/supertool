@@ -1426,6 +1426,8 @@ fn main() {
             // 画质档位：引擎默认 balanced（码率系数 0.67），1080P 下会糊。
             commands::rustdesk_bridge::rd_set_image_quality,
             commands::rustdesk_bridge::rd_get_image_quality,
+            commands::rustdesk_bridge::rd_get_privacy_mode,
+            commands::rustdesk_bridge::rd_set_privacy_mode,
             // 被控端设置：永久密码、凭据策略、入站允许方式（点击确认）。
             commands::rustdesk_bridge::rd_set_permanent_password,
             commands::rustdesk_bridge::rd_get_host_policy,

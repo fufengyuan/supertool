@@ -13,10 +13,11 @@
  * 这是有意的取舍：逐键模拟中文输入法会出错，而引擎的输入框语义走 text 通道。
  */
 
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { NButton, NSpin, NTag, NText } from 'naive-ui'
 import RemoteDesktopCanvas from './RemoteDesktopCanvas.vue'
 import SvgIcon from '../../components/ui/SvgIcon.vue'
+import { isTauri } from '../../utils/tauri-api'
 import {
   RdSession,
   mapKeyboardEvent,
@@ -24,6 +25,7 @@ import {
   wheelSteps,
   type RdDisplay,
   type RdImageQualityTier,
+  type RdPrivacyModeStatus,
   type RdSessionState,
 } from '../services/remoteDesktop'
 import { peerDisplayName } from '../utils/peerPresentation'
@@ -79,6 +81,9 @@ const qualityOptions: { label: string; value: RdImageQualityTier; hint: string }
   { label: '流畅', value: 'low', hint: '码率 0.5 倍，弱网优先保证不卡' },
 ]
 const qualityBusy = ref(false)
+const privacyStatus = ref<RdPrivacyModeStatus | null>(null)
+const privacyBusy = ref(false)
+const privacyError = ref('')
 
 /**
  * 1:1 原始像素显示。
@@ -99,6 +104,103 @@ const minimized = ref(false)
 const minimizedPos = ref({ left: 20, bottom: 20 })
 let dragging = false
 let dragStart = { x: 0, y: 0, left: 0, bottom: 0 }
+
+const toolbarVisible = ref(false)
+const toolbarRef = ref<HTMLElement | null>(null)
+let toolbarHovered = false
+let toolbarHideTimer: ReturnType<typeof setTimeout> | null = null
+const TOOLBAR_AUTO_HIDE_MS = 3000
+
+function clearToolbarHideTimer() {
+  if (toolbarHideTimer) {
+    clearTimeout(toolbarHideTimer)
+    toolbarHideTimer = null
+  }
+}
+
+function scheduleToolbarHide() {
+  clearToolbarHideTimer()
+  if (minimized.value || !toolbarVisible.value || toolbarHovered) return
+  toolbarHideTimer = setTimeout(() => {
+    toolbarHideTimer = null
+    if (minimized.value || toolbarHovered) return
+    if (toolbarRef.value?.contains(document.activeElement)) {
+      scheduleToolbarHide()
+      return
+    }
+    toolbarVisible.value = false
+  }, TOOLBAR_AUTO_HIDE_MS)
+}
+
+function showToolbar() {
+  toolbarVisible.value = true
+  scheduleToolbarHide()
+}
+
+function toggleToolbar() {
+  if (toolbarVisible.value) {
+    clearToolbarHideTimer()
+    toolbarVisible.value = false
+    return
+  }
+  showToolbar()
+}
+
+function onToolbarEnter() {
+  toolbarHovered = true
+  clearToolbarHideTimer()
+}
+
+function onToolbarLeave() {
+  toolbarHovered = false
+  scheduleToolbarHide()
+}
+
+let maximizedBeforeSession: boolean | null = null
+
+async function maximizeForSession() {
+  if (!isTauri()) return
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    const win = getCurrentWindow()
+    if (maximizedBeforeSession === null) {
+      maximizedBeforeSession = await win.isMaximized()
+    }
+    if (!(await win.isMaximized())) {
+      await win.maximize()
+    }
+  } catch {
+    // 最大化失败不影响远控会话本身。
+  }
+}
+
+async function restoreWindowMaximizedState() {
+  if (!isTauri() || maximizedBeforeSession === null) return
+  const target = maximizedBeforeSession
+  maximizedBeforeSession = null
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    const win = getCurrentWindow()
+    if ((await win.isMaximized()) !== target) {
+      if (target) {
+        await win.maximize()
+      } else {
+        await win.unmaximize()
+      }
+    }
+  } catch {
+    // 恢复失败不阻断会话清理。
+  }
+}
+
+watch(minimized, (isMinimized) => {
+  if (isMinimized) {
+    clearToolbarHideTimer()
+    toolbarHovered = false
+    return
+  }
+  showToolbar()
+})
 const passwordDraft = ref('')
 const showPasswordPrompt = ref(false)
 const twoFactorDraft = ref('')
@@ -265,7 +367,17 @@ const failureTitle = computed(() =>
 const zoomPercent = computed(() => {
   const s = canvasScale.value
   if (!s || s <= 0) return null
-  return Math.round(s * 100)
+  return 100
+})
+
+const privacyButtonTitle = computed(() => {
+  if (privacyError.value) return privacyError.value
+  const st = privacyStatus.value
+  if (!st) return '查询被控端隐私模式'
+  if (!st.allowed) return '对方未允许开启隐私模式'
+  return st.enabled
+    ? '被控端屏幕已隐藏，点此恢复显示（断开后也会自动恢复）'
+    : '隐藏被控端本地屏幕，远控仍在继续（断开后自动恢复显示）'
 })
 
 function onState(next: RdSessionState) {
@@ -285,6 +397,7 @@ function onState(next: RdSessionState) {
     startFirstFrameWatch()
     // 画质选项只能在会话建立后下发（`save_image_quality` 走会话消息）。
     void syncQualityOnConnect()
+    void syncPrivacyModeOnConnect()
   }  // 有些引擎版本只发 "Password Required" 消息、不切状态；反过来也有。
   // 两个入口都收口到同一个弹框，避免漏掉其中一条路径。
   if (next.kind === 'awaiting-credential') {
@@ -366,6 +479,9 @@ function syncDisplayOrigin() {
 
 async function connect() {
   errorText.value = ''
+  privacyStatus.value = null
+  privacyBusy.value = false
+  privacyError.value = ''
   // 重连时上一个会话可能还挂着；先清干净再建新的，否则会同时收两路帧。
   if (session) {
     await session.close().catch(() => {})
@@ -380,6 +496,7 @@ async function connect() {
     onState,
     onMessage,
     onDisplays,
+    onPrivacyMode: applyPrivacyStatus,
   })
   try {
     await session.start(props.peer.address)
@@ -495,6 +612,53 @@ async function syncQualityOnConnect() {
     // 隐私模式下 localStorage 可能抛，用默认值即可，不影响会话。
   }
   await applyQuality(saved)
+}
+
+/**
+ * 把引擎回报的隐私模式状态落到界面。
+ *
+ * 这里**只同步状态，绝不主动开启**（2026-12-15 修）。
+ *
+ * 曾经的写法是「连上后只要对端支持且允许，就自动 setPrivacyMode(true)」，
+ * 结果被控端一连上就被强制黑屏：macOS 侧的实现是
+ * `CGSetDisplayTransferByTable` 把显示器 gamma 全置 0，是**显示器物理变黑**，
+ * 不是应用层的遮罩。于是被控端本机全黑，连系统截图都只能截到黑屏，
+ * 只剩截图工具自己的选择框（系统叠加层不受 gamma 影响）。
+ * 用户的原话是「远控截屏整个画面都是黑的，只看得到截图工具的选择框」。
+ *
+ * 隐私屏是用来保护被控端物理屏幕的，开不开必须由用户在这一侧按按钮决定，
+ * 绝不能在建立连接时替用户做主。所以这里只回填状态。
+ */
+function applyPrivacyStatus(status: RdPrivacyModeStatus) {
+  privacyStatus.value = status
+  privacyBusy.value = false
+  if (status.enabled) privacyError.value = ''
+}
+
+async function syncPrivacyModeOnConnect() {
+  const current = session
+  const sid = current?.sessionId
+  if (!current || !sid) return
+  try {
+    const status = await current.getPrivacyMode()
+    if (session !== current || !current.sessionId) return
+    applyPrivacyStatus(status)
+  } catch (e) {
+    privacyError.value = String(e)
+  }
+}
+
+async function togglePrivacyMode() {
+  const status = privacyStatus.value
+  if (!status || !status.supported || !status.allowed || privacyBusy.value || !session?.sessionId) return
+  privacyBusy.value = true
+  privacyError.value = ''
+  try {
+    await session.setPrivacyMode(!status.enabled)
+  } catch (e) {
+    privacyBusy.value = false
+    privacyError.value = String(e)
+  }
 }
 
 // ── 1:1 原始像素 ─────────────────────────────────────────────────────────
@@ -758,14 +922,12 @@ function claimEchoOfKeydown(value: string): boolean {
   return true
 }
 
-/**
- * 字符转发诊断日志。
- *
- * 只在真的发字符时打一行，量很小（一次按键一行），但能直接回答
- * 「前端有没有发出去」这个问题——这是排查「打不出字」时一直缺的那一环。
- */
-function logCharForward(path: string, value: string) {
-  console.log(`[rd] 字符转发 path=${path} value=${JSON.stringify(value)}`)
+const reportedInputModes = new Set<'key-tap' | 'text'>()
+
+function reportInputMode(mode: 'key-tap' | 'text') {
+  if (reportedInputModes.has(mode)) return
+  reportedInputModes.add(mode)
+  console.info(`[rd] input route=${mode}`)
 }
 
 function isSessionInputActive(): boolean {
@@ -782,12 +944,24 @@ function isSessionInputActive(): boolean {
   return pointerInSession
 }
 
+function isLocalScreenshotShortcut(e: KeyboardEvent): boolean {
+  return (
+    isMac.value &&
+    e.metaKey &&
+    e.shiftKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    /^Digit[3-6]$/.test(e.code)
+  )
+}
+
 function onKeyDown(e: KeyboardEvent, fromWindow = false) {
   syncLiveMods(e)
   // 从 window 收到的事件要自己判断是否属于本次会话。
   // 组件内绑定的那条路径已经由 DOM 结构限定范围，不需要再判断。
   if (fromWindow && !isSessionInputActive()) return
   if (!shouldForwardInput()) return
+  if (isLocalScreenshotShortcut(e)) return
   // 输入法组合期间的键不能转发：中文输入时按回车是「确认候选词」，
   // 转发出去等于在对端凭空敲一次回车。keyCode 229 是 Safari/Chrome 的组合期标记。
   if (composing || e.isComposing || e.keyCode === 229) return
@@ -830,7 +1004,12 @@ function onKeyDown(e: KeyboardEvent, fromWindow = false) {
   const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey
   if (!printable) return
   noteEchoExpected(e.key)
-  logCharForward('keydown', e.key)
+  if (!e.shiftKey && /^[a-z0-9 ']+$/.test(e.key)) {
+    reportInputMode('key-tap')
+    void session?.sendKey(e.key, false, true)
+    return
+  }
+  reportInputMode('text')
   void session?.sendText(e.key)
 }
 
@@ -838,6 +1017,7 @@ function onKeyUp(e: KeyboardEvent, fromWindow = false) {
   syncLiveMods(e)
   if (fromWindow && !isSessionInputActive()) return
   if (!shouldForwardInput()) return
+  if (isLocalScreenshotShortcut(e)) return
   if (isBareModifierKey(e)) {
     e.preventDefault()
     return
@@ -894,7 +1074,7 @@ function onTextareaInput(e: Event) {
   // 那里不能 preventDefault，所以这里一定会收到回显），认领掉，别发第二遍。
   // 中文上屏走的是 compositionend，不经过这里。
   if (claimEchoOfKeydown(value)) return
-  logCharForward('input', value)
+  reportInputMode('text')
   void session?.sendText(value)
 }
 
@@ -916,7 +1096,7 @@ function onCompositionEnd(e: CompositionEvent) {
   if (el) el.value = ''
   if (!shouldForwardInput() || !value) return
   noteEchoExpected(value)
-  logCharForward('composition', value)
+  reportInputMode('text')
   void session?.sendText(value)
 }
 
@@ -952,22 +1132,15 @@ function onPaste(e: ClipboardEvent) {
 }
 
 onMounted(async () => {
+  void maximizeForSession()
   keyDownHandler = (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || showPasswordPrompt.value || show2faPrompt.value) return
-    // 只在本会话负责键盘时响应。
-    //
-    // 这个会话现在挂在 App.vue（router-view 之外），路由怎么切都不卸载——好处是
-    // 缩成小窗去别的页面，连接还在。代价是全局 Escape 会一直挂着：用户在别的页面
-    // 按 Esc 关弹窗，会顺手把远控也断掉。所以要求焦点在会话内（含掉到 body 的情况，
-    // 那仍是「正在操作远控」，见 isSessionInputActive）。
     if (!isSessionInputActive()) return
-    // 小窗时 Escape 先还原，而不是直接断开——用户按 Escape 的意图大概率是「退出小窗」，
-    // 直接断会话会把他的操作变成一次意外终止。
+    // 小窗时 Escape 先还原；正常会话中 Escape 属于远端，不能拿来断开连接。
     if (minimized.value) {
+      e.preventDefault()
       minimized.value = false
-      return
     }
-    close()
   }
   window.addEventListener('keydown', keyDownHandler)
 
@@ -1021,6 +1194,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  clearToolbarHideTimer()
+  void restoreWindowMaximizedState()
   window.removeEventListener('keydown', keyDownHandler!)
   if (winKeyDownHandler) window.removeEventListener('keydown', winKeyDownHandler)
   if (winKeyUpHandler) window.removeEventListener('keyup', winKeyUpHandler)
@@ -1050,9 +1225,13 @@ onBeforeUnmount(() => {
     :style="minimized ? { left: `${minimizedPos.left}px`, bottom: `${minimizedPos.bottom}px` } : undefined"
   >
     <header
+      v-show="minimized || toolbarVisible"
+      ref="toolbarRef"
       class="rd-toolbar"
       :class="{ 'rd-toolbar-drag': minimized }"
       @pointerdown="startDrag"
+      @pointerenter="onToolbarEnter"
+      @pointerleave="onToolbarLeave"
     >
       <div class="rd-title">
         <strong>{{ peerDisplayName(peer) }}</strong>
@@ -1068,6 +1247,19 @@ onBeforeUnmount(() => {
 
       <div class="rd-actions">
         <template v-if="!minimized">
+          <NButton
+            v-if="privacyStatus?.supported"
+            size="small"
+            secondary
+            class="rd-q rd-privacy-btn"
+            :class="{ 'rd-q-active': privacyStatus.enabled }"
+            :disabled="!isConnected || !privacyStatus.allowed || privacyBusy"
+            :title="privacyButtonTitle"
+            @click="togglePrivacyMode"
+          >
+            <SvgIcon :name="privacyStatus.enabled ? 'eyeOff' : 'eye'" size="14" />
+            {{ privacyBusy ? '处理中…' : privacyStatus.enabled ? '隐私屏已开（本屏全黑）' : '开隐私屏' }}
+          </NButton>
           <template v-if="displays.length > 1">
             <NButton
               v-for="d in displays"
@@ -1136,6 +1328,20 @@ onBeforeUnmount(() => {
         ><SvgIcon name="x" size="15" /> 断开</NButton>
       </div>
     </header>
+
+    <button
+      v-if="!minimized"
+      type="button"
+      class="rd-toolbar-toggle"
+      :class="{ 'rd-toolbar-toggle-open': toolbarVisible }"
+      :title="toolbarVisible ? '隐藏控制栏' : '显示控制栏'"
+      :aria-label="toolbarVisible ? '隐藏控制栏' : '显示控制栏'"
+      :aria-expanded="toolbarVisible"
+      @click="toggleToolbar"
+    >
+      <SvgIcon :name="toolbarVisible ? 'chevronUp' : 'chevronDown'" size="15" />
+      <span>控制栏</span>
+    </button>
 
     <!-- 断线重连：顶部条而不是模态框，因为用户可能只是网络抖一下，
          不应该被打断操作。见设计稿「⑥ 中途断线」。 -->
@@ -1266,7 +1472,7 @@ onBeforeUnmount(() => {
       <!-- 左下角角标：明确告诉用户画面不是 1:1，鼠标位置会按比例换算。
            设计稿强调这一条——不写清楚，用户会把正常的坐标缩放当成 bug。 -->
       <div v-if="!minimized && isConnected && peerResolution && zoomPercent" class="rd-corner-badge">
-        {{ peerResolution.width }}×{{ peerResolution.height }} → 缩放到 {{ zoomPercent }}% · 鼠标自动换算
+        {{ peerResolution.width }}×{{ peerResolution.height }} · 100% 铺满窗口 · 鼠标自动换算
       </div>
     </div>
   </div>
@@ -1300,7 +1506,12 @@ onBeforeUnmount(() => {
    密码框（absolute bottom）也就跑到顶栏上面去了。
    flex 下 stage 用 `flex: 1` 自动吃掉剩余高度，有没有重连条都成立。 */
 .rd-toolbar {
-  flex: 0 0 48px;
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 7;
+  height: 48px;
 }
 
 .rd-reconnect-bar {
@@ -1444,6 +1655,12 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
+.rd-privacy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 /* 画质按钮组：三档平铺，当前档高亮。
    不用下拉框是因为 naive-ui 的菜单挂在 body 且默认无 z-index，会被本遮罩压住
    （见模板里的说明）。 */
@@ -1504,8 +1721,39 @@ onBeforeUnmount(() => {
   box-shadow: 0 12px 40px #000a;
 }
 
+.rd-toolbar-toggle {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px 6px;
+  transform: translateX(-50%);
+  border: 1px solid #ffffff33;
+  border-top: none;
+  border-radius: 0 0 9px 9px;
+  color: #dbe7fb;
+  background: #111a2ce6;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 14px #00000066;
+  backdrop-filter: blur(6px);
+}
+
+.rd-toolbar-toggle:hover,
+.rd-toolbar-toggle-open {
+  color: #ffffff;
+  background: #223a60f2;
+  border-color: #7db4ff80;
+}
+
 .rd-overlay-minimized .rd-toolbar {
+  position: relative;
   flex: 0 0 36px;
+  height: 36px;
   padding: 0 10px;
   gap: 8px;
 }

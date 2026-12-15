@@ -10,6 +10,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick, ref } from 'vue'
 import type { Peer } from '../types/lanchat'
+import type { RdPrivacyModeStatus } from '../services/remoteDesktop'
 
 // 引擎调用全部替身，只观察「有没有按预期调到」。
 const setImageQuality = vi.fn(async (_sid: string, tier: string) => tier)
@@ -18,6 +19,18 @@ const closeSession = vi.fn(async () => undefined)
 const sendWheel = vi.fn()
 const sendKey = vi.fn()
 const sendText = vi.fn()
+const getPrivacyMode = vi.fn(async (): Promise<RdPrivacyModeStatus> => ({
+  supported: true,
+  enabled: true,
+  allowed: true,
+  implKey: 'privacy_mode_impl_macos',
+}))
+const setPrivacyMode = vi.fn(async (_on: boolean): Promise<void> => undefined)
+type MockSessionHandlers = {
+  onState: (state: unknown) => void
+  onPrivacyMode?: (status: RdPrivacyModeStatus) => void
+}
+let currentHandlers: MockSessionHandlers | null = null
 
 vi.mock('../services/remoteDesktop', async () => {
   const actual = await vi.importActual<typeof import('../services/remoteDesktop')>(
@@ -28,9 +41,10 @@ vi.mock('../services/remoteDesktop', async () => {
     setImageQuality: (sid: string, tier: string) => setImageQuality(sid, tier),
     RdSession: class {
       sessionId = 'session-under-test'
-      private handlers: Record<string, (payload: unknown) => void>
-      constructor(handlers: Record<string, (payload: unknown) => void>) {
+      private handlers: MockSessionHandlers
+      constructor(handlers: MockSessionHandlers) {
         this.handlers = handlers
+        currentHandlers = handlers
       }
       async start() {
         const id = await start()
@@ -52,6 +66,12 @@ vi.mock('../services/remoteDesktop', async () => {
       }
       switchDisplay() {}
       login() {}
+      getPrivacyMode() {
+        return getPrivacyMode()
+      }
+      setPrivacyMode(on: boolean) {
+        return setPrivacyMode(on)
+      }
     },
   }
 })
@@ -291,7 +311,8 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
       new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }),
     )
     await nextTick()
-    expect(sendText).toHaveBeenCalledWith('b')
+    expect(sendKey).toHaveBeenCalledWith('b', false, true, undefined)
+    expect(sendText).not.toHaveBeenCalled()
     // 焦点自愈：下一次按键要有落点，否则输入法与粘贴还是用不了。
     expect(document.activeElement).toBe(sink)
     w.unmount()
@@ -338,7 +359,8 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     // （右键菜单、选词、输入法、隐藏文本框在 WebView 里的差异），字母数字符号就
     // 永久打不进去，而回车/退格/粘贴走键码通道照常工作——用户看到的就是
     // 「只有字母数字符号打不出来」。现在 keydown 必须自己发出去。
-    expect(sendText).toHaveBeenCalledWith('b')
+    expect(sendKey).toHaveBeenCalledWith('b', false, true, undefined)
+    expect(sendText).not.toHaveBeenCalled()
     // 关键：绝不 preventDefault。本机 WKWebView 实测（微信拼音）：
     // preventDefault 会让同一个 keydown 派发两次，组合串被搅乱，中文彻底打不进去。
     expect(ev.defaultPrevented).toBe(false)
@@ -350,18 +372,14 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
     sink.focus()
 
-    sink.dispatchEvent(
-      new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true, cancelable: true }),
-    )
+    for (const key of 'nihao 1') {
+      sink.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+      sink.value = key
+      sink.dispatchEvent(new InputEvent('input', { bubbles: true, data: key }))
+    }
     await nextTick()
-    expect(sendText).toHaveBeenCalledTimes(1)
-
-    // 不 preventDefault 的真实后果：浏览器确实会把这个字符插进中转框并触发 input。
-    sink.value = 'b'
-    sink.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'b' }))
-    await nextTick()
-    // 同一个字符只应到达对端一次。
-    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendKey.mock.calls).toEqual(Array.from('nihao 1', key => [key, false, true, undefined]))
+    expect(sendText).not.toHaveBeenCalled()
     w.unmount()
   })
 
@@ -428,8 +446,8 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
       new KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true, cancelable: true }),
     )
     await nextTick()
-    expect(sendText).toHaveBeenCalledTimes(2)
-    expect(sendText).toHaveBeenLastCalledWith('b')
+    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendKey.mock.calls).toEqual([['b', false, true, undefined]])
     w.unmount()
   })
 
@@ -446,7 +464,8 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
       )
     }
     await nextTick()
-    expect(sendText).toHaveBeenCalledTimes(3)
+    expect(sendKey).toHaveBeenCalledTimes(3)
+    expect(sendText).not.toHaveBeenCalled()
 
     // 回显随后逐个到达。若用「只记最后一个字符」的实现，第二个 a 会被漏判。
     for (const ch of ['a', 'b', 'a']) {
@@ -454,8 +473,46 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
       sink.dispatchEvent(new InputEvent('input', { bubbles: true }))
     }
     await nextTick()
-    expect(sendText).toHaveBeenCalledTimes(3)
+    expect(sendKey).toHaveBeenCalledTimes(3)
+    expect(sendText).not.toHaveBeenCalled()
     w.unmount()
+  })
+
+  it('Escape 转发给远端，不关闭当前会话', async () => {
+    const w = await mountSession()
+    const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+    sink.focus()
+    await sink.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(sendKey).toHaveBeenCalledWith('VK_ESCAPE', true, false, expect.any(Object))
+    expect(w.emitted('close')).toBeFalsy()
+    w.unmount()
+  })
+
+  it('macOS 截图快捷键留给本机，不转发也不拦截默认行为', async () => {
+    const originalPlatform = navigator.platform
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true })
+    const w = await mountSession()
+    try {
+      const sink = w.find('textarea.rd-input-sink').element as HTMLTextAreaElement
+      sink.focus()
+      const ev = new KeyboardEvent('keydown', {
+        code: 'Digit3',
+        key: '#',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+      sink.dispatchEvent(ev)
+      await nextTick()
+      expect(sendKey).not.toHaveBeenCalled()
+      expect(sendText).not.toHaveBeenCalled()
+      expect(ev.defaultPrevented).toBe(false)
+    } finally {
+      w.unmount()
+      Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true })
+    }
   })
 
   it('右键不再弹系统菜单（那会把焦点带走）', async () => {
@@ -484,6 +541,114 @@ describe('焦点丢了也要能继续打字（双击选词、右键菜单之后�
     expect(sendKey).not.toHaveBeenCalled()
     outside.remove()
     w.unmount()
+  })
+})
+
+describe('隐私模式：只在用户点击时隐藏被控端屏幕，连接后不自动开启', () => {
+  beforeEach(() => {
+    getPrivacyMode.mockReset()
+    setPrivacyMode.mockReset()
+    setPrivacyMode.mockResolvedValue(undefined)
+  })
+
+  it('连接后不自动开启隐私模式，必须用户点按钮才开', async () => {
+    getPrivacyMode.mockResolvedValue({
+      supported: true,
+      enabled: false,
+      allowed: true,
+      implKey: 'privacy_mode_impl_macos',
+    })
+    const w = await mountSession()
+    await vi.waitFor(() => expect(getPrivacyMode).toHaveBeenCalled())
+    await nextTick()
+    // 2026-12-15 回归：曾经连上就自动 setPrivacyMode(true)，被控端被强制物理黑屏
+    // （macOS 是把显示器 gamma 全置 0），连系统截图都只能截到黑屏。
+    expect(setPrivacyMode).not.toHaveBeenCalled()
+
+    const btn = w.find('.rd-privacy-btn')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toContain('开隐私屏')
+
+    // 用户主动点击才开启
+    await btn.trigger('click')
+    await nextTick()
+    expect(setPrivacyMode).toHaveBeenCalledWith(true)
+
+    // 引擎回报已开启后，按钮反映「已开」并允许再按一次关闭
+    currentHandlers?.onPrivacyMode?.({
+      supported: true,
+      enabled: true,
+      allowed: true,
+      implKey: 'privacy_mode_impl_macos',
+    })
+    await nextTick()
+    expect(btn.classes()).toContain('rd-q-active')
+    expect(btn.text()).toContain('隐私屏已开')
+
+    await btn.trigger('click')
+    await nextTick()
+    expect(setPrivacyMode).toHaveBeenLastCalledWith(false)
+    w.unmount()
+  })
+
+  it('对端不支持时隐藏按钮，也不发送开启请求', async () => {
+    getPrivacyMode.mockResolvedValue({
+      supported: false,
+      enabled: false,
+      allowed: true,
+      implKey: null,
+    })
+    const w = await mountSession()
+    await vi.waitFor(() => expect(getPrivacyMode).toHaveBeenCalled())
+    await nextTick()
+    expect(w.find('.rd-privacy-btn').exists()).toBe(false)
+    expect(setPrivacyMode).not.toHaveBeenCalled()
+    w.unmount()
+  })
+})
+
+describe('全屏控制栏：默认隐藏，顶部按钮唤出并自动隐藏', () => {
+  it('进入会话时控制栏隐藏，点击顶部按钮显示，再点隐藏', async () => {
+    const w = await mountSession()
+    const toolbar = w.find('.rd-toolbar')
+    const toggle = w.find('.rd-toolbar-toggle')
+
+    expect(toggle.exists()).toBe(true)
+    expect((toolbar.element as HTMLElement).style.display).toBe('none')
+
+    await toggle.trigger('click')
+    await nextTick()
+    expect((toolbar.element as HTMLElement).style.display).toBe('')
+
+    await toggle.trigger('click')
+    await nextTick()
+    expect((toolbar.element as HTMLElement).style.display).toBe('none')
+    w.unmount()
+  })
+
+  it('控制栏显示后会自动隐藏，悬停时不隐藏', async () => {
+    const w = await mountSession()
+    vi.useFakeTimers()
+    try {
+      const toolbar = w.find('.rd-toolbar')
+      const toggle = w.find('.rd-toolbar-toggle')
+      await toggle.trigger('click')
+      await nextTick()
+      expect((toolbar.element as HTMLElement).style.display).toBe('')
+
+      await toolbar.trigger('pointerenter')
+      vi.advanceTimersByTime(5000)
+      await nextTick()
+      expect((toolbar.element as HTMLElement).style.display).toBe('')
+
+      await toolbar.trigger('pointerleave')
+      vi.advanceTimersByTime(3100)
+      await nextTick()
+      expect((toolbar.element as HTMLElement).style.display).toBe('none')
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

@@ -89,11 +89,19 @@ export type RdSessionState =
   | { kind: 'closed'; peerId: string; reason?: string }
   | { kind: 'failed'; peerId: string; error: string }
 
+export interface RdPrivacyModeStatus {
+  supported: boolean
+  enabled: boolean
+  allowed: boolean
+  implKey: string | null
+}
+
 export interface RdSessionHandlers {
   onFrame: (frame: RdFrame) => void
   onState: (state: RdSessionState) => void
   onMessage: (level: string, text: string) => void
   onDisplays: (displays: RdDisplay[]) => void
+  onPrivacyMode?: (status: RdPrivacyModeStatus) => void
 }
 
 /**
@@ -277,6 +285,16 @@ export class RdSession {
       }),
     )
 
+    unlisteners.push(
+      await listen<{ sessionId: string }>('rd:privacy-mode', (e) => {
+        if (!matches(e.payload)) return
+        if (!this.active) return
+        void this.getPrivacyMode()
+          .then((status) => this.handlers.onPrivacyMode?.(status))
+          .catch((err) => console.warn('[rd] 查询隐私模式状态失败', err))
+      }),
+    )
+
     this.active = { sessionId, peerId, channel, unlisteners }
     return sessionId
   }
@@ -371,6 +389,21 @@ export class RdSession {
   async switchDisplay(display: number): Promise<void> {
     if (!this.active) return
     await invoke('rd_switch_display', { sessionId: this.active.sessionId, display })
+  }
+
+  async getPrivacyMode(): Promise<RdPrivacyModeStatus> {
+    if (!this.active) throw new Error('没有进行中的会话')
+    return invoke<RdPrivacyModeStatus>('rd_get_privacy_mode', {
+      sessionId: this.active.sessionId,
+    })
+  }
+
+  async setPrivacyMode(on: boolean): Promise<void> {
+    if (!this.active) throw new Error('没有进行中的会话')
+    await invoke('rd_set_privacy_mode', {
+      sessionId: this.active.sessionId,
+      on,
+    })
   }
 
   /** 主动断开。引擎那边可能也会回 `rd:closed`，用 `closedByUs` 区分，不重复报状态。 */

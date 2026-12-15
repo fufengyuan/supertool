@@ -162,15 +162,14 @@ const fitted = computed(() => {
   if (props.oneToOne) {
     return { width: fw, height: fh, scale: 1, left: 0, top: 0 }
   }
-  const scale = Math.min(bw / fw, bh / fh)
-  const width = Math.round(fw * scale)
-  const height = Math.round(fh * scale)
+  const scaleX = bw / fw
+  const scaleY = bh / fh
   return {
-    width,
-    height,
-    scale,
-    left: Math.round((bw - width) / 2),
-    top: Math.round((bh - height) / 2),
+    width: bw,
+    height: bh,
+    scale: Math.min(scaleX, scaleY),
+    left: 0,
+    top: 0,
   }
 })
 
@@ -196,13 +195,12 @@ function toPeerCoords(clientX: number, clientY: number): { x: number; y: number 
   const { width: fw, height: fh } = frameSize.value
   if (!canvas || fw <= 0 || fh <= 0) return null
   const rect = canvas.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
   const relX = clientX - rect.left
   const relY = clientY - rect.top
-  const scale = fitted.value.scale
-  if (scale <= 0) return null
   // 帧内坐标（相对该显示器左上角）
-  const localX = Math.round(relX / scale)
-  const localY = Math.round(relY / scale)
+  const localX = Math.round((relX / rect.width) * fw)
+  const localY = Math.round((relY / rect.height) * fh)
   if (localX < 0 || localY < 0 || localX > fw || localY > fh) return null
   // 转成全局桌面坐标
   return { x: localX + origin.value.x, y: localY + origin.value.y }
