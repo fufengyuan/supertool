@@ -675,6 +675,48 @@ impl HwCodecConfig {
                     }
                 }
             }
+            // 2026-12-15 修：降级必须持久化，否则「清空」只活到本次进程结束。
+            //
+            // 实测 macOS 27：hevc_videotoolbox 探测说可用，但每帧 encode 都返回 -1，
+            // 编码失败 → disable() 清空内存 ram_encode → 走软编，本轮画面恢复。
+            // 可重启后被控端又从磁盘 `_hwcodec` 把同一个坏编码器读回来，再次全黑。
+            // 所以这里把清空后的配置写回磁盘，让「这台机器的硬编不可用」成为持久事实。
+            //
+            // 只在整体清空该方向时写盘：只清单项（例如 vram 的某一项）仍按引擎原逻辑走内存，
+            // 避免因为一次偶发失败就把整套硬件能力永久钉死。
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let persist = match c.as_ref() {
+                    Some(cfg) => {
+                        if vram {
+                            #[cfg(feature = "vram")]
+                            {
+                                cfg.vram_encode.is_empty() && cfg.vram_decode.is_empty()
+                            }
+                            #[cfg(not(feature = "vram"))]
+                            {
+                                false
+                            }
+                        } else if encode {
+                            cfg.ram_encode.is_empty()
+                        } else {
+                            cfg.ram_decode.is_empty()
+                        }
+                    }
+                    None => false,
+                };
+                if persist {
+                    if let Some(cfg) = c.as_ref() {
+                        hbb_common::config::common_store(
+                            &HwCodecConfig2 {
+                                config: serde_json::to_string_pretty(cfg).unwrap_or_default(),
+                            },
+                            "_hwcodec",
+                        );
+                        log::info!("persisted cleared hwcodec config (vram: {vram}, encode: {encode})");
+                    }
+                }
+            }
         }
         crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
     }

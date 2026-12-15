@@ -1273,6 +1273,33 @@ fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
     !cfg!(target_os = "macos") || unfed || warmed_up || latency_free
 }
 
+/// 编码一帧失败后，是否应当立刻弃用当前编码器并切换。
+///
+/// 2026-12-15 修（macOS 27 + Apple Silicon 全黑事故）：硬件编码必须能在**首帧**失败时降级。
+///
+/// 事故链路：`hevc_videotoolbox` 探测说可用、`HwRamEncoder::new` 也创建成功，
+/// 但每帧 `encode` 都返回 -1。videotoolbox 的 `latency_free()` 为 false（repeat=true），
+/// 旧判据 `(first && !repeat)` 因此永远为假；失败计数又每轮被 SWITCH 清零，
+/// 于是它在 `new encoder → encode fail → SWITCH → new encoder` 里无限循环，
+/// 一帧有效画面都发不出去 —— 被控端本机正常，主控端全黑。
+///
+/// 判据：硬件编码首帧就编不出来，足以判定它在本机不可用；软件编码保持原阈值，
+/// 因为软编首帧偶发失败（编码器预热）是正常的，不该一失败就换。
+#[inline]
+fn should_switch_encoder(
+    first_frame: bool,
+    is_hardware: bool,
+    latency_free: bool,
+    fail_count: usize,
+    max_fail_times: usize,
+) -> bool {
+    if first_frame && is_hardware {
+        return true;
+    }
+    let repeat = !latency_free;
+    (first_frame && !repeat) || fail_count >= max_fail_times
+}
+
 #[inline]
 fn handle_one_frame(
     display: usize,
@@ -1326,9 +1353,13 @@ fn handle_one_frame(
             } else {
                 3
             };
-            let repeat = !encoder.latency_free();
-            // repeat encoders can reach max_fail_times on the first frame
-            if (first && !repeat) || *encode_fail_counter >= max_fail_times {
+            if should_switch_encoder(
+                first,
+                encoder.is_hardware(),
+                encoder.latency_free(),
+                *encode_fail_counter,
+                max_fail_times,
+            ) {
                 *encode_fail_counter = 0;
                 if encoder.is_hardware() {
                     encoder.disable();
@@ -1575,7 +1606,7 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{refresh_allowed, should_switch_encoder};
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1588,5 +1619,22 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn hardware_first_frame_failure_must_switch() {
+        // 事故回归（macOS 27 hevc_videotoolbox 每帧 encode 返回 -1）：
+        // 硬编首帧失败，即使 latency_free=false（repeat=true）、失败计数才 1，
+        // 也必须立刻换编码器。改回旧判据 (first && !repeat) 会让这条断言失败。
+        assert!(should_switch_encoder(true, true, false, 1, 3));
+        assert!(should_switch_encoder(true, true, true, 1, 3));
+    }
+
+    #[test]
+    fn software_first_frame_failure_waits_for_threshold() {
+        // 软编首帧偶发失败是编码器预热，不该一失败就换；够阈值才换。
+        assert!(!should_switch_encoder(true, false, false, 1, 3));
+        assert!(!should_switch_encoder(false, false, false, 2, 3));
+        assert!(should_switch_encoder(false, false, false, 3, 3));
     }
 }
