@@ -367,7 +367,28 @@ const failureTitle = computed(() =>
 const zoomPercent = computed(() => {
   const s = canvasScale.value
   if (!s || s <= 0) return null
-  return 100
+  // 必须是**真实**缩放比。2026-12-15 这里一度被写死成 100，
+  // 而画面当时正好被拉伸铺满窗口——角标、提示文案和实际渲染三者互相印证，
+  // 用户因此以为「100% 就是真实比例」，看不出来画面其实变形了。
+  // 现在画面等比缩放（可能是 63%），角标必须如实反映。
+  return Math.round(s * 100)
+})
+
+/**
+ * 画面显示方式的一句话说明（左下角角标用）。
+ *
+ * 必须区分这两种情况，因为它们的视觉后果完全不同：
+ * - 等比缩放：宽高比正确，但四周可能有黑边，100% 之外的百分比都**不是**原始像素；
+ * - 1:1：一个对端像素对应一个屏幕像素，画面可能超出窗口需要滚动。
+ *
+ * 原来的文案写死成「100% 铺满窗口」，在画面被拉伸时也是这句话，
+ * 等于用角标替错误的渲染背书——所以这里按真实状态生成。
+ */
+const displayModeLabel = computed(() => {
+  if (oneToOne.value) return '1:1 原始像素 · 可滚动'
+  const percent = zoomPercent.value
+  if (!percent) return '等比缩放 · 保持宽高比'
+  return `等比缩放 ${percent}% · 保持宽高比`
 })
 
 const privacyButtonTitle = computed(() => {
@@ -1472,7 +1493,7 @@ onBeforeUnmount(() => {
       <!-- 左下角角标：明确告诉用户画面不是 1:1，鼠标位置会按比例换算。
            设计稿强调这一条——不写清楚，用户会把正常的坐标缩放当成 bug。 -->
       <div v-if="!minimized && isConnected && peerResolution && zoomPercent" class="rd-corner-badge">
-        {{ peerResolution.width }}×{{ peerResolution.height }} · 100% 铺满窗口 · 鼠标自动换算
+        {{ peerResolution.width }}×{{ peerResolution.height }} · {{ displayModeLabel }} · 鼠标自动换算
       </div>
     </div>
   </div>

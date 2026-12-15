@@ -23,7 +23,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "7.111.7"
+version = "7.111.8"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/fufengyuan/supertool"

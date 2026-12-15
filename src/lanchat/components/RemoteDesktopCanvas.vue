@@ -15,6 +15,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { RdFrame } from '../services/remoteDesktop'
 import { bgraToRgbaBytewise, bgraToRgbaInto } from '../services/remoteDesktop'
+import { fitContain, fitOneToOne, peerPointFromClient } from '../utils/canvasFit'
 
 const props = defineProps<{
   /**
@@ -149,28 +150,19 @@ function clear() {
 /**
  * 画面在容器内的实际显示矩形（含 letterbox 留白）。
  *
- * 用「等比缩放塞进容器」：取宽高两个方向的缩放比，取小的那个。
+ * **必须等比**。2026-12-15 这里曾被改成「宽度取容器宽、高度取容器高」，
+ * 也就是把画面硬拉伸铺满窗口：1920×1080 的对端在 1440×900 的窗口里被横向压扁，
+ * 用户拿它当前端开发预览时看到的布局宽度、间距全是错的（还容易误判成自己代码的问题）。
+ * 等比缩放的代价是左右（或上下）出现黑边，但那是**正确的黑边**；
+ * 想看清细节可以用顶栏的 1:1 原始像素模式。
+ *
+ * 算式本身在 utils/canvasFit.ts，有单测锁住「宽高比不变」。
  */
 const fitted = computed(() => {
   const { width: fw, height: fh } = frameSize.value
+  if (props.oneToOne) return fitOneToOne(fw, fh)
   const { width: bw, height: bh } = boxSize.value
-  if (fw <= 0 || fh <= 0 || bw <= 0 || bh <= 0) {
-    return { width: 0, height: 0, scale: 0, left: 0, top: 0 }
-  }
-  // 1:1 模式：不做等比缩放，按原始像素铺开（容器负责滚动）。
-  // 缩放比固定为 1，鼠标换算因此退化成「视口偏移 + 原点」，没有取整误差。
-  if (props.oneToOne) {
-    return { width: fw, height: fh, scale: 1, left: 0, top: 0 }
-  }
-  const scaleX = bw / fw
-  const scaleY = bh / fh
-  return {
-    width: bw,
-    height: bh,
-    scale: Math.min(scaleX, scaleY),
-    left: 0,
-    top: 0,
-  }
+  return fitContain(fw, fh, bw, bh)
 })
 
 /**
@@ -195,15 +187,11 @@ function toPeerCoords(clientX: number, clientY: number): { x: number; y: number 
   const { width: fw, height: fh } = frameSize.value
   if (!canvas || fw <= 0 || fh <= 0) return null
   const rect = canvas.getBoundingClientRect()
-  if (rect.width <= 0 || rect.height <= 0) return null
-  const relX = clientX - rect.left
-  const relY = clientY - rect.top
-  // 帧内坐标（相对该显示器左上角）
-  const localX = Math.round((relX / rect.width) * fw)
-  const localY = Math.round((relY / rect.height) * fh)
-  if (localX < 0 || localY < 0 || localX > fw || localY > fh) return null
+  // 帧内坐标（相对该显示器左上角）。算式在纯函数里，见 utils/canvasFit.ts。
+  const local = peerPointFromClient(clientX, clientY, rect, fw, fh)
+  if (!local) return null
   // 转成全局桌面坐标
-  return { x: localX + origin.value.x, y: localY + origin.value.y }
+  return { x: local.x + origin.value.x, y: local.y + origin.value.y }
 }
 
 onBeforeUnmount(() => {
@@ -286,6 +274,11 @@ defineExpose({
 
 .rd-canvas {
   position: absolute;
+  /* 让「对端真实屏幕的边界」一眼可见：等比缩放后左右（或上下）是黑边，
+     如果不描一下边，用户分不清哪里是画面、哪里是留白，
+     做前端预览时容易把留白也当成视口宽度的一部分。
+     用的是向外扩散的 box-shadow，不会盖住画面最外一圈像素。 */
+  box-shadow: 0 0 0 1px #ffffff14;
   /* 缩小显示时必须平滑插值。
      原先是 `crisp-edges`（最近邻），那是放大用的采样方式：1920×1080 的画面缩进容器
      显示到 63% 时，最近邻会直接抽掉像素，产生锯齿和发糊——用户报的「糊」有一半是这个。
