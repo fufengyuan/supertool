@@ -627,35 +627,81 @@ pub async fn cmd_server(runtime: &mut CliRuntime, action: &ServerCommands) -> Re
             let meta = std::fs::metadata(local)
                 .map_err(|e| anyhow::anyhow!("读取本地路径失败 {}: {}", local, e))?;
             let is_dir = meta.is_dir();
-            let resp: serde_json::Value = runtime
-                .core
-                .sftp_upload_to_remote(id, local, remote)
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+            // 进度必须打到 stderr：stdout 在 JSON 模式下是给程序消费的，
+            // 混入进度行会让 `stool server upload -j | jq` 直接解析失败。
+            // 进度状态放在闭包捕获的原子里（不用函数内 static —— 那是全进程共享的，
+            // 同一进程多次上传会互相污染）。
+            let last_pct = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+            let local_owned = local.clone();
+            let progress_cb: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync> = {
+                let last_pct = last_pct.clone();
+                std::sync::Arc::new(move |done: u64, total: u64| {
+                    if total == 0 {
+                        return;
+                    }
+                    // 每 10% 打一行，人读模式下能区分「卡住了」和「在动」
+                    let pct = done.saturating_mul(100) / total;
+                    let prev = last_pct.load(std::sync::atomic::Ordering::Relaxed);
+                    if pct >= prev.saturating_add(10) || done == total {
+                        last_pct.store(pct, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "  ↑ {} ({}% · {} / {})",
+                            local_owned,
+                            pct,
+                            format_size(done),
+                            format_size(total)
+                        );
+                    }
+                })
+            };
+
+            let resp: serde_json::Value = if is_dir {
+                runtime
+                    .core
+                    .sftp_upload_to_remote(id, local, remote)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?
+            } else {
+                runtime
+                    .core
+                    .sftp_upload_to_remote_with_progress(id, local, remote, progress_cb)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?
+            };
             if resp
                 .get("success")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                let bytes = resp
-                    .get("data")
+                let data = resp.get("data");
+                let bytes = data
                     .and_then(|d| d.get("bytesUploaded"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
+                // true=md5 一致 / false=远端无 md5 工具（仅长度校验）/ None=无法判定。
+                // 三态如实显示，绝不把「没校验成」说成「校验通过」。
+                let md5_verified = data.and_then(|d| d.get("md5Verified")).and_then(|v| v.as_bool());
                 if runtime.json_mode {
                     print_json(&serde_json::json!({
                         "local": local,
                         "remote": remote,
                         "bytes": bytes,
                         "isDir": is_dir,
+                        "md5Verified": md5_verified,
                     }));
                 } else {
                     print_success(&format!(
-                        "已上传{}: {} → {} ({} bytes)",
+                        "已上传{}: {} → {} ({}){}",
                         if is_dir { "目录" } else { "文件" },
                         local,
                         remote,
-                        bytes
+                        format_size(bytes),
+                        match md5_verified {
+                            Some(true) => " · md5 已校验",
+                            Some(false) => " · 远端无 md5 工具，仅校验长度",
+                            None => " · md5 未能校验（内容未确认，建议手工核对）",
+                        }
                     ));
                 }
             } else {

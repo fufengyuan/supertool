@@ -10,9 +10,10 @@
 /// - 一个连接卡住（如网络断开）**不会**影响其他服务器或全局功能
 /// - TCP 读写超时 + SSH keepalive + 输出大小限制，三重防卡死
 use serde::{Deserialize, Serialize};
-use ssh2::{Channel, Session, Sftp};
+use ssh2::{Channel, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::collections::HashMap;
 use std::io::prelude::*;
+use std::io::{Seek, SeekFrom};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -906,8 +907,31 @@ impl SshService {
         self.upload_file_with_progress(server_id, local_path, remote_path, None)
     }
 
-    /// 上传文件到远程服务器，支持进度回调
-    /// progress_callback: 参数为 (已上传字节, 文件总字节)，每隔 ~100ms 调用一次
+    /// 上传文件到远程服务器，支持进度回调（**可断点续传**）。
+    ///
+    /// ## 为什么原实现必然在大文件上失败（2026-12-16 实测复现）
+    ///
+    /// 原实现是「一次 open + 一路 write_all 到底」：
+    /// 1. **没有续传**：任何一次 socket 超时（Timed out waiting on socket）都让
+    ///    整个文件从 0 重来。跨公网 30MB 只要卡 1 次就永远传不完，用户看到的就是
+    ///    「上传持续超时」。
+    /// 2. **直写目标路径**：失败后目标文件是**半截**（实测 20MB 文件卡住后远端剩
+    ///    8MB），而 CICD/部署侧随后把它当完整二进制打包 —— 这就是「构建出来的是
+    ///    旧二进制」的真实来源。
+    /// 3. **收尾不校验**：flush().ok() 把关闭错误吞掉，write_all 成功就报成功，
+    ///    远端是否真的落盘、长度对不对从未验证（用户只能自己跑 md5 才发现不一致）。
+    ///
+    /// ## 现在的做法
+    ///
+    /// - 写到 <remote>.part，**完成并校验通过后**才 rename 到目标路径
+    ///   （rename 是原子的：目标路径要么是旧的完整文件、要么是新的完整文件）；
+    /// - 开传前读 .part 已有长度，本地文件 seek 到同一偏移续写 —— 重连/重试
+    ///   只补剩余字节，不再从 0 重来；
+    /// - 每块错误都带上「已传/总量 + 可续传」的上下文，而不是裸的 socket 错误；
+    /// - close / stat 的失败一律上抛，绝不吞。
+    ///
+    /// 内容校验（md5）不在这里做：它需要 exec 通道，放在 ssh_ops 编排层，
+    /// 避免 SFTP 句柄与 exec 通道交叉持锁。
     pub fn upload_file_with_progress(
         &self,
         server_id: &str,
@@ -920,39 +944,84 @@ impl SshService {
         let local = Path::new(local_path);
         let expanded_path = Self::expand_remote_path(&sftp, remote_path)?;
 
-        // 获取本地文件大小（用于进度计算）
+        // 本地文件大小（用于进度计算与续传判定）
         let file_size = std::fs::metadata(local)
             .map(|m| m.len())
             .map_err(|e| format!("读取文件信息失败: {}", e))?;
 
-        // 打开本地文件（分块读取，避免一次性加载到内存）
-        let mut local_file = std::fs::File::open(local)
-            .map_err(|e| format!("打开本地文件失败: {}", e))?;
+        let part_path = part_path_for(&expanded_path);
 
-        // 创建远程文件
-        let mut remote_file = sftp
-            .create(Path::new(&expanded_path))
-            .map_err(|e| format!("创建远程文件失败: {}", e))?;
+        // 断点续传：远端 .part 已传多少就从哪儿继续。取 min(已有, 本地大小)，
+        // 防止上次残留的 .part 比本次文件还大导致 seek 越界。
+        let part_size = sftp.stat(Path::new(&part_path)).ok().and_then(|a| a.size);
+        let resume_from = resume_offset(part_size, file_size);
 
-        // 分块读取写入，支持进度回调
-        let chunk_size: usize = 64 * 1024; // 64KB chunks
+        let mut local_file =
+            std::fs::File::open(local).map_err(|e| format!("打开本地文件失败: {}", e))?;
+        if resume_from > 0 {
+            local_file
+                .seek(SeekFrom::Start(resume_from))
+                .map_err(|e| format!("定位本地文件失败: {}", e))?;
+            log::info!(
+                "[SFTP] Resuming upload {} at {}/{} bytes (part={})",
+                local_path,
+                resume_from,
+                file_size,
+                part_path
+            );
+        }
+
+        // 打开远端 .part：续传用 WRITE（不截断）后 seek；新传用 TRUNCATE。
+        let mut remote_file = {
+            let flags = if resume_from > 0 {
+                OpenFlags::WRITE
+            } else {
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE
+            };
+            let mut f = sftp
+                .open_mode(Path::new(&part_path), flags, 0o644, OpenType::File)
+                .map_err(|e| {
+                    if resume_from > 0 {
+                        format!(
+                            "打开远程临时文件失败（续传 {} 字节）: {} —— 若上次残留已损坏，可删除 {} 后重传",
+                            resume_from, e, part_path
+                        )
+                    } else {
+                        format!("创建远程临时文件失败: {}", e)
+                    }
+                })?;
+            if resume_from > 0 {
+                f.seek(SeekFrom::Start(resume_from))
+                    .map_err(|e| format!("定位远程文件失败: {}", e))?;
+            }
+            f
+        };
+
+        // 分块写入。任何错误都保留 .part，下一轮从 resume 处继续。
+        let chunk_size: usize = 64 * 1024;
         let mut buffer = vec![0u8; chunk_size];
-        let mut uploaded: u64 = 0;
+        let mut uploaded: u64 = resume_from;
         let mut last_report = std::time::Instant::now();
 
         loop {
+            if uploaded >= file_size {
+                break;
+            }
             let n = local_file
                 .read(&mut buffer)
                 .map_err(|e| format!("读取本地文件失败: {}", e))?;
             if n == 0 {
                 break;
             }
-            remote_file
-                .write_all(&buffer[..n])
-                .map_err(|e| format!("写入远程文件失败: {}", e))?;
+            let n = n.min((file_size - uploaded) as usize);
+            remote_file.write_all(&buffer[..n]).map_err(|e| {
+                format!(
+                    "写入远程文件失败: {}（已传 {}/{} 字节，{} 已保留，重试会从该处续传）",
+                    e, uploaded, file_size, part_path
+                )
+            })?;
             uploaded += n as u64;
 
-            // 进度回调：每 100ms 上报一次，避免过于频繁
             if let Some(cb) = progress_callback {
                 let now = std::time::Instant::now();
                 if now.duration_since(last_report).as_millis() >= 100 || uploaded == file_size {
@@ -962,8 +1031,57 @@ impl SshService {
             }
         }
 
-        remote_file.flush().ok();
+        // close 必须显式调用并检查：ssh2 的 flush() 是空实现，Drop 里的 close
+        // 会把错误丢掉 —— 那正是「本地报成功、远端不完整」的来源。
+        remote_file.close().map_err(|e| {
+            format!(
+                "关闭远程文件失败（刷新可能未完成）: {}（已传 {}/{} 字节）",
+                e, uploaded, file_size
+            )
+        })?;
 
+        // 落盘长度必须与本地一致，否则绝不允许改名成目标文件。
+        let landed = sftp
+            .stat(Path::new(&part_path))
+            .map_err(|e| format!("校验远程文件失败: {}", e))?
+            .size
+            .unwrap_or(0);
+        if landed != file_size {
+            return Err(format!(
+                "上传不完整：远端 {} 字节 / 本地 {} 字节（{} 已保留，重试会续传）",
+                landed, file_size, part_path
+            ));
+        }
+
+        // 原子改名。OVERWRITE 让目标已存在时直接替换（不先删，避免中途无文件）。
+        let finalized = sftp
+            .rename(
+                Path::new(&part_path),
+                Path::new(&expanded_path),
+                Some(RenameFlags::OVERWRITE | RenameFlags::ATOMIC),
+            )
+            .or_else(|_| {
+                sftp.rename(
+                    Path::new(&part_path),
+                    Path::new(&expanded_path),
+                    Some(RenameFlags::OVERWRITE),
+                )
+            })
+            .or_else(|_| {
+                // 最保守：先删目标再改名（非原子但不至于失败）
+                let _ = sftp.unlink(Path::new(&expanded_path));
+                sftp.rename(Path::new(&part_path), Path::new(&expanded_path), None)
+            });
+        finalized.map_err(|e| {
+            format!(
+                "上传内容已就绪但改名失败: {}（临时文件 {} 保留，可直接 mv 到目标）",
+                e, part_path
+            )
+        })?;
+
+        if let Some(cb) = progress_callback {
+            cb(file_size, file_size);
+        }
         log::info!(
             "[SFTP] Uploaded {} ({}) to {}:{}",
             local_path,
@@ -1146,6 +1264,25 @@ impl SshService {
         Ok(sftp)
     }
 
+    // ============ 上传续传辅助（纯函数，便于单测） ============
+
+    /// 上传临时文件路径：`<remote>.part`。
+    ///
+    /// 不直接用目标路径写，是为了让「目标路径永远是一个完整的文件」成为不变量：
+    /// 只有长度校验通过后才 rename 覆盖。历史上直接写目标路径导致失败后留下
+    /// 半截二进制，被下游当完整文件打包（用户报的「构建出来的是旧二进制」）。
+    pub fn part_path_for(remote_path: &str) -> String {
+        part_path_for(remote_path)
+    }
+
+    /// 断点续传的起始偏移：取 min(远端已传, 本地大小)。
+    ///
+    /// 远端 `.part` 可能比本次文件更大（上一次传的是另一个版本），
+    /// 直接按远端大小 seek 会越过本地文件末尾 —— 必须夹到本地大小。
+    pub fn resume_offset(part_size: Option<u64>, file_size: u64) -> u64 {
+        resume_offset(part_size, file_size)
+    }
+
     /// 展开远程路径中的 ~ 为实际路径（使用 SFTP realpath）
     /// openssh sftp-server 支持 ~ 语法；某些嵌入式/受限 sftp-server 不支持，
     /// 此时分两步：realpath(".") 拿到 home 目录，再手工替换 ~ 前缀。
@@ -1184,6 +1321,26 @@ impl SshService {
     }
 }
 
+
+/// 上传临时文件路径：`<remote>.part`（见 `SshService::part_path_for`）。
+///
+/// 单独做成自由函数是为了能被单元测试直接调用，不必构造 `SshService`（它会连库）。
+fn part_path_for(remote_path: &str) -> String {
+    format!("{}.part", remote_path.trim_end_matches('/'))
+}
+
+/// 断点续传起始偏移（见 `SshService::resume_offset`）。
+///
+/// - 远端无 `.part` → 0（从头传）
+/// - `.part` 比本地文件大 → 夹到本地大小（否则 seek 越界，写出来的文件必错）
+/// - 否则从 `.part` 长度继续
+fn resume_offset(part_size: Option<u64>, file_size: u64) -> u64 {
+    match part_size {
+        Some(n) => n.min(file_size),
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,6 +1361,41 @@ mod tests {
     /// 空串绝不能被当成有效密钥路径，否则 ssh2 会去打开空路径而报
     /// `Unable to open private key file`，且因为密钥认证先于密码认证，
     /// 配了密码的服务器会永远走不到密码分支。
+    // ============ 上传续传回归（2026-12-16） ============
+
+    /// `.part` 命名绝不能把目标路径本身当临时文件 —— 那是「失败留下半截二进制」的根源。
+    #[test]
+    fn part_path_is_distinct_from_target() {
+        assert_eq!(part_path_for("/opt/app/app.jar"), "/opt/app/app.jar.part");
+        assert_ne!(part_path_for("/opt/app/app.jar"), "/opt/app/app.jar");
+        // 结尾斜杠不应产生 "..part"
+        assert_eq!(part_path_for("/opt/app/"), "/opt/app.part");
+    }
+
+    /// 续传偏移必须夹到本地文件大小。
+    ///
+    /// 反例：远端 `.part` 是上一次传的**更大**文件残留（比如换版本），
+    /// 按远端大小 seek 会越过本地末尾，写出来的内容必然错位。
+    #[test]
+    fn resume_offset_never_exceeds_local_size() {
+        assert_eq!(resume_offset(None, 1000), 0);
+        assert_eq!(resume_offset(Some(0), 1000), 0);
+        assert_eq!(resume_offset(Some(400), 1000), 400);
+        assert_eq!(resume_offset(Some(1000), 1000), 1000, "已传完 → 无需再写");
+        assert_eq!(
+            resume_offset(Some(5000), 1000),
+            1000,
+            "远端 .part 比本地大时必须夹到本地大小，否则 seek 越界"
+        );
+    }
+
+    /// 空文件不应卡在续传分支里。
+    #[test]
+    fn empty_file_has_zero_resume() {
+        assert_eq!(resume_offset(Some(0), 0), 0);
+        assert_eq!(resume_offset(None, 0), 0);
+    }
+
     #[test]
     fn empty_ssh_key_path_is_treated_as_unset() {
         assert_eq!(usable_key_path(&config_with_key(None)), None);

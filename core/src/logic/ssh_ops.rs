@@ -37,6 +37,77 @@ fn apply_form_conn_overrides(
     }
 }
 
+
+/// md5 内容校验的三种结果。
+///
+/// **不能用 `Result<bool>` 表达**：`Ok(false)`（远端没有 md5 工具）与
+/// `Err`（内容确实不一致）一旦都被压成 `None`，损坏的文件就会带着「成功」
+/// 的名义流到下游 —— 这正是本项目反复出现的「把失败伪装成没有数据」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Md5Check {
+    /// 远端 md5 与本地一致（内容确实写对了）
+    Verified,
+    /// 远端没有 md5/md5sum/openssl 之一，只做了长度校验
+    NoTool,
+    /// 无法判定（exec 失败 / 输出无法解析）。**不是**「校验通过」。
+    Indeterminate(String),
+}
+
+impl Md5Check {
+    /// 序列化给调用方的三态：`true`=已校验 / `false`=无工具 / `None`=未知。
+    fn as_json_flag(&self) -> Option<bool> {
+        match self {
+            Md5Check::Verified => Some(true),
+            Md5Check::NoTool => Some(false),
+            Md5Check::Indeterminate(_) => None,
+        }
+    }
+}
+
+/// 只有传输层可恢复的错误才值得重试。
+///
+/// 「文件不存在」「权限拒绝」这类重试 N 次还是同样的错，只会让用户多等；
+/// 而 socket 超时/连接重置/通道关闭恰恰是跨公网大文件上传的常态。
+fn is_retryable_upload_error(err: &str) -> bool {
+    const NEEDLES: [&str; 10] = [
+        "Timed out",
+        "timed out",
+        "timeout",
+        "连接",
+        "socket",
+        "Socket",
+        "reset",
+        "Reset",
+        "broken",
+        "closed",
+    ];
+    NEEDLES.iter().any(|n| err.contains(n))
+}
+
+/// shell 单引号转义（远端路径不可信）。
+fn shell_quote_arg(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 本地文件 md5（小写 hex）。分块读取，避免大文件一次性进内存。
+fn md5_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("打开本地文件失败（计算 md5）: {}", e))?;
+    let mut ctx = md5::Context::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取本地文件失败（计算 md5）: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        ctx.consume(&buf[..n]);
+    }
+    Ok(format!("{:x}", ctx.compute()))
+}
+
 impl super::CoreService {
     pub async fn ssh_connect(&self, params: Value) -> Result<Value, String> {
         let server_id = params["id"].as_str().unwrap_or("").to_string();
@@ -403,6 +474,15 @@ impl super::CoreService {
         Ok(json!({"success": true, "data": {"bytesDownloaded": size, "localPath": local_path}}))
     }
     /// SFTP: 上传文件到远程
+    ///
+    /// ## 编排层职责（2026-12-16 补）
+    ///
+    /// 1. **多次续传重试**：`run_ssh_with_retry` 只重试一次，而跨公网大文件可能
+    ///    反复卡顿。这里对文件上传做「最多 N 次、每次从 .part 续传」的循环，
+    ///    所以每次重试都是**接着传**而不是从 0 重来。
+    /// 2. **内容校验**：SFTP 只保证字节写进去了，不保证写对。上传后用远端
+    ///    md5sum 与本地 md5 对比，不一致直接报错 —— 不让损坏的文件带着
+    ///    「成功」的名义流到下游构建。
     pub async fn sftp_upload_to_remote(
         &self,
         server_id: &str,
@@ -424,17 +504,133 @@ impl super::CoreService {
                 .await?;
             Ok(json!({"success": true, "data": {"bytesUploaded": size, "remotePath": remote_path}}))
         } else {
-            // 文件 → 单文件上传
+            // 文件 → 单文件上传（带续传重试）
+            let size = self
+                .upload_file_with_resume(server_id, local_path, remote_path, None)
+                .await?;
+            // 内容校验：长度已由 core 校验，这里再比对 md5。
+            // 三态必须如实回传：None（无法判定）绝不能被当成通过。
+            let verified = self
+                .verify_remote_md5(server_id, local_path, remote_path)
+                .await?;
+            if let Md5Check::Indeterminate(why) = &verified {
+                log::warn!("[SFTP] md5 check inconclusive for {}: {}", remote_path, why);
+            }
+            Ok(json!({"success": true, "data": {
+                "bytesUploaded": size,
+                "remotePath": remote_path,
+                "md5Verified": verified.as_json_flag(),
+            }}))
+        }
+    }
+
+    /// 单文件上传 + 续传重试（内部使用）。
+    ///
+    /// 重试的价值来自 core 的断点续传：每次失败后 `.part` 保留已传字节，
+    /// 下一次尝试从那里继续。没有续传时重试 = 从 0 重来，30MB 跨公网几乎
+    /// 不可能一次性成功（这正是用户「上传持续超时」的体验）。
+    async fn upload_file_with_resume(
+        &self,
+        server_id: &str,
+        local_path: &str,
+        remote_path: &str,
+        progress_cb: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> Result<u64, String> {
+        const MAX_ATTEMPTS: u32 = 4;
+        let mut last_err = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
             let sid = server_id.to_string();
             let lp = local_path.to_string();
             let rp = remote_path.to_string();
-            let size = self
-                .run_ssh_with_retry(server_id, move |ssh| ssh.upload_file(&sid, &lp, &rp))
-                .await?;
-            Ok(json!({"success": true, "data": {"bytesUploaded": size, "remotePath": remote_path}}))
+            let cb = progress_cb.clone();
+            let ssh = self.clone_ssh();
+            let result = tokio::task::spawn_blocking(move || match cb {
+                Some(cb) => ssh.upload_file_with_progress(&sid, &lp, &rp, Some(&|d, t| cb(d, t))),
+                None => ssh.upload_file(&sid, &lp, &rp),
+            })
+            .await
+            .map_err(|e| format!("SSH 操作失败: {}", e))?;
+            match result {
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    last_err = e.clone();
+                    // 只有「传输层可恢复」的错误才重试；文件不存在/权限这类重试无意义
+                    if !is_retryable_upload_error(&e) || attempt == MAX_ATTEMPTS {
+                        return Err(e);
+                    }
+                    log::warn!(
+                        "[SFTP] upload attempt {}/{} failed for {}, will resume: {}",
+                        attempt, MAX_ATTEMPTS, remote_path, e
+                    );
+                    // 连接可能已死，重连后再续传（续传依靠远端 .part，不依赖旧连接）
+                    self.ssh.disconnect(server_id);
+                    if let Err(re) = self.ensure_ssh_connected(server_id).await {
+                        last_err = format!("{}（重连失败: {}）", last_err, re);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        500 * attempt as u64,
+                    ))
+                    .await;
+                }
+            }
         }
+        Err(last_err)
+    }
+
+    /// 上传后用 md5 校验远端内容。
+    ///
+    /// 三态返回，**绝不把「无法判定」当成通过**：
+    /// - `Verified`：远端 md5 与本地一致；
+    /// - `NoTool`：远端没有 md5/md5sum/openssl，只做了长度校验（由 core 的 stat 完成）；
+    /// - `Indeterminate`：exec 失败或输出解析不出 md5 —— 内容未知。
+    ///
+    /// 内容确实不一致时返回 `Err`。
+    async fn verify_remote_md5(
+        &self,
+        server_id: &str,
+        local_path: &str,
+        remote_path: &str,
+    ) -> Result<Md5Check, String> {
+        let local_md5 = md5_file(std::path::Path::new(local_path))?;
+        let quoted = shell_quote_arg(remote_path);
+        // md5sum（GNU）/ md5（BSD/macOS 远端）/ openssl 三种，取第一个可用的
+        let cmd = format!(
+            "if command -v md5sum >/dev/null 2>&1; then md5sum {} | cut -d' ' -f1; \
+             elif command -v md5 >/dev/null 2>&1; then md5 -q {}; \
+             elif command -v openssl >/dev/null 2>&1; then openssl md5 {} | sed 's/.*= //'; \
+             else echo NO_MD5_TOOL; fi",
+            quoted, quoted, quoted
+        );
+        let out = match self.exec_ssh_command(server_id, &cmd).await {
+            Ok(v) => v,
+            Err(e) => return Ok(Md5Check::Indeterminate(format!("执行校验命令失败: {}", e))),
+        };
+        let text = out.get("output").and_then(|v| v.as_str()).unwrap_or("");
+        if text.contains("NO_MD5_TOOL") {
+            log::warn!("[SFTP] remote has no md5 tool, only length checked: {}", remote_path);
+            return Ok(Md5Check::NoTool);
+        }
+        let parsed = text
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| l.len() == 32 && l.chars().all(|c| c.is_ascii_hexdigit()));
+        let Some(remote_md5) = parsed else {
+            // 输出里没有 32 位 hex：可能是 md5 工具存在但报错（权限/文件消失）。
+            // 这是「校验没做成」，不是「校验通过」。
+            return Ok(Md5Check::Indeterminate(format!("无法解析远端 md5 输出: {}", text.trim())));
+        };
+        if !remote_md5.eq_ignore_ascii_case(&local_md5) {
+            return Err(format!(
+                "上传内容校验失败：本地 md5={} / 远端 md5={}（{}）。文件已损坏，请重传",
+                local_md5, remote_md5, remote_path
+            ));
+        }
+        Ok(Md5Check::Verified)
     }
     /// SFTP: 上传文件到远程，带进度回调（通过 progress_cb 上报已上传/总字节数）
+    ///
+    /// 与 `sftp_upload_to_remote` 共用同一套续传重试与 md5 校验 —— 两条路径
+    /// 若各写一份，必然出现「GUI 能续传、CLI 不能」的分叉（本项目反复踩过）。
     pub async fn sftp_upload_to_remote_with_progress(
         &self,
         server_id: &str,
@@ -442,17 +638,20 @@ impl super::CoreService {
         remote_path: &str,
         progress_cb: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>,
     ) -> Result<Value, String> {
-        let sid = server_id.to_string();
-        let lp = local_path.to_string();
-        let rp = remote_path.to_string();
-        let ssh = self.clone_ssh();
-        let result = tokio::task::spawn_blocking(move || {
-            ssh.upload_file_with_progress(&sid, &lp, &rp, Some(&|d, t| progress_cb(d, t)))
-        })
-        .await
-        .map_err(|e| format!("SSH 操作失败: {}", e))?;
-        let size = result?;
-        Ok(json!({"success": true, "data": {"bytesUploaded": size, "remotePath": remote_path}}))
+        let size = self
+            .upload_file_with_resume(server_id, local_path, remote_path, Some(progress_cb))
+            .await?;
+        let verified = self
+            .verify_remote_md5(server_id, local_path, remote_path)
+            .await?;
+        if let Md5Check::Indeterminate(why) = &verified {
+            log::warn!("[SFTP] md5 check inconclusive for {}: {}", remote_path, why);
+        }
+        Ok(json!({"success": true, "data": {
+            "bytesUploaded": size,
+            "remotePath": remote_path,
+            "md5Verified": verified.as_json_flag(),
+        }}))
     }
     /// SFTP: 递归上传目录
     pub async fn sftp_upload_dir_recursive(
@@ -854,5 +1053,58 @@ mod form_conn_override_tests {
         assert_eq!(c.host, "h2");
         assert_eq!(c.ssh_key_path.as_deref(), Some("/k"), "密钥路径只能来自库");
         assert!(c.password.is_none());
+    }
+}
+
+#[cfg(test)]
+mod upload_resume_tests {
+    use super::*;
+
+    // ============ md5 三态回归（2026-12-16） ============
+
+    /// 「无法判定」绝不能序列化成 `false`（= 无工具）之外的东西，更不能是 true。
+    ///
+    /// 历史缺陷模式：`verified.ok()` 把 `Err`（内容不一致）与 `Ok(false)`
+    /// （无工具）压成同一个 `None`，调用方无法区分「校验过」和「校验失败」，
+    /// 损坏的文件因此带着成功名义流到下游。
+    #[test]
+    fn md5_check_states_are_distinguishable() {
+        assert_eq!(Md5Check::Verified.as_json_flag(), Some(true));
+        assert_eq!(Md5Check::NoTool.as_json_flag(), Some(false));
+        assert_eq!(
+            Md5Check::Indeterminate("exec failed".into()).as_json_flag(),
+            None,
+            "无法判定必须是 None，不能被当成通过或没有工具"
+        );
+        // 三种状态两两不等（防止将来给枚举加变体时误合并）
+        assert_ne!(Md5Check::Verified, Md5Check::NoTool);
+        assert_ne!(Md5Check::Verified, Md5Check::Indeterminate("x".into()));
+        assert_ne!(Md5Check::NoTool, Md5Check::Indeterminate("x".into()));
+    }
+
+    /// 只有传输层错误可重试：文件不存在/权限拒绝不该白等 4 轮。
+    #[test]
+    fn retryable_upload_errors_are_transport_only() {
+        // 实测过的真实错误必须可重试
+        assert!(is_retryable_upload_error(
+            "写入远程文件失败: [Session(-13)] Timed out waiting on socket"
+        ));
+        assert!(is_retryable_upload_error("SSH 连接已断开"));
+        assert!(is_retryable_upload_error("socket write error"));
+        // 这些重试也没用
+        assert!(!is_retryable_upload_error("打开本地文件失败: No such file or directory"));
+        assert!(!is_retryable_upload_error("上传内容校验失败：本地 md5=… 远端 md5=…"));
+    }
+
+    /// shell 引号转义必须挡住单引号（远端路径来自用户输入）。
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote_arg("/tmp/a b.jar"), "'/tmp/a b.jar'");
+        assert_eq!(shell_quote_arg("/tmp/x'y"), "'/tmp/x'\\''y'");
+        // 转义后不能再有可闭合的裸单引号
+        let q = shell_quote_arg("'; rm -rf /; echo '");
+        assert!(q.starts_with("'"));
+        assert!(q.ends_with("'"));
+        assert!(q.contains("\\'"));
     }
 }
