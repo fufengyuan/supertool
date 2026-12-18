@@ -1295,6 +1295,8 @@ onUnmounted(() => {
   padding: 8px 13px;
   font-size: 12px;
   border-radius: 8px;
+  /* 发送失败的诊断是多行的（结论 + 底层错误），这里要保留换行 */
+  white-space: pre-line;
   background: color-mix(in oklab, var(--color-info) 13%, transparent);
   border: 1px solid color-mix(in oklab, var(--color-info) 30%, transparent);
 }

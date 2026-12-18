@@ -10,6 +10,8 @@ pub mod data_dir;
 pub mod localsend_protocol;
 /// LocalSend 服务端（UDP 发现 + 会话管理）
 pub mod localsend;
+/// LocalSend 发送侧的传输失败诊断（纯逻辑：错误链摊平 + 可执行结论）
+pub mod localsend_transport;
 pub mod git;
 pub mod log_sanitizer;
 pub mod nginx;

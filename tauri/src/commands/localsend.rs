@@ -22,6 +22,7 @@ use supertool_core::logic::localsend::{
     route, HttpRequest, HttpResponse, LocalSendService, ReceivedFile,
 };
 use supertool_core::logic::localsend_protocol::{DeviceInfo, DEFAULT_PORT, MULTICAST_ADDR};
+use supertool_core::logic::localsend_transport::{describe_send_failure, error_chain};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 全局状态。
@@ -239,6 +240,98 @@ pub struct SendResult {
     pub message: String,
 }
 
+/// 发送用的 HTTP 客户端（未设置整体超时，按请求各自设置）。
+fn send_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        // ★ 局域网互传不能走代理：reqwest 默认读 HTTP(S)_PROXY / ALL_PROXY，
+        //   这些变量指向本机 Clash/Surge 时请求会被丢进代理隧道，
+        //   报错形态与「对方没开 App」一模一样（error sending request for url ...）。
+        //   实测：同一个 URL 加 HTTPS_PROXY 立刻复现该错误。
+        .no_proxy()
+        // ★ 显式钉住 TLS 后端：workspace 里的 rustdesk 给同一个 reqwest 也开了
+        //   native-tls，两个后端并存时用哪个不稳定（2026-12-05 那次就是栽在这）。
+        .use_rustls_tls()
+        // LocalSend 的 HTTPS 用**自签证书**（协议规范：fingerprint 就是证书哈希），
+        // 因此必须关闭证书校验，否则必然报 certificate verify failed。
+        // 注意：既然不校验证书，就**不能**把失败归因于「证书指纹变了」。
+        .danger_accept_invalid_certs(true)
+        .connect_timeout(Duration::from_secs(5))
+}
+
+fn send_client() -> Result<reqwest::Client, String> {
+    send_client_builder()
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", error_chain(&e)))
+}
+
+/// 发送前探测的结论。
+///
+/// 只有**确定**的两类结论会拦下发送，`Unknown` 一律放行：
+/// 个别实现可能不认 `/info`（返 404 或直接复位），那种情况下真实发送仍可能成功，
+/// 用探测去拦截反而会误伤。
+enum ProbeOutcome {
+    /// 对端应用层在回应，可以开始发
+    Ready,
+    /// TCP 都连不上 —— 对方设备/App 不在
+    Unreachable(String),
+    /// TCP 通，但应用层超时 —— 典型于手机端被系统挂起
+    Unresponsive(String),
+    /// TCP 通，`/info` 出错但不是超时（可能只是不认这个端点）
+    Unknown(String),
+}
+
+/// 发送前的可达性探测：先 TCP 三次握手，再 `GET /api/localsend/v2/info`。
+///
+/// 为什么要先探一次：reqwest 的 `Display` 只有一句
+/// `error sending request for url (...)`，把「连不上」和「连上了但对方不回应」
+/// 糊成同一条，用户只能猜。分开探两段后可以给出确定结论：
+///
+/// - TCP 不通 → 对方 App 没开 / 不同网段 / 防火墙
+/// - TCP 通但 HTTP 无响应（超时）→ 手机端 LocalSend 被系统挂起（锁屏/后台）
+///
+/// `/info` 是只读接口，返回任意 HTTP 状态都算「对端应用层活着」，不会建会话。
+async fn probe_peer(ip: &str, port: u16, scheme: &str) -> ProbeOutcome {
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await;
+
+    if !matches!(tcp, Ok(Ok(_))) {
+        let cause = match tcp {
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "TCP 连接超时（5 秒）".to_string(),
+            Ok(Ok(_)) => String::new(),
+        };
+        return ProbeOutcome::Unreachable(describe_send_failure(ip, port, scheme, false, false, &cause));
+    }
+
+    let client = match send_client() {
+        Ok(c) => c,
+        Err(e) => return ProbeOutcome::Unknown(e),
+    };
+    let url = format!("{}://{}:{}/api/localsend/v2/info", scheme, ip, port);
+    match client.get(&url).timeout(Duration::from_secs(8)).send().await {
+        Ok(_) => ProbeOutcome::Ready,
+        Err(e) if e.is_timeout() => ProbeOutcome::Unresponsive(describe_send_failure(
+            ip,
+            port,
+            scheme,
+            true,
+            true,
+            &error_chain(&e),
+        )),
+        Err(e) => ProbeOutcome::Unknown(describe_send_failure(
+            ip,
+            port,
+            scheme,
+            true,
+            false,
+            &error_chain(&e),
+        )),
+    }
+}
+
 /// 向指定设备发送文件（我们作为 HTTP 客户端，对方是服务器）。
 ///
 /// 流程与接收对称：
@@ -308,27 +401,38 @@ pub async fn localsend_send_file(
     let base = format!("{}://{}:{}", scheme, ip, port);
     log::info!("[LocalSend] 发送 {} 个文件到 {}（协议 {}）", paths.len(), base, scheme);
 
-    // LocalSend 的 HTTPS 用**自签证书**（协议规范：fingerprint 就是证书哈希），
-    // 因此必须关闭证书校验，否则必然报 certificate verify failed。
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+    // ★ 发送前先探一次：失败立刻给出可执行结论，而不是把 reqwest 的
+    //   "error sending request" 原样丢给用户（历史上因此两次判错根因）。
+    match probe_peer(&ip, port, scheme).await {
+        ProbeOutcome::Ready => {}
+        ProbeOutcome::Unreachable(reason) | ProbeOutcome::Unresponsive(reason) => {
+            log::warn!("[LocalSend] 发送前探测失败 {}:{}（{}）: {}", ip, port, scheme, reason);
+            return Err(reason);
+        }
+        ProbeOutcome::Unknown(reason) => {
+            // 探测没定论（对方可能只是不认 /info），以真实请求的结果为准
+            log::warn!("[LocalSend] /info 探测异常，继续尝试发送 {}:{}: {}", ip, port, reason);
+        }
+    }
 
-    // ① prepare-upload
+    let client = send_client()?;
+
+    // ① prepare-upload（20 秒足够：局域网一次往返；超时说明对端应用层没在处理）
+    let started = std::time::Instant::now();
     let resp = client
         .post(format!("{}/api/localsend/v2/prepare-upload", base))
+        .timeout(Duration::from_secs(20))
         .json(&body)
         .send()
         .await
         .map_err(|e| {
-            let hint = if scheme == "http" {
-                "（若对方是新版 LocalSend，它默认用 HTTPS，请确认设备信息里的协议）"
-            } else {
-                "（HTTPS 连接失败：对方 App 可能已关闭或证书指纹变了）"
-            };
-            format!("连接对方失败{}: {}", hint, e)
+            let reason = describe_send_failure(&ip, port, scheme, true, e.is_timeout(), &error_chain(&e));
+            log::warn!(
+                "[LocalSend] prepare-upload 失败（{} 秒）: {}",
+                started.elapsed().as_secs(),
+                reason
+            );
+            reason
         })?;
 
     if resp.status() == reqwest::StatusCode::FORBIDDEN {
@@ -383,13 +487,16 @@ pub async fn localsend_send_file(
         match client
             .post(&url)
             .header("Content-Type", "application/octet-stream")
+            // ★ 单文件超时必须按「大文件」给：这里曾是 30 秒整体超时，
+            //   2GB 的文件夹在慢 Wi-Fi 上必然失败（协议上限 2GB）。
+            .timeout(Duration::from_secs(600))
             .body(data.clone())
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => ok += 1,
             Ok(r) => failed.push(format!("{}（HTTP {}）", name, r.status())),
-            Err(e) => failed.push(format!("{}（{}）", name, e)),
+            Err(e) => failed.push(format!("{}（{}）", name, error_chain(&e))),
         }
     }
 
@@ -1324,9 +1431,8 @@ async fn start_udp_discovery(
                     });
                     let u = url.clone();
                     tokio::spawn(async move {
-                        if let Ok(client) = reqwest::Client::builder()
+                        if let Ok(client) = send_client_builder()
                             .timeout(Duration::from_secs(3))
-                            .danger_accept_invalid_certs(true)
                             .build()
                         {
                             match client.post(&u).json(&body).send().await {
