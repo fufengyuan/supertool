@@ -1,0 +1,366 @@
+//! M3 数据库页纯逻辑：连接项解析、查询结果单元格归一化、SELECT LIMIT 保护。
+//!
+//! 无 GPUI 依赖，便于单测覆盖 NULL / 数字 / 字符串 / 二进制与 LIMIT 保护。
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbConnectionItem {
+    pub id: String,
+    pub name: String,
+    pub db_type: String,
+    pub host: String,
+    pub port: i64,
+    pub username: String,
+    pub db_name: Option<String>,
+    pub path: Option<String>,
+}
+
+pub fn parse_connections(value: &Value) -> Result<Vec<DbConnectionItem>, String> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "db_connections 返回值不是数组".to_string())?;
+    Ok(arr
+        .iter()
+        .map(|v| DbConnectionItem {
+            id: str_field(v, "id"),
+            name: str_field(v, "name"),
+            db_type: str_field(v, "type"),
+            host: str_field(v, "host"),
+            port: v.get("port").and_then(Value::as_i64).unwrap_or(0),
+            username: str_field(v, "username"),
+            db_name: v
+                .get("dbName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            path: v
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        })
+        .collect())
+}
+
+fn str_field(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    /// 十六进制编码的二进制摘要（core 对 SQLite BLOB 已 hex 编码）。
+    BlobHex(String),
+}
+
+impl CellValue {
+    pub fn from_json(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Text(b.to_string()),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Self::Integer(i)
+                } else if let Some(f) = n.as_f64() {
+                    Self::Real(f)
+                } else {
+                    Self::Text(n.to_string())
+                }
+            }
+            Value::String(s) => {
+                if Self::looks_like_hex_blob(s) {
+                    Self::BlobHex(s.clone())
+                } else {
+                    Self::Text(s.clone())
+                }
+            }
+            other => Self::Text(other.to_string()),
+        }
+    }
+
+    /// core 的 `execute_sqlite_query` 将 BLOB 以 `hex::encode` 字符串返回；
+    /// 无独立类型位，用「偶数长度 ≥8 且全为十六进制字符」识别并以摘要展示。
+    fn looks_like_hex_blob(s: &str) -> bool {
+        s.len() >= 8 && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            CellValue::Null => "NULL".to_string(),
+            CellValue::Integer(i) => i.to_string(),
+            CellValue::Real(f) => f.to_string(),
+            CellValue::Text(s) => s.clone(),
+            CellValue::BlobHex(hex) => {
+                // 二进制摘要：前 32 个十六进制字符 + 总字节数
+                let bytes = hex.len() / 2;
+                let preview: String = hex.chars().take(32).collect();
+                if hex.len() > 32 {
+                    format!("BLOB({} bytes) 0x{}…", bytes, preview)
+                } else {
+                    format!("BLOB({} bytes) 0x{}", bytes, preview)
+                }
+            }
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, CellValue::Null)
+    }
+
+    pub fn is_blob(&self) -> bool {
+        matches!(self, CellValue::BlobHex(_))
+    }
+}
+
+/// 查询结果表：保留 SELECT 的列顺序（core 使用 serde_json preserve_order）。
+#[derive(Clone, Debug, Default)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<CellValue>>,
+    #[allow(dead_code)]
+    pub error: Option<String>,
+}
+
+impl QueryResult {
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        if value.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("查询失败")
+                .to_string());
+        }
+        let rows = value
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "查询结果缺少 rows 数组".to_string())?;
+        let mut columns: Vec<String> = Vec::new();
+        let mut cells: Vec<Vec<CellValue>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let obj = row
+                .as_object()
+                .ok_or_else(|| "查询结果行不是对象".to_string())?;
+            if columns.is_empty() {
+                columns = obj.keys().cloned().collect();
+            }
+            cells.push(
+                columns
+                    .iter()
+                    .map(|k| {
+                        obj.get(k)
+                            .map(CellValue::from_json)
+                            .unwrap_or(CellValue::Null)
+                    })
+                    .collect(),
+            );
+        }
+        Ok(Self {
+            columns,
+            rows: cells,
+            error: None,
+        })
+    }
+
+    pub fn cell_display(&self, row: usize, col: usize) -> String {
+        self.rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .map(CellValue::display)
+            .unwrap_or_default()
+    }
+
+    pub fn cell_is_null(&self, row: usize, col: usize) -> bool {
+        self.rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .is_some_and(CellValue::is_null)
+    }
+
+    pub fn cell_is_blob(&self, row: usize, col: usize) -> bool {
+        self.rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .is_some_and(CellValue::is_blob)
+    }
+}
+
+/// 无 LIMIT 的 SELECT 默认追加安全 LIMIT，避免一次拉回几十万行卡死界面。
+/// 仅对 `SELECT`（及 `WITH` 只读查询）生效；PRAGMA/SHOW/EXPLAIN 不变。
+/// 返回 `(处理后的 SQL, 是否追加了 LIMIT)`。
+#[allow(dead_code)]
+pub fn enforce_select_limit(sql: &str, default_limit: usize) -> (String, bool) {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let first = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if first != "SELECT" && first != "WITH" {
+        return (sql.to_string(), false);
+    }
+    if has_top_level_limit(trimmed) {
+        return (sql.to_string(), false);
+    }
+    (format!("{} LIMIT {}", trimmed, default_limit), true)
+}
+
+/// 跳过单引号/双引号字符串与注释，检查是否存在顶层 LIMIT 关键字。
+#[allow(dead_code)]
+fn has_top_level_limit(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("LIMIT") {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_connections_extracts_sqlite_path_and_name() {
+        let v = json!([
+            {"id": "c1", "name": "本地测试", "type": "sqlite", "path": "/tmp/t.db", "host": "", "port": 0, "username": ""},
+            {"id": "c2", "name": "pg", "type": "postgresql", "host": "127.0.0.1", "port": 5432, "username": "u", "dbName": "d"}
+        ]);
+        let list = parse_connections(&v).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path.as_deref(), Some("/tmp/t.db"));
+        assert_eq!(list[1].db_type, "postgresql");
+        assert_eq!(list[1].db_name.as_deref(), Some("d"));
+        assert!(parse_connections(&json!({})).is_err());
+    }
+
+    #[test]
+    fn result_parses_null_numbers_text_and_blob() {
+        let v = json!({
+            "success": true,
+            "rows": [
+                {"id": 1, "score": 3.5, "name": "中文", "note": null, "data": "deadbeef00"},
+                {"id": 2, "score": null, "name": "", "note": "ok", "data": null}
+            ]
+        });
+        let res = QueryResult::from_json(&v).unwrap();
+        assert_eq!(res.columns, vec!["id", "score", "name", "note", "data"]);
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.cell_display(0, 0), "1");
+        assert_eq!(res.cell_display(0, 1), "3.5");
+        assert_eq!(res.cell_display(0, 2), "中文");
+        assert_eq!(res.cell_display(0, 3), "NULL");
+        assert!(res.cell_is_null(0, 3));
+        assert_eq!(res.cell_display(0, 4), "BLOB(5 bytes) 0xdeadbeef00");
+        assert!(res.cell_is_blob(0, 4));
+        assert_eq!(res.cell_display(1, 1), "NULL");
+        assert_eq!(res.cell_display(1, 4), "NULL");
+    }
+
+    #[test]
+    fn empty_result_and_error_result() {
+        let empty = QueryResult::from_json(&json!({"success": true, "rows": []})).unwrap();
+        assert!(empty.columns.is_empty());
+        assert!(empty.rows.is_empty());
+        assert!(QueryResult::from_json(&json!({"success": false, "error": "SQL 语法错误"})).is_err());
+    }
+
+    #[test]
+    fn limit_protection_skips_existing_limit_and_non_select() {
+        let (sql, limited) = enforce_select_limit("SELECT * FROM big_rows", 1000);
+        assert_eq!(sql, "SELECT * FROM big_rows LIMIT 1000");
+        assert!(limited);
+
+        let (sql, limited) = enforce_select_limit("select id from t;", 500);
+        assert_eq!(sql, "select id from t LIMIT 500");
+        assert!(limited);
+
+        let (sql, limited) = enforce_select_limit("SELECT * FROM t LIMIT 10", 1000);
+        assert_eq!(sql, "SELECT * FROM t LIMIT 10");
+        assert!(!limited);
+
+        // 字符串字面量里的 "limit" 不算真正 LIMIT
+        let (sql, limited) = enforce_select_limit("SELECT 'limit' AS label FROM t", 1000);
+        assert!(limited, "sql={}", sql);
+
+        let (sql, limited) = enforce_select_limit("PRAGMA table_info(t)", 1000);
+        assert_eq!(sql, "PRAGMA table_info(t)");
+        assert!(!limited);
+    }
+}
