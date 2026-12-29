@@ -118,7 +118,7 @@ fn usable_key_path(config: &SshServerConfig) -> Option<&str> {
         .filter(|p| !p.is_empty())
 }
 
-fn authenticate_session(session: &Session, config: &SshServerConfig) -> Result<(), String> {
+pub(crate) fn authenticate_session(session: &Session, config: &SshServerConfig) -> Result<(), String> {
     let key_path = usable_key_path(config);
 
     let mut key_error: Option<String> = None;

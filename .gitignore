@@ -52,3 +52,8 @@ dist-deb/
 
 # DSH 工具审计文件（本机状态，不入版本库）
 .dsh-file-claim.audit.jsonl
+
+# SuperTool Lite 构建产物 / 截图 / 本机定时任务状态，勿入库
+desktop-gpui/dist/
+desktop-gpui/screenshots/
+.mirasim/

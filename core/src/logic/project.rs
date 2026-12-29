@@ -91,8 +91,8 @@ impl super::CoreService {
                         "id": row.get::<_, String>("id")?,
                         "text": row.get::<_, String>("text")?,
                         "completed": completed == 1,
-                        "priority": row.get::<_, String>("priority")?,
-                        "tag": row.get::<_, String>("tag")?,
+                        "priority": row.get::<_, Option<String>>("priority")?.unwrap_or_else(|| "medium".into()),
+                        "tag": row.get::<_, Option<String>>("tag")?.unwrap_or_default(),
                         "projectId": row.get::<_, Option<String>>("projectId")?,
                         "createdAt": row.get::<_, String>("createdAt")?,
                     }))
@@ -104,4 +104,32 @@ impl super::CoreService {
         Ok(json!(result?))
     }
     // ============ Servers ============
+}
+
+#[cfg(test)]
+mod project_todos_null_tag_tests {
+    use super::*;
+    use crate::db::{Database, Project};
+    use crate::logic::CoreService;
+
+    #[tokio::test]
+    async fn get_project_todos_tolerates_null_tag_and_priority() {
+        let dir = std::env::temp_dir().join(format!("proj_todos_null_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::new(&dir.join("t.db")).unwrap();
+        let core = CoreService::new(db, dir.clone());
+        let pid = "p-null-tag".to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        core.add_project(json!({"id": pid, "name": "Demo", "description": "", "color": "#6366f1",
+            "createdAt": now, "updatedAt": now, "archived": false})).await.unwrap();
+        // 未传 tag / priority 时 core add_todo 写入 NULL，与老库一致
+        core.add_todo(json!({"text": "no-tag-task", "projectId": pid})).await.unwrap();
+        let todos = core.get_project_todos(&pid).await.unwrap();
+        let arr = todos.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "tag 为 NULL 的任务不能被整列表读取失败吞掉");
+        assert_eq!(arr[0]["text"], "no-tag-task");
+        assert_eq!(arr[0]["tag"], "");
+        assert_eq!(arr[0]["priority"], "medium");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

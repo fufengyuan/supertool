@@ -1,7 +1,7 @@
 [workspace]
 members = [
   # SuperTool
-  "tauri", "cli", "core", "webserver",
+  "tauri", "cli", "core", "webserver", "desktop-gpui",
   # 局域网聊天（移植自 DumKing/lanchat，原样集成，不改其实现）
   "third_party/lanchat/src-tauri",
   # 局域网远程控制引擎（RustDesk fork，AGPL-3.0，tauri-embed feature，无 GUI/tray/whiteboard）

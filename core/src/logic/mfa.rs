@@ -246,6 +246,11 @@ impl super::CoreService {
     // ============ Notes ============
 }
 
+/// 按固定时间步计算 TOTP（供 Lite 与自动化测试直接验证 RFC 6238 向量；不修改既有 CoreService::generate_totp 行为）。
+pub fn totp_at_step(secret: &str, digits: u32, algorithm: &str, time_step: u64) -> Result<String, String> {
+    totp_at(secret, digits, algorithm, time_step)
+}
+
 /// 解析 `otpauth://` URI，提取 TOTP 参数。
 ///
 /// ## 为什么放在 core

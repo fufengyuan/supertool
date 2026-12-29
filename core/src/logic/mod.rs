@@ -23,6 +23,7 @@ pub mod nginx_parser;
 /// 局域网/IM 相关目录的占用统计与安全清理（纯逻辑，目录可注入便于测试）
 /// 局域网待重发队列的调度逻辑（纯数据结构，可精确构造时间轴做测试）
 pub mod ssh;
+pub mod pty_stream;
 // WireGuard 依赖 Unix 的 TUN 设备与 SCM_RIGHTS fd 传递，Windows 上不可移植。
 // 非 Unix 平台用 stub 提供同名 API（编译可用、功能明确报错）。
 #[cfg(unix)]
