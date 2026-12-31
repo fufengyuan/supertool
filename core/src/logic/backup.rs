@@ -501,6 +501,18 @@ impl super::CoreService {
                     if data.get(*json_key).is_none() {
                         continue;
                     }
+                    // 目标库缺少该表（如 Lite 库不建 web_ownership，或旧库还没迁移出备份里的新表）：
+                    // 跳过清空，不能让整个导入事务因此回滚（下方通用循环已按 PRAGMA 判空跳过）。
+                    let exists: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                            rusqlite::params![table],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if exists == 0 {
+                        continue;
+                    }
                     conn.execute(&format!("DELETE FROM {}", table), [])
                         .map_err(|e| format!("清空 {}: {}", table, e))?;
                 }
