@@ -1037,6 +1037,76 @@ impl CoreService {
         Ok(ApiResponse::ok(()))
     }
 
+    /// 供 Lite 原生向导使用：按调用方给出的完整 CicdConfig 字段原样持久化，
+    /// 不做 `sanitize_cicd_config_conditional` 条件清理，保证 custom buildCommand /
+    /// parentBuildPath / outputPath 等用户显式填写字段不被静默丢弃。
+    /// 新增方法，不影响既有 `save_cicd_config_full` / Tauri / Web 行为。
+    pub fn save_cicd_config_exact(&self, mut json: serde_json::Value) -> Result<ApiResponse<crate::db::cicd::CicdConfig>, String> {
+        use crate::db::cicd::CicdConfig;
+        let modules: Vec<serde_json::Value> = json.get("modules")
+            .and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if let Some(obj) = json.as_object_mut() { obj.remove("modules"); }
+        if let Some(servers) = json.get("servers") {
+            if servers.is_array() {
+                json["servers"] = Value::String(serde_json::to_string(servers).unwrap_or_else(|_| "[]".into()));
+            }
+        }
+        let mut config: CicdConfig = serde_json::from_value(json).map_err(|e| format!("配置反序列化失败: {}", e))?;
+        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        config.updated_at = now.clone();
+        let exists = if config.id.is_empty() { false } else {
+            let id = config.id.clone();
+            self.db_read(|conn| crate::db::cicd::get_cicd_config_by_config_id(conn, &id).unwrap_or(None))?.is_some()
+        };
+        if !exists {
+            if config.id.is_empty() { config.id = format!("cicd_{}", uuid::Uuid::new_v4().simple()); }
+            config.created_at = now.clone();
+            let cfg = config.clone();
+            self.db_write(move |conn| -> Result<(), String> {
+                crate::db::cicd::add_cicd_config(conn, &cfg).map_err(|e| e.to_string())?;
+                Ok(())
+            })??;
+        } else {
+            let cfg = config.clone();
+            self.db_write(move |conn| -> Result<(), String> {
+                crate::db::cicd::update_cicd_config(conn, &cfg).map_err(|e| e.to_string())?;
+                Ok(())
+            })??;
+        }
+        let id = config.id.clone();
+        let modules_json = modules;
+        let now_m = now.clone();
+        let id_m = id.clone();
+        self.db_write(move |conn| -> Result<(), String> {
+            conn.execute("DELETE FROM deploy_modules WHERE configId = ?1", rusqlite::params![&id_m])
+                .map_err(|e| e.to_string())?;
+            for (i, m) in modules_json.iter().enumerate() {
+                let module = crate::db::cicd::DeployModule {
+                    id: format!("dm_{}", uuid::Uuid::new_v4().simple()),
+                    config_id: id_m.clone(),
+                    module_name: m.get("moduleName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    module_path: m.get("modulePath").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    build_path: m.get("buildPath").and_then(|v| v.as_str()).map(str::to_string),
+                    build_command: m.get("buildCommand").and_then(|v| v.as_str()).map(str::to_string),
+                    build_tool: m.get("buildTool").and_then(|v| v.as_str()).map(str::to_string),
+                    output_path: m.get("outputPath").and_then(|v| v.as_str()).map(str::to_string),
+                    artifact_name: m.get("artifactName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    artifact_type: m.get("artifactType").and_then(|v| v.as_str()).map(str::to_string),
+                    lib_filter_rules: m.get("libFilterRules").and_then(|v| v.as_str()).map(str::to_string),
+                    deploy_order: (i + 1) as i64,
+                    deploy_path: m.get("deployPath").and_then(|v| v.as_str()).map(str::to_string),
+                    enabled: m.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                    created_at: now_m.clone(),
+                    updated_at: now_m.clone(),
+                };
+                crate::db::cicd::add_deploy_module(conn, &module).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })??;
+        let saved = self.db_read(|conn| crate::db::cicd::get_cicd_config_by_config_id(conn, &id).unwrap_or(None))?;
+        Ok(ApiResponse::ok(saved.unwrap_or(config)))
+    }
+
     pub fn save_cicd_config_full(
         &self,
         mut json: serde_json::Value,

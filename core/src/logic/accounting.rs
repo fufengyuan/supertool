@@ -287,6 +287,7 @@ impl super::CoreService {
             ("project", "project"),
             ("supplier", "supplier"),
             ("invoice_number", "invoice_number"),
+            ("tax_amount", "tax_amount"),
             ("payment_method", "payment_method"),
             ("approver", "approver"),
             ("attachments_json", "attachments_json"),

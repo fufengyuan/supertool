@@ -80,7 +80,7 @@ impl super::CoreService {
                         params.get("repeatType").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
                         params.get("repeatInterval").and_then(|v| v.as_i64()),
                         params.get("repeatEndDate").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
-                        params.get("projectId").and_then(|v| v.as_str()),
+                        params.get("projectId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
                     ],
                 )
                 .map_err(|e| e.to_string())
@@ -179,7 +179,7 @@ impl super::CoreService {
                         interval,
                         orig["repeatEndDate"].as_str(),
                         todo_id,
-                        orig["projectId"].as_str(),
+                        orig["projectId"].as_str().filter(|s| !s.is_empty()),
                     ],
                 )
                 .map_err(|e| e.to_string())
@@ -234,9 +234,16 @@ impl super::CoreService {
                 sets.push(format!("orderNum = ?{}", sets.len() + 1));
                 vals.push(Some(v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "0".to_string())));
             }
-            if let Some(v) = params.get("projectId").and_then(|v| v.as_str()) {
-                sets.push(format!("projectId = ?{}", sets.len() + 1));
-                vals.push(Some(v.to_string()));
+            if let Some(v) = params.get("projectId") {
+                // 原版清空项目传 null / Lite 传 ""；统一落 NULL 而不是空串，
+                // 与「无项目」语义一致（分组逻辑按空视为无项目，但库里应为 NULL）。
+                if v.is_null() || v.as_str().map(|s| s.is_empty()).unwrap_or(false) {
+                    sets.push(format!("projectId = ?{}", sets.len() + 1));
+                    vals.push(None);
+                } else if let Some(s) = v.as_str() {
+                    sets.push(format!("projectId = ?{}", sets.len() + 1));
+                    vals.push(Some(s.to_string()));
+                }
             }
 
             if sets.is_empty() {
@@ -969,5 +976,32 @@ mod subtask_patch_semantics_tests {
         assert_eq!(row["priority"], json!("high"), "不该把 priority 重置成 medium");
         assert_eq!(row["tag"], json!("finance"), "不该清空 tag");
         assert_eq!(row["completed"], json!(true));
+    }
+
+    /// 项目清空时 Lite 传 ""、原版传 null：都应落 NULL，而不是空串。
+    #[tokio::test]
+    async fn todo_project_id_empty_or_null_stored_as_null() {
+        let s = svc("projectnull");
+        let t = s
+            .add_todo(json!({"text": "无项目任务", "projectId": ""}))
+            .await
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        let all = s.get_all_todos().await.unwrap();
+        let row = all.as_array().unwrap().iter().find(|r| r["id"] == json!(tid)).unwrap();
+        assert!(row["projectId"].is_null(), "空串 projectId 入库应为 NULL");
+
+        let t2 = s.add_todo(json!({"text": "有项目任务", "projectId": "p1"})).await.unwrap();
+        let tid2 = t2["id"].as_str().unwrap().to_string();
+        s.update_todo(json!({"id": tid2, "projectId": ""})).await.unwrap();
+        let all = s.get_all_todos().await.unwrap();
+        let row = all.as_array().unwrap().iter().find(|r| r["id"] == json!(tid2)).unwrap();
+        assert!(row["projectId"].is_null(), "清空项目（空串）应写 NULL");
+
+        s.update_todo(json!({"id": tid2, "projectId": "p2"})).await.unwrap();
+        s.update_todo(json!({"id": tid2, "projectId": null})).await.unwrap();
+        let all = s.get_all_todos().await.unwrap();
+        let row = all.as_array().unwrap().iter().find(|r| r["id"] == json!(tid2)).unwrap();
+        assert!(row["projectId"].is_null(), "清空项目（null）应写 NULL");
     }
 }

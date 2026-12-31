@@ -92,9 +92,13 @@ impl super::CoreService {
                         "text": row.get::<_, String>("text")?,
                         "completed": completed == 1,
                         "priority": row.get::<_, Option<String>>("priority")?.unwrap_or_else(|| "medium".into()),
+                        "dueDate": row.get::<_, Option<String>>("dueDate")?,
+                        "description": row.get::<_, Option<String>>("description")?.unwrap_or_default(),
                         "tag": row.get::<_, Option<String>>("tag")?.unwrap_or_default(),
                         "projectId": row.get::<_, Option<String>>("projectId")?,
                         "createdAt": row.get::<_, String>("createdAt")?,
+                        "updatedAt": row.get::<_, Option<String>>("updatedAt")?,
+                        "completedAt": row.get::<_, Option<String>>("completedAt")?,
                     }))
                 })
                 .map_err(|e| e.to_string())?;
@@ -130,6 +134,18 @@ mod project_todos_null_tag_tests {
         assert_eq!(arr[0]["text"], "no-tag-task");
         assert_eq!(arr[0]["tag"], "");
         assert_eq!(arr[0]["priority"], "medium");
+        // 详情页需要展示截止日期与完成时间：core 的 get_project_todos 必须带出原始字段
+        core.add_todo(json!({"text": "due-task", "projectId": pid, "dueDate": "2026-12-31", "priority": "high"})).await.unwrap();
+        let todos = core.get_project_todos(&pid).await.unwrap();
+        let due = todos.as_array().unwrap().iter().find(|t| t["text"] == "due-task").expect("due-task");
+        assert_eq!(due["dueDate"], "2026-12-31");
+        assert!(due["completedAt"].is_null());
+        let tid = due["id"].as_str().unwrap().to_string();
+        core.update_todo(json!({"id": tid, "completed": true})).await.unwrap();
+        let todos = core.get_project_todos(&pid).await.unwrap();
+        let done = todos.as_array().unwrap().iter().find(|t| t["text"] == "due-task").expect("done-task");
+        assert_eq!(done["completed"], true);
+        assert!(done["completedAt"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
