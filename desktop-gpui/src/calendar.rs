@@ -6,6 +6,7 @@ pub const WEEK_DAYS: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DayCell {
+    pub date: NaiveDate,
     pub day: u32,
     pub is_today: bool,
     pub is_weekend: bool,
@@ -55,6 +56,7 @@ pub fn build_year_calendar(year: i32, today: NaiveDate) -> Vec<MonthCalendar> {
                 let is_holiday = lunar.as_ref().map(|l| l.is_holiday).unwrap_or(false);
                 let holiday_label = lunar.as_ref().map(|l| l.holiday.clone()).unwrap_or_default();
                 cells.push(Some(DayCell {
+                    date,
                     day: d,
                     is_today: date == today,
                     is_weekend: wd == 0 || wd == 6,
@@ -115,5 +117,17 @@ mod tests {
         let cal2027 = build_year_calendar(2027, today);
         assert_eq!(cal2027.len(), 12);
         assert!(cal2027.iter().flat_map(|m| m.cells.iter().flatten()).all(|c| !c.is_today), "切到 2027 年今天高亮不残留");
+    }
+
+    #[test]
+    fn day_cell_carries_exact_date_for_almanac_lookup() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let cal = build_year_calendar(2026, today);
+        let dec = &cal[11];
+        let cell = dec.cells.iter().flatten().find(|c| c.day == 29).unwrap();
+        assert_eq!(cell.date, today, "点击日期格必须拿到对应公历日期");
+        let al = crate::lunar::lookup_almanac(cell.date).unwrap();
+        assert_eq!(al.lunar_str, "农历二〇二六年 冬月廿一");
+        assert_eq!(al.day_gan_zhi, "丁丑");
     }
 }

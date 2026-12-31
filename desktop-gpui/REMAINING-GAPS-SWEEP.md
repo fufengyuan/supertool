@@ -22,6 +22,7 @@
 | 5 | 无项目任务编辑后 `projectId` 落空串 `''` 而非 NULL（QA F03 观察项） | core `add_todo` 过滤空串；`update_todo` 对 `projectId` 的 `""` 或显式 `null` 写 `NULL`；重复任务复制也过滤空串（原版清空传 null，两边统一语义） | `core/src/logic/todo.rs` | core 单测 `todo_project_id_empty_or_null_stored_as_null` |
 | 6 | 设置页初始状态栏残留模板文案「只读展示，点击按钮前不会修改任何数据」（QA F08 观察项） | 初始状态改为中性「就绪」，实际操作/保存后仍写入真实状态反馈 | `settings_view.rs` | 干净进程肉眼/QA 核对 |
 | 7 | 原版独有 / 从原版库导入的 DB 连接只存在 `settings.db_connections`：Lite 左树能列出，但连接/编辑/测试按 `db_connections` 表查不到（QA F04 观察项，真实跨端数据不一致） | `db_view::load_connections` 在读取表前调 `CoreBridge::sync_settings_db_connections`：将 settings 中表缺失的连接（原版 GUI 数据源）以 core 加密密码补进 `db_connections` 表，已存在的 id 不覆盖、可重复调用幂等；`write_db_connection`/`delete_db_connection` 原本已双写两边 | `bridge.rs`、`db_view.rs` | 单测 `settings_only_db_connection_is_migrated_and_encrypted`（断言补行、密码加密可解、二次同步幂等） |
+| 8 | 原版万年历点击日期会弹「黄历」详情，Lite 此前点击日期无反应（用户 #789 补报的真实差距） | 新增 `scripts/gen_almanac_data.mjs` 从项目已有 `lunar-javascript` 离线导出 1970–2050 共 29585 日的完整黄历表 `assets/almanac_data.bin`（32 字段/日：公历/农历/年月日干支/生肖/星座/纳音/彭祖百忌/冲煞/喜福财神/二十八宿/节气/节日/宜/忌/13 时辰吉凶）；`lunar.rs::lookup_almanac` 纯 Rust 查询；`calendar.rs::DayCell` 携带精确公历日期；`overview_view.rs` 点击日期格打开 640px 统一居中 Modal（遮罩、右上 ×、底部「关闭」），按原版字段真实展示 | `scripts/gen_almanac_data.mjs`、`assets/almanac_data.bin`、`src/lunar.rs`、`src/calendar.rs`、`src/overview_view.rs` | `lunar.rs` 2 条精确值单测 + `calendar.rs` 1 条日期携带单测；QA `/tmp/qa-almanac-0112/REPORT.md` PASS（4 日期 32/32 与原版一致，181 passed） |
 
 > 本轮未改 `Cargo.toml` 版本、未打包/安装 deb（待独立验收 PASS 后执行）；未 commit/push。
 
@@ -90,3 +91,9 @@
 - 修复后第 2 轮增量独立验收（2026-12-31 08:49–08:52）：**PASS**，7 项全部通过（清空后提示在 1.8s / 3.3s 后仍可见；查隔离库 2 条已完成被删、2 条进行中保留；其余 6 项引用第 1 轮 PASS 证据且源码未再改动），`cargo test -p desktop-gpui --offline` = **178 passed / 0 failed / 3 ignored**，`cargo build -p desktop-gpui --offline` 成功。报告：`/tmp/qa-sweep-0111/REPORT.md`。
 - 新版 deb：`desktop-gpui/dist/SuperTool-Lite-0.11.11-linux-amd64.deb`（由 `desktop-gpui/pack-deb.sh` 打包，`dpkg -i` 安装成功）；`dpkg -l`：`ii super-tool 7.111.11`、`ii supertool-lite 0.11.11`。
 - 安装后实测：隔离 Xephyr `:1021` + 独立 HOME/XDG/`SUPERTOOL_LITE_DATA_DIR` 启动已安装 `/usr/bin/supertool-lite`（无任何 demo 钩子）→ 正常进入综合看板，点击侧栏「任务」正常进入任务页，进程存活、日志无 panic；生产库 `~/.supertool/supertool.db` 仍 `684032` / mtime `2026-12-27 23:59:17.877459742 +0800`。
+
+## 6. 追加修复：万年历黄历弹窗（2026-12-31，用户 #789）
+
+- 验收员独立报告：`/tmp/qa-almanac-0112/REPORT.md`，**PASS**；干净新进程正常进看板并实机点击 2026-12-29、2026-01-01、2026-02-17、2026-04-05，32 个字段与原版 `lunar-javascript` 逐项比对一致（`/tmp/qa-almanac-0112/logs/compare.txt`）；右上角 × 与底部「关闭」均可关闭，年度切换及其他页面无回归。
+- `cargo test -p desktop-gpui --offline` = **181 passed / 0 failed / 3 ignored**，`cargo build -p desktop-gpui --offline` 成功；生产库 `~/.supertool/supertool.db` 与正式版 `super-tool 7.111.11` 未变。
+- 本修复已追加提交到 GPUI 分支 `feat/gpui-lite` 并 push 更新远程同名分支；已安装的 `supertool-lite 0.11.11` deb 早于本修复（本次未要求重打 deb）。

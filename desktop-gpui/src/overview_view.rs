@@ -4,11 +4,13 @@
 use super::bridge::CoreBridge;
 use super::calendar::{WEEK_DAYS, build_year_calendar};
 use super::dropdown::{Dropdown, on_select_confirm};
+use super::lunar::{ALMANAC_TIME_LABELS, lookup_almanac};
 use super::theme::nav_icon;
 use super::todo_state::{ProjectOption, TodoItem, parse_projects, parse_todos};
 use super::ui_style::{
-    PRIMARY_HEX, border_c, card, card_bg, color, icon_chip, modal_overlay, muted_c, page_bg,
-    primary_btn, text_c, tinted,
+    PRIMARY_HEX, border_c, card, card_bg, color, icon_chip, modal_card, modal_close_btn,
+    modal_footer, modal_header, modal_overlay, modal_title, muted_c, page_bg, primary_btn, text_c,
+    tinted,
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -18,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::relative;
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, ElementId, IntoElement, Render, Window, div, px};
+use gpui_kit::{Context, ElementId, InteractiveElement, IntoElement, Render, Window, div, px};
 use serde_json::{Value, json};
 
 const SUCCESS_HEX: u32 = 0x10b981;
@@ -299,6 +301,7 @@ pub struct OverviewView {
     refreshing: bool,
     last_error: Option<String>,
     cal_year: i32,
+    almanac_day: Option<NaiveDate>,
     clock_tick: u64,
     // 快速添加待办弹窗（原版 Modal「添加待办」）
     show_quick_todo: bool,
@@ -337,6 +340,7 @@ impl OverviewView {
             refreshing: false,
             last_error: None,
             cal_year: Local::now().year(),
+            almanac_day: None,
             clock_tick: 0,
             show_quick_todo: false,
             quick_input,
@@ -448,6 +452,16 @@ impl OverviewView {
     pub fn close_quick_todo(&mut self, cx: &mut Context<Self>) {
         self.show_quick_todo = false;
         self.form_error.clear();
+        cx.notify();
+    }
+
+    pub fn open_almanac(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
+        self.almanac_day = Some(date);
+        cx.notify();
+    }
+
+    pub fn close_almanac(&mut self, cx: &mut Context<Self>) {
+        self.almanac_day = None;
         cx.notify();
     }
 
@@ -1342,6 +1356,11 @@ impl Render for OverviewView {
                             for cell in chunk {
                                 let cv: gpui_kit::AnyElement = match cell {
                                     Some(dc) => {
+                                        let cell_date = NaiveDate::from_ymd_opt(self.cal_year, mc.month, dc.day)
+                                            .unwrap_or(today);
+                                        let cell_id = ElementId::Name(
+                                            format!("ov-cal-day-{}-{}-{}", self.cal_year, mc.month, dc.day).into(),
+                                        );
                                         let bg_col = if dc.is_today {
                                             color(0x0ea5e9)
                                         } else if dc.is_holiday {
@@ -1351,8 +1370,9 @@ impl Render for OverviewView {
                                         };
                                         let txt_col: gpui_kit::Hsla = if dc.is_today { color(0xffffff) } else if dc.is_holiday { color(0xef4444) } else if dc.is_weekend { color(0xfb7185) } else { text_c() };
                                         let sub_col: gpui_kit::Hsla = if dc.is_today { color(0xffffff) } else if dc.is_holiday { color(0xef4444) } else { muted_c() };
-                                        div().flex_1().h(px(26.)).rounded(px(3.)).bg(bg_col)
+                                        div().id(cell_id).flex_1().h(px(26.)).rounded(px(3.)).bg(bg_col)
                                             .flex().flex_col().items_center().justify_center()
+                                            .on_click(cx.listener(move |v, _, _, cx| v.open_almanac(cell_date, cx)))
                                             .child(div().text_xs().text_color(txt_col).child(dc.day.to_string()))
                                             .child(div().text_xs().text_color(sub_col).child(dc.lunar_label.clone()))
                                             .into_any_element()
@@ -1382,7 +1402,139 @@ impl Render for OverviewView {
 
         let root = div().size_full().relative().child(page);
 
-        if self.show_quick_todo {
+        let almanac_modal = self.almanac_day.and_then(|date| {
+            let al = lookup_almanac(date)?;
+            let badge = |id: String, text: String, tint: u32| {
+                div()
+                    .id(ElementId::Name(id.into()))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(tinted(tint, 0.14))
+                    .text_xs()
+                    .text_color(color(tint))
+                    .child(text)
+            };
+            let chips = |prefix: &str, joined: &str, tint: u32| -> Vec<gpui_kit::Stateful<gpui_kit::Div>> {
+                let empty = joined.is_empty();
+                let items: Vec<String> = if empty {
+                    vec![String::new()]
+                } else {
+                    joined.split('、').map(|s| s.to_string()).collect()
+                };
+                items.into_iter().enumerate().map(|(i, item)| {
+                    let text = if empty {
+                        if prefix == "yi" { "诸事不宜".to_string() } else { "无忌".to_string() }
+                    } else {
+                        item
+                    };
+                    badge(format!("ov-alm-{}-{}", prefix, i), text, tint)
+                }).collect()
+            };
+            let mut badges_row = h_flex().id("ov-almanac-ganzhi").gap_1().flex_wrap();
+            for (i, text) in [
+                format!("{}年", al.year_gan_zhi),
+                format!("{}月", al.month_gan_zhi),
+                format!("{}日", al.day_gan_zhi),
+                format!("{}年", al.zodiac),
+                al.constellation.clone(),
+                format!("纳音 {}", al.na_yin),
+            ].into_iter().enumerate() {
+                badges_row = badges_row.child(badge(format!("ov-alm-badge-{}", i), text, 0x5fc8f5));
+            }
+            let mut yi_row = h_flex().id("ov-almanac-yi").gap_1().flex_wrap();
+            for c in chips("yi", &al.yi, 0x10b981) {
+                yi_row = yi_row.child(c);
+            }
+            let mut ji_row = h_flex().id("ov-almanac-ji").gap_1().flex_wrap();
+            for c in chips("ji", &al.ji, 0xef4444) {
+                ji_row = ji_row.child(c);
+            }
+            let mut time_row = h_flex().id("ov-almanac-times").gap_1().flex_wrap();
+            for (i, luck) in al.time_luck.iter().enumerate() {
+                let tint = if luck == "吉" { 0x10b981 } else if luck == "凶" { 0xef4444 } else { 0xf59e0b };
+                time_row = time_row.child(
+                    div().id(ElementId::Name(format!("ov-alm-time-{}", i).into()))
+                        .w(px(96.)).px(px(6.)).py(px(2.)).rounded(px(4.))
+                        .bg(tinted(0x8b99ad, 0.1)).flex().justify_between()
+                        .child(div().text_xs().text_color(text_c()).child(ALMANAC_TIME_LABELS[i]))
+                        .child(div().text_xs().text_color(color(tint)).child(luck.clone())),
+                );
+            }
+            let mut body = v_flex()
+                .id("ov-almanac-body")
+                .w_full().gap_3().px(px(24.)).py(px(18.)).max_h(px(560.)).overflow_y_scroll();
+            body = body.child(
+                h_flex().w_full().gap_3()
+                    .child(
+                        div().flex_1().rounded(px(8.)).p_3().bg(tinted(0x8b99ad, 0.1))
+                            .child(div().text_xs().text_color(muted_c()).child("公历"))
+                            .child(div().text_sm().text_color(text_c()).child(al.solar_str.clone())),
+                    )
+                    .child(
+                        div().flex_1().rounded(px(8.)).p_3().bg(tinted(0x8b99ad, 0.1))
+                            .child(div().text_xs().text_color(muted_c()).child("农历"))
+                            .child(div().text_sm().text_color(text_c()).child(al.lunar_str.clone())),
+                    ),
+            );
+            body = body.child(badges_row);
+            if !al.jie_qi.is_empty() || !al.festivals.is_empty() {
+                let mut row = h_flex().id("ov-almanac-jq-fest").gap_2().flex_wrap();
+                if !al.jie_qi.is_empty() {
+                    row = row.child(badge("ov-alm-jieqi".into(), format!("📌 节气：{}", al.jie_qi), 0x0ea5e9));
+                }
+                if !al.festivals.is_empty() {
+                    row = row.child(badge("ov-alm-festivals".into(), format!("🎉 节日：{}", al.festivals), 0x10b981));
+                }
+                body = body.child(row);
+            }
+            body = body.child(
+                h_flex().id("ov-almanac-yi-ji").w_full().gap_3()
+                    .child(
+                        div().flex_1()
+                            .child(div().text_xs().text_color(color(0x10b981)).child("✅ 宜"))
+                            .child(yi_row),
+                    )
+                    .child(
+                        div().flex_1()
+                            .child(div().text_xs().text_color(color(0xef4444)).child("❌ 忌"))
+                            .child(ji_row),
+                    ),
+            );
+            body = body.child(
+                div().id("ov-almanac-details").w_full().rounded(px(8.)).p_3()
+                    .bg(tinted(0x8b99ad, 0.1)).flex().flex_col().gap_1()
+                    .child(div().text_xs().text_color(text_c()).child(format!("彭祖百忌：{}", al.pengzu)))
+                    .child(div().text_xs().text_color(text_c()).child(format!("冲煞：{}", al.chong_sha)))
+                    .child(div().text_xs().text_color(text_c()).child(format!(
+                        "吉神方位：喜神{} / 福神{} / 财神{}", al.gods_xi, al.gods_fu, al.gods_cai
+                    )))
+                    .child(div().text_xs().text_color(text_c()).child(format!(
+                        "二十八宿：{}（{}）", al.xiu, al.xiu_luck
+                    ))),
+            );
+            body = body.child(
+                v_flex().gap_1()
+                    .child(div().text_xs().text_color(muted_c()).child("⏰ 时辰吉凶"))
+                    .child(time_row),
+            );
+            let modal = modal_card("ov-almanac-modal").w(px(640.))
+                .child(modal_header(
+                    modal_title(format!("{}年{}月{}日 黄历", date.year(), date.month(), date.day())),
+                    modal_close_btn("ov-almanac-close-x")
+                        .on_click(cx.listener(|v, _, _, cx| v.close_almanac(cx))),
+                ))
+                .child(body)
+                .child(modal_footer(
+                    primary_btn("ov-almanac-close").label("关闭")
+                        .on_click(cx.listener(|v, _, _, cx| v.close_almanac(cx))),
+                ));
+            Some(modal_overlay("ov-almanac-overlay", modal))
+        });
+
+        if let Some(ov) = almanac_modal {
+            root.child(ov)
+        } else if self.show_quick_todo {
             let quick_empty = self.quick_input.read(cx).value().trim().is_empty();
             let modal = card("ov-quick-todo-modal")
                 .w(px(480.))
