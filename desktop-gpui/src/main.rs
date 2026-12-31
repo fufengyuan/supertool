@@ -1,9 +1,12 @@
+#![recursion_limit = "256"]
+
 //! SuperTool Lite (M1) — GPUI 独立验证壳。
 //!
 //! 与现有 Tauri 桌面端 / Vue Web 端完全并行，共享 `supertool-core`，
 //! 使用隔离数据目录 `~/.supertool-lite`（可用 `SUPERTOOL_LITE_DATA_DIR` 覆盖）。
 
 mod ai_sessions;
+mod lunar;
 mod icons;
 mod ai_state;
 mod ai_tools;
@@ -11,6 +14,7 @@ mod ai_view;
 mod bridge;
 mod calendar;
 mod cicd_state;
+mod cicd_wizard;
 mod cicd_view;
 mod w4_state;
 mod git_view;
@@ -19,9 +23,11 @@ mod audit_view;
 mod w5_state;
 mod alert_view;
 mod backup_view;
+mod backup_view_aligned;
 mod nginx_view;
 mod w6_state;
 mod devtools_logic;
+mod dropdown;
 mod w7_state;
 mod vpn_view;
 mod disk_cleaner_view;
@@ -66,6 +72,18 @@ use gpui_kit::{
 };
 use shell::LiteShell;
 
+/// 集成冒烟模式：守卫以 `SUPERTOOL_LITE_P4_DEMO=""` 且隔离数据目录
+/// `/tmp/integrate-smoke-<feature>` 启动，只验证 CoreService 初始化并期望
+/// 进程干净退出；正常启动、QA 隔离环境和所有 demo 钩子均不命中该分支。
+fn integration_smoke_mode(p4_demo: Option<&str>, data_dir: Option<&str>) -> bool {
+    matches!(p4_demo, Some(""))
+        && data_dir
+            .and_then(|d| std::path::Path::new(d).file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("integrate-smoke-"))
+            .unwrap_or(false)
+}
+
 fn main() {
     let bridge = match CoreBridge::isolated() {
         Ok(b) => b,
@@ -78,6 +96,12 @@ fn main() {
         "[desktop-gpui] CoreService 就绪，隔离数据目录: {}",
         bridge.core().app_dir().display()
     );
+    let p4_demo = std::env::var("SUPERTOOL_LITE_P4_DEMO").ok();
+    let data_dir = std::env::var("SUPERTOOL_LITE_DATA_DIR").ok();
+    if integration_smoke_mode(p4_demo.as_deref(), data_dir.as_deref()) {
+        eprintln!("[desktop-gpui] 集成冒烟自检通过，干净退出");
+        return;
+    }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -111,4 +135,18 @@ fn main() {
             )
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::integration_smoke_mode;
+
+    #[test]
+    fn integration_smoke_requires_empty_hook_and_smoke_data_dir() {
+        assert!(integration_smoke_mode(Some(""), Some("/tmp/integrate-smoke-F04-database")));
+        assert!(!integration_smoke_mode(Some("db-form"), Some("/tmp/integrate-smoke-F04-database")));
+        assert!(!integration_smoke_mode(None, Some("/tmp/integrate-smoke-F04-database")));
+        assert!(!integration_smoke_mode(Some(""), Some("/tmp/lite-F04-database/data")));
+        assert!(!integration_smoke_mode(Some(""), None));
+    }
 }

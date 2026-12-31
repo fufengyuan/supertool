@@ -13,26 +13,23 @@ pub struct DbForm {
     pub username: String,
     pub password: String,
     pub db_name: String,
+    pub db_index: String,
     pub path: String,
+    pub requires_approval: bool,
 }
 
 impl DbForm {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("连接名称不能为空".into());
-        }
+    /// 连接目标校验（对齐原版 ConnectionForm：名称非空 + SQLite 需路径 / 其它类型需主机）。
+    fn validate_target(&self) -> Result<(), String> {
         match self.db_type.as_str() {
             "sqlite" => {
                 if self.path.trim().is_empty() {
                     return Err("SQLite 需要数据库文件路径".into());
                 }
             }
-            "mysql" | "postgres" | "postgresql" => {
+            "mysql" | "postgres" | "postgresql" | "redis" | "elasticsearch" => {
                 if self.host.trim().is_empty() {
                     return Err("主机地址不能为空".into());
-                }
-                if self.username.trim().is_empty() {
-                    return Err("用户名不能为空".into());
                 }
             }
             other => return Err(format!("不支持的数据库类型: {}", other)),
@@ -40,16 +37,24 @@ impl DbForm {
         Ok(())
     }
 
-    pub fn to_config(&self) -> Result<DbConnectionConfig, String> {
-        self.validate()?;
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("连接名称不能为空".into());
+        }
+        self.validate_target()
+    }
+
+    fn build_config(&self) -> DbConnectionConfig {
         let port = self.port.trim().parse::<i64>().unwrap_or_else(|_| {
             match self.db_type.as_str() {
                 "mysql" => 3306,
                 "postgres" | "postgresql" => 5432,
+                "redis" => 6379,
+                "elasticsearch" => 9200,
                 _ => 0,
             }
         });
-        Ok(DbConnectionConfig {
+        DbConnectionConfig {
             id: if self.id.is_empty() { uuid::Uuid::new_v4().to_string() } else { self.id.clone() },
             name: self.name.trim().into(),
             db_type: self.db_type.clone(),
@@ -59,9 +64,21 @@ impl DbForm {
             // 空密码表示保留库中旧密码（编辑）或无密码（SQLite）
             password: if self.password.is_empty() { None } else { Some(self.password.clone()) },
             db_name: if self.db_name.trim().is_empty() { None } else { Some(self.db_name.trim().into()) },
-            db_index: None,
+            db_index: self.db_index.trim().parse::<i64>().ok(),
             path: if self.path.trim().is_empty() { None } else { Some(self.path.trim().into()) },
-        })
+        }
+    }
+
+    pub fn to_config(&self) -> Result<DbConnectionConfig, String> {
+        self.validate()?;
+        Ok(self.build_config())
+    }
+
+    /// 弹窗「测试连接」不要求填写连接名称（与原版 handleTestConnection 一致），
+    /// 但仍校验目标字段（SQLite 路径 / 其它类型主机）。
+    pub fn to_config_for_test(&self) -> Result<DbConnectionConfig, String> {
+        self.validate_target()?;
+        Ok(self.build_config())
     }
 }
 
@@ -97,7 +114,9 @@ pub fn form_from_config(c: &DbConnectionConfig) -> DbForm {
         username: c.username.clone(),
         password: String::new(), // 凭据不回显
         db_name: c.db_name.clone().unwrap_or_default(),
+        db_index: c.db_index.map(|v| v.to_string()).unwrap_or_default(),
         path: c.path.clone().unwrap_or_default(),
+        requires_approval: false,
     }
 }
 
@@ -159,12 +178,37 @@ mod tests {
         assert_eq!(c.path.as_deref(), Some("/tmp/test.db"));
         f.path.clear();
         assert!(f.validate().unwrap_err().contains("文件路径"));
+        assert!(f.to_config_for_test().is_err(), "测试连接也必须有路径");
+        assert!(DbForm { db_type: "sqlite".into(), ..Default::default() }.to_config_for_test().is_err());
+
         f.db_type = "mysql".into();
+        f.name.clear();
         f.host = "127.0.0.1".into();
-        f.username = "root".into();
-        assert_eq!(f.to_config().unwrap().port, 3306);
+        assert!(f.validate().unwrap_err().contains("连接名称"));
+        assert!(f.to_config_for_test().is_ok(), "测试连接允许名称留空");
+        // 对齐原版：用户名不必填（保存按钮只校验名称 + 主机/路径）
+        f.name = "net".into();
         f.username.clear();
-        assert!(f.validate().unwrap_err().contains("用户名"));
+        assert_eq!(f.to_config().unwrap().port, 3306);
+
+        f.db_type = "postgresql".into();
+        f.host.clear();
+        assert!(f.validate().unwrap_err().contains("主机地址"));
+        f.host = "127.0.0.1".into();
+        assert_eq!(f.to_config().unwrap().port, 5432);
+
+        f.db_type = "redis".into();
+        f.db_index = "3".into();
+        let rc = f.to_config().unwrap();
+        assert_eq!(rc.port, 6379);
+        assert_eq!(rc.db_index, Some(3));
+
+        f.db_type = "elasticsearch".into();
+        f.db_index.clear();
+        assert_eq!(f.to_config().unwrap().port, 9200);
+
+        f.db_type = "oracle".into();
+        assert!(f.validate().unwrap_err().contains("不支持的数据库类型"));
     }
 
     #[test]

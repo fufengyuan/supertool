@@ -13,7 +13,11 @@ pub struct DbConnectionItem {
     pub port: i64,
     pub username: String,
     pub db_name: Option<String>,
+    pub db_index: Option<i64>,
     pub path: Option<String>,
+    /// 原版 GUI 在 settings.db_connections JSON 中持久化的 SQL 执行审核开关
+    ///（Lite `db_connections` 表无此列，读取时由 load_connections 合并进内存项）。
+    pub requires_approval: bool,
 }
 
 pub fn parse_connections(value: &Value) -> Result<Vec<DbConnectionItem>, String> {
@@ -34,11 +38,16 @@ pub fn parse_connections(value: &Value) -> Result<Vec<DbConnectionItem>, String>
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            db_index: v.get("dbIndex").and_then(Value::as_i64),
             path: v
                 .get("path")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            requires_approval: v
+                .get("requiresApproval")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
         .collect())
 }
@@ -300,13 +309,17 @@ mod tests {
     fn parse_connections_extracts_sqlite_path_and_name() {
         let v = json!([
             {"id": "c1", "name": "本地测试", "type": "sqlite", "path": "/tmp/t.db", "host": "", "port": 0, "username": ""},
-            {"id": "c2", "name": "pg", "type": "postgresql", "host": "127.0.0.1", "port": 5432, "username": "u", "dbName": "d"}
+            {"id": "c2", "name": "pg", "type": "postgresql", "host": "127.0.0.1", "port": 5432, "username": "u", "dbName": "d", "requiresApproval": true},
+            {"id": "c3", "name": "redis", "type": "redis", "host": "127.0.0.1", "port": 6379, "dbIndex": 2}
         ]);
         let list = parse_connections(&v).unwrap();
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert_eq!(list[0].path.as_deref(), Some("/tmp/t.db"));
+        assert!(!list[0].requires_approval);
         assert_eq!(list[1].db_type, "postgresql");
         assert_eq!(list[1].db_name.as_deref(), Some("d"));
+        assert!(list[1].requires_approval);
+        assert_eq!(list[2].db_index, Some(2));
         assert!(parse_connections(&json!({})).is_err());
     }
 

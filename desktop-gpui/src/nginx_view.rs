@@ -182,21 +182,24 @@ impl Render for NginxView {
         }).cloned().collect();
 
         v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
-            .child(
-                h_flex().id("nginx-header").justify_between().items_center()
-                    .child(div().id("nginx-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("网关").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new("Nginx").text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("预设、站点、证书与日志管理").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(h_flex().gap_2()
+            .child(super::ui_style::page_header(
+                "nginx-header",
+                "网关", "nginx-eyebrow",
+                "Nginx", "nginx-title",
+                "预设、站点、证书与日志管理", "nginx-subtitle",
+                None,
+                Some(
+                    h_flex().gap_2().items_center()
                         .child(Checkbox::new("nginx-deploy-approval").checked(self.deploy_approval)
                             .on_click(cx.listener(|v, _, _, cx| { v.deploy_approval = !v.deploy_approval; cx.notify(); })))
                         .child(Label::new("部署需审批").text_xs().text_color(super::ui_style::muted_c()))
                         .child(secondary_btn("nginx-test").label("预检测试")
                             .on_click(cx.listener(|v, _, _, cx| v.test_config(cx))))
                         .child(danger_btn("nginx-reload").label("重载（确认）")
-                            .on_click(cx.listener(|v, _, _, cx| { v.confirm_reload = true; cx.notify(); })))),
-            )
+                            .on_click(cx.listener(|v, _, _, cx| { v.confirm_reload = true; cx.notify(); })))
+                        .into_any_element(),
+                ),
+            ))
             // 预设 + 站点
             .child(
                 h_flex().id("nginx-main").gap_3().items_start()
@@ -270,14 +273,25 @@ impl Render for NginxView {
                     .child(Label::new(self.test_output.clone()).text_xs().text_color(super::ui_style::text_c())),
             ))
             .when(self.confirm_reload, |p| p.child(
-                card("nginx-reload-confirm").flex().flex_col().gap_2()
-                    .child(Label::new("二次确认：重载 Nginx 会将当前配置应用于生产网关。Lite 验证版仅记录 mock/dry-run，绝不执行真实 nginx -s reload 或 systemctl reload nginx；请通过原版 SuperTool 执行真实发布。")
-                        .text_sm().text_color(color(0xf59e0b)))
-                    .child(h_flex().gap_2().justify_end()
-                        .child(secondary_btn("nginx-reload-cancel").label("取消")
-                            .on_click(cx.listener(|v, _, _, cx| { v.confirm_reload = false; cx.notify(); })))
-                        .child(danger_btn("nginx-reload-yes").label("确认（仅 mock）")
-                            .on_click(cx.listener(|v, _, _, cx| v.reload_mock(cx))))),
+                super::ui_style::modal_overlay(
+                    "nginx-reload-overlay",
+                    super::ui_style::modal_card("nginx-reload-confirm").w(px(480.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("重载确认").id("nginx-reload-title"),
+                            super::ui_style::modal_close_btn("nginx-reload-close")
+                                .on_click(cx.listener(|v, _, _, cx| { v.confirm_reload = false; cx.notify(); })),
+                        ))
+                        .child(div().px(px(24.)).py(px(18.))
+                            .child(Label::new("二次确认：重载 Nginx 会将当前配置应用于生产网关。Lite 验证版仅记录 mock/dry-run，绝不执行真实 nginx -s reload 或 systemctl reload nginx；请通过原版 SuperTool 执行真实发布。")
+                                .text_sm().text_color(color(0xf59e0b)).id("nginx-reload-msg")))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).items_center()
+                                .child(secondary_btn("nginx-reload-cancel").label("取消")
+                                    .on_click(cx.listener(|v, _, _, cx| { v.confirm_reload = false; cx.notify(); })))
+                                .child(danger_btn("nginx-reload-yes").label("确认（仅 mock）")
+                                    .on_click(cx.listener(|v, _, _, cx| v.reload_mock(cx)))),
+                        )),
+                ),
             ))
             .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))
     }

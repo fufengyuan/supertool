@@ -27,3 +27,19 @@
 | `/devtools` `/tools` | 开发工具 DevTools.vue | ⚠️ 原生部分 | 中高 | `screenshots/w7-devtools-box.png`, `screenshots/w7-devtools-workspace.png` |
 | `/settings` | 设置 SettingsView.vue | ⚠️ 原生部分 | 中高 | `screenshots/align2b-settings-light-theme.png` |
 | `/assistant` | AI 配置助手 | ⚠️ 原生部分 | 中高 | `screenshots/align2b-ai-params.png`, `screenshots/m8-ai-tool-confirmed.png` |
+
+## 第五阶段（0.10.0）布局骨架与表单整改状态
+
+| 页面 / 表单 | 0.10.0 状态 | 说明 |
+|---|---|---|
+| 全局侧栏/框架 | 已整改 | 激活项统一蓝灰底+左蓝竖条+右蓝点；蓝色闪电 logo；去掉重复底部状态栏；Tab 上限 6 |
+| 综合看板 | 已整改 | 状态胶囊条、4 KPI（待办/服务器/项目/告警）、快速操作 5 按钮、最近待办/部署双栏；万年历农历/节假日仍为近似 |
+| 任务 + 添加/编辑弹窗 | 已整改 | 纯快捷输入+单行工具栏、今日进度、项目分组/已完成折叠、唯一复选框、中文优先级色块、520px 居中 3+2 栅格弹窗 |
+| 数据库 + 连接弹窗 | 已整改 | 顶部 Navicat 图标工具条、左 288px 连接/表树 + 右工作区、520px 居中两列栅格连接弹窗 |
+| 服务器 + 添加/编辑弹窗 | 已整改 | 页头 4 按钮、紧凑 224×134 卡片+4 图标钮、列表视图切换、625px 居中弹窗含表单内测试连接 |
+| 开发工具 | 已整改 | 5 列分类工具宫格门户 + 搜索过滤，点卡片进入工作台 |
+| CI/CD | 已整改 | 去孤立状态筛选标签、通栏展开详情改小箭头 |
+| 设置 | 已整改 | PageHeader + tabs-bordered 页内页签 + 主题色板 |
+| 其余原生页（Git/日志/笔记/记账/MFA/项目/VPN/备份/告警/周报） | 待协调者逐页验收 | 按 LAYOUT-GAP-MATRIX.md 第 2.8/3 节清单继续核对 |
+
+> 详细差距与截图索引见 `LAYOUT-GAP-MATRIX.md`、`PHASE5-REPORT.md`；本阶段改动仅留本地，待协调者亲自验收后再决定是否提交推送。

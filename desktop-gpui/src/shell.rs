@@ -1,9 +1,9 @@
 //! 主壳骨架：对齐原版 `MainLayout.vue` 的分组侧栏 + 紧凑 TabBar + 状态栏。
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use super::ai_view::AiView;
 use super::alert_view::AlertView;
-use super::backup_view::BackupView;
+use super::backup_view_aligned::BackupView;
 use super::nginx_view::NginxView;
 use super::notes_view::NotesView;
 use super::mfa_view::MfaView;
@@ -30,10 +30,9 @@ use super::theme::{
     nav_icon, nav_icon_color,
 };
 use super::todo_view::TodoView;
-use gpui_kit::component::{label::Label, v_flex, 
+use gpui_kit::component::{label::Label, v_flex,
     ActiveTheme, IconName, Sizable, h_flex,
     status_bar::StatusBar,
-    tab::{Tab, TabBar},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -107,6 +106,34 @@ impl NavId {
             NavId::Notes => "笔记", NavId::Accounting => "记账", NavId::Weekly => "周报",
             NavId::MoreHub => "更多功能", NavId::Mfa => "MFA",
             NavId::DevTools => "开发工具", NavId::Vpn => "VPN", NavId::DiskCleaner => "磁盘清理",
+        }
+    }
+    /// 原版侧栏/TabBar 的 viewId（用于映射 Tabler 图标与导航色）。
+    pub fn view_id(self) -> &'static str {
+        match self {
+            NavId::Overview => "dashboard",
+            NavId::Todos => "todo",
+            NavId::Servers => "servers",
+            NavId::Database | NavId::SqlEditor => "database",
+            NavId::Terminal => "terminal",
+            NavId::AiChat => "assistant",
+            NavId::Settings => "settings",
+            NavId::Projects => "projects",
+            NavId::CiCd => "cicd",
+            NavId::Git => "git",
+            NavId::Logs => "log-aggregator",
+            NavId::Audit => "audit",
+            NavId::Alert => "alert",
+            NavId::Backup => "data-backup",
+            NavId::Nginx => "nginx",
+            NavId::Notes => "notes",
+            NavId::Accounting => "accounting",
+            NavId::Weekly => "weekly-report",
+            NavId::MoreHub => "more",
+            NavId::Mfa => "mfa",
+            NavId::DevTools => "devtools",
+            NavId::Vpn => "vpn",
+            NavId::DiskCleaner => "disk-cleaner",
         }
     }
     #[allow(dead_code)]
@@ -190,13 +217,19 @@ impl LiteShell {
         let mfa_view = cx.new(|cx| MfaView::new(window, cx, bridge.clone()));
         let accounting_view = cx.new(|cx| AccountingView::new(window, cx, bridge.clone()));
         let weekly_view = cx.new(|cx| WeeklyView::new(window, cx, bridge.clone()));
-        let more_hub_view = cx.new(|cx| MoreHubView::new(window, cx));
+        let shell_handle = cx.entity().clone();
+        let more_hub_view = cx.new(|cx| MoreHubView::new(window, cx, shell_handle));
         let vpn_view = cx.new(|cx| VpnView::new(window, cx, bridge.clone()));
         let disk_cleaner_view = cx.new(|cx| DiskCleanerView::new(window, cx, bridge.clone()));
         let devtools_view = cx.new(|cx| DevToolsView::new(window, cx, bridge.clone()));
         cx.subscribe(&settings_view, |this, _s, ev: &TerminalFontSizeEvent, cx| {
             for (_, tv) in &this.terminals {
                 tv.update(cx, |t, cx| t.set_font_size(ev.0, cx));
+            }
+        }).detach();
+        cx.subscribe(&overview_view, |this, _v, ev: &super::overview_view::GotoNavEvent, cx| {
+            if let Some(nav) = NavId::from_u8(ev.0) {
+                this.open_nav(nav, cx);
             }
         }).detach();
         let mut shell = Self {
@@ -247,8 +280,13 @@ impl LiteShell {
                 "todos" => NavId::Todos,
                 "servers" => NavId::Servers,
                 "database" => NavId::Database,
+                "git" => NavId::Git,
+                "audit" => NavId::Audit,
                 "ai" => NavId::AiChat,
                 "settings" => NavId::Settings,
+                "notes" => NavId::Notes,
+                "projects" => NavId::Projects,
+                "backup" => NavId::Backup,
                 _ => NavId::Overview,
             };
             shell.open_nav(nav, cx);
@@ -345,6 +383,10 @@ impl LiteShell {
                     shell.open_nav(NavId::Accounting, cx);
                     shell.accounting_view.update(cx, |v, cx| v.reload(cx));
                 }
+                "accounting-form" | "w6-accounting-form" => {
+                    shell.open_nav(NavId::Accounting, cx);
+                    shell.accounting_view.update(cx, |v, cx| { v.reload(cx); v.open_form(None, cx); });
+                }
                 "w6-weekly" => {
                     shell.open_nav(NavId::Weekly, cx);
                     shell.weekly_view.update(cx, |v, cx| v.reload(cx));
@@ -360,9 +402,25 @@ impl LiteShell {
                     shell.open_nav(NavId::Alert, cx);
                     shell.alert_view.update(cx, |v, cx| { v.tab = super::alert_view::AlertTab::History; v.reload(cx); });
                 }
-                "w5-backup" => {
+                "backup" | "w5-backup" => {
                     shell.open_nav(NavId::Backup, cx);
                     shell.backup_view.update(cx, |v, cx| v.reload(cx));
+                }
+                "backup-export" | "backup-export-modal" => {
+                    shell.open_nav(NavId::Backup, cx);
+                    shell.backup_view.update(cx, |v, cx| { v.reload(cx); v.open_export_modal(cx); });
+                }
+                "backup-import" | "backup-import-modal" => {
+                    shell.open_nav(NavId::Backup, cx);
+                    shell.backup_view.update(cx, |v, cx| { v.reload(cx); v.open_import_modal(cx); });
+                }
+                "backup-restore" | "backup-restore-modal" => {
+                    shell.open_nav(NavId::Backup, cx);
+                    shell.backup_view.update(cx, |v, cx| { v.reload(cx); v.demo_open_restore(cx); });
+                }
+                "backup-task-form" | "backup-form" => {
+                    shell.open_nav(NavId::Backup, cx);
+                    shell.backup_view.update(cx, |v, cx| { v.reload(cx); v.open_task_form_demo(cx); });
                 }
                 "w5-backup-progress" => {
                     shell.open_nav(NavId::Backup, cx);
@@ -386,6 +444,43 @@ impl LiteShell {
                             if let Some((id, _)) = v.presets.first().cloned() { v.select_preset(id, cx); }
                         });
                     }).detach();
+                }
+                "git-list" | "git" => {
+                    shell.open_nav(NavId::Git, cx);
+                    shell.git_view.update(cx, |v, cx| v.reload(cx));
+                }
+                "git-add-form" | "git-repo-form" => {
+                    shell.open_nav(NavId::Git, cx);
+                    shell.git_view.update(cx, |v, cx| { v.reload(cx); v.open_add_for_demo(cx); });
+                }
+                "git-branch-form" | "git-branch-popup" | "git-push-dialog" => {
+                    shell.open_nav(NavId::Git, cx);
+                    let repo_id = std::env::var("SUPERTOOL_LITE_W4_REPO")
+                        .or_else(|_| std::env::var("SUPERTOOL_LITE_P4_GIT_REPO"))
+                        .unwrap_or_default();
+                    shell.git_view.update(cx, |v, cx| v.reload(cx));
+                    if !repo_id.is_empty() {
+                        let h = shell.git_view.clone();
+                        let mode_s = mode.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        shell.bridge.tokio_handle().spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                            let _ = tx.send(());
+                        });
+                        cx.spawn(async move |_this, app| {
+                            let _ = rx.await;
+                            let _ = h.update(app, move |v, cx| {
+                                if let Some(r) = v.repos.iter().find(|r| r.id == repo_id).cloned() {
+                                    v.open_repo(r, cx);
+                                }
+                                match mode_s.as_str() {
+                                    "git-branch-form" => v.open_create_branch_for_demo(cx),
+                                    "git-branch-popup" => v.open_branch_popup_for_demo(cx),
+                                    _ => v.open_push_dialog_for_demo(cx),
+                                }
+                            });
+                        }).detach();
+                    }
                 }
                 "w4-git" => {
                     shell.open_nav(NavId::Git, cx);
@@ -439,32 +534,43 @@ impl LiteShell {
                 }
                 "w4-logs" => {
                     shell.open_nav(NavId::Logs, cx);
-                    shell.logs_view.update(cx, |v, cx| { v.reload(cx); v.run_local_demo_stream(cx); });
                 }
-                "w4-audit" => {
+                "w4-audit" | "audit" | "audit-detail" => {
                     shell.open_nav(NavId::Audit, cx);
-                    shell.audit_view.update(cx, |v, cx| {
-                        v.reload(cx);
-                        v.expanded = Some(1);
+                    shell.audit_view.update(cx, |v, cx| v.demo_open_first_detail(cx));
+                }
+                "w3-projects" | "projects" => {
+                    shell.open_nav(NavId::Projects, cx);
+                }
+                "w3-project-git" | "project-detail-git" => {
+                    shell.open_nav(NavId::Projects, cx);
+                    shell.project_view.update(cx, |v, cx| {
+                        v.demo_open_detail_first(super::project_view::DetailTab::Git, cx);
                     });
                 }
-                "w3-projects" => {
+                "w3-project-detail" | "project-detail" => {
                     shell.open_nav(NavId::Projects, cx);
-                    shell.project_view.update(cx, |v, cx| v.reload(cx));
-                }
-                "w3-project-git" => {
-                    shell.open_nav(NavId::Projects, cx);
-                    let pid = std::env::var("SUPERTOOL_LITE_W3_PROJECT_ID").unwrap_or_default();
-                    shell.project_view.update(cx, move |v, cx| {
-                        v.pending_detail_tab = Some(super::project_view::DetailTab::Git);
-                        v.open_detail(pid.clone(), cx);
-                        cx.notify();
+                    shell.project_view.update(cx, |v, cx| {
+                        v.demo_open_detail_first(super::project_view::DetailTab::Active, cx);
                     });
                 }
-                "w3-project-detail" => {
+                "project-detail-completed" => {
                     shell.open_nav(NavId::Projects, cx);
-                    let pid = std::env::var("SUPERTOOL_LITE_W3_PROJECT_ID").unwrap_or_default();
-                    shell.project_view.update(cx, move |v, cx| v.open_detail(pid.clone(), cx));
+                    shell.project_view.update(cx, |v, cx| {
+                        v.demo_open_detail_first(super::project_view::DetailTab::Completed, cx);
+                    });
+                }
+                "project-add-form" | "projects-form" | "project-form" => {
+                    shell.open_nav(NavId::Projects, cx);
+                    shell.project_view.update(cx, |v, cx| v.demo_open_add(cx));
+                }
+                "project-edit-form" | "project-edit" => {
+                    shell.open_nav(NavId::Projects, cx);
+                    shell.project_view.update(cx, |v, cx| v.demo_open_edit_first(cx));
+                }
+                "project-delete-confirm" | "project-delete" => {
+                    shell.open_nav(NavId::Projects, cx);
+                    shell.project_view.update(cx, |v, cx| v.demo_open_delete_first(cx));
                 }
                 "w3-cicd" => {
                     shell.open_nav(NavId::CiCd, cx);
@@ -495,14 +601,37 @@ impl LiteShell {
                     shell.open_nav(NavId::AiChat, cx);
                     shell.ai_view.update(cx, |v, cx| v.show_ai_params_for_demo(cx));
                 }
-                "db-form" => {
+                "db-form" | "db-conn-form" | "database-form" => {
                     shell.open_nav(NavId::Database, cx);
-                    cx.defer_in(window, |this, win, app| {
-                        let _ = win; this.database_view.update(app, |v, cx| v.open_add_conn(cx));
-                    });
+                    shell.database_view.update(cx, |v, cx| v.open_add_conn(cx));
+                }
+                "settings" | "settings-general" => {
+                    shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("general", cx));
+                }
+                "settings-notifications" => {
+                    shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("notifications", cx));
+                }
+                "settings-shortcuts" => {
+                    shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("shortcuts", cx));
                 }
                 "settings-ai" => {
                     shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("ai", cx));
+                }
+                "settings-data" => {
+                    shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("data", cx));
+                }
+                "settings-remote" => {
+                    shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("remote", cx));
+                }
+                "settings-about" => {
+                    shell.open_nav(NavId::Settings, cx);
+                    shell.settings_view.update(cx, |s, cx| s.set_tab_by_key("about", cx));
                 }
                 "theme-light" => {
                     shell.settings_view.update(cx, |s, cx| s.set_light(true, window, cx));
@@ -537,44 +666,350 @@ impl LiteShell {
                 _ => shell.open_nav(NavId::Overview, cx),
             }
         }
-        if let Ok(mode) = std::env::var("SUPERTOOL_LITE_P4_DEMO") {
-            match mode.as_str() {
-                "todo-dark" => shell.open_nav(NavId::Todos, cx),
-                "todo-light" => {
-                    shell.settings_view.update(cx, |s, cx| s.set_light(true, window, cx));
-                    shell.open_nav(NavId::Todos, cx);
-                }
-                "servers-tree" => {
-                    shell.open_nav(NavId::Servers, cx);
-                    shell.server_view.update(cx, |v, cx| { v.group_modal = true; cx.notify(); });
-                }
-                "db-tabs" => {
-                    shell.open_nav(NavId::Database, cx);
-                    cx.defer_in(window, |this, win, app| {
+        cx.defer_in(window, move |this, win, app| {
+            if let Ok(mode) = std::env::var("SUPERTOOL_LITE_P4_DEMO") {
+                match mode.as_str() {
+                    "audit" | "audit-detail" | "w4-audit" => {
+                        this.open_nav(NavId::Audit, app);
+                        this.audit_view.update(app, |v, cx| v.demo_open_first_detail(cx));
+                    }
+                    "backup" | "w5-backup" => {
+                        this.open_nav(NavId::Backup, app);
+                        this.backup_view.update(app, |v, cx| v.reload(cx));
+                    }
+                    "backup-export" | "backup-export-modal" => {
+                        this.open_nav(NavId::Backup, app);
+                        this.backup_view.update(app, |v, cx| { v.reload(cx); v.open_export_modal(cx); });
+                    }
+                    "backup-import" | "backup-import-modal" => {
+                        this.open_nav(NavId::Backup, app);
+                        this.backup_view.update(app, |v, cx| { v.reload(cx); v.open_import_modal(cx); });
+                    }
+                    "backup-restore" | "backup-restore-modal" => {
+                        this.open_nav(NavId::Backup, app);
+                        this.backup_view.update(app, |v, cx| { v.reload(cx); v.demo_open_restore(cx); });
+                    }
+                    "backup-task-form" | "backup-form" => {
+                        this.open_nav(NavId::Backup, app);
+                        this.backup_view.update(app, |v, cx| { v.reload(cx); v.open_task_form_demo(cx); });
+                    }
+                    "git" | "git-list" => {
+                        this.open_nav(NavId::Git, app);
+                        this.git_view.update(app, |v, cx| v.reload(cx));
+                    }
+                    "git-add-form" | "git-repo-form" => {
+                        this.open_nav(NavId::Git, app);
+                        this.git_view.update(app, |v, cx| { v.reload(cx); v.open_add_for_demo(cx); });
+                    }
+                    "git-branch-form" | "git-branch-popup" | "git-push-dialog" => {
+                        this.open_nav(NavId::Git, app);
+                        let repo_id = std::env::var("SUPERTOOL_LITE_W4_REPO")
+                            .or_else(|_| std::env::var("SUPERTOOL_LITE_P4_GIT_REPO"))
+                            .unwrap_or_default();
+                        this.git_view.update(app, |v, cx| v.reload(cx));
+                        if !repo_id.is_empty() {
+                            let gh = this.git_view.clone();
+                            let mode_s = mode.clone();
+                            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                            this.bridge.tokio_handle().spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                                let _ = tx.send(());
+                            });
+                            app.spawn(async move |_this, app| {
+                                let _ = rx.await;
+                                let _ = gh.update(app, move |v, cx| {
+                                    if let Some(r) = v.repos.iter().find(|r| r.id == repo_id).cloned() {
+                                        v.open_repo(r, cx);
+                                    }
+                                    match mode_s.as_str() {
+                                        "git-branch-form" => v.open_create_branch_for_demo(cx),
+                                        "git-branch-popup" => v.open_branch_popup_for_demo(cx),
+                                        _ => v.open_push_dialog_for_demo(cx),
+                                    }
+                                });
+                            }).detach();
+                        }
+                    }
+                    "cicd-wizard" => {
+                        this.open_nav(NavId::CiCd, app);
+                        this.cicd_view.update(app, |v, cx| { v.open_wizard(None, 0, win, cx); v.apply_default_repo(win, cx); });
+                    }
+                    "logs" => {
+                        this.open_nav(NavId::Logs, app);
+                    }
+                    "logs-preset-form" | "logs-preset-edit" | "logs-delete-confirm" | "logs-search" => {
+                        let action = mode.strip_prefix("logs-").unwrap_or("search").to_string();
+                        this.logs_view.update(app, |v, _cx| v.set_pending_demo(&action));
+                        this.open_nav(NavId::Logs, app);
+                    }
+                    "cicd-deploy" => {
+                        this.open_nav(NavId::CiCd, app);
+                        this.cicd_view.update(app, |v, cx| v.demo_deploy_tab(cx));
+                    }
+                    "cicd-config-tree" => {
+                        this.open_nav(NavId::CiCd, app);
+                        this.cicd_view.update(app, |v, cx| v.demo_config_tree(cx));
+                    }
+                    "cicd-group-modal" => {
+                        this.open_nav(NavId::CiCd, app);
+                        this.cicd_view.update(app, |v, cx| v.demo_group_modal(win, cx));
+                    }
+                    "cicd-wizard-1" | "cicd-wizard-2" | "cicd-wizard-3" | "cicd-wizard-4" => {
+                        this.open_nav(NavId::CiCd, app);
+                        let step = mode.chars().last().and_then(|c| c.to_digit(10)).unwrap_or(1) as usize - 1;
+                        this.cicd_view.update(app, move |v, cx| { v.demo_wizard(step, win, cx); v.apply_default_repo(win, cx); });
+                    }
+                    "edit-task-form" | "todo-edit-form" => {
+                        this.open_nav(NavId::Todos, app);
+                        let th = this.todo_view.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        this.bridge.tokio_handle().spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            let _ = tx.send(());
+                        });
+                        app.spawn(async move |_this, app| {
+                            let _ = rx.await;
+                            let _ = th.update(app, |v, cx| {
+                                if let Some(first) = v.first_open_id() { v.open_edit_modal_for(first, cx); }
+                            });
+                        }).detach();
+                    }
+                    "todo-add-form" => {
+                        this.open_nav(NavId::Todos, app);
+                        this.todo_view.update(app, |v, cx| v.open_add_modal(cx));
+                    }
+                    "todo-delete-confirm" => {
+                        this.open_nav(NavId::Todos, app);
+                        let th = this.todo_view.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        this.bridge.tokio_handle().spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            let _ = tx.send(());
+                        });
+                        app.spawn(async move |_this, app| {
+                            let _ = rx.await;
+                            let _ = th.update(app, |v, cx| {
+                                if let Some(first) = v.first_open_id() { v.open_delete_confirm(first, cx); }
+                            });
+                        }).detach();
+                    }
+                    "server-list-view" => {
+                        this.open_nav(NavId::Servers, app);
+                        this.server_view.update(app, |v, cx| v.set_view_mode(super::server_view::ServerViewMode::List, cx));
+                    }
+                    "devtools-tool-workspace" => {
+                        this.open_nav(NavId::DevTools, app);
+                        this.devtools_view.update(app, |v, cx| v.select_tool("json", cx));
+                    }
+                    "accounting-form" => {
+                        this.open_nav(NavId::Accounting, app);
+                        this.accounting_view.update(app, |v, cx| v.open_form(None, cx));
+                    }
+                    "accounting-more-fields" => {
+                        this.open_nav(NavId::Accounting, app);
+                        this.accounting_view.update(app, |v, cx| { v.open_form_with_more(cx); });
+                    }
+                    "accounting-budget" => {
+                        this.open_nav(NavId::Accounting, app);
+                        this.accounting_view.update(app, |v, cx| v.demo_open_budget(cx));
+                    }
+                    "accounting-category" => {
+                        this.open_nav(NavId::Accounting, app);
+                        this.accounting_view.update(app, |v, cx| v.demo_open_category(cx));
+                    }
+                    "accounting-templates" => {
+                        this.open_nav(NavId::Accounting, app);
+                        this.accounting_view.update(app, |v, cx| v.demo_open_templates(cx));
+                    }
+                    "accounting-edit-form" | "accounting-delete-confirm" | "accounting-preview" => {
+                        this.open_nav(NavId::Accounting, app);
+                        let av = this.accounting_view.clone();
+                        let mode = mode.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        this.bridge.tokio_handle().spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                            let _ = tx.send(());
+                        });
+                        app.spawn(async move |_this, app| {
+                            let _ = rx.await;
+                            let _ = av.update(app, |v, cx| match mode.as_str() {
+                                "accounting-edit-form" => v.demo_open_edit_first(cx),
+                                "accounting-delete-confirm" => v.demo_open_delete_confirm(cx),
+                                _ => v.demo_open_preview_first(cx),
+                            });
+                        }).detach();
+                    }
+                    "projects" | "w3-projects" => {
+                        this.open_nav(NavId::Projects, app);
+                    }
+                    "project-add-form" | "projects-form" | "project-form" => {
+                        this.open_nav(NavId::Projects, app);
+                        this.project_view.update(app, |v, cx| v.demo_open_add(cx));
+                    }
+                    "project-edit-form" | "project-edit" => {
+                        this.open_nav(NavId::Projects, app);
+                        this.project_view.update(app, |v, cx| v.demo_open_edit_first(cx));
+                    }
+                    "project-delete-confirm" | "project-delete" => {
+                        this.open_nav(NavId::Projects, app);
+                        this.project_view.update(app, |v, cx| v.demo_open_delete_first(cx));
+                    }
+                    "project-detail" | "w3-project-detail" => {
+                        this.open_nav(NavId::Projects, app);
+                        this.project_view.update(app, |v, cx| {
+                            v.demo_open_detail_first(super::project_view::DetailTab::Active, cx)
+                        });
+                    }
+                    "project-detail-git" | "w3-project-git" => {
+                        this.open_nav(NavId::Projects, app);
+                        this.project_view.update(app, |v, cx| {
+                            v.demo_open_detail_first(super::project_view::DetailTab::Git, cx)
+                        });
+                    }
+                    "project-detail-completed" => {
+                        this.open_nav(NavId::Projects, app);
+                        this.project_view.update(app, |v, cx| {
+                            v.demo_open_detail_first(super::project_view::DetailTab::Completed, cx)
+                        });
+                    }
+                    "notes" | "w6-notes" => {
+                        this.open_nav(NavId::Notes, app);
+                        this.notes_view.update(app, |v, cx| v.reload(cx));
+                    }
+                    "notes-group-create" => {
+                        this.open_nav(NavId::Notes, app);
+                        this.notes_view.update(app, |v, cx| { v.reload(cx); v.open_create_group(cx); });
+                    }
+                    "notes-select-first" => {
+                        this.open_nav(NavId::Notes, app);
+                        let nv = this.notes_view.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        this.bridge.tokio_handle().spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                            let _ = tx.send(());
+                        });
+                        app.spawn(async move |_this, app| {
+                            let _ = rx.await;
+                            let _ = nv.update(app, |v, cx| v.demo_select_first(cx));
+                        }).detach();
+                    }
+                    "notes-delete-confirm" | "notes-delete-group-confirm" | "notes-rename-group" => {
+                        this.open_nav(NavId::Notes, app);
+                        let nv = this.notes_view.clone();
+                        let mode2 = mode.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        this.bridge.tokio_handle().spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                            let _ = tx.send(());
+                        });
+                        app.spawn(async move |_this, app| {
+                            let _ = rx.await;
+                            let _ = nv.update(app, |v, cx| match mode2.as_str() {
+                                "notes-delete-group-confirm" => v.demo_delete_first_group(cx),
+                                "notes-rename-group" => v.demo_open_rename_first_group(cx),
+                                _ => v.demo_delete_first_note(cx),
+                            });
+                        }).detach();
+                    }
+                    "db-form" | "db-conn-form" | "database-form" => {
+                        this.open_nav(NavId::Database, app);
+                        this.database_view.update(app, |v, cx| v.open_add_conn(cx));
+                    }
+                    "db-selected-tree" | "db-tabs" => {
+                        this.open_nav(NavId::Database, app);
                         this.database_view.update(app, |v, cx| v.demo_setup_tabs(win, cx));
-                    });
-                }
-                "db-unlock" => {
-                    shell.open_nav(NavId::Database, cx);
-                    cx.defer_in(window, |this, win, app| {
+                    }
+                    "db-unlock" => {
+                        this.open_nav(NavId::Database, app);
                         this.database_view.update(app, |v, cx| {
                             v.demo_setup_tabs(win, cx);
                             v.confirm_unlock = true;
                             cx.notify();
                         });
-                    });
-                }
-                "disk-whitelist" => {
-                    shell.open_nav(NavId::DiskCleaner, cx);
-                    let dir = std::env::var("SUPERTOOL_LITE_P4_DISK_DIR").unwrap_or_else(|_| "/tmp/p4-disk-demo".into());
-                    let custom = std::env::var("SUPERTOOL_LITE_P4_CUSTOM_DIR").unwrap_or_default();
-                    cx.defer_in(window, move |this, win, app| {
+                    }
+                    "todo-dark" => this.open_nav(NavId::Todos, app),
+                    "todo-light" => {
+                        this.settings_view.update(app, |s, cx| s.set_light(true, win, cx));
+                        this.open_nav(NavId::Todos, app);
+                    }
+                    "servers-tree" => {
+                        this.open_nav(NavId::Servers, app);
+                        this.server_view.update(app, |v, cx| v.open_group_modal_for_demo(cx));
+                    }
+                    "servers-form" => {
+                        this.open_nav(NavId::Servers, app);
+                        this.server_view.update(app, |v, cx| v.open_add(cx));
+                    }
+                    "settings" | "settings-general" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("general", cx));
+                    }
+                    "settings-notifications" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("notifications", cx));
+                    }
+                    "settings-shortcuts" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("shortcuts", cx));
+                    }
+                    "settings-ai" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("ai", cx));
+                    }
+                    "settings-ai-form" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| {
+                            s.set_tab_by_key("ai", cx);
+                            s.open_ai_form(None, cx);
+                        });
+                    }
+                    "settings-data" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("data", cx));
+                    }
+                    "settings-remote" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("remote", cx));
+                    }
+                    "settings-about" => {
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, |s, cx| s.set_tab_by_key("about", cx));
+                    }
+                    m if m.starts_with("settings-theme-") => {
+                        let theme_id = m.strip_prefix("settings-theme-").unwrap_or("supertool").to_string();
+                        this.open_nav(NavId::Settings, app);
+                        this.settings_view.update(app, move |s, cx| {
+                            s.set_tab_by_key("general", cx);
+                            s.set_theme(&theme_id, cx);
+                        });
+                    }
+                    "theme-light" => {
+                        this.settings_view.update(app, |s, cx| s.set_light(true, win, cx));
+                        this.open_nav(NavId::Settings, app);
+                    }
+                    "overview-calendar" => this.open_nav(NavId::Overview, app),
+                    "overview-quick-todo" | "dashboard-quick-todo" => {
+                        this.open_nav(NavId::Overview, app);
+                        this.overview_view.update(app, |v, cx| v.open_quick_todo(cx));
+                    }
+                    "tabs" => {
+                        this.open_nav(NavId::Overview, app);
+                        this.open_nav(NavId::Todos, app);
+                        this.open_nav(NavId::Servers, app);
+                        this.open_nav(NavId::Database, app);
+                        this.tabs.select(2);
+                        app.notify();
+                    }
+                    "disk-whitelist" => {
+                        this.open_nav(NavId::DiskCleaner, app);
+                        let dir = std::env::var("SUPERTOOL_LITE_P4_DISK_DIR").unwrap_or_else(|_| "/tmp/p4-disk-demo".into());
+                        let custom = std::env::var("SUPERTOOL_LITE_P4_CUSTOM_DIR").unwrap_or_default();
                         this.disk_cleaner_view.update(app, |v, cx| v.demo_prepare(&dir, &custom, win, cx));
-                    });
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
+        });
         shell
     }
 
@@ -583,9 +1018,19 @@ impl LiteShell {
         self.project_view.update(cx, |v, cx| v.open_detail(id, cx));
     }
 
-    fn open_nav(&mut self, nav: NavId, cx: &mut Context<Self>) {
+    pub(crate) fn open_nav(&mut self, nav: NavId, cx: &mut Context<Self>) {
         self.handoff = None;
         self.tabs.open_or_focus_main(nav);
+        if nav == NavId::CiCd { self.cicd_view.update(cx, |v, cx| v.ensure_loaded(cx)); }
+        if nav == NavId::Logs { self.logs_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Notes { self.notes_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Projects { self.project_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Backup { self.backup_view.update(cx, |v, cx| v.reload(cx)); }
+        while self.tabs.tabs.len() > 6 {
+            let idx = (0..self.tabs.tabs.len()).find(|i| *i != self.tabs.active).unwrap_or(0);
+            self.close_tab(idx, cx);
+        }
+        if nav == NavId::Audit { self.audit_view.update(cx, |v, cx| v.reload(cx)); }
         self.status = format!("当前模块：{}", nav.label());
         cx.notify();
     }
@@ -647,6 +1092,10 @@ impl LiteShell {
         let term_index = self.terminals.len();
         self.terminals.push((title.clone(), view));
         self.tabs.open_terminal(term_index, title.clone());
+        while self.tabs.tabs.len() > 6 {
+            let idx = (0..self.tabs.tabs.len()).find(|i| *i != self.tabs.active).unwrap_or(0);
+            self.close_tab(idx, cx);
+        }
         self.status = format!("已打开 {}（点击终端页「关闭会话」清理 PTY）", title);
         cx.notify();
     }
@@ -744,70 +1193,101 @@ impl LiteShell {
         }
     }
 
-    /// 对齐原版品牌区：h-14、图标 chip + SuperTool / 运维工具箱 + 折叠按钮
+    /// 对齐原版品牌区：h-14、zap 图标 chip + SuperTool / 运维工具箱 + 折叠图标按钮。
     fn render_brand(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let handle = cx.entity().clone();
-        h_flex()
+        let primary = super::ui_style::primary_hex();
+        let icon_chip = div()
+            .id("brand-icon")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(32.))
+            .h(px(32.))
+            .rounded(px(10.))
+            .flex_shrink_0()
+            .bg(super::ui_style::tinted(primary, 0.15))
+            .text_color(super::ui_style::primary_c())
+            .child(super::icons::brand_icon());
+        let mut brand = h_flex()
             .id("lite-brand")
             .h(px(56.))
-            .px_2()
+            .px(px(8.))
             .flex_shrink_0()
             .items_center()
-            .gap_2()
+            .gap(px(10.))
             .justify_between()
             .border_b_1()
-            .border_color(super::ui_style::border_c())
-            .when(self.sidebar_collapsed, |this| this.justify_center())
-            .child(
-                div()
-                    .id("brand-icon")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(32.))
-                    .h(px(32.))
-                    .rounded(px(10.))
-                    .bg(cx.theme().accent)
-                    .text_color(hex_color(PRIMARY))
-                    .child(super::icons::brand_icon()),
-            )
-            .when(!self.sidebar_collapsed, |this| {
-                this.child(
+            .border_color(super::ui_style::border_c());
+        if self.sidebar_collapsed {
+            let handle = handle.clone();
+            brand = brand.justify_center().child(
+                icon_chip
+                    .cursor_pointer()
+                    .on_click(move |_, _, app| {
+                        let _ = handle.update(app, |shell, cx| {
+                            if shell.sidebar_collapsed {
+                                shell.toggle_sidebar(cx);
+                            }
+                        });
+                    }),
+            );
+        } else {
+            brand = brand
+                .child(
                     div()
-                        .id("brand-text")
-                        .flex_1()
-                        .min_w_0()
+                        .id("brand-main")
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(icon_chip)
                         .child(
                             div()
-                                .text_sm()
-                                
-                                .text_color(super::ui_style::text_c())
-                                .child("SuperTool"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(super::ui_style::muted_c())
-                                .child("运维工具箱 · Lite"),
+                                .id("brand-text")
+                                .min_w(px(0.))
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .line_height(px(18.))
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .text_color(super::ui_style::text_c())
+                                        .child("SuperTool"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .line_height(px(14.))
+                                        .text_color(super::ui_style::muted_c())
+                                        .child("运维工具箱"),
+                                ),
                         ),
                 )
                 .child(
                     Button::new("brand-collapse")
+                        .ghost()
                         .xsmall()
-                        .label("«")
+                        .w(px(28.))
+                        .h(px(28.))
+                        .p_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(super::ui_style::muted_c())
+                                .child(super::icons::chevron_left_icon(16.)),
+                        )
                         .on_click(move |_, _, app| {
                             let _ = handle.update(app, |shell, cx| shell.toggle_sidebar(cx));
                         }),
-                )
-            })
-            .when(self.sidebar_collapsed, |this| {
-                let handle = cx.entity().clone();
-                this.on_click(move |_, _, app| {
-                    let _ = handle.update(app, |shell, cx| shell.toggle_sidebar(cx));
-                })
-            })
+                );
+        }
+        brand
     }
 
     fn render_group_item(
@@ -831,7 +1311,9 @@ impl LiteShell {
             .px_2()
             .py_1()
             .rounded(px(8.))
-            .when(active, |this| this.bg(nav_chip_bg(item.view_id, true)))
+            .border_l_2()
+            .border_color(if active { hex_color(PRIMARY) } else { super::ui_style::tinted(0x5fc8f5, 0.0) })
+            .when(active, |this| this.bg(super::ui_style::tinted(0x5fc8f5, 0.12)))
             .hover(|s| s.bg(super::ui_style::border_c()))
             .child(
                 div()
@@ -883,12 +1365,22 @@ impl LiteShell {
 
 impl Render for LiteShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((server_id, server_name, sftp)) = self.server_view.read(cx).take_pending_terminal() {
+            self.open_terminal(&server_id, &server_name, cx);
+            if sftp {
+                let view = self.terminals.last().map(|(_, v)| v.clone());
+                if let Some(view) = view {
+                    view.update(cx, |v, cx| v.toggle_sftp(cx));
+                }
+            }
+        }
         let this = cx.entity().clone();
         let action_handle = this.clone();
         let nav_collapsed = self.sidebar_collapsed;
 
-        div()
+        let root = div()
             .size_full()
+            .relative()
             .flex()
             .flex_row()
             .bg(super::ui_style::page_bg())
@@ -983,33 +1475,63 @@ impl Render for LiteShell {
                                     }))
                             })),
                     )
-                    // 底部工具条：更多功能（含设置） + AI 配置助手
-                    .child(
+                    // 底部工具条：原版双图标按钮（更多功能（含设置） / AI 配置助手）
+                    .child({
+                        let active_more = self.tabs.active_main() == Some(NavId::MoreHub) && self.handoff.is_none();
+                        let active_ai = self.tabs.active_main() == Some(NavId::AiChat) && self.handoff.is_none();
+                        let h_more = cx.entity().clone();
+                        let h_ai = cx.entity().clone();
+                        let make_footer_btn = |id: &'static str,
+                                               view_id: &'static str,
+                                               _tip: &'static str,
+                                               active: bool|
+                         -> gpui_kit::Stateful<gpui_kit::Div> {
+                            let chip = div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(px(6.))
+                                .flex_shrink_0()
+                                .bg(nav_chip_bg(view_id, active))
+                                .text_color(hex_color(nav_icon_color(view_id)))
+                                .child(super::icons::footer_icon(view_id));
+                            div()
+                                .id(id)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(32.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(super::ui_style::tinted(super::ui_style::active_theme().base_content, 0.06)))
+                                .when(nav_collapsed, |s| s.w(px(32.)))
+                                .when(!nav_collapsed, |s| s.flex_1())
+                                .child(chip)
+                        };
                         h_flex()
                             .id("lite-sidebar-footer")
-                            .h(px(40.))
-                            .gap_1()
-                            .px_2()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .py(px(6.))
                             .flex_shrink_0()
                             .border_t_1()
                             .border_color(super::ui_style::border_c())
+                            .when(nav_collapsed, |s| s.flex_col().items_center())
                             .child(
-                                Button::new("footer-settings")
-                                    .flex_1()
-                                    .xsmall()
-                                    .label(if nav_collapsed { "⚙" } else { "更多 / 设置" })
-                                    .icon(super::icons::footer_icon("more"))
-                                    .on_click(cx.listener(|view, _, _, cx| view.open_nav(NavId::Settings, cx))),
+                                make_footer_btn("footer-settings", "more", "更多功能（含设置）", active_more)
+                                    .on_click(move |_, _, app| {
+                                        let _ = h_more.update(app, |shell, cx| shell.open_nav(NavId::MoreHub, cx));
+                                    }),
                             )
                             .child(
-                                Button::new("footer-assistant")
-                                    .flex_1()
-                                    .xsmall()
-                                    .label(if nav_collapsed { "AI" } else { "AI 助手" })
-                                    .icon(super::icons::footer_icon("assistant"))
-                                    .on_click(cx.listener(|view, _, _, cx| view.open_nav(NavId::AiChat, cx))),
-                            ),
-                    ),
+                                make_footer_btn("footer-assistant", "assistant", "AI 配置助手", active_ai)
+                                    .on_click(move |_, _, app| {
+                                        let _ = h_ai.update(app, |shell, cx| shell.open_nav(NavId::AiChat, cx));
+                                    }),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -1019,36 +1541,108 @@ impl Render for LiteShell {
                     .flex()
                     .flex_col()
                     .child(
-                        TabBar::new("lite-tabbar")
+                        // 原版 40px TabBar：每个标签带对应 viewId 图标（14px）+ 文案 + ×
+                        div()
+                            .id("lite-tabbar")
                             .w_full()
                             .h(px(40.))
-                            .underline()
-                            .selected_index(self.tabs.active)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .bg(super::ui_style::page_bg())
+                            .border_b_1()
+                            .border_color(super::ui_style::border_c())
+                            .overflow_hidden()
                             .children(self.tabs.tabs.iter().enumerate().map(|(i, tab)| {
+                                let active = i == self.tabs.active;
                                 let select_handle = this.clone();
                                 let close_handle = this.clone();
-                                let _ = tab;
-                                Tab::new()
-                                    .label(self.tabs.label(i))
-                                    .on_click(move |_, _, app| {
-                                        let _ = select_handle.update(app, |shell, cx| shell.select_tab(i, cx));
-                                    })
-                                    .suffix(
+                                let view_id = match tab {
+                                    TabKind::Main(nav) => nav.view_id(),
+                                    TabKind::Terminal { .. } => "terminal",
+                                };
+                                let label = self.tabs.label(i);
+                                let active_text = super::ui_style::text_c();
+                                let inactive_text = {
+                                    let mut c = super::ui_style::text_c();
+                                    c.a = 0.58;
+                                    c
+                                };
+                                let pill = h_flex()
+                                    .id(ElementId::Name(format!("lite-tab-{}", i).into()))
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if active { super::ui_style::border_c() } else { super::ui_style::tinted(0x000000, 0.0) })
+                                    .when(active, |s| s.bg(super::ui_style::card_bg()))
+                                    .hover(|s| s.bg(super::ui_style::tinted(0xffffff, 0.06)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .text_color(hex_color(nav_icon_color(view_id)))
+                                            .child(super::icons::tabler_icon(view_id, 14.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .max_w(px(120.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_color(if active { active_text } else { inactive_text })
+                                            .child(label),
+                                    )
+                                    .child(
                                         Button::new(ElementId::Name(format!("close-tab-{}", i).into()))
+                                            .ghost()
                                             .xsmall()
-                                            .label("×")
+                                            .w(px(16.))
+                                            .h(px(16.))
+                                            .p_0()
+                                            .child(super::icons::x_icon(10.))
                                             .on_click(move |_, _, app| {
                                                 let _ = close_handle.update(app, |shell, cx| shell.close_tab(i, cx));
                                             }),
                                     )
+                                    .on_click(move |_, _, app| {
+                                        let _ = select_handle.update(app, |shell, cx| shell.select_tab(i, cx));
+                                    });
+                                pill.into_any_element()
                             })),
                     )
-                    .child(self.render_content(cx))
-                    .child(
-                        StatusBar::new()
-                            .left(format!("当前模块：{}", self.tabs.label(self.tabs.active)))
-                            .right(format!("{} · 数据目录: {}", self.status, self.bridge.core().app_dir().display())),
-                    ),
-            )
+                    .child(self.render_content(cx)),
+            );
+        let mut root = root;
+        if self.cicd_view.read(cx).has_group_modal() {
+            root = root.child(self.cicd_view.read(cx).render_group_modal(self.cicd_view.clone(), cx));
+        }
+        if self.cicd_view.read(cx).has_switch_repo_modal() {
+            root = root.child(self.cicd_view.read(cx).render_switch_repo_modal(self.cicd_view.clone(), cx));
+        }
+        if self.cicd_view.read(cx).has_pending_delete_group() {
+            root = root.child(self.cicd_view.read(cx).render_delete_group_modal(self.cicd_view.clone(), cx));
+        }
+        if self.server_view.read(cx).has_server_modal() {
+            let sv = self.server_view.clone();
+            let modal = sv.read(cx).render_server_modals(sv.clone(), cx);
+            root = root.child(modal);
+        }
+        if self.project_view.read(cx).has_project_modal() {
+            let pv = self.project_view.clone();
+            let modal = pv.read(cx).render_project_modals(pv.clone(), cx);
+            root = root.child(modal);
+        }
+        root.into_any_element()
     }
 }

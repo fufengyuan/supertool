@@ -264,7 +264,7 @@ pub fn redact_field(raw: &str) -> String {
 }
 
 pub fn audit_to_csv(rows: &[AuditRow]) -> String {
-    let mut out = String::from("id,createdAt,actorType,actorName,sourceKind,sourceIp,result,durationMs,command,target,argsJson(红敏)\n");
+    let mut out = String::from("id,createdAt,actorType,actorName,sourceKind,sourceIp,result,durationMs,command,target,argsJson(已脱敏)\n");
     for r in rows {
         let args = redact_field(&r.args_json).replace('\n', " ");
         out.push_str(&format!("{},{},{},{},{},{},{},{},{},{},{}\n",

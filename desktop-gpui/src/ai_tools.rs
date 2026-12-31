@@ -125,7 +125,7 @@ pub async fn execute_tool(
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             let conn_count = conn_count?;
             let stats: OverviewStats =
-                parse_overview_stats(&todos, &servers, conn_count.max(0) as usize, &today)?;
+                parse_overview_stats(&todos, &servers, conn_count.max(0) as usize, 0, 0, 0, &today)?;
             serde_json::to_value(stats).map_err(|e| e.to_string())?
         }
         "query_database_readonly" => {

@@ -101,18 +101,21 @@ impl Render for WeeklyView {
         let lines = markdown_lines(&md);
 
         v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
-            .child(
-                h_flex().id("weekly-header").justify_between().items_center()
-                    .child(div().id("weekly-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("业务").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new(if self.kind == ReportKind::Weekly { "周报" } else { "任务报告" }).text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("基于隔离库真实任务/项目/告警/备份数据聚合").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(h_flex().gap_2()
+            .child(super::ui_style::page_header(
+                "weekly-header",
+                "业务", "weekly-eyebrow",
+                if self.kind == ReportKind::Weekly { "周报" } else { "任务报告" }, "weekly-title",
+                "基于隔离库真实任务/项目/告警/备份数据聚合", "weekly-subtitle",
+                None,
+                Some(
+                    h_flex().gap_2().items_center()
                         .child(secondary_btn("weekly-copy").label("复制 Markdown")
                             .on_click(cx.listener(|v, _, _, cx| v.copy_markdown(cx))))
                         .child(primary_btn("weekly-export").label("导出 .md")
-                            .on_click(cx.listener(|v, _, _, cx| v.export_markdown(cx))))),
-            )
+                            .on_click(cx.listener(|v, _, _, cx| v.export_markdown(cx))))
+                        .into_any_element(),
+                ),
+            ))
             .child(
                 card("weekly-toolbar").flex().items_center().gap_2().flex_wrap()
                     .child(chip_btn("weekly-mode-weekly", "周报", self.kind == ReportKind::Weekly)

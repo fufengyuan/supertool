@@ -16,6 +16,7 @@ pub struct TodoItem {
     pub repeat_type: String,
     pub repeat_interval: i64,
     pub repeat_end_date: String,
+    pub project_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub fn parse_todos(value: &Value) -> Result<Vec<TodoItem>, String> {
                 repeat_type: str_field(v, "repeatType"),
                 repeat_interval: v.get("repeatInterval").and_then(Value::as_i64).unwrap_or(1).max(1),
                 repeat_end_date: str_field(v, "repeatEndDate"),
+                project_id: str_field(v, "projectId"),
             })
         })
         .collect()
@@ -227,6 +229,101 @@ pub fn parse_tags(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectOption {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+impl ProjectOption {
+    pub fn from_value(v: &Value) -> Self {
+        let color = v.get("color").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        Self {
+            id: v.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+            name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+            color: if color.is_empty() { "#6366f1".into() } else { color },
+        }
+    }
+}
+
+/// 解析 `CoreService::get_all_projects(true)` 返回的活跃项目数组。
+pub fn parse_projects(value: &Value) -> Vec<ProjectOption> {
+    value
+        .as_array()
+        .map(|arr| arr.iter().map(ProjectOption::from_value).filter(|p| !p.id.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoGroup {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_color: String,
+    /// 是否匹配到项目表；false 时按「无项目」样式显示（对齐原版 group.project ? ... : ...）。
+    pub has_project: bool,
+    pub todos: Vec<TodoItem>,
+}
+
+/// 对齐原版 `groupedActiveTodos`：有项目的分组在前（按项目加载顺序），未知项目其后，
+/// 无项目（projectId 为空）最后；组内保持传入列表的当前排序。
+pub fn group_todos_by_project(items: &[TodoItem], projects: &[ProjectOption]) -> Vec<TodoGroup> {
+    let mut raw: Vec<(String, Vec<TodoItem>)> = Vec::new();
+    for t in items {
+        let pid = t.project_id.trim().to_string();
+        if let Some((_, list)) = raw.iter_mut().find(|(k, _)| *k == pid) {
+            list.push(t.clone());
+        } else {
+            raw.push((pid, vec![t.clone()]));
+        }
+    }
+    let mut ranked: Vec<(usize, TodoGroup)> = raw
+        .into_iter()
+        .map(|(pid, todos)| {
+            let pos = if pid.is_empty() { None } else { projects.iter().position(|p| p.id == pid) };
+            let found = pos.map(|i| &projects[i]);
+            let rank = if pid.is_empty() {
+                usize::MAX
+            } else {
+                pos.unwrap_or(projects.len())
+            };
+            (
+                rank,
+                TodoGroup {
+                    project_id: pid,
+                    project_name: found.map(|p| p.name.clone()).unwrap_or_else(|| "无项目".into()),
+                    project_color: found.map(|p| p.color.clone()).unwrap_or_default(),
+                    has_project: found.is_some(),
+                    todos,
+                },
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, g)| g).collect()
+}
+
+/// 原版 TodoItem.formatDue：今天/明天/昨天/M/D，并返回是否已过期。
+pub fn format_due_label(due: &str, today: chrono::NaiveDate) -> (String, bool) {
+    use chrono::Datelike;
+    let s = due.trim();
+    if s.is_empty() {
+        return (String::new(), false);
+    }
+    let date_part = &s[..s.len().min(10)];
+    let Ok(date) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d") else {
+        return (s.to_string(), false);
+    };
+    let diff = (date - today).num_days();
+    let label = match diff {
+        0 => "今天".to_string(),
+        1 => "明天".to_string(),
+        -1 => "昨天".to_string(),
+        _ => format!("{}/{}", date.month(), date.day()),
+    };
+    (label, diff < 0)
+}
+
 pub fn toggle_completed(item: &TodoItem) -> TodoItem {
     TodoItem {
         completed: !item.completed,
@@ -276,7 +373,7 @@ pub fn filter_todos(items: &[TodoItem], filter: &TodoFilter) -> Vec<TodoItem> {
         })
         .filter(|t| filter.priority.as_deref().is_none_or(|p| t.priority == p))
         .filter(|t| filter.tag.as_deref().is_none_or(|tag| t.tag == tag))
-        .filter(|t| q.is_empty() || t.text.to_lowercase().contains(&q) || t.description.to_lowercase().contains(&q))
+        .filter(|t| q.is_empty() || t.text.to_lowercase().contains(&q) || t.description.to_lowercase().contains(&q) || t.tag.to_lowercase().contains(&q))
         .cloned()
         .collect()
 }
@@ -378,17 +475,17 @@ mod tests {
             TodoItem {
                 id: "a".into(), text: "写 M1".into(), completed: false,
                 priority: "high".into(), due_date: "2026-12-28".into(), tag: "dev".into(), created_at: "2026-12-28".into(), description: String::new(), order_num: 0,
-                repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(),
+                repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(), project_id: String::new(),
             },
             TodoItem {
                 id: "b".into(), text: "跑测试".into(), completed: true,
                 priority: "medium".into(), due_date: "".into(), tag: "qa".into(), created_at: "2026-12-27".into(), description: "测试用例回归".into(), order_num: 1,
-                repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(),
+                repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(), project_id: String::new(),
             },
             TodoItem {
                 id: "c".into(), text: "修 Bug".into(), completed: false,
                 priority: "high".into(), due_date: "2026-12-30".into(), tag: "dev".into(), created_at: "2026-12-26".into(), description: String::new(), order_num: 2,
-                repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(),
+                repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(), project_id: String::new(),
             },
         ]
     }
@@ -487,12 +584,53 @@ mod tests {
         let items = sample();
         let f = TodoFilter { search: "测试".into(), ..Default::default() };
         assert_eq!(filter_todos(&items, &f).len(), 1);
+        let tagf = TodoFilter { search: "dev".into(), ..Default::default() };
+        assert_eq!(filter_todos(&items, &tagf).len(), 2, "搜索应匹配标签（对齐原版）");
         let sorted = query_todos(&items, &TodoFilter::default(), TodoSort::DueDate);
         assert_eq!(sorted[0].due_date, "2026-12-28");
         let csv = todos_to_csv(&items);
         assert!(csv.starts_with("\u{feff}id,任务"));
         let md = todos_to_markdown(&items);
         assert!(md.contains("- [x] 跑测试"));
+    }
+
+    #[test]
+    fn project_grouping_orders_known_projects_then_unknown_then_ungrouped() {
+        let projects = parse_projects(&json!([
+            {"id": "pa", "name": "运维平台", "color": "#6366f1"},
+            {"id": "pb", "name": "商城项目", "color": "#10b981"},
+            {"id": "pc", "name": "测试项目", "color": ""}
+        ]));
+        assert_eq!(projects.len(), 3);
+        assert_eq!(projects[2].color, "#6366f1", "缺省颜色兜底");
+        let items = parse_todos(&json!([
+            {"id": "1", "text": "无项目任务", "projectId": null},
+            {"id": "2", "text": "测试组任务", "projectId": "pc"},
+            {"id": "3", "text": "未知项目任务", "projectId": "px"},
+            {"id": "4", "text": "运维任务1", "projectId": "pa"},
+            {"id": "5", "text": "运维任务2", "projectId": "pa"},
+            {"id": "6", "text": "商城任务", "projectId": "pb"}
+        ])).unwrap();
+        assert_eq!(items[3].project_id, "pa");
+        assert_eq!(items[0].project_id, "");
+        let groups = group_todos_by_project(&items, &projects);
+        let names: Vec<&str> = groups.iter().map(|g| g.project_name.as_str()).collect();
+        assert_eq!(names, vec!["运维平台", "商城项目", "测试项目", "无项目", "无项目"]);
+        assert_eq!(groups[0].todos.len(), 2);
+        assert!(groups[0].has_project);
+        assert!(groups[4].project_id.is_empty());
+        assert!(!groups[4].has_project);
+        assert_eq!(groups[3].project_id, "px", "未知项目保留 pid 但按无项目样式");
+    }
+
+    #[test]
+    fn due_label_formats_today_tomorrow_yesterday_and_overdue() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        assert_eq!(format_due_label("2026-12-30", today).0, "今天");
+        assert_eq!(format_due_label("2026-12-31", today), ("明天".into(), false));
+        assert_eq!(format_due_label("2026-12-29", today), ("昨天".into(), true));
+        assert_eq!(format_due_label("2027-01-05", today), ("1/5".into(), false));
+        assert_eq!(format_due_label("", today), (String::new(), false));
     }
 }
 
@@ -532,6 +670,7 @@ pub struct TodoForm {
     pub tag: String,
     pub description: String,
     pub due_date: String,
+    pub project_id: String,
 }
 
 impl TodoForm {
@@ -551,6 +690,7 @@ impl TodoForm {
             "text": self.text.trim(), "priority": self.priority,
             "tag": self.tag.trim(), "description": self.description,
             "dueDate": valid_due_date(&self.due_date)?,
+            "projectId": if self.project_id.trim().is_empty() { Value::Null } else { json!(self.project_id.trim()) },
         }))
     }
 
@@ -563,6 +703,8 @@ impl TodoForm {
             "id": self.id, "text": self.text.trim(), "priority": self.priority,
             "tag": self.tag.trim(), "description": self.description,
             "dueDate": valid_due_date(&self.due_date)?,
+            // 清空项目时传空串让 core 覆盖旧值（core update_todo 只接受字符串）
+            "projectId": self.project_id.trim(),
         }))
     }
 }
@@ -577,7 +719,7 @@ mod batch2b_tests {
             priority: prio.into(), due_date: due.into(), tag: "ops".into(),
             created_at: created.into(), description: format!("Deploy Service {}", id),
             order_num: order,
-            repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(),
+            repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(), project_id: String::new(),
         }
     }
 
@@ -609,7 +751,7 @@ mod batch2b_tests {
         assert_eq!(valid_due_date(" 2028-02-29 ").unwrap(), "2028-02-29");
         assert!(valid_due_date("2026-02-29").is_err(), "非闰年2月29非法");
         assert!(valid_due_date("2026/12/30").is_err());
-        let form = TodoForm { id: "x1".into(), text: " 上线演练 ".into(), priority: "high".into(), tag: "release".into(), description: "灰度验证".into(), due_date: "2027-01-05".into() };
+        let form = TodoForm { id: "x1".into(), text: " 上线演练 ".into(), priority: "high".into(), tag: "release".into(), description: "灰度验证".into(), due_date: "2027-01-05".into(), project_id: "p1".into() };
         assert!(form.validate().is_ok());
         let add = form.to_add_params().unwrap();
         assert_eq!(add["dueDate"], "2027-01-05");
@@ -639,7 +781,7 @@ mod phase4_tests {
             id: id.into(), text: format!("任务{}", id), completed: false,
             priority: "medium".into(), due_date: String::new(), tag: String::new(),
             created_at: "2026-12-28".into(), description: String::new(), order_num: order,
-            repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(),
+            repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(), project_id: String::new(),
         }
     }
 

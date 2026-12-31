@@ -25,6 +25,7 @@ pub struct DevToolsView {
     // 常用选项开关
     flag_a: bool, // 解码 / 压缩 / 大写 / 毫秒 / 去横线 / i 标志 / minify
     flag_b: bool, // URL-safe / 缩进4 / 转日期 / 大写UUID
+    portal: bool, // 首页工具宫格门户（对齐 DevTools.vue），点卡片进入工作台
 }
 
 impl DevToolsView {
@@ -40,7 +41,7 @@ impl DevToolsView {
             input_b: cx.new(|cx| TextareaState::new(window, cx)),
             option: cx.new(|cx| InputState::new(window, cx).placeholder("选项参数（如缩进/替换/进制）")),
             output: String::new(), output_error: false, status: "选择工具后点「执行」".into(),
-            flag_a: false, flag_b: false,
+            flag_a: false, flag_b: false, portal: true,
         }
     }
 
@@ -57,6 +58,7 @@ impl DevToolsView {
 
     pub fn select_tool(&mut self, id: &'static str, cx: &mut Context<Self>) {
         self.selected = id;
+        self.portal = false;
         self.output.clear();
         self.output_error = false;
         self.flag_a = false;
@@ -65,6 +67,11 @@ impl DevToolsView {
         self.set_textarea(&self.input_b, "", cx);
         self.set_input(&self.option, "", cx);
         self.status = format!("已切换工具: {}", TOOLS.iter().find(|(i, _, _)| *i == id).map(|(_, _, n)| *n).unwrap_or(id));
+        cx.notify();
+    }
+
+    pub fn back_to_portal(&mut self, cx: &mut Context<Self>) {
+        self.portal = true;
         cx.notify();
     }
 
@@ -151,6 +158,7 @@ impl DevToolsView {
 
 impl Render for DevToolsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().clone();
         let status = self.status.clone();
         let q = self.query.to_lowercase();
         let tools: Vec<(&str, &str, &str)> = TOOLS.iter().copied()
@@ -176,15 +184,89 @@ impl Render for DevToolsView {
         let show_b = matches!(self.selected, "hmac" | "diff" | "regex");
         let show_opt = !matches!(self.selected, "html" | "unicode" | "color" | "variable" | "jwt");
 
+        let mut cats: Vec<(&str, Vec<(&str, &str, &str)>)> = Vec::new();
+        for c in CATEGORIES {
+            let list: Vec<(&str, &str, &str)> = tools.iter().copied().filter(|(_, cat, _)| *cat == c).collect();
+            if !list.is_empty() { cats.push((c, list)); }
+        }
+        let portal = v_flex().id("devtools-portal").flex_1().gap_3().overflow_y_scrollbar()
+            .child(super::ui_style::page_header(
+                "devtools-portal-header",
+                "开发", "devtools-portal-eyebrow",
+                "开发工具", "devtools-portal-title",
+                &format!("{} 个离线纯 Rust 工具 · 其余由原版承接", TOOLS.len()), "devtools-portal-subtitle",
+                Some(super::icons::tabler_icon("tool", 18.)),
+                Some(
+                    h_flex().items_center()
+                        .child(Input::new(&self.query_input).w(px(360.)))
+                        .into_any_element(),
+                ),
+            ))
+            .children(cats.into_iter().enumerate().map(|(ci, (cat, list))| {
+                // 5 列大图标卡片，按分类分区
+                let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
+                let mut chunk = Vec::new();
+                for (id, _, name) in list {
+                    chunk.push((id, name));
+                    if chunk.len() == 5 {
+                        let mut row = h_flex().gap_2();
+                        for (tid, tname) in chunk.drain(..) {
+                            let h = this.clone();
+                            row = row.child(
+                                v_flex().w(px(180.)).h(px(96.)).gap_2().p_3().rounded(px(8.))
+                                    .border_1().border_color(super::ui_style::border_c()).bg(super::ui_style::card_bg())
+                                    .hover(|s| s.border_color(super::ui_style::color(0x5fc8f5)))
+                                    .child(super::icons::tabler_icon("tool", 20.))
+                                    .child(Label::new(tname).text_sm().text_color(super::ui_style::text_c()))
+                                    .child(Label::new("离线纯 Rust").text_xs().text_color(super::ui_style::muted_c()))
+                                    .id(ElementId::Name(format!("dt-portal-{}-{}", ci, tid).into()))
+                                    .on_click(move |_, _, app| { let _ = h.update(app, |v, cx| v.select_tool(tid, cx)); }),
+                            );
+                        }
+                        rows.push(row.into_any_element());
+                    }
+                }
+                if !chunk.is_empty() {
+                    let mut row = h_flex().gap_2();
+                    for (tid, tname) in chunk {
+                        let h = this.clone();
+                        row = row.child(
+                            v_flex().w(px(180.)).h(px(96.)).gap_2().p_3().rounded(px(8.))
+                                .border_1().border_color(super::ui_style::border_c()).bg(super::ui_style::card_bg())
+                                .hover(|s| s.border_color(super::ui_style::color(0x5fc8f5)))
+                                .child(super::icons::tabler_icon("tool", 20.))
+                                .child(Label::new(tname).text_sm().text_color(super::ui_style::text_c()))
+                                .child(Label::new("离线纯 Rust").text_xs().text_color(super::ui_style::muted_c()))
+                                .id(ElementId::Name(format!("dt-portal-tail-{}", tid).into()))
+                                .on_click(move |_, _, app| { let _ = h.update(app, |v, cx| v.select_tool(tid, cx)); }),
+                        );
+                    }
+                    rows.push(row.into_any_element());
+                }
+                v_flex().gap_2().id(ElementId::Name(format!("dt-portal-cat-{}", ci).into()))
+                    .child(Label::new(cat).text_sm().text_color(super::ui_style::text_c()))
+                    .children(rows)
+            }));
+        let this = cx.entity().clone();
+        if self.portal {
+            v_flex().size_full().bg(super::ui_style::page_bg()).p_4().overflow_y_scrollbar()
+                .child(portal)
+                .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))
+                .into_any_element()
+        } else {
         v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
-            .child(
-                h_flex().id("devtools-header").justify_between().items_center()
-                    .child(div().id("devtools-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("开发").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new("开发工具").text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("16 个离线纯 Rust 高频工具，输入/选项/输出完整").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(Input::new(&self.query_input).w(px(220.))),
-            )
+            .child(super::ui_style::page_header(
+                "devtools-header",
+                "开发", "devtools-eyebrow",
+                "开发工具", "devtools-title",
+                "16 个离线纯 Rust 高频工具，输入/选项/输出完整", "devtools-subtitle",
+                Some(super::icons::tabler_icon("tool", 18.)),
+                Some(
+                    h_flex().items_center()
+                        .child(Input::new(&self.query_input).w(px(220.)))
+                        .into_any_element(),
+                ),
+            ))
             .child(
                 h_flex().id("devtools-main").gap_3().items_start()
                     // 左：分类 + 工具列表
@@ -217,6 +299,8 @@ impl Render for DevToolsView {
                             .child(card("devtools-work-head").flex().flex_col().gap_1()
                                 .child(Label::new(format!("{} · {}", cur_cat, cur_name)).text_lg().text_color(super::ui_style::text_c()))
                                 .child(h_flex().gap_2()
+                                    .child(secondary_btn("dt-back-portal").label("← 返回宫格")
+                                        .on_click(cx.listener(|v, _, _, cx| v.back_to_portal(cx))))
                                     .child(primary_btn("dt-run").label("执行").on_click(cx.listener(|v, _, _, cx| v.run(cx))))
                                     .child(secondary_btn("dt-example").label("填充示例").on_click(cx.listener(|v, _, _, cx| v.load_example(cx))))
                                     .child(secondary_btn("dt-copy").label("复制输出").on_click(cx.listener(|v, _, _, cx| v.copy_output(cx))))
@@ -252,5 +336,7 @@ impl Render for DevToolsView {
                     ),
             )
             .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))
+            .into_any_element()
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! 服务器 CRUD 表单校验、搜索/分组过滤与生产库不变断言（纯逻辑，可单测）。
 
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerForm {
@@ -13,7 +14,9 @@ pub struct ServerForm {
     pub password: String,
     pub ssh_key_path: String,
     pub group_id: String,
+    pub tags: Vec<String>,
     pub description: String,
+    pub requires_approval: bool,
 }
 
 impl ServerForm {
@@ -24,8 +27,8 @@ impl ServerForm {
         if self.host.trim().is_empty() {
             return Err("主机地址不能为空".into());
         }
-        if self.port == 0 {
-            return Err("端口必须大于 0".into());
+        if self.port == 0 || self.port > 65535 {
+            return Err("端口需为 1–65535 的整数".into());
         }
         if self.username.trim().is_empty() {
             return Err("用户名不能为空".into());
@@ -50,6 +53,12 @@ impl ServerForm {
     /// 组装 core `CoreService::add_server`/`update_server` 接受的 JSON。
     /// 凭据明文只在此进出 core（由 core 负责加密），绝不写日志。
     pub fn to_params(&self) -> Value {
+        let tags: Vec<String> = self
+            .tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
         let mut v = json!({
             "name": self.name.trim(),
             "host": self.host.trim(),
@@ -57,8 +66,8 @@ impl ServerForm {
             "username": self.username.trim(),
             "authType": self.auth_type,
             "description": self.description.trim(),
-            "tags": [],
-            "requiresApproval": false,
+            "tags": tags,
+            "requiresApproval": self.requires_approval,
             "updatedAt": chrono::Utc::now().to_rfc3339(),
             "createdAt": chrono::Utc::now().to_rfc3339(),
         });
@@ -75,12 +84,48 @@ impl ServerForm {
             v["password"] = json!("");
             v["sshKeyPath"] = json!(self.ssh_key_path.trim());
         }
-        v["groupId"] = json!(self.group_id);
+        if self.group_id.trim().is_empty() {
+            v["groupId"] = Value::Null;
+        } else {
+            v["groupId"] = json!(self.group_id.trim());
+        }
         v
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 逗号分隔标签输入 → 值数组（去空白/空项）。
+pub fn parse_tags_input(input: &str) -> Vec<String> {
+    input
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn parse_tags_value(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        Some(Value::String(s)) => parse_tags_input(s),
+        _ => Vec::new(),
+    }
+}
+
+/// `#rrggbb` / `rrggbb` → u32 色值，坏数据回退原版默认分组色 `#6c63ff`。
+pub fn parse_hex_color(color: &str) -> u32 {
+    let hex = color.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        u32::from_str_radix(hex, 16).unwrap_or(0x6c63ff)
+    } else {
+        0x6c63ff
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerRow {
     pub id: String,
     pub name: String,
@@ -89,6 +134,10 @@ pub struct ServerRow {
     pub username: String,
     pub group_id: String,
     pub description: String,
+    pub tags: Vec<String>,
+    pub ssh_key_path: String,
+    pub has_password: bool,
+    pub requires_approval: bool,
 }
 
 pub fn parse_servers(value: &Value) -> Result<Vec<ServerRow>, String> {
@@ -103,10 +152,15 @@ pub fn parse_servers(value: &Value) -> Result<Vec<ServerRow>, String> {
             username: v.get("username").and_then(Value::as_str).unwrap_or_default().into(),
             group_id: v.get("groupId").and_then(Value::as_str).unwrap_or_default().into(),
             description: v.get("description").and_then(Value::as_str).unwrap_or_default().into(),
+            tags: parse_tags_value(v.get("tags")),
+            ssh_key_path: v.get("sshKeyPath").and_then(Value::as_str).unwrap_or_default().into(),
+            has_password: v.get("hasPassword").and_then(Value::as_bool).unwrap_or(false),
+            requires_approval: v.get("requiresApproval").and_then(Value::as_bool).unwrap_or(false),
         })
         .collect())
 }
 
+#[allow(dead_code)]
 pub fn filter_servers(rows: &[ServerRow], query: &str, group_id: &str) -> Vec<ServerRow> {
     let q = query.trim().to_lowercase();
     rows.iter()
@@ -123,6 +177,13 @@ pub fn filter_servers(rows: &[ServerRow], query: &str, group_id: &str) -> Vec<Se
         })
         .cloned()
         .collect()
+}
+
+fn matches_query(s: &ServerRow, q: &str) -> bool {
+    q.is_empty()
+        || s.name.to_lowercase().contains(q)
+        || s.host.to_lowercase().contains(q)
+        || s.username.to_lowercase().contains(q)
 }
 
 /// 生产库文件指纹（字节长度 + mtime），用于安全测试断言「测试绝未触碰生产库」。
@@ -154,7 +215,9 @@ mod tests {
             password: String::new(),
             ssh_key_path: "/tmp/gpui-m2-client_key".into(),
             group_id: "g1".into(),
+            tags: vec!["生产".into(), "Web".into()],
             description: "demo".into(),
+            requires_approval: false,
         }
     }
 
@@ -174,14 +237,50 @@ mod tests {
         assert_eq!(p["port"], 22222);
         assert_eq!(p["authType"], "password");
         assert_eq!(p["password"], "secret");
+        assert_eq!(p["groupId"], "g1");
+        assert_eq!(p["tags"], json!(["生产", "Web"]));
+        assert_eq!(p["requiresApproval"], false);
         assert!(p.get("sshKeyPath").unwrap().is_null());
+        f.port = 70000;
+        assert!(f.validate().unwrap_err().contains("端口"));
+    }
+
+    #[test]
+    fn form_params_null_group_and_approval_true() {
+        let mut f = form();
+        f.group_id.clear();
+        f.requires_approval = true;
+        let p = f.to_params();
+        assert!(p["groupId"].is_null());
+        assert_eq!(p["requiresApproval"], true);
+        assert_eq!(p["tags"], json!(["生产", "Web"]));
+        assert_eq!(parse_tags_input(" 生产, , Web , API "), vec!["生产", "Web", "API"]);
+    }
+
+    #[test]
+    fn parse_servers_reads_tags_key_and_approval() {
+        let rows = parse_servers(&json!([
+            {
+                "id": "s1", "name": "demo", "host": "192.0.2.1", "port": 2222, "username": "root",
+                "groupId": "g1", "description": "d", "tags": ["生产", "Web"],
+                "sshKeyPath": "/tmp/k", "hasPassword": true, "requiresApproval": true
+            }
+        ]))
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tags, vec!["生产", "Web"]);
+        assert_eq!(rows[0].ssh_key_path, "/tmp/k");
+        assert!(rows[0].has_password);
+        assert!(rows[0].requires_approval);
+        assert_eq!(parse_hex_color("#5fc8f5"), 0x5fc8f5);
+        assert_eq!(parse_hex_color("bad"), 0x6c63ff);
     }
 
     #[test]
     fn search_and_group_filter() {
         let rows = vec![
-            ServerRow { id:"1".into(), name:"prod-db".into(), host:"203.0.113.1".into(), port:22, username:"root".into(), group_id:"ops".into(), description:"".into() },
-            ServerRow { id:"2".into(), name:"dev-app".into(), host:"192.0.2.8".into(), port:2222, username:"fufy".into(), group_id:"dev".into(), description:"".into() },
+            ServerRow { id:"1".into(), name:"prod-db".into(), host:"203.0.113.1".into(), port:22, username:"root".into(), group_id:"ops".into(), ..Default::default() },
+            ServerRow { id:"2".into(), name:"dev-app".into(), host:"192.0.2.8".into(), port:2222, username:"fufy".into(), group_id:"dev".into(), ..Default::default() },
         ];
         assert_eq!(filter_servers(&rows, "PROD", "").len(), 1);
         assert_eq!(filter_servers(&rows, "192.0.2", "").len(), 1);
@@ -207,6 +306,7 @@ mod tests {
 pub const UNGROUPED_KEY: &str = "__ungrouped__";
 
 /// 聚合分组 chips：返回 (过滤键, 显示名, 服务器数)，含「全部」「未分组」与 server_groups 及行内 groupId 并集。
+#[allow(dead_code)]
 pub fn build_group_chips(rows: &[ServerRow], groups: &[(String, String)]) -> Vec<(String, String, usize)> {
     let mut out = vec![(String::new(), format!("全部 ({})", rows.len()), rows.len())];
     let ungrouped = rows.iter().filter(|r| r.group_id.is_empty()).count();
@@ -237,11 +337,13 @@ pub fn build_group_chips(rows: &[ServerRow], groups: &[(String, String)]) -> Vec
 }
 
 /// 分组树行：来自 core `server_groups` 表（含 parentId，不改生产表结构）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerGroupRow {
     pub id: String,
     pub name: String,
     pub parent_id: Option<String>,
+    pub description: String,
+    pub color: String,
 }
 
 pub fn parse_server_groups(value: &Value) -> Vec<ServerGroupRow> {
@@ -257,7 +359,19 @@ pub fn parse_server_groups(value: &Value) -> Vec<ServerGroupRow> {
                     let parent_id = v.get("parentId").and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    Some(ServerGroupRow { id, name, parent_id })
+                    let color = v
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("#6c63ff")
+                        .to_string();
+                    Some(ServerGroupRow {
+                        id,
+                        name,
+                        parent_id,
+                        description: v.get("description").and_then(Value::as_str).unwrap_or_default().into(),
+                        color,
+                    })
                 })
                 .collect()
         })
@@ -270,7 +384,7 @@ pub fn build_group_tree(groups: &[ServerGroupRow]) -> Vec<(ServerGroupRow, usize
         groups: &[ServerGroupRow],
         parent: Option<&str>,
         depth: usize,
-        visited: &mut std::collections::HashSet<String>,
+        visited: &mut HashSet<String>,
         out: &mut Vec<(ServerGroupRow, usize)>,
     ) {
         let mut children: Vec<&ServerGroupRow> = groups
@@ -293,7 +407,7 @@ pub fn build_group_tree(groups: &[ServerGroupRow]) -> Vec<(ServerGroupRow, usize
             walk(groups, Some(&g.id), depth + 1, visited, out);
         }
     }
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = HashSet::new();
     let mut out = Vec::new();
     walk(groups, None, 0, &mut visited, &mut out);
     // 环中节点仍要可见，附在根层避免丢失
@@ -305,9 +419,15 @@ pub fn build_group_tree(groups: &[ServerGroupRow]) -> Vec<(ServerGroupRow, usize
     out
 }
 
+fn is_root_group(g: &ServerGroupRow, groups: &[ServerGroupRow]) -> bool {
+    g.parent_id
+        .as_deref()
+        .is_none_or(|p| p.is_empty() || !groups.iter().any(|x| x.id == p))
+}
+
 /// 指定分组及其所有后代分组的 id 集合（用于父分组筛选涵盖子分组服务器）。
-pub fn descendant_group_ids(groups: &[ServerGroupRow], root_id: &str) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
+pub fn descendant_group_ids(groups: &[ServerGroupRow], root_id: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
     set.insert(root_id.to_string());
     loop {
         let before = set.len();
@@ -325,6 +445,7 @@ pub fn descendant_group_ids(groups: &[ServerGroupRow], root_id: &str) -> std::co
     set
 }
 
+#[allow(dead_code)]
 pub fn filter_servers_in_group_tree(rows: &[ServerRow], groups: &[ServerGroupRow], root_id: &str) -> Vec<ServerRow> {
     let ids = descendant_group_ids(groups, root_id);
     rows.iter().filter(|r| ids.contains(&r.group_id)).cloned().collect()
@@ -343,6 +464,7 @@ pub fn validate_group_parent(groups: &[ServerGroupRow], group_id: &str, new_pare
 }
 
 /// 树形分组 chips：层级缩进 + 包含子分组的服务器总数。
+#[allow(dead_code)]
 pub fn build_group_tree_chips(rows: &[ServerRow], groups: &[ServerGroupRow]) -> Vec<(String, String, usize)> {
     let mut out = vec![(String::new(), format!("全部 ({})", rows.len()), rows.len())];
     let ungrouped = rows.iter().filter(|r| r.group_id.is_empty()).count();
@@ -357,6 +479,187 @@ pub fn build_group_tree_chips(rows: &[ServerRow], groups: &[ServerGroupRow]) -> 
     out
 }
 
+/// 工具栏顶层环境（根分组）筛选项：色点 + 名称 + 含子分组服务器总数（不受搜索影响）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootGroupFilter {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub count: usize,
+}
+
+pub fn root_group_filters(rows: &[ServerRow], groups: &[ServerGroupRow]) -> Vec<RootGroupFilter> {
+    groups
+        .iter()
+        .filter(|g| is_root_group(g, groups))
+        .map(|g| {
+            let ids = descendant_group_ids(groups, &g.id);
+            let count = rows.iter().filter(|r| ids.contains(&r.group_id)).count();
+            RootGroupFilter {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                color: if g.color.trim().is_empty() { "#6b7280".into() } else { g.color.clone() },
+                count,
+            }
+        })
+        .collect()
+}
+
+fn group_descendants_ordered(groups: &[ServerGroupRow], root_id: &str) -> Vec<ServerGroupRow> {
+    fn walk(groups: &[ServerGroupRow], parent: &str, seen: &mut HashSet<String>, out: &mut Vec<ServerGroupRow>) {
+        for g in groups {
+            if g.parent_id.as_deref() == Some(parent) && seen.insert(g.id.clone()) {
+                out.push(g.clone());
+                walk(groups, &g.id, seen, out);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    seen.insert(root_id.to_string());
+    let mut out = Vec::new();
+    walk(groups, root_id, &mut seen, &mut out);
+    out
+}
+
+/// 一级分段：环境（根分组）→ 业务分组小标题，卡片平铺；未分组/失效分组兜底。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerSection {
+    pub key: String,
+    pub name: String,
+    pub color: String,
+    pub env_name: String,
+    pub servers: Vec<ServerRow>,
+}
+
+pub fn build_server_sections(
+    rows: &[ServerRow],
+    groups: &[ServerGroupRow],
+    env_filter: &str,
+    query: &str,
+) -> Vec<ServerSection> {
+    let q = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    let mut assigned: HashSet<String> = HashSet::new();
+    let roots: Vec<&ServerGroupRow> = groups
+        .iter()
+        .filter(|g| is_root_group(g, groups))
+        .filter(|g| env_filter.is_empty() || g.id == env_filter)
+        .collect();
+    for root in roots {
+        let own: Vec<ServerRow> = rows
+            .iter()
+            .filter(|s| s.group_id == root.id && matches_query(s, &q))
+            .cloned()
+            .collect();
+        let root_color = if root.color.trim().is_empty() { "#6b7280".to_string() } else { root.color.clone() };
+        if !own.is_empty() {
+            out.push(ServerSection {
+                key: format!("g-{}", root.id),
+                name: root.name.clone(),
+                color: root_color.clone(),
+                env_name: root.name.clone(),
+                servers: own,
+            });
+        }
+        for g in group_descendants_ordered(groups, &root.id) {
+            let list: Vec<ServerRow> = rows
+                .iter()
+                .filter(|s| s.group_id == g.id && matches_query(s, &q))
+                .cloned()
+                .collect();
+            if !list.is_empty() {
+                let color = if g.color.trim().is_empty() { root_color.clone() } else { g.color.clone() };
+                out.push(ServerSection {
+                    key: format!("g-{}", g.id),
+                    name: g.name.clone(),
+                    color,
+                    env_name: root.name.clone(),
+                    servers: list,
+                });
+            }
+            assigned.insert(g.id.clone());
+        }
+        assigned.insert(root.id.clone());
+    }
+    if env_filter.is_empty() {
+        let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+        let loose: Vec<ServerRow> = rows
+            .iter()
+            .filter(|s| {
+                matches_query(s, &q)
+                    && (s.group_id.is_empty()
+                        || !known.contains(s.group_id.as_str())
+                        || !assigned.contains(&s.group_id))
+            })
+            .cloned()
+            .collect();
+        if !loose.is_empty() {
+            out.push(ServerSection {
+                key: "g-none".into(),
+                name: "未分组".into(),
+                color: "#94a3b8".into(),
+                env_name: String::new(),
+                servers: loose,
+            });
+        }
+    }
+    out
+}
+
+/// 列表视图「分组」列：完整路径 `生产环境 › 卡券集群`。
+pub fn group_path(groups: &[ServerGroupRow], group_id: &str) -> String {
+    if group_id.is_empty() {
+        return "未分组".into();
+    }
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = groups.iter().find(|g| g.id == group_id);
+    while let Some(g) = cur {
+        if !seen.insert(g.id.clone()) {
+            break;
+        }
+        chain.insert(0, g.name.clone());
+        cur = g.parent_id.as_deref().and_then(|pid| groups.iter().find(|x| x.id == pid));
+    }
+    if chain.is_empty() { "未分组".into() } else { chain.join(" › ") }
+}
+
+/// 列表行状态文案（对齐原版 statusText）。
+pub fn status_text(status: Option<&str>) -> &'static str {
+    match status {
+        Some("online") => "已连接",
+        Some("connecting") => "连接中",
+        Some("heartbeat_failed") => "心跳失败",
+        _ => "未连接",
+    }
+}
+
+pub fn status_color_hex(status: Option<&str>) -> u32 {
+    match status {
+        Some("online") => 0x10b981,
+        Some("connecting") => 0xf59e0b,
+        Some("heartbeat_failed") => 0xf87171,
+        _ => 0x8b99ad,
+    }
+}
+
+/// 卡片徽标文案（对齐原版 statusLabel）。
+pub fn card_status_label(status: Option<&str>) -> &'static str {
+    match status {
+        Some("online") => "已连接",
+        Some("connecting") => "连接中...",
+        Some("heartbeat_failed") => "已断开",
+        _ => "未连接",
+    }
+}
+
+pub fn online_count(servers: &[ServerRow], statuses: &HashMap<String, String>) -> usize {
+    servers
+        .iter()
+        .filter(|s| statuses.get(&s.id).map(|v| v == "online").unwrap_or(false))
+        .count()
+}
+
 #[cfg(test)]
 mod tree_tests {
     use super::*;
@@ -364,21 +667,23 @@ mod tree_tests {
 
     fn sample_groups() -> Vec<ServerGroupRow> {
         vec![
-            ServerGroupRow { id: "prod".into(), name: "生产".into(), parent_id: None },
-            ServerGroupRow { id: "east".into(), name: "华东".into(), parent_id: Some("prod".into()) },
-            ServerGroupRow { id: "pay".into(), name: "支付".into(), parent_id: Some("east".into()) },
-            ServerGroupRow { id: "test".into(), name: "测试".into(), parent_id: None },
+            ServerGroupRow { id: "prod".into(), name: "生产".into(), ..Default::default() },
+            ServerGroupRow { id: "east".into(), name: "华东".into(), parent_id: Some("prod".into()), ..Default::default() },
+            ServerGroupRow { id: "pay".into(), name: "支付".into(), parent_id: Some("east".into()), ..Default::default() },
+            ServerGroupRow { id: "test".into(), name: "测试".into(), ..Default::default() },
         ]
     }
 
     #[test]
     fn parse_tree_and_descendant_filter() {
         let groups = parse_server_groups(&json!({"data":[
-            {"id":"prod","name":"生产","parentId":null},
+            {"id":"prod","name":"生产","parentId":null,"color":"#5fc8f5","description":"prod"},
             {"id":"east","name":"华东","parentId":"prod"},
             {"id":"pay","name":"支付","parentId":"east"}
         ]}));
         assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].color, "#5fc8f5");
+        assert_eq!(groups[0].description, "prod");
         assert_eq!(groups[1].parent_id.as_deref(), Some("prod"));
         let tree = build_group_tree(&sample_groups());
         let depths: Vec<(&str, usize)> = tree.iter().map(|(g, d)| (g.id.as_str(), *d)).collect();
@@ -387,8 +692,8 @@ mod tree_tests {
         assert_eq!(descendants.len(), 3);
         assert!(descendants.contains("pay"));
         let rows = vec![
-            ServerRow { id: "1".into(), name: "a".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "pay".into(), description: "".into() },
-            ServerRow { id: "2".into(), name: "b".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "test".into(), description: "".into() },
+            ServerRow { id: "1".into(), name: "a".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "pay".into(), ..Default::default() },
+            ServerRow { id: "2".into(), name: "b".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "test".into(), ..Default::default() },
         ];
         assert_eq!(filter_servers_in_group_tree(&rows, &sample_groups(), "prod").len(), 1);
         let chips = build_group_tree_chips(&rows, &sample_groups());
@@ -405,11 +710,48 @@ mod tree_tests {
         assert!(validate_group_parent(&gs, "test", Some("prod")).is_ok());
         assert!(validate_group_parent(&gs, "test", None).is_ok());
         let cyclic = vec![
-            ServerGroupRow { id: "a".into(), name: "A".into(), parent_id: Some("b".into()) },
-            ServerGroupRow { id: "b".into(), name: "B".into(), parent_id: Some("a".into()) },
+            ServerGroupRow { id: "a".into(), name: "A".into(), parent_id: Some("b".into()), ..Default::default() },
+            ServerGroupRow { id: "b".into(), name: "B".into(), parent_id: Some("a".into()), ..Default::default() },
         ];
         assert_eq!(build_group_tree(&cyclic).len(), 2, "环数据不无限递归");
         assert_eq!(descendant_group_ids(&cyclic, "a").len(), 2);
+    }
+
+    #[test]
+    fn sections_filters_and_group_path() {
+        let groups = sample_groups();
+        let rows = vec![
+            ServerRow { id: "1".into(), name: "支付网关".into(), host: "10.0.0.1".into(), port: 22, username: "root".into(), group_id: "pay".into(), ..Default::default() },
+            ServerRow { id: "2".into(), name: "测试机".into(), host: "10.0.0.2".into(), port: 22, username: "dev".into(), group_id: "test".into(), ..Default::default() },
+            ServerRow { id: "3".into(), name: "散机".into(), host: "10.0.0.3".into(), port: 22, username: "ops".into(), group_id: "".into(), ..Default::default() },
+        ];
+        let filters = root_group_filters(&rows, &groups);
+        assert_eq!(filters.len(), 2);
+        assert!(filters.iter().any(|f| f.id == "prod" && f.count == 1));
+        assert!(filters.iter().any(|f| f.id == "test" && f.count == 1));
+
+        let all = build_server_sections(&rows, &groups, "", "");
+        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["支付", "测试", "未分组"]);
+        assert_eq!(all[0].env_name, "生产");
+        assert_eq!(all[1].env_name, "测试");
+        assert!(all[2].env_name.is_empty());
+
+        let prod = build_server_sections(&rows, &groups, "prod", "");
+        assert_eq!(prod.len(), 1);
+        assert_eq!(prod[0].name, "支付");
+        let searched = build_server_sections(&rows, &groups, "", "测试");
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].servers[0].name, "测试机");
+
+        assert_eq!(group_path(&groups, "pay"), "生产 › 华东 › 支付");
+        assert_eq!(group_path(&groups, ""), "未分组");
+        let mut statuses = HashMap::new();
+        statuses.insert("1".into(), "online".into());
+        assert_eq!(online_count(&rows, &statuses), 1);
+        assert_eq!(status_text(Some("online")), "已连接");
+        assert_eq!(card_status_label(Some("heartbeat_failed")), "已断开");
+        assert_eq!(status_color_hex(Some("connecting")), 0xf59e0b);
     }
 }
 
@@ -420,9 +762,9 @@ mod group_tests {
     #[test]
     fn group_chips_merge_table_and_rows_and_ungrouped() {
         let rows = vec![
-            ServerRow { id: "1".into(), name: "a".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "g1".into(), description: "".into() },
-            ServerRow { id: "2".into(), name: "b".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "raw-name".into(), description: "".into() },
-            ServerRow { id: "3".into(), name: "c".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "".into(), description: "".into() },
+            ServerRow { id: "1".into(), name: "a".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "g1".into(), ..Default::default() },
+            ServerRow { id: "2".into(), name: "b".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "raw-name".into(), ..Default::default() },
+            ServerRow { id: "3".into(), name: "c".into(), host: "h".into(), port: 22, username: "u".into(), group_id: "".into(), ..Default::default() },
         ];
         let groups = vec![("g1".into(), "生产环境".into()), ("g2".into(), "测试环境".into())];
         let chips = build_group_chips(&rows, &groups);

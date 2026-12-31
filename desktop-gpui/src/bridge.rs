@@ -23,21 +23,56 @@ use tokio::runtime::{Builder, Handle};
 /// **刻意不读** `core::logic::data_dir::resolve_data_dir()`（即 `~/.supertool_dir`
 /// 与 `~/.supertool`），避免和正在运行的 Tauri 版 SuperTool 共用同一个 SQLite
 /// 文件、自动快照目录与 `.encryption_key`。
+/// Lite 专属数据目录配置（`~/.supertool-lite-dir`，与正式版 `~/.supertool_dir` 完全隔离）。
+pub fn lite_data_dir_config_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".supertool-lite-dir"))
+}
+
+/// Lite 默认数据目录（未配置覆盖时使用）。
+pub fn default_lite_data_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".supertool-lite"))
+}
+
 pub fn resolve_lite_data_dir() -> Result<PathBuf, String> {
     let dir = match std::env::var_os("SUPERTOOL_LITE_DATA_DIR") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => dirs::home_dir()
-            .ok_or_else(|| "无法解析 HOME 目录".to_string())?
-            .join(".supertool-lite"),
+        _ => {
+            let from_cfg = lite_data_dir_config_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            match from_cfg {
+                Some(p) => p,
+                None => default_lite_data_dir()
+                    .ok_or_else(|| "无法解析 HOME 目录".to_string())?,
+            }
+        }
     };
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建 Lite 数据目录 {} 失败: {}", dir.display(), e))?;
-    // 防止从桌面端拷贝已有大库进来时触发 Database::new 的自动快照复制。
+    init_lite_auto_snapshot_guard(&dir);
+    Ok(dir)
+}
+
+/// 首次初始化 Lite 数据目录时写 `.no-auto-bak`，防止首启/首次打开大库触发
+/// `Database::new` 的自动快照复制。
+///
+/// 不能在每次启动都无条件补写：备份页「数据库自动快照」开关允许用户显式开启
+/// （删除 `.no-auto-bak`），若重启时又被写回，开关看起来就像“重启后回落为已关闭”。
+/// 因此用 `.lite-auto-bak-initialized` 记住默认守卫已经决定过一次；后续启动仅在
+/// 标记文件已存在时保持用户选择。
+fn init_lite_auto_snapshot_guard(dir: &std::path::Path) {
+    let flag = dir.join(".lite-auto-bak-initialized");
+    if flag.exists() {
+        return;
+    }
     let marker = dir.join(".no-auto-bak");
-    if !marker.exists() {
+    // 已有库且用户已移除标记（老版本用户显式开启）时不要覆盖；否则首次放默认守卫。
+    if !marker.exists() && !dir.join("supertool.db").exists() {
         let _ = std::fs::write(&marker, b"supertool-lite isolated data dir\n");
     }
-    Ok(dir)
+    let _ = std::fs::write(&flag, b"initialized\n");
 }
 
 /// 构造隔离的 `CoreService`。
@@ -187,6 +222,57 @@ impl CoreBridge {
         // 使连接池缓存失效，下次 db_connect 使用最新配置
         let _ = supertool_core::commands_database::db_disconnect(cfg.id.clone()).await;
         Ok(())
+    }
+
+    /// 将 `settings.db_connections` 中原版 GUI 写入的连接迁移/补齐到 `db_connections` 表，
+    /// 使 Lite 的连接/编辑/测试（按表主键查询）对存量连接同样生效；已存在的 id 不覆盖。
+    /// 密码以 core 加密后写入表（`settings` 里由 `get_db_connections` 返回的是明文）。
+    pub(crate) async fn sync_settings_db_connections(
+        core: &supertool_core::logic::CoreService,
+        settings_conns: &serde_json::Value,
+    ) -> Result<usize, String> {
+        let Some(arr) = settings_conns.as_array() else { return Ok(0) };
+        let existing: std::collections::HashSet<String> = core.db_read(|conn| -> Result<_, String> {
+            let mut stmt = conn.prepare("SELECT id FROM db_connections").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            Ok(rows.filter_map(|r| r.ok()).collect::<std::collections::HashSet<_>>())
+        })??;
+        let mut inserted = 0usize;
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || existing.contains(id) {
+                continue;
+            }
+            let plain = item.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let enc = if plain.is_empty() {
+                String::new()
+            } else {
+                supertool_core::encryption::encrypt_password(plain).await?
+            };
+            let now = chrono::Utc::now().to_rfc3339();
+            core.db_write(|conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO db_connections (id, name, type, host, port, username, password, dbName, dbIndex, path, createdAt, updatedAt) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                    rusqlite::params![
+                        id,
+                        item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        item.get("type").and_then(|v| v.as_str()).unwrap_or("sqlite"),
+                        item.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+                        item.get("port").and_then(|v| v.as_i64()).unwrap_or(0),
+                        item.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                        enc,
+                        item.get("dbName").and_then(|v| v.as_str()),
+                        item.get("dbIndex").and_then(|v| v.as_i64()),
+                        item.get("path").and_then(|v| v.as_str()),
+                        now,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })??;
+            inserted += 1;
+        }
+        Ok(inserted)
     }
 
     pub async fn delete_db_connection(core: &supertool_core::logic::CoreService, id: &str) -> Result<(), String> {
@@ -342,6 +428,75 @@ mod tests {
         assert!(resolve_lite_data_dir().is_ok());
         let core = build_isolated_core(&dir).unwrap();
         assert_eq!(core.app_dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_only_db_connection_is_migrated_and_encrypted() {
+        let dir = temp_data_dir("dbconn-migrate");
+        let bridge = CoreBridge::new(build_isolated_core(&dir).unwrap()).unwrap();
+        let core = bridge.core().clone();
+        core.set_db_connections(json!([{
+            "id": "legacy-1", "name": "原版连接", "type": "sqlite",
+            "host": "", "port": 0, "username": "", "password": "secret-pw",
+            "dbName": null, "dbIndex": null, "path": "/tmp/legacy.db"
+        }]))
+        .await
+        .unwrap();
+        let settings = core.get_db_connections().await.unwrap();
+        let n = super::CoreBridge::sync_settings_db_connections(&core, &settings)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "settings 独有连接应补进 db_connections 表");
+        let (stored_pw, name): (String, String) = core
+            .db_read(|conn| -> Result<(String, String), String> {
+                conn.query_row(
+                    "SELECT password, name FROM db_connections WHERE id = ?1",
+                    rusqlite::params!["legacy-1"],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "原版连接");
+        assert_ne!(stored_pw, "secret-pw", "表内密码应加密存储");
+        assert_eq!(
+            supertool_core::encryption::try_decrypt_password(&stored_pw),
+            "secret-pw"
+        );
+        let n2 = CoreBridge::sync_settings_db_connections(&core, &settings)
+            .await
+            .unwrap();
+        assert_eq!(n2, 0, "同步应幂等，不重复插入");
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lite_auto_snapshot_guard_initializes_once_and_keeps_user_enable() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "supertool-lite-guard-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(".no-auto-bak");
+        let flag = dir.join(".lite-auto-bak-initialized");
+
+        init_lite_auto_snapshot_guard(&dir);
+        assert!(marker.exists(), "首次初始化应写默认自动快照守卫");
+        assert!(flag.exists(), "应记录默认守卫已决定");
+
+        // 模拟用户在备份页显式开启自动快照（删除 .no-auto-bak）后重启。
+        std::fs::remove_file(&marker).unwrap();
+        init_lite_auto_snapshot_guard(&dir);
+        assert!(!marker.exists(), "重启不得把用户开启的自动快照重置回关闭");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

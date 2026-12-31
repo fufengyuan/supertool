@@ -88,15 +88,19 @@ impl Render for VpnView {
         let selected_conf = self.configs.iter().find(|(id, _, _)| Some(id) == self.selected.as_ref()).map(|(_, _, c)| c.clone()).unwrap_or_default();
 
         v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
-            .child(
-                h_flex().id("vpn-header").justify_between().items_center()
-                    .child(div().id("vpn-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("网络").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new("VPN 管理").text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("WireGuard 隧道连接与状态（隔离/mock，绝不操作真实网络接口）").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(secondary_btn("vpn-refresh").label("刷新 mock 状态")
-                        .on_click(cx.listener(|v, _, _, cx| v.reload(cx)))),
-            )
+            .child(super::ui_style::page_header(
+                "vpn-header",
+                "网络", "vpn-eyebrow",
+                "VPN 管理", "vpn-title",
+                "WireGuard 隧道连接与状态（隔离/mock，绝不操作真实网络接口）", "vpn-subtitle",
+                None,
+                Some(
+                    h_flex().items_center()
+                        .child(secondary_btn("vpn-refresh").label("刷新 mock 状态")
+                            .on_click(cx.listener(|v, _, _, cx| v.reload(cx))))
+                        .into_any_element(),
+                ),
+            ))
             .child(card("vpn-mock-notice").p_2().flex().items_center().gap_2()
                 .child(Label::new("● 安全模式").text_xs().text_color(color(0xf59e0b)))
                 .child(Label::new("本页仅读取 Lite 隔离库 mock 配置；流量统计无真实来源时显示「-」，不编造数字；PrivateKey / PresharedKey 一律显示为 ***。")
@@ -150,17 +154,28 @@ impl Render for VpnView {
                     ),
             )
             .when_some(self.confirm_action.clone(), |p, (act, id)| p.child(
-                card("vpn-confirm").flex().flex_col().gap_2()
-                    .child(Label::new(format!("确认{}隧道「{}」？自动化仅在 mock 状态记录，绝不操作真实系统网络接口。", if act == "connect" { "连接" } else { "断开" }, id))
-                        .text_sm().text_color(color(0xf59e0b)))
-                    .child(h_flex().gap_2().justify_end()
-                        .child(secondary_btn("vpn-confirm-no").label("取消")
-                            .on_click(cx.listener(|v, _, _, cx| v.confirm_action = None)))
-                        .child(danger_btn("vpn-confirm-yes").label("确认（仅 mock）")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let (a, i) = (act.clone(), id.clone());
-                                v.toggle_connection(i, a == "connect", cx);
-                            })))),
+                super::ui_style::modal_overlay(
+                    "vpn-confirm-overlay",
+                    super::ui_style::modal_card("vpn-confirm").w(px(480.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("确认操作").id("vpn-confirm-title"),
+                            super::ui_style::modal_close_btn("vpn-confirm-close")
+                                .on_click(cx.listener(|v, _, _, cx| { v.confirm_action = None; cx.notify(); })),
+                        ))
+                        .child(div().px(px(24.)).py(px(18.))
+                            .child(Label::new(format!("确认{}隧道「{}」？自动化仅在 mock 状态记录，绝不操作真实系统网络接口。", if act == "connect" { "连接" } else { "断开" }, id))
+                                .text_sm().text_color(color(0xf59e0b)).id("vpn-confirm-msg")))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).items_center()
+                                .child(secondary_btn("vpn-confirm-no").label("取消")
+                                    .on_click(cx.listener(|v, _, _, cx| { v.confirm_action = None; cx.notify(); })))
+                                .child(danger_btn("vpn-confirm-yes").label("确认（仅 mock）")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        let (a, i) = (act.clone(), id.clone());
+                                        v.toggle_connection(i, a == "connect", cx);
+                                    }))),
+                        )),
+                ),
             ))
             .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))
     }

@@ -215,16 +215,20 @@ impl Render for MfaView {
         let issuers = issuers_of(&self.rows);
         let bar_w = (progress * 300.0).max(0.0) as f32;
 
-        v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
-            .child(
-                h_flex().id("mfa-header").justify_between().items_center()
-                    .child(div().id("mfa-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("安全").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new("MFA 动态口令").text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("TOTP 实时 6 位码与 30 秒倒计时（本地计算，绝不外传密钥）").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(primary_btn("mfa-add").label("+ 添加账户")
-                        .on_click(cx.listener(|v, _, _, cx| v.open_form(None, cx)))),
-            )
+        let root = v_flex().size_full().relative().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
+            .child(super::ui_style::page_header(
+                "mfa-header",
+                "安全", "mfa-eyebrow",
+                "MFA 动态口令", "mfa-title",
+                "TOTP 实时 6 位码与 30 秒倒计时（本地计算，绝不外传密钥）", "mfa-subtitle",
+                None,
+                Some(
+                    h_flex().items_center()
+                        .child(primary_btn("mfa-add").label("+ 添加账户")
+                            .on_click(cx.listener(|v, _, _, cx| v.open_form(None, cx))))
+                        .into_any_element(),
+                ),
+            ))
             .child(
                 card("mfa-countdown-bar").flex().items_center().gap_3()
                     .child(Label::new(format!("当前 TOTP 周期剩余 {} 秒", remaining)).text_sm().text_color(color(0x5fc8f5)))
@@ -269,31 +273,54 @@ impl Render for MfaView {
                         .on_click(cx.listener(move |v, _, _, cx| v.confirm_delete = Some(rid.clone()))))
                 }))
             .when(self.form_open, |p| p.child(
-                card("mfa-form").flex().flex_col().gap_2()
-                    .child(Label::new("新增/编辑 MFA 令牌（默认 SHA1 / 6 位 / 30s）").text_base().text_color(super::ui_style::text_c()))
-                    .child(Input::new(&self.form_uri).w(px(420.)))
-                    .child(secondary_btn("mfa-parse-uri").xsmall().label("解析 otpauth:// URI")
-                        .on_click(cx.listener(|v, _, _, cx| v.parse_uri(cx))))
-                    .child(h_flex().gap_2()
-                        .child(Input::new(&self.form_name).w(px(220.)))
-                        .child(Input::new(&self.form_issuer).w(px(180.)))
-                        .child(Input::new(&self.form_account).w(px(220.))))
-                    .child(Input::new(&self.form_secret).w(px(420.)))
-                    .when(!self.form_error.is_empty(), |q| q.child(Label::new(self.form_error.clone()).text_xs().text_color(color(0xf87171))))
-                    .child(h_flex().gap_2()
-                        .child(primary_btn("mfa-form-save").label("保存").on_click(cx.listener(|v, _, _, cx| v.save_form(cx))))
-                        .child(secondary_btn("mfa-form-cancel").label("取消")
-                            .on_click(cx.listener(|v, _, _, cx| { v.form_open = false; cx.notify(); })))),
+                super::ui_style::modal_overlay(
+                    "mfa-form-overlay",
+                    super::ui_style::modal_card("mfa-form").w(px(520.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("新增/编辑 MFA 令牌（默认 SHA1 / 6 位 / 30s）"),
+                            super::ui_style::modal_close_btn("mfa-form-close")
+                                .on_click(cx.listener(|v, _, _, cx| { v.form_open = false; cx.notify(); })),
+                        ))
+                        .child(v_flex().w_full().px(px(24.)).py(px(18.)).gap(px(10.))
+                            .child(Input::new(&self.form_uri).w_full())
+                            .child(secondary_btn("mfa-parse-uri").xsmall().label("解析 otpauth:// URI")
+                                .on_click(cx.listener(|v, _, _, cx| v.parse_uri(cx))))
+                            .child(h_flex().gap_2()
+                                .child(Input::new(&self.form_name).w(px(220.)))
+                                .child(Input::new(&self.form_issuer).w(px(180.)))
+                                .child(Input::new(&self.form_account).w(px(220.))))
+                            .child(Input::new(&self.form_secret).w_full())
+                            .when(!self.form_error.is_empty(), |q| q.child(Label::new(self.form_error.clone()).text_xs().text_color(color(0xf87171)))))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).items_center()
+                                .child(secondary_btn("mfa-form-cancel").label("取消")
+                                    .on_click(cx.listener(|v, _, _, cx| { v.form_open = false; cx.notify(); })))
+                                .child(primary_btn("mfa-form-save").label("保存")
+                                    .on_click(cx.listener(|v, _, _, cx| v.save_form(cx)))),
+                        )),
+                ),
             ))
             .when_some(self.confirm_delete.clone(), |p, did| p.child(
-                card("mfa-delete-confirm").flex().flex_col().gap_2()
-                    .child(Label::new("确认删除此 MFA 令牌？").text_sm().text_color(color(0xf59e0b)))
-                    .child(h_flex().gap_2()
-                        .child(secondary_btn("mfa-del-no").label("取消")
-                            .on_click(cx.listener(|v, _, _, cx| v.confirm_delete = None)))
-                        .child(danger_btn("mfa-del-yes").label("确认删除")
-                            .on_click(cx.listener(move |v, _, _, cx| v.delete_item(did.clone(), cx))))),
+                super::ui_style::modal_overlay(
+                    "mfa-delete-overlay",
+                    super::ui_style::modal_card("mfa-delete-confirm").w(px(420.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("确认删除").id("mfa-delete-title"),
+                            super::ui_style::modal_close_btn("mfa-delete-close")
+                                .on_click(cx.listener(|v, _, _, cx| { v.confirm_delete = None; cx.notify(); })),
+                        ))
+                        .child(div().px(px(24.)).py(px(18.))
+                            .child(Label::new("确认删除此 MFA 令牌？").text_sm().text_color(color(0xf59e0b)).id("mfa-delete-msg")))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).items_center()
+                                .child(secondary_btn("mfa-del-no").label("取消")
+                                    .on_click(cx.listener(|v, _, _, cx| { v.confirm_delete = None; cx.notify(); })))
+                                .child(danger_btn("mfa-del-yes").label("确认删除")
+                                    .on_click(cx.listener(move |v, _, _, cx| v.delete_item(did.clone(), cx)))),
+                        )),
+                ),
             ))
-            .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))
+            .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()));
+        root
     }
 }

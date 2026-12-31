@@ -275,21 +275,24 @@ fn apply_backup_step(
 impl Render for BackupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
-        let mut root = v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar();
+        let mut root = v_flex().size_full().relative().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar();
 
         root = root
-            .child(
-                h_flex().id("backup-header").justify_between().items_center()
-                    .child(div().id("backup-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("数据").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new("数据备份").text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("导出 / 导入 / 自动备份记录").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(h_flex().gap_2()
+            .child(super::ui_style::page_header(
+                "backup-header",
+                "数据", "backup-eyebrow",
+                "数据备份", "backup-title",
+                "导出 / 导入 / 自动备份记录", "backup-subtitle",
+                Some(super::icons::tabler_icon("data-backup", 18.)),
+                Some(
+                    h_flex().gap_2().items_center()
                         .child(secondary_btn("backup-export").label("完整备份 (.stbackup)")
                             .on_click(cx.listener(|v, _, _, cx| v.export_data(cx))))
                         .child(primary_btn("backup-add-task").label("+ 新增任务")
-                            .on_click(cx.listener(|v, _, _, cx| v.open_form(None, cx))))),
-            )
+                            .on_click(cx.listener(|v, _, _, cx| v.open_form(None, cx))))
+                        .into_any_element(),
+                ),
+            ))
             // 导入/导出 + 自动备份 + 数据库自动快照（对齐 DataBackup.vue 三卡）
             .child(
                 h_flex().id("backup-cards").gap_3().items_start()
@@ -379,16 +382,27 @@ impl Render for BackupView {
 
         if self.form_open {
             root = root.child(
-                card("backup-form").flex().flex_col().gap_2()
-                    .child(Label::new("新增/编辑备份任务").text_base().text_color(super::ui_style::text_c()))
-                    .child(Input::new(&self.form_name))
-                    .child(Input::new(&self.form_source))
-                    .child(Input::new(&self.form_target))
-                    .child(Label::new("安全校验：禁止填写 ~/.supertool/supertool.db、/etc 等生产/系统路径或 .. 穿越").text_xs().text_color(color(0xf59e0b)))
-                    .child(h_flex().gap_2()
-                        .child(primary_btn("backup-form-save").label("保存").on_click(cx.listener(|v, _, _, cx| v.save_form(cx))))
-                        .child(secondary_btn("backup-form-cancel").label("取消")
-                            .on_click(cx.listener(|v, _, _, cx| { v.form_open = false; cx.notify(); })))),
+                super::ui_style::modal_overlay(
+                    "backup-form-overlay",
+                    super::ui_style::modal_card("backup-form").w(px(520.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("新增/编辑备份任务"),
+                            super::ui_style::modal_close_btn("backup-form-close")
+                                .on_click(cx.listener(|v, _, _, cx| { v.form_open = false; cx.notify(); })),
+                        ))
+                        .child(v_flex().w_full().px(px(24.)).py(px(18.)).gap(px(10.))
+                            .child(Input::new(&self.form_name))
+                            .child(Input::new(&self.form_source))
+                            .child(Input::new(&self.form_target))
+                            .child(Label::new("安全校验：禁止填写 ~/.supertool/supertool.db、/etc 等生产/系统路径或 .. 穿越").text_xs().text_color(color(0xf59e0b))))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).items_center()
+                                .child(secondary_btn("backup-form-cancel").label("取消")
+                                    .on_click(cx.listener(|v, _, _, cx| { v.form_open = false; cx.notify(); })))
+                                .child(primary_btn("backup-form-save").label("保存")
+                                    .on_click(cx.listener(|v, _, _, cx| v.save_form(cx)))),
+                        )),
+                ),
             );
         }
         if let Some((action, id)) = self.confirm_action.clone() {
@@ -399,24 +413,33 @@ impl Render for BackupView {
             };
             let a = action.clone();
             let i = id.clone();
-            root = root.child(
-                card("backup-confirm").flex().flex_col().gap_2()
-                    .child(Label::new(title).text_sm().text_color(color(0xf59e0b)))
-                    .child(h_flex().gap_2().justify_end()
-                        .child(secondary_btn("backup-confirm-no").label("取消")
-                            .on_click(cx.listener(|v, _, _, cx| v.confirm_action = None)))
-                        .child(danger_btn("backup-confirm-yes").label("确认执行")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if a == "delete" { v.delete_task(i.clone(), cx); }
-                                else if a == "restore" {
-                                    if let Some(h) = v.history.iter().find(|h| h.id == i).cloned() { v.restore(h, cx); }
-                                } else {
-                                    v.confirm_action = None;
-                                    v.status = "导入需原版桌面端执行（Lite 安全模式未开放真实覆盖导入）".into();
-                                    cx.notify();
-                                }
-                            })))),
-            );
+            root = root.child(super::ui_style::modal_overlay(
+                "backup-confirm-overlay",
+                super::ui_style::modal_card("backup-confirm").w(px(480.))
+                    .child(super::ui_style::modal_header(
+                        super::ui_style::modal_title("确认操作"),
+                        super::ui_style::modal_close_btn("backup-confirm-close")
+                            .on_click(cx.listener(|v, _, _, cx| { v.confirm_action = None; cx.notify(); })),
+                    ))
+                    .child(div().px(px(24.)).py(px(18.))
+                        .child(Label::new(title).text_sm().text_color(color(0xf59e0b)).id("backup-confirm-msg")))
+                    .child(super::ui_style::modal_footer(
+                        h_flex().gap(px(8.)).items_center()
+                            .child(secondary_btn("backup-confirm-no").label("取消")
+                                .on_click(cx.listener(|v, _, _, cx| { v.confirm_action = None; cx.notify(); })))
+                            .child(danger_btn("backup-confirm-yes").label("确认执行")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if a == "delete" { v.delete_task(i.clone(), cx); }
+                                    else if a == "restore" {
+                                        if let Some(h) = v.history.iter().find(|h| h.id == i).cloned() { v.restore(h, cx); }
+                                    } else {
+                                        v.confirm_action = None;
+                                        v.status = "导入需原版桌面端执行（Lite 安全模式未开放真实覆盖导入）".into();
+                                        cx.notify();
+                                    }
+                                }))),
+                    )),
+            ));
         }
         root.child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))
     }

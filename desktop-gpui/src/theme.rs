@@ -29,21 +29,42 @@ pub fn apply_original_theme(cx: &mut gpui_kit::App) {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UiPrefs {
+    /// 当前主题 id（对应 `ui_style::THEME_PRESETS`，默认 supertool 科技风）
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 旧字段，保留用于兼容旧 `lite_settings.json`；保存时与 theme 同步
+    #[serde(default)]
     pub light_theme: bool,
+    #[serde(default = "default_terminal_font_size")]
     pub terminal_font_size: f32,
+    #[serde(default = "default_ai_prompt")]
     pub ai_system_prompt: String,
+    #[serde(default = "default_ai_temperature")]
     pub ai_temperature: String,
+    #[serde(default = "default_ai_max_tokens")]
     pub ai_max_tokens: String,
+    /// 界面语言：zh-CN | en-US
+    #[serde(default = "default_language")]
+    pub language: String,
 }
+
+fn default_theme() -> String { "supertool".into() }
+fn default_language() -> String { "zh-CN".into() }
+fn default_terminal_font_size() -> f32 { 14.0 }
+fn default_ai_prompt() -> String { "你是 SuperTool 运维助手，回答简洁专业。".into() }
+fn default_ai_temperature() -> String { "0.7".into() }
+fn default_ai_max_tokens() -> String { "2048".into() }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            theme: default_theme(),
             light_theme: false,
-            terminal_font_size: 14.0,
-            ai_system_prompt: "你是 SuperTool 运维助手，回答简洁专业。".into(),
-            ai_temperature: "0.7".into(),
-            ai_max_tokens: "2048".into(),
+            terminal_font_size: default_terminal_font_size(),
+            ai_system_prompt: default_ai_prompt(),
+            ai_temperature: default_ai_temperature(),
+            ai_max_tokens: default_ai_max_tokens(),
+            language: default_language(),
         }
     }
 }
@@ -52,15 +73,37 @@ pub fn prefs_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("lite_settings.json")
 }
 
+fn parse_prefs(raw: &str) -> Option<UiPrefs> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut prefs: UiPrefs = serde_json::from_value(value.clone()).ok()?;
+    // 旧版只有 light_theme 布尔值（无 theme 字段）：映射为 cupcake / supertool，避免用户设置丢失
+    if value.get("theme").is_none() {
+        prefs.theme = if prefs.light_theme { "cupcake".into() } else { "supertool".into() };
+    }
+    if prefs.theme.trim().is_empty() {
+        prefs.theme = if prefs.light_theme { "cupcake".into() } else { "supertool".into() };
+    }
+    if prefs.language.trim().is_empty() {
+        prefs.language = default_language();
+    }
+    if prefs.terminal_font_size <= 0.0 {
+        prefs.terminal_font_size = default_terminal_font_size();
+    }
+    let preset = crate::ui_style::find_theme(&prefs.theme);
+    prefs.theme = preset.id.to_string();
+    prefs.light_theme = !preset.dark;
+    Some(prefs)
+}
+
 pub fn load_prefs(dir: &std::path::Path) -> UiPrefs {
     std::fs::read_to_string(prefs_path(dir))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| parse_prefs(&s))
         .or_else(|| {
             // 兼容早期内部预览文件名
             std::fs::read_to_string(dir.join("lite_ui_prefs.json"))
                 .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
+                .and_then(|s| parse_prefs(&s))
         })
         .unwrap_or_default()
 }
@@ -87,13 +130,36 @@ mod prefs_tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(load_prefs(&dir), UiPrefs::default());
         let mut p = UiPrefs::default();
+        p.theme = "cupcake".into();
         p.light_theme = true;
+        p.language = "en-US".into();
         p.terminal_font_size = 16.0;
         p.ai_temperature = "0.4".into();
         save_prefs(&dir, &p).unwrap();
         assert!(prefs_path(&dir).file_name().unwrap() == "lite_settings.json");
         assert_eq!(load_prefs(&dir), p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_prefs_without_theme_map_light_to_cupcake() {
+        let dir = std::env::temp_dir().join(format!("lite-prefs-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(prefs_path(&dir), r#"{"light_theme":true,"terminal_font_size":14.0,"ai_system_prompt":"x","ai_temperature":"0.7","ai_max_tokens":"2048"}"#).unwrap();
+        let p = load_prefs(&dir);
+        assert_eq!(p.theme, "cupcake");
+        assert!(p.light_theme);
+        assert_eq!(p.language, "zh-CN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_catalog_has_all_ten_original_themes() {
+        assert_eq!(crate::ui_style::THEME_PRESETS.len(), 10);
+        let ids: Vec<&str> = crate::ui_style::THEME_PRESETS.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["supertool", "cyber", "obsidian", "ocean", "aurora", "daylight", "sand", "mist", "cupcake", "sunset"]);
+        let light_count = crate::ui_style::THEME_PRESETS.iter().filter(|t| !t.dark).count();
+        assert_eq!(light_count, 5);
     }
 
     #[test]
@@ -114,59 +180,60 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UiPrefs) -> Result<(), String> 
     std::fs::write(prefs_path(dir), s).map_err(|e| e.to_string())
 }
 
-/// 对齐原版 supertool（深色科技）或 cupcake（浅色薄荷绿）主题。
+fn blend_hex(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u32, cb: u32| -> u32 {
+        ((ca as f32) * (1.0 - t) + (cb as f32) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (mix((a >> 16) & 0xff, (b >> 16) & 0xff) << 16)
+        | (mix((a >> 8) & 0xff, (b >> 8) & 0xff) << 8)
+        | mix(a & 0xff, b & 0xff)
+}
+
+/// 对齐原版 daisyUI 主题色板：把 `prefs.theme` 对应的 10 套主题应用到 gpui-kit。
 pub fn apply_theme_with_prefs(cx: &mut gpui_kit::App, prefs: &UiPrefs) {
-    crate::ui_style::set_light_mode(prefs.light_theme);
-    if prefs.light_theme {
-        Theme::change(ThemeMode::Light, None, cx);
-        Theme::update(cx, |theme| {
-            theme.colors.background = hex_color(0xfaf7f5);
-            theme.colors.border = hex_color(0xe7e2de);
-            theme.colors.foreground = hex_color(0x4b4453);
-            theme.colors.primary = hex_color(0x65c3c8);
-            theme.colors.primary_foreground = hex_color(0x0f2c2d);
-            theme.colors.accent = hex_color(0x65c3c8);
-            theme.colors.button_primary = hex_color(0x65c3c8);
-            theme.colors.button_primary_foreground = hex_color(0x0f2c2d);
-            theme.colors.button_primary_hover = hex_color(0x4fb0b5);
-            theme.colors.button_primary_active = hex_color(0x439da2);
-            theme.colors.button = hex_color(0xffffff);
-            theme.colors.button_foreground = hex_color(0x4b4453);
-            theme.colors.button_hover = hex_color(0xefeae6);
-            theme.colors.button_active = hex_color(0xe4ddd7);
-            theme.colors.button_secondary = hex_color(0xefeae6);
-            theme.colors.button_secondary_foreground = hex_color(0x4b4453);
-            theme.colors.button_secondary_hover = hex_color(0xe5dfd9);
-            theme.radius = gpui_kit::px(8.);
-            theme.font_size = gpui_kit::px(14.);
-        });
+    let preset = crate::ui_style::find_theme(&prefs.theme);
+    crate::ui_style::set_theme_index(crate::ui_style::theme_index(preset.id));
+    let light = !preset.dark;
+    Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+    let primary_hover = if light {
+        blend_hex(preset.primary, 0x000000, 0.12)
     } else {
-        Theme::change(ThemeMode::Dark, None, cx);
-        Theme::update(cx, |theme| {
-            theme.colors.background = hex_color(BASE_200);
-            theme.colors.border = hex_color(BASE_300);
-            theme.colors.foreground = hex_color(BASE_CONTENT);
-            theme.colors.primary = hex_color(PRIMARY);
-            theme.colors.primary_foreground = hex_color(0x0b1220);
-            theme.colors.accent = hex_color(PRIMARY);
-            theme.colors.button_primary = hex_color(PRIMARY);
-            theme.colors.button_primary_foreground = hex_color(0x0b1220);
-            theme.colors.button_primary_hover = hex_color(0x7dd6f8);
-            theme.colors.button_primary_active = hex_color(0x3cb2e5);
-            theme.colors.button = hex_color(0x2e3648);
-            theme.colors.button_foreground = hex_color(0xdce3ec);
-            theme.colors.button_hover = hex_color(0x3b465e);
-            theme.colors.button_active = hex_color(0x48556f);
-            theme.colors.button_secondary = hex_color(0x30394d);
-            theme.colors.button_secondary_foreground = hex_color(0xdce3ec);
-            theme.colors.button_secondary_hover = hex_color(0x3d4861);
-            theme.colors.button_secondary_active = hex_color(0x47536d);
-            theme.colors.danger = hex_color(0xb91c1c);
-            theme.colors.danger_foreground = hex_color(0xffffff);
-            theme.radius = gpui_kit::px(8.);
-            theme.font_size = gpui_kit::px(14.);
-        });
-    }
+        blend_hex(preset.primary, 0xffffff, 0.16)
+    };
+    let primary_active = if light {
+        blend_hex(preset.primary, 0x000000, 0.22)
+    } else {
+        blend_hex(preset.primary, 0x000000, 0.18)
+    };
+    let button_bg = if light { 0xffffff } else { preset.base_300 };
+    let button_hover = if light { preset.base_200 } else { blend_hex(preset.base_300, 0xffffff, 0.10) };
+    let button_active = if light { preset.base_300 } else { blend_hex(preset.base_300, 0xffffff, 0.18) };
+    let button_secondary = if light { blend_hex(preset.base_300, preset.base_100, 0.45) } else { blend_hex(preset.base_300, preset.base_100, 0.35) };
+    Theme::update(cx, |theme| {
+        theme.colors.background = hex_color(preset.base_200);
+        theme.colors.border = hex_color(preset.base_300);
+        theme.colors.foreground = hex_color(preset.base_content);
+        theme.colors.primary = hex_color(preset.primary);
+        theme.colors.primary_foreground = hex_color(preset.primary_content);
+        theme.colors.accent = hex_color(preset.secondary);
+        theme.colors.button_primary = hex_color(preset.primary);
+        theme.colors.button_primary_foreground = hex_color(preset.primary_content);
+        theme.colors.button_primary_hover = hex_color(primary_hover);
+        theme.colors.button_primary_active = hex_color(primary_active);
+        theme.colors.button = hex_color(button_bg);
+        theme.colors.button_foreground = hex_color(preset.base_content);
+        theme.colors.button_hover = hex_color(button_hover);
+        theme.colors.button_active = hex_color(button_active);
+        theme.colors.button_secondary = hex_color(button_secondary);
+        theme.colors.button_secondary_foreground = hex_color(preset.base_content);
+        theme.colors.button_secondary_hover = hex_color(button_hover);
+        theme.colors.button_secondary_active = hex_color(button_active);
+        theme.colors.danger = hex_color(preset.error);
+        theme.colors.danger_foreground = hex_color(0xffffff);
+        theme.radius = gpui_kit::px(8.);
+        theme.font_size = gpui_kit::px(14.);
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

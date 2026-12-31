@@ -227,15 +227,19 @@ impl Render for DiskCleanerView {
         let max_size = self.items.first().map(|i| i.size.max(1)).unwrap_or(1);
 
         v_flex().size_full().bg(super::ui_style::page_bg()).p_4().gap_3().overflow_y_scrollbar()
-            .child(
-                h_flex().id("disk-header").justify_between().items_center()
-                    .child(div().id("disk-header-text").flex().flex_col().gap_1()
-                        .child(Label::new("系统").text_xs().text_color(super::ui_style::muted_c()))
-                        .child(Label::new("磁盘清理").text_xl().text_color(super::ui_style::text_c()))
-                        .child(Label::new("占用排行、风险标签与勾选清理（/tmp 或显式白名单目录）").text_sm().text_color(super::ui_style::muted_c())))
-                    .child(primary_btn("disk-scan").label("扫描目录")
-                        .on_click(cx.listener(|v, _, _, cx| v.start_scan(cx)))),
-            )
+            .child(super::ui_style::page_header(
+                "disk-header",
+                "系统", "disk-eyebrow",
+                "磁盘清理", "disk-title",
+                "占用排行、风险标签与勾选清理（/tmp 或显式白名单目录）", "disk-subtitle",
+                None,
+                Some(
+                    h_flex().items_center()
+                        .child(primary_btn("disk-scan").label("扫描目录")
+                            .on_click(cx.listener(|v, _, _, cx| v.start_scan(cx))))
+                        .into_any_element(),
+                ),
+            ))
             .child(card("disk-path-card").flex().items_center().gap_2().flex_wrap()
                 .child(Label::new("扫描路径:").text_sm().text_color(super::ui_style::text_c()))
                 .child(Input::new(&self.path_input).w(px(460.)))
@@ -303,21 +307,31 @@ impl Render for DiskCleanerView {
                 let non_tmp = needs_non_tmp_second_confirm(&self.path);
                 let list = deletion_list_text(&self.items);
                 p.child(
-                    card("disk-confirm").flex().flex_col().gap_2()
-                        .child(Label::new(format!(
-                            "{}：即将永久删除 {} 项（合计 {}），路径 {}，此操作不可逆！",
-                            if non_tmp { "二次强确认（非 /tmp 目录）" } else { "强确认" },
-                            selected_count, format_bytes(selected), self.path
-                        )).text_sm().text_color(color(0xf87171)))
-                        .when(non_tmp, |p| p.child(Label::new("请逐条核对下方将删文件清单；需再次点击「确认永久删除」才会执行。").text_xs().text_color(color(0xf59e0b))))
-                        .child(div().id("disk-delete-list").max_h(px(160.)).overflow_y_scroll().px_2().py_1()
-                            .bg(super::ui_style::card_bg()).rounded(px(6.))
-                            .child(Label::new(if list.is_empty() { "（未勾选任何文件）".into() } else { list }).text_xs().text_color(super::ui_style::text_c())))
-                        .child(h_flex().gap_2().justify_end()
-                            .child(secondary_btn("disk-confirm-no").label("取消")
-                                .on_click(cx.listener(|v, _, _, cx| { v.confirm_delete = false; v.non_tmp_step = false; cx.notify(); })))
-                            .child(danger_btn("disk-confirm-yes").label(if non_tmp && !self.non_tmp_step { "列出清单并进入二次确认" } else { "确认永久删除" })
-                                .on_click(cx.listener(|v, _, _, cx| v.delete_selected(cx))))),
+                    super::ui_style::modal_overlay(
+                        "disk-confirm-overlay",
+                        super::ui_style::modal_card("disk-confirm").w(px(560.))
+                            .child(super::ui_style::modal_header(
+                                super::ui_style::modal_title(if non_tmp { "二次强确认（非 /tmp 目录）" } else { "强确认删除" }).id("disk-confirm-title"),
+                                super::ui_style::modal_close_btn("disk-confirm-close")
+                                    .on_click(cx.listener(|v, _, _, cx| { v.confirm_delete = false; v.non_tmp_step = false; cx.notify(); })),
+                            ))
+                            .child(v_flex().w_full().px(px(24.)).py(px(18.)).gap(px(10.))
+                                .child(Label::new(format!(
+                                    "总计 {} 项（合计 {}），路径 {}，此操作不可逆！",
+                                    selected_count, format_bytes(selected), self.path
+                                )).text_sm().text_color(color(0xf87171)).id("disk-confirm-msg"))
+                                .when(non_tmp, |p| p.child(Label::new("请逐条核对下方将删文件清单；需再次点击「确认永久删除」才会执行。").text_xs().text_color(color(0xf59e0b))))
+                                .child(div().id("disk-delete-list").max_h(px(160.)).overflow_y_scroll().px_2().py_1()
+                                    .bg(super::ui_style::card_bg()).rounded(px(6.))
+                                    .child(Label::new(if list.is_empty() { "（未勾选任何文件）".into() } else { list }).text_xs().text_color(super::ui_style::text_c()))))
+                            .child(super::ui_style::modal_footer(
+                                h_flex().gap(px(8.)).items_center()
+                                    .child(secondary_btn("disk-confirm-no").label("取消")
+                                        .on_click(cx.listener(|v, _, _, cx| { v.confirm_delete = false; v.non_tmp_step = false; cx.notify(); })))
+                                    .child(danger_btn("disk-confirm-yes").label(if non_tmp && !self.non_tmp_step { "列出清单并进入二次确认" } else { "确认永久删除" })
+                                        .on_click(cx.listener(|v, _, _, cx| v.delete_selected(cx)))),
+                            )),
+                    ),
                 )
             })
             .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()))

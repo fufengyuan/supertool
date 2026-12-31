@@ -191,16 +191,62 @@ impl WriteUnlock {
 }
 
 fn trim_trailing_semicolon(sql: &str) -> &str {
-    // 用去字符串/注释后的文本定位最后一个有效字符（分号或查询字符），
-    // 再按字节位置切原 SQL，避免把 `-- tail` 注释留在子查询末尾分号之后。
-    let clean = strip_strings_and_comments(sql);
-    let end = clean
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !c.is_whitespace() && *c != ';')
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    sql[..end.min(sql.len())].trim_end()
+    // 逐字节扫描：把注释和尾部分号当非代码，但保留字符串/双引号标识符等完整 token。
+    // 旧实现用 strip_strings_and_comments 的“最后一个非空白字符”作为切点，
+    // 会把 SQL 末尾的字符串或带引号表名（如 SELECT * FROM "items"）整段截掉。
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last_code_end = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            last_code_end = i;
+            continue;
+        }
+        if b == b';' {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        last_code_end = i;
+    }
+    sql[..last_code_end].trim_end()
 }
 
 /// 用子查询包装用户 SQL 做服务端分页；对已含 LIMIT 的用户 SQL 同样有效。
@@ -296,6 +342,14 @@ mod tests {
     fn wraps_page_and_count_sql_with_semicolons_and_comments() {
         let p = wrap_page_sql("SELECT * FROM big_rows; ", 500, 1000).unwrap();
         assert_eq!(p, "SELECT * FROM (SELECT * FROM big_rows) AS _st_lite_page LIMIT 500 OFFSET 1000");
+        assert_eq!(
+            wrap_page_sql("SELECT * FROM \"items\";", 500, 0).unwrap(),
+            "SELECT * FROM (SELECT * FROM \"items\") AS _st_lite_page LIMIT 500 OFFSET 0"
+        );
+        assert_eq!(
+            wrap_page_sql("SELECT 'abc'", 500, 0).unwrap(),
+            "SELECT * FROM (SELECT 'abc') AS _st_lite_page LIMIT 500 OFFSET 0"
+        );
         let p = wrap_page_sql("-- header\nSELECT id FROM t WHERE x = 1; -- tail", 100, 0).unwrap();
         assert!(p.starts_with("SELECT * FROM (-- header\nSELECT id FROM t WHERE x = 1)"));
         let c = wrap_count_sql("SELECT * FROM big_rows;").unwrap();
@@ -385,6 +439,13 @@ mod tests {
         ] {
             assert!(classify_write_sql(bad).is_err(), "应拦截 {}", bad);
         }
+    }
+
+    #[test]
+    fn db_tree_splitter_clamps_width() {
+        assert_eq!(crate::db_view::clamp_tree_width(100.0), 220.0);
+        assert_eq!(crate::db_view::clamp_tree_width(288.0), 288.0);
+        assert_eq!(crate::db_view::clamp_tree_width(900.0), 500.0);
     }
 
     #[test]

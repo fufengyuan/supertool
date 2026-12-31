@@ -9,6 +9,9 @@ pub struct DayCell {
     pub day: u32,
     pub is_today: bool,
     pub is_weekend: bool,
+    pub lunar_label: String,
+    pub is_holiday: bool,
+    pub holiday_label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,10 +40,27 @@ pub fn build_year_calendar(year: i32, today: NaiveDate) -> Vec<MonthCalendar> {
             for d in 1..=days_in_month {
                 let date = NaiveDate::from_ymd_opt(year, m, d).unwrap();
                 let wd = date.weekday().num_days_from_sunday();
+                let lunar = super::lunar::lookup_lunar(date);
+                let lunar_label = lunar.as_ref().map(|l| {
+                    if !l.holiday.is_empty() && l.holiday != "法定假日" {
+                        l.holiday.clone()
+                    } else if !l.jie_qi.is_empty() {
+                        l.jie_qi.clone()
+                    } else if l.lunar_day == "初一" {
+                        l.lunar_month.clone()
+                    } else {
+                        l.lunar_day.clone()
+                    }
+                }).unwrap_or_default();
+                let is_holiday = lunar.as_ref().map(|l| l.is_holiday).unwrap_or(false);
+                let holiday_label = lunar.as_ref().map(|l| l.holiday.clone()).unwrap_or_default();
                 cells.push(Some(DayCell {
                     day: d,
                     is_today: date == today,
                     is_weekend: wd == 0 || wd == 6,
+                    lunar_label,
+                    is_holiday,
+                    holiday_label,
                 }));
             }
             while cells.len() % 7 != 0 {

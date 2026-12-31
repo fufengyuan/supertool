@@ -157,23 +157,59 @@ impl ConfigItem {
     }
 }
 
-/// 按 groupName 分组（'/' 表示层级），返回 [(组名, 深度, 计数, 配置)]，与 DeployPanel 左侧树一致。
+/// 按 groupName 分层（'/' 表示层级），祖先组节点与配置叶节点交替返回：
+/// 例如 "生产/后端" 会产出 ("生产", depth0, count) 与 ("生产/后端", depth1, count+items)。
 pub fn group_configs(items: &[ConfigItem], query: &str) -> Vec<(String, usize, usize, Vec<ConfigItem>)> {
     let q = query.trim().to_lowercase();
-    let mut map: std::collections::BTreeMap<String, Vec<ConfigItem>> = std::collections::BTreeMap::new();
+    let mut leaves: std::collections::BTreeMap<String, Vec<ConfigItem>> = std::collections::BTreeMap::new();
     for c in items {
         if !q.is_empty() && !c.display_name().to_lowercase().contains(&q) && !c.group_name.to_lowercase().contains(&q) {
             continue;
         }
-        map.entry(c.group_name.clone()).or_default().push(c.clone());
+        leaves.entry(c.group_name.clone()).or_default().push(c.clone());
     }
-    map.into_iter()
-        .map(|(name, list)| {
-            let depth = name.matches('/').count();
-            let count = list.len();
-            (name, depth, count, list)
-        })
-        .collect()
+    let mut ancestors: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for key in leaves.keys() {
+        let parts: Vec<&str> = key.split('/').collect();
+        for n in 1..parts.len() {
+            let prefix = parts[..n].join("/");
+            *ancestors.entry(prefix).or_insert(0) += leaves.get(key).map(|v| v.len()).unwrap_or(0);
+        }
+    }
+    let mut out: Vec<(String, usize, usize, Vec<ConfigItem>)> = Vec::new();
+    let mut keys: Vec<String> = ancestors.keys().cloned().collect();
+    keys.extend(leaves.keys().cloned());
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        let depth = key.matches('/').count();
+        let anc = ancestors.get(&key).copied().unwrap_or(0);
+        if let Some(list) = leaves.get(&key) {
+            out.push((key, depth, list.len() + anc, list.clone()));
+        } else {
+            out.push((key, depth, anc, Vec::new()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod group_tree_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn slash_group_names_expand_into_ancestor_nodes() {
+        let items = vec![
+            ConfigItem::from_value(&json!({"id":"1","name":"后端生产","groupName":"生产/后端"})),
+            ConfigItem::from_value(&json!({"id":"2","name":"前端生产","groupName":"生产/前端"})),
+        ];
+        let rows = group_configs(&items, "");
+        let keys: Vec<&str> = rows.iter().map(|(k, d, _, _)| if *d == 0 { k.as_str() } else { "" }).collect();
+        assert!(rows.iter().any(|(k, d, c, list)| k == "生产" && *d == 0 && *c == 2 && list.is_empty()));
+        assert!(rows.iter().any(|(k, d, _, list)| k == "生产/后端" && *d == 1 && list.len() == 1));
+        assert_eq!(keys.iter().filter(|s| !s.is_empty()).count(), 1);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,9 +346,10 @@ mod w3_cicd_tests {
         assert_eq!(items[0].environments, vec!["prod", "test"]);
         assert_eq!(items[2].group_name, "未分组");
         let groups = group_configs(&items, "");
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].1, 1, "商城/后端 深度 1");
-        assert_eq!(group_configs(&items, "mall").len(), 2);
+        assert_eq!(groups.len(), 4, " ancestor 商城 + 商城/后端 + 商城/前端 + 未分组");
+        assert_eq!(groups[0].0, "商城");
+        assert_eq!(groups[1].1, 1, "商城/后端 深度 1");
+        assert_eq!(group_configs(&items, "mall").len(), 3);
     }
 
     #[test]
