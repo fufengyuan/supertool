@@ -6,26 +6,26 @@ use super::sftp_helper::SftpEntry;
 use super::shell::CloseActiveTerminal;
 use super::terminal_search::SearchMatch;
 use super::terminal_emulator::{
-    DEFAULT_COLS, DEFAULT_ROWS, StyledRow, TerminalEmulator, build_styled_row, color_to_rgb,
-    rgb_to_hsla,
+    DEFAULT_COLS, DEFAULT_ROWS, StyledRow, TerminalEmulator, color_to_rgb, rgb_to_hsla,
 };
-use super::terminal_keys::{KeyMode, encode_keystroke, encode_paste};
+use super::terminal_keys::{KeyMode, encode_keystroke, encode_paste, normalize_input_text};
 use super::terminal_ime::{ImeState, KeyRoute, classify_key};
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::index::Point;
+use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::{h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AnyWindowHandle, Bounds, ClipboardItem, Context, DispatchPhase, FocusHandle,
-    Font, FontFallbacks, FontStyle, FontWeight, InputHandler,
+    App, AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle,
+    Font, FontFallbacks, FontStyle, FontWeight, InputHandler, MouseButton,
     IntoElement, KeyDownEvent, Pixels, Point as GpuiPoint, Render, Rgba, ScrollDelta, SharedString, Size,
     Styled, TextAlign, TextRun, UTF16Selection, Window, canvas, div, fill, px,
 };
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use supertool_core::logic::pty_stream::{PtyStreamEvent, PtyStreamHandle, spawn_pty_stream};
+use unicode_width::UnicodeWidthChar;
 
 const TERMINAL_FONT_SIZE: f32 = 14.0;
 const TERMINAL_LINE_HEIGHT: f32 = 20.0;
@@ -98,7 +98,16 @@ impl TerminalInputHandler {
 
 impl InputHandler for TerminalInputHandler {
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<UTF16Selection> {
-        None
+        let len = self
+            .ime
+            .lock()
+            .ok()
+            .and_then(|ime| ime.marked_text_range().map(|r| r.end))
+            .unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
     }
 
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
@@ -110,12 +119,21 @@ impl InputHandler for TerminalInputHandler {
 
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
         _: &mut Window,
         _: &mut App,
     ) -> Option<String> {
-        None
+        let text = self
+            .ime
+            .lock()
+            .map(|ime| ime.preedit.clone())
+            .unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let end = range.end.min(units.len());
+        let start = range.start.min(end);
+        *adjusted_range = Some(start..end);
+        Some(String::from_utf16_lossy(&units[start..end]))
     }
 
     /// 唯一文本插入入口：普通可打印字符、IME 最终上屏（含单字符 ASCII/标点/连续中文）
@@ -133,7 +151,8 @@ impl InputHandler for TerminalInputHandler {
             .map(|mut ime| ime.commit(text))
             .unwrap_or_else(|_| text.to_string());
         if !final_text.is_empty() {
-            self.send(final_text.as_bytes());
+            let normalized = normalize_input_text(&final_text);
+            self.send(normalized.as_bytes());
         }
     }
 
@@ -223,6 +242,7 @@ pub struct TerminalView {
     pub(super) rename_input: Option<gpui_kit::Entity<InputState>>,
     demo_mode: bool,
     demo_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DemoStep>>,
+    needs_focus: bool,
 }
 
 impl TerminalView {
@@ -283,6 +303,7 @@ impl TerminalView {
             demo_mode: std::env::var("SUPERTOOL_LITE_M2_DEMO").is_ok()
                 || std::env::var("SUPERTOOL_LITE_M6_DEMO").is_ok(),
             demo_rx: None,
+            needs_focus: true,
         };
         view.connect(cx);
         // 尺寸变更任务：canvas prepaint 发送新行列，下一帧统一应用，避免 prepaint 重入
@@ -300,9 +321,7 @@ impl TerminalView {
             }
         })
         .detach();
-        // 启动后主动获取键盘焦点：canvas 尚未渲染时先聚焦窗口，
-        // 后续 paint 阶段会调用 window.handle_input 绑定 IME。
-        let _ = window.update(cx, |_, window, cx| focus_handle.clone().focus(window, cx));
+        // 首次渲染后在下一帧聚焦终端，避免创建阶段窗口/焦点树尚未就绪。
         view
     }
 
@@ -506,6 +525,50 @@ impl TerminalView {
         .detach();
     }
 
+    /// 请求下一帧把键盘焦点交还终端（打开标签/关闭面板/点击片段后使用）。
+    pub fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.needs_focus = true;
+        cx.notify();
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let encoded = encode_paste(&text, self.key_mode().bracketed_paste);
+            self.send_bytes(encoded.as_bytes());
+        }
+    }
+
+    /// 终端键盘分发：只处理物理序列（Enter/Backspace/方向键/Ctrl 组合/F 键/
+    /// 粘贴快捷键），普通可打印文本继续交给平台 InputHandler::replace_text_in_range，
+    /// 这样键盘布局、死键和中文 IME 都走同一条文本路径（参考 MyXterm `keys::route`）。
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        let ctrl = k.modifiers.control;
+        let shift = k.modifiers.shift;
+        let platform = k.modifiers.platform;
+        let paste = (ctrl && shift && k.key.eq_ignore_ascii_case("v"))
+            || (shift && k.key.eq_ignore_ascii_case("insert"))
+            || (platform && k.key.eq_ignore_ascii_case("v"));
+        if paste {
+            self.paste_clipboard(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if classify_key(k) != KeyRoute::PtySequence {
+            return;
+        }
+        let mode = self.key_mode();
+        if let Some(seq) = encode_keystroke(k, mode) {
+            self.send_bytes(seq.as_bytes());
+            cx.stop_propagation();
+        } else {
+            // 例如未知修饰键组合：仍需阻止默认快捷键处理
+            cx.stop_propagation();
+        }
+    }
+
     pub fn close_session(&mut self) {
         if let Ok(mut guard) = self.handle.lock() {
             if let Some(mut handle) = guard.take() {
@@ -524,26 +587,7 @@ impl TerminalView {
 
     /// 构造当前可见区每行的 styled snapshot，避免 paint 闭包持有 Entity 引用。
     fn snapshot_rows(&self) -> Vec<StyledRow> {
-        let grid = self.emulator.term().grid();
-        let cols = self.emulator.cols();
-        let default_bg = color_to_rgb(alacritty_terminal::vte::ansi::Color::Named(
-            alacritty_terminal::vte::ansi::NamedColor::Background,
-        ), false);
-        let mut rows = Vec::with_capacity(self.emulator.rows());
-        for indexed in grid.display_iter() {
-            let point = indexed.point;
-            if point.column.0 != 0 {
-                continue;
-            }
-            let line = point.line;
-            let line_cells: Vec<(Point, &alacritty_terminal::term::cell::Cell)> = grid
-                .display_iter()
-                .filter(|item| item.point.line == line)
-                .map(|item| (item.point, item.cell))
-                .collect();
-            rows.push(build_styled_row(point, line_cells.into_iter(), cols, default_bg));
-        }
-        rows
+        self.emulator.snapshot().rows
     }
 }
 
@@ -562,9 +606,16 @@ impl Render for TerminalView {
         init(&mut self.search_input, "搜索回滚内容…", cx);
         init(&mut self.snippet_input, "自定义命令片段", cx);
         init(&mut self.rename_input, "终端标签名称", cx);
-        let rows = self.snapshot_rows();
-        let cursor = self.emulator.cursor_display_position();
-        let cursor_visible = self.emulator.display_offset() == 0;
+        if self.needs_focus {
+            self.needs_focus = false;
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
+        let snapshot = self.emulator.snapshot();
+        let rows = snapshot.rows;
+        let cursor = snapshot.cursor;
+        let cursor_visible = snapshot.cursor_visible && snapshot.display_offset == 0;
         let highlight = self
             .search_index
             .and_then(|i| self.search_matches.get(i).cloned());
@@ -641,14 +692,14 @@ impl Render for TerminalView {
                                 Button::new("term-rename")
                                     .xsmall()
                                     .label("重命名")
-                                    .on_click(cx.listener(|view, _, _, cx| view.toggle_rename(cx))),
+                                    .on_click(cx.listener(|view, _, window, cx| view.toggle_rename(window, cx))),
                             )
                             .child(
                                 Button::new("terminal-close-session")
                                     .xsmall()
                                     .label("关闭会话")
-                                    .on_click(|_, _, app| {
-                                        app.dispatch_action(&CloseActiveTerminal);
+                                    .on_click(|_, window, app| {
+                                        window.dispatch_action(Box::new(CloseActiveTerminal), app);
                                     }),
                             ),
                     ),
@@ -666,7 +717,7 @@ impl Render for TerminalView {
                             Button::new("term-rename-ok")
                                 .xsmall()
                                 .label("保存标签名")
-                                .on_click(cx.listener(|view, _, _, cx| view.submit_rename(cx))),
+                                .on_click(cx.listener(|view, _, window, cx| view.submit_rename(window, cx))),
                         ),
                 )
             })
@@ -678,6 +729,20 @@ impl Render for TerminalView {
                     .min_h_0()
                     .overflow_hidden()
                     .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        view.handle_key_down(event, window, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                        window.focus(&view.focus_handle, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|view, _, window, cx| {
+                        window.focus(&view.focus_handle, cx);
+                        view.paste_clipboard(cx);
+                    }))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(|view, _, window, cx| {
+                        window.focus(&view.focus_handle, cx);
+                        view.paste_clipboard(cx);
+                    }))
                     .on_scroll(cx.listener(|view, event: &gpui_kit::ScrollEvent, _, cx| {
                         let delta = match &event.delta {
                             ScrollDelta::Pixels(p) => (p.y / view.line_height) as i32,
@@ -701,7 +766,7 @@ impl Render for TerminalView {
                                 let bg = gpui_kit::rgb(0x141418);
                                 window.paint_quad(fill(bounds, bg));
 
-                                // IME / 按键绑定必须在 paint 阶段注册
+                                // IME / 文本输入 handler 必须在 paint 阶段注册
                                 let input_mode = key_mode;
                                 window.handle_input(
                                     &focus_handle,
@@ -709,110 +774,59 @@ impl Render for TerminalView {
                                         sender: sender.clone(),
                                         origin: origin.clone(),
                                         ime: ime_state.clone(),
-                                        cursor,
+                                        cursor: cursor.unwrap_or((0, 0)),
                                         cell_width,
                                         line_height,
                                         bracketed_paste: input_mode.bracketed_paste,
                                     },
                                     cx,
                                 );
-                                let key_focus = focus_handle.clone();
-                                let key_sender = sender.clone();
-                                window.on_key_event::<KeyDownEvent>(move |event, phase, window, cx| {
-                                    if phase != DispatchPhase::Capture || !key_focus.is_focused(window) {
-                                        return;
-                                    }
-                                    // 可打印字符交给平台 InputHandler::replace_text_in_range，
-                                    // 避免「单 ASCII 字符被丢」或「keydown + IME 双写」。
-                                    if classify_key(&event.keystroke) != KeyRoute::PtySequence {
-                                        return;
-                                    }
-                                    if let Some(seq) = encode_keystroke(&event.keystroke, input_mode) {
-                                        if let Ok(guard) = key_sender.lock()
-                                            && let Some(handle) = guard.as_ref()
-                                            && let Err(e) = handle.write_str(&seq)
-                                        {
-                                            eprintln!("[desktop-gpui] 按键写入失败: {}", e);
-                                        }
-                                        cx.stop_propagation();
-                                    }
-                                });
 
                                 let font = terminal_font();
+                                let default_bg = color_to_rgb(Color::Named(NamedColor::Background), false);
+                                let focused = focus_handle.is_focused(window);
                                 for (row_idx, row) in rows.iter().enumerate() {
                                     let origin_y = bounds.origin.y + line_height * row_idx as f32;
                                     if origin_y + line_height > bounds.origin.y + bounds.size.height {
                                         break;
                                     }
                                     // 单元格背景（非默认背景才画 quad）
-                                    for (start, end, _, bg_rgb, _) in &row.runs {
-                                        if *bg_rgb == color_to_rgb(
-                                            alacritty_terminal::vte::ansi::Color::Named(
-                                                alacritty_terminal::vte::ansi::NamedColor::Background,
-                                            ),
-                                            false,
-                                        ) {
+                                    for run in &row.runs {
+                                        if run.bg == default_bg {
                                             continue;
                                         }
-                                        let start_col = row.points.iter().find(|(b, _)| b >= start).map(|(_, p)| p.column.0).unwrap_or(0);
-                                        let end_col = row.points.iter().rev().find(|(b, _)| b < end).map(|(_, p)| p.column.0 + 1).unwrap_or(start_col + 1);
-                                        window.paint_quad(
-                                            fill(
-                                                Bounds {
-                                                    origin: GpuiPoint::new(
-                                                        bounds.origin.x + cell_width * start_col as f32,
-                                                        origin_y,
-                                                    ),
-                                                    size: Size {
-                                                        width: cell_width * (end_col - start_col) as f32,
-                                                        height: line_height,
-                                                    },
-                                                },
-                                                rgb_to_hsla(*bg_rgb),
-                                            ),
-                                        );
-                                    }
-                                    // 按行 shape 文本（含 CJK 字体回退），不为每个格子建 widget
-                                    if row.text.is_empty() {
-                                        continue;
-                                    }
-                                    let runs: Vec<TextRun> = row
-                                        .runs
-                                        .iter()
-                                        .map(|(start, end, fg, _, underline)| TextRun {
-                                            len: end - start,
-                                            font: font.clone(),
-                                            color: rgb_to_hsla(*fg),
-                                            background_color: None,
-                                            underline: if *underline {
-                                                Some(gpui_kit::UnderlineStyle {
-                                                    thickness: px(1.),
-                                                    color: None,
-                                                    wavy: false,
-                                                })
-                                            } else {
-                                                None
-                                            },
-                                            strikethrough: None,
-                                        })
-                                        .collect();
-                                    if let Ok(lines) = window.text_system().shape_text(
-                                        SharedString::from(row.text.clone()),
-                                        font_size,
-                                        &runs,
-                                        None,
-                                        None,
-                                    ) {
-                                        for line in lines.iter() {
-                                            let _ = line.paint(
-                                                GpuiPoint::new(bounds.origin.x, origin_y),
-                                                line_height,
-                                                TextAlign::Left,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
+                                        let width = cell_width
+                                            * run.col_end.saturating_sub(run.col_start) as f32;
+                                        if width <= px(0.) {
+                                            continue;
                                         }
+                                        window.paint_quad(fill(
+                                            Bounds {
+                                                origin: GpuiPoint::new(
+                                                    bounds.origin.x + cell_width * run.col_start as f32,
+                                                    origin_y,
+                                                ),
+                                                size: Size {
+                                                    width,
+                                                    height: line_height,
+                                                },
+                                            },
+                                            rgb_to_hsla(run.bg),
+                                        ));
+                                    }
+                                    // 按行 shape 文本（含 CJK 字体回退），统一定宽到单元格宽度
+                                    if !row.text.is_empty() {
+                                        paint_styled_row(
+                                            row,
+                                            &font,
+                                            font_size,
+                                            bounds.origin.x,
+                                            origin_y,
+                                            cell_width,
+                                            line_height,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                     // 搜索匹配高亮
                                     if let Some((hrow, hcol, hlen)) = highlight_display
@@ -833,9 +847,8 @@ impl Render for TerminalView {
                                         ));
                                     }
                                 }
-                                // 光标块
-                                if cursor_visible {
-                                    let (col, row) = cursor;
+                                // 光标块（聚焦实心，失焦半透明）
+                                if cursor_visible && let Some((col, row)) = cursor {
                                     let origin_y = bounds.origin.y + line_height * row as f32;
                                     window.paint_quad(
                                         fill(
@@ -853,7 +866,7 @@ impl Render for TerminalView {
                                                 r: 0.8,
                                                 g: 0.8,
                                                 b: 0.9,
-                                                a: 0.55,
+                                                a: if focused { 0.55 } else { 0.22 },
                                             },
                                         ),
                                     );
@@ -863,6 +876,113 @@ impl Render for TerminalView {
                         .size_full(),
                     ),
             )
+    }
+}
+
+/// 绘制一行终端文本：窄字符按单元格定宽（MyXterm 同款 shape_line force_width），
+/// 宽字符（CJK 等）不强制定宽并在两列槽位居中，避免后续列逐字偏移。
+fn paint_styled_row(
+    row: &StyledRow,
+    font: &Font,
+    font_size: Pixels,
+    x0: Pixels,
+    y: Pixels,
+    cell_width: Pixels,
+    line_height: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for run in &row.runs {
+        if run.start >= run.end || run.end > row.text.len() {
+            continue;
+        }
+        let text = &row.text[run.start..run.end];
+        let mut segments: Vec<(usize, usize, usize, Option<Pixels>, usize)> = Vec::new();
+        let mut seg_start = 0usize;
+        let mut seg_col = run.col_start;
+        let mut col = run.col_start;
+        let mut idx = 0usize;
+        while idx < text.len() {
+            let ch = text[idx..].chars().next().unwrap();
+            let width = UnicodeWidthChar::width(ch).unwrap_or(1);
+            if width == 2 {
+                if idx > seg_start {
+                    segments.push((seg_start, idx, seg_col, Some(cell_width), 0));
+                }
+                let mut end = idx + ch.len_utf8();
+                while end < text.len() {
+                    let next_ch = text[end..].chars().next().unwrap();
+                    if UnicodeWidthChar::width(next_ch).unwrap_or(1) == 0 {
+                        end += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                segments.push((idx, end, col, None, 2));
+                col += 2;
+                idx = end;
+                seg_start = idx;
+                seg_col = col;
+            } else {
+                idx += ch.len_utf8();
+                if width > 0 {
+                    col += width as usize;
+                }
+            }
+        }
+        if seg_start < text.len() {
+            segments.push((seg_start, text.len(), seg_col, Some(cell_width), 0));
+        }
+        let mut run_font = font.clone();
+        if run.bold {
+            run_font.weight = FontWeight::BOLD;
+        }
+        if run.italic {
+            run_font.style = FontStyle::Italic;
+        }
+        for (start, end, col_start, force_width, center_cells) in segments {
+            if start >= end {
+                continue;
+            }
+            let segment = &text[start..end];
+            let text_run = TextRun {
+                len: end - start,
+                font: run_font.clone(),
+                color: rgb_to_hsla(run.fg),
+                background_color: None,
+                underline: if run.underline {
+                    Some(gpui_kit::UnderlineStyle {
+                        thickness: px(1.),
+                        color: None,
+                        wavy: false,
+                    })
+                } else {
+                    None
+                },
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(segment.to_string()),
+                font_size,
+                &[text_run],
+                force_width,
+            );
+            let mut x = x0 + cell_width * col_start as f32;
+            if center_cells > 0 {
+                let slot = cell_width * center_cells as f32;
+                if shaped.width < slot {
+                    x = x + (slot - shaped.width) / 2.0;
+                }
+            }
+            let _ = shaped.paint(
+                GpuiPoint::new(x, y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
     }
 }
 

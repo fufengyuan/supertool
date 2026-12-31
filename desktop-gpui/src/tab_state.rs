@@ -43,6 +43,17 @@ impl OpenTabs {
         }
     }
 
+    /// 重命名指定终端会话 Tab 的标题。
+    pub fn rename_terminal(&mut self, index: usize, title: String) {
+        if let Some(TabKind::Terminal { title: t, .. }) = self
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t, TabKind::Terminal { index: i, .. } if *i == index))
+        {
+            *t = title;
+        }
+    }
+
     /// 关闭指定 Tab：关闭激活 Tab 时切到相邻 Tab；全关光时保底回到「综合看板」。
     pub fn close(&mut self, index: usize) -> Option<TabKind> {
         if index >= self.tabs.len() {
