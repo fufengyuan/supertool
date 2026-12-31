@@ -1,6 +1,10 @@
 //! 键盘 → PTY 字节序列编码（xterm / xterm-256color 语义）。
 //!
 //! 纯逻辑模块，无 GPUI 依赖，按键矩阵可直接单测。
+//! 编码规则对照 MyXterm `crates/terminal/src/keys.rs`：
+//! - 控制/导航/功能键带 xterm 修饰参数（`1;shift+2*alt+4*ctrl`）；
+//! - 可打印文本交给平台 InputHandler（IME/布局/死键），这里只处理物理序列；
+//! - 应用光标模式（DECCKM）下方向键 / Home / End 发送 SS3。
 
 use gpui_kit::Keystroke;
 #[cfg(test)]
@@ -21,18 +25,61 @@ fn ctrl_byte(key: &str) -> Option<u8> {
     let lower = key.to_ascii_lowercase();
     if lower.len() == 1 {
         let b = lower.as_bytes()[0];
-        if (b'a'..=b'z').contains(&b) {
+        if b.is_ascii_lowercase() {
             return Some(b - b'a' + 1);
         }
     }
     match key {
-        "@" | " " => Some(0),
-        "[" => Some(0x1b),
-        "\\" => Some(0x1c),
-        "]" => Some(0x1d),
-        "^" => Some(0x1e),
-        "_" => Some(0x1f),
+        "@" | "2" | " " | "space" => Some(0x00),
+        "[" | "3" => Some(0x1b),
+        "\\" | "4" => Some(0x1c),
+        "]" | "5" => Some(0x1d),
+        "^" | "6" => Some(0x1e),
+        "_" | "-" | "7" => Some(0x1f),
+        "?" | "8" => Some(0x7f),
         _ => None,
+    }
+}
+
+/// xterm 修饰参数：1 + shift + 2·alt + 4·ctrl。
+fn modifier_param(k: &Keystroke) -> u8 {
+    1 + u8::from(k.modifiers.shift)
+        + 2 * u8::from(k.modifiers.alt)
+        + 4 * u8::from(k.modifiers.control)
+}
+
+fn csi(final_: &str, k: &Keystroke) -> String {
+    let p = modifier_param(k);
+    if p > 1 {
+        format!("\x1b[1;{}{}", p, final_)
+    } else {
+        format!("\x1b[{}", final_)
+    }
+}
+
+fn ss3_or_csi(final_: &str, k: &Keystroke, app_cursor: bool) -> String {
+    if modifier_param(k) == 1 && app_cursor {
+        format!("\x1bO{}", final_)
+    } else {
+        csi(final_, k)
+    }
+}
+
+fn tilde(n: &str, k: &Keystroke) -> String {
+    let p = modifier_param(k);
+    if p > 1 {
+        format!("\x1b[{};{}~", n, p)
+    } else {
+        format!("\x1b[{}~", n)
+    }
+}
+
+fn ss3_or_fkey(final_: &str, k: &Keystroke) -> String {
+    let p = modifier_param(k);
+    if p > 1 {
+        format!("\x1b[1;{}{}", p, final_)
+    } else {
+        format!("\x1bO{}", final_)
     }
 }
 
@@ -51,83 +98,95 @@ pub fn encode_keystroke(k: &Keystroke, mode: KeyMode) -> Option<String> {
         return None;
     }
 
-    if ctrl {
-        if let Some(c) = ctrl_byte(key) {
-            return Some(if alt {
-                format!("\x1b{}", c as char)
-            } else {
-                (c as char).to_string()
-            });
+    let seq: String = match key {
+        "enter" | "return" => {
+            if alt { "\x1b\r".into() } else { "\r".into() }
         }
-        // Ctrl 与其他特殊键组合，尽力映射为控制字符 + ESC
-        return encode_special(k, mode).map(|s| if alt { format!("\x1b{}", s) } else { s });
-    }
-
-    let mut seq = encode_special(k, mode).unwrap_or_else(|| {
-        if let Some(ch) = k.key_char.as_deref().and_then(|s| s.chars().next()) {
-            if ch.is_control() {
-                String::new()
+        "tab" => {
+            if k.modifiers.shift { "\x1b[Z".into() } else { "\t".into() }
+        }
+        "backspace" => {
+            if ctrl {
+                "\x08".into()
+            } else if alt {
+                "\x1b\x7f".into()
             } else {
-                ch.to_string()
+                "\x7f".into()
             }
-        } else {
-            String::new()
         }
-    });
-    if seq.is_empty() {
-        return None;
-    }
-    if alt {
-        seq.insert(0, '\x1b');
-    }
+        "escape" | "esc" => "\x1b".into(),
+        "space" if ctrl => "\x00".into(),
+        "space" if alt => "\x1b ".into(),
+        "up" | "down" | "right" | "left" => {
+            let final_ = match key {
+                "up" => "A",
+                "down" => "B",
+                "right" => "C",
+                _ => "D",
+            };
+            ss3_or_csi(final_, k, mode.application_cursor)
+        }
+        "home" => ss3_or_csi("H", k, mode.application_cursor),
+        "end" => ss3_or_csi("F", k, mode.application_cursor),
+        "pageup" => tilde("5", k),
+        "pagedown" => tilde("6", k),
+        "insert" => tilde("2", k),
+        "delete" => tilde("3", k),
+        "f1" => ss3_or_fkey("P", k),
+        "f2" => ss3_or_fkey("Q", k),
+        "f3" => ss3_or_fkey("R", k),
+        "f4" => ss3_or_fkey("S", k),
+        "f5" => tilde("15", k),
+        "f6" => tilde("17", k),
+        "f7" => tilde("18", k),
+        "f8" => tilde("19", k),
+        "f9" => tilde("20", k),
+        "f10" => tilde("21", k),
+        "f11" => tilde("23", k),
+        "f12" => tilde("24", k),
+        "keypad-enter" => "\r".into(),
+        "keypad-plus" => {
+            if mode.application_keypad { "\x1bOk".into() } else { "+".into() }
+        }
+        "keypad-minus" => {
+            if mode.application_keypad { "\x1bOm".into() } else { "-".into() }
+        }
+        _ => {
+            if ctrl {
+                if let Some(c) = ctrl_byte(key) {
+                    return Some(if alt {
+                        format!("\x1b{}", c as char)
+                    } else {
+                        (c as char).to_string()
+                    });
+                }
+            }
+            if alt {
+                let text = k
+                    .key_char
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if k.modifiers.shift {
+                            key.to_uppercase()
+                        } else {
+                            key.to_lowercase()
+                        }
+                    });
+                if text.is_empty() {
+                    return None;
+                }
+                return Some(format!("\x1b{}", text));
+            }
+            let text = k.key_char.clone().unwrap_or_default();
+            if text.is_empty() || text.chars().next().is_some_and(|c| c.is_control()) {
+                return None;
+            }
+            return Some(text);
+        }
+    };
     Some(seq)
-}
-
-fn encode_special(k: &Keystroke, mode: KeyMode) -> Option<String> {
-    let shift = k.modifiers.shift;
-    let key = k.key.as_str();
-    match key {
-        "enter" | "return" => Some("\r".into()),
-        "tab" => Some(if shift { "\x1b[Z".into() } else { "\t".into() }),
-        "backspace" => Some("\x7f".into()),
-        "escape" | "esc" => Some("\x1b".into()),
-        "delete" => Some("\x1b[3~".into()),
-        "up" => Some(arrow('A', mode.application_cursor, shift)),
-        "down" => Some(arrow('B', mode.application_cursor, shift)),
-        "right" => Some(arrow('C', mode.application_cursor, shift)),
-        "left" => Some(arrow('D', mode.application_cursor, shift)),
-        "home" => Some("\x1b[H".into()),
-        "end" => Some("\x1b[F".into()),
-        "pageup" => Some("\x1b[5~".into()),
-        "pagedown" => Some("\x1b[6~".into()),
-        "insert" => Some("\x1b[2~".into()),
-        "f1" => Some("\x1bOP".into()),
-        "f2" => Some("\x1bOQ".into()),
-        "f3" => Some("\x1bOR".into()),
-        "f4" => Some("\x1bOS".into()),
-        "f5" => Some("\x1b[15~".into()),
-        "f6" => Some("\x1b[17~".into()),
-        "f7" => Some("\x1b[18~".into()),
-        "f8" => Some("\x1b[19~".into()),
-        "f9" => Some("\x1b[20~".into()),
-        "f10" => Some("\x1b[21~".into()),
-        "f11" => Some("\x1b[23~".into()),
-        "f12" => Some("\x1b[24~".into()),
-        "keypad-enter" => Some("\r".into()),
-        "keypad-plus" => Some(if mode.application_keypad { "\x1bOk".into() } else { "+".into() }),
-        "keypad-minus" => Some(if mode.application_keypad { "\x1bOm".into() } else { "-".into() }),
-        _ => None,
-    }
-}
-
-fn arrow(code: char, application_cursor: bool, shift: bool) -> String {
-    if application_cursor {
-        format!("\x1bO{}", code)
-    } else if shift {
-        format!("\x1b[1;2{}", code)
-    } else {
-        format!("\x1b[{}", code)
-    }
 }
 
 /// 粘贴文本编码：换行需转换为 CR；启用 bracketed paste 时包裹 DECSET 2004 标记。
@@ -138,6 +197,11 @@ pub fn encode_paste(text: &str, bracketed: bool) -> String {
     } else {
         normalized
     }
+}
+
+/// 提交文本编码（IME/剪贴板/普通输入统一）：LF 归一为 CR。
+pub fn normalize_input_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r")
 }
 
 #[cfg(test)]
@@ -183,6 +247,19 @@ mod tests {
     }
 
     #[test]
+    fn control_aliases_and_space() {
+        let ctrl = mods(true, false, false);
+        assert_eq!(encode_keystroke(&keystroke("c", ctrl, None), KeyMode::default()), Some("\x03".into()));
+        assert_eq!(encode_keystroke(&keystroke("space", ctrl, Some(" ")), KeyMode::default()), Some("\x00".into()));
+        assert_eq!(encode_keystroke(&keystroke("2", ctrl, None), KeyMode::default()), Some("\x00".into()));
+        assert_eq!(encode_keystroke(&keystroke("3", ctrl, None), KeyMode::default()), Some("\x1b".into()));
+        assert_eq!(encode_keystroke(&keystroke("4", ctrl, None), KeyMode::default()), Some("\x1c".into()));
+        assert_eq!(encode_keystroke(&keystroke("8", ctrl, None), KeyMode::default()), Some("\x7f".into()));
+        assert_eq!(encode_keystroke(&keystroke("space", mods(false, true, false), Some(" ")), KeyMode::default()), Some("\x1b ".into()));
+        assert_eq!(encode_keystroke(&keystroke("backspace", ctrl, None), KeyMode::default()), Some("\x08".into()));
+    }
+
+    #[test]
     fn arrows_and_function_keys_respect_application_cursor() {
         let none = mods(false, false, false);
         let normal = KeyMode::default();
@@ -194,17 +271,37 @@ mod tests {
         assert_eq!(encode_keystroke(&keystroke("left", none, None), app), Some("\x1bOD".into()));
         assert_eq!(encode_keystroke(&keystroke("home", none, None), normal), Some("\x1b[H".into()));
         assert_eq!(encode_keystroke(&keystroke("end", none, None), normal), Some("\x1b[F".into()));
+        assert_eq!(encode_keystroke(&keystroke("home", none, None), app), Some("\x1bOH".into()));
+        assert_eq!(encode_keystroke(&keystroke("end", none, None), app), Some("\x1bOF".into()));
         assert_eq!(encode_keystroke(&keystroke("pageup", none, None), normal), Some("\x1b[5~".into()));
         assert_eq!(encode_keystroke(&keystroke("pagedown", none, None), normal), Some("\x1b[6~".into()));
         assert_eq!(encode_keystroke(&keystroke("delete", none, None), normal), Some("\x1b[3~".into()));
         assert_eq!(encode_keystroke(&keystroke("f1", none, None), normal), Some("\x1bOP".into()));
         assert_eq!(encode_keystroke(&keystroke("f5", none, None), normal), Some("\x1b[15~".into()));
         assert_eq!(encode_keystroke(&keystroke("f12", none, None), normal), Some("\x1b[24~".into()));
+        // 修饰键参数（Ctrl+Right = 1;5C，Shift+Up = 1;2A）
+        assert_eq!(
+            encode_keystroke(&keystroke("right", mods(true, false, false), None), normal),
+            Some("\x1b[1;5C".into())
+        );
+        assert_eq!(
+            encode_keystroke(&keystroke("up", mods(false, false, true), None), normal),
+            Some("\x1b[1;2A".into())
+        );
+        assert_eq!(
+            encode_keystroke(&keystroke("f1", mods(false, false, true), None), normal),
+            Some("\x1b[1;2P".into())
+        );
+        assert_eq!(
+            encode_keystroke(&keystroke("delete", mods(true, false, false), None), normal),
+            Some("\x1b[3;5~".into())
+        );
     }
 
     #[test]
     fn bracketed_paste_normalizes_newlines() {
         assert_eq!(encode_paste("a\nb\r\nc", false), "a\rb\rc");
         assert_eq!(encode_paste("a\nb", true), "\x1b[200~a\rb\x1b[201~");
+        assert_eq!(normalize_input_text("a\nb\r\nc"), "a\rb\rc");
     }
 }

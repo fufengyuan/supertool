@@ -36,8 +36,8 @@ use gpui_kit::component::{label::Label, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, DispatchPhase, ElementId, Entity, IntoElement, Render, Window,
-    canvas, div, px,
+    AnyElement, App, Context, ElementId, Entity, IntoElement, Render, Window,
+    div, px,
 };
 
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1046,6 +1046,12 @@ impl LiteShell {
                 TabKind::Main(nav) => format!("已关闭标签：{}", nav.label()),
                 TabKind::Terminal { .. } => "终端会话已关闭并清理".to_string(),
             };
+            // 关闭激活的终端标签后，把键盘焦点交给相邻的终端标签（若存在）。
+            if let Some(ti) = self.tabs.active_terminal()
+                && let Some((_, view)) = self.terminals.get(ti)
+            {
+                view.update(cx, |v, cx| v.request_focus(cx));
+            }
             cx.notify();
         }
     }
@@ -1110,6 +1116,11 @@ impl LiteShell {
     fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.tabs.select(index);
         self.handoff = None;
+        if let Some(ti) = self.tabs.active_terminal()
+            && let Some((_, view)) = self.terminals.get(ti)
+        {
+            view.update(cx, |v, cx| v.request_focus(cx));
+        }
         self.status = format!("当前标签：{}", self.tabs.label(self.tabs.active));
         cx.notify();
     }
@@ -1375,7 +1386,6 @@ impl Render for LiteShell {
             }
         }
         let this = cx.entity().clone();
-        let action_handle = this.clone();
         let nav_collapsed = self.sidebar_collapsed;
 
         let root = div()
@@ -1384,50 +1394,28 @@ impl Render for LiteShell {
             .flex()
             .flex_row()
             .bg(super::ui_style::page_bg())
-            .child(canvas(
-                |_, _, _| {},
-                move |_, _, window, _cx| {
-                    let connect_handle = action_handle.clone();
-                    window.on_action(std::any::TypeId::of::<ConnectServer>(), move |action, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && let Some(connect) = action.downcast_ref::<ConnectServer>()
-                        {
-                            let _ = connect_handle.update(cx, |shell, cx| {
-                                shell.open_terminal(&connect.server_id, &connect.server_name, cx)
-                            });
-                        }
-                    });
-                    let close_handle = action_handle.clone();
-                    window.on_action(std::any::TypeId::of::<CloseActiveTerminal>(), move |_, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            let _ = close_handle.update(cx, |shell, cx| shell.close_active_terminal(cx));
-                        }
-                    });
-                    let goto_handle = action_handle.clone();
-                    window.on_action(std::any::TypeId::of::<GotoNav>(), move |action, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && let Some(goto) = action.downcast_ref::<GotoNav>()
-                            && let Some(nav) = NavId::from_u8(goto.nav_id)
-                        {
-                            let _ = goto_handle.update(cx, |shell, cx| shell.open_nav(nav, cx));
-                        }
-                    });
-                    let rename_handle = action_handle.clone();
-                    window.on_action(std::any::TypeId::of::<RenameTerminalTab>(), move |action, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && let Some(rename) = action.downcast_ref::<RenameTerminalTab>()
-                        {
-                            let _ = rename_handle.update(cx, |shell, cx| {
-                                if let Some((title, _)) = shell.terminals.get_mut(rename.tab_index.saturating_sub(1)) {
-                                    *title = rename.title.clone();
-                                    shell.status = format!("终端标签已重命名为 {}", rename.title);
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                },
-            ))
+            // 全局 Action 监听挂在根节点（聚焦节点的祖先），终端「关闭会话」等
+            // action 才能沿焦点路径冒泡到根；原先挂在同级 canvas 节点上监听不到。
+            .on_action(cx.listener(|shell, action: &ConnectServer, _window, cx| {
+                shell.open_terminal(&action.server_id, &action.server_name, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &CloseActiveTerminal, _window, cx| {
+                shell.close_active_terminal(cx);
+            }))
+            .on_action(cx.listener(|shell, action: &GotoNav, _window, cx| {
+                if let Some(nav) = NavId::from_u8(action.nav_id) {
+                    shell.open_nav(nav, cx);
+                }
+            }))
+            .on_action(cx.listener(|shell, action: &RenameTerminalTab, _window, cx| {
+                let idx = action.tab_index.saturating_sub(1);
+                if let Some((title, _)) = shell.terminals.get_mut(idx) {
+                    *title = action.title.clone();
+                }
+                shell.tabs.rename_terminal(idx, action.title.clone());
+                shell.status = format!("终端标签已重命名为 {}", action.title);
+                cx.notify();
+            }))
             // 原版风格侧边栏：232px 展开 / 68px 折叠（gpui-kit Sidebar 默认 255/48，接近）
             .child(
                 div()

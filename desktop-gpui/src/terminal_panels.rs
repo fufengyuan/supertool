@@ -8,7 +8,7 @@ use super::terminal_view::TerminalView;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, label::Label, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, ElementId, IntoElement, div, px};
+use gpui_kit::{Context, ElementId, IntoElement, Window, div, px};
 use serde_json::json;
 
 /// 填入命令片段：只发送命令文本本身，绝不带末尾 \r/\n，由用户按 Enter 执行。
@@ -35,12 +35,13 @@ impl TerminalView {
         });
     }
 
-    pub fn send_command(&self, cmd: &str, cx: &mut Context<Self>) {
+    pub fn send_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
         let text = super::terminal_panels::snippet_bytes(cmd);
         if !text.is_empty() {
             self.send_bytes(text.as_bytes());
         }
-        let _ = cx;
+        // 片段只填入不执行，焦点交还终端方便直接按 Enter
+        self.request_focus(cx);
     }
 
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
@@ -56,6 +57,8 @@ impl TerminalView {
         if self.sftp_open {
             self.set_input(&self.sftp_path_input, &self.sftp_dir, cx);
             self.sftp_list(cx);
+        } else {
+            self.request_focus(cx);
         }
         cx.notify();
     }
@@ -227,6 +230,8 @@ impl TerminalView {
         self.snippets_open = false;
         if self.search_open {
             self.update_search(cx);
+        } else {
+            self.request_focus(cx);
         }
         cx.notify();
     }
@@ -275,27 +280,36 @@ impl TerminalView {
         self.snippets_open = !self.snippets_open;
         self.sftp_open = false;
         self.search_open = false;
-        cx.notify();
-    }
-
-    pub fn toggle_rename(&mut self, cx: &mut Context<Self>) {
-        self.rename_open = !self.rename_open;
-        if self.rename_open {
-            self.set_input(&self.rename_input, &self.server_name, cx);
+        if !self.snippets_open {
+            self.request_focus(cx);
         }
         cx.notify();
     }
 
-    pub fn submit_rename(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename_open = !self.rename_open;
+        if self.rename_open {
+            // 点击回调期间窗口正被借用，不能用保存的 window handle 嵌套 update；
+            // 直接用当前 Window 预填一次当前标签名。
+            let current = self.server_name.clone();
+            if let Some(input) = self.rename_input.clone() {
+                input.update(cx, |state, cx| state.set_value(current, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.rename_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
         let title = title.trim().to_string();
         if !title.is_empty() {
-            cx.dispatch_action(&RenameTerminalTab {
+            window.dispatch_action(Box::new(RenameTerminalTab {
                 tab_index: self.tab_index,
                 title,
-            });
+            }), cx);
         }
         self.rename_open = false;
+        self.request_focus(cx);
         cx.notify();
     }
 

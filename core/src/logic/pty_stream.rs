@@ -11,11 +11,12 @@
 use super::ssh::{SshServerConfig, authenticate_session};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
@@ -180,48 +181,26 @@ where
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_thread = shutdown.clone();
-    let mut rows = config.rows;
-    let mut cols = config.cols;
+    let mut channel = channel;
 
     let join = std::thread::Builder::new()
         .name("supertool-lite-pty".into())
         .spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut pending_input: VecDeque<u8> = VecDeque::new();
+            let mut pending_resize: Option<(u32, u32)> = None;
+            let mut next_keepalive = Instant::now() + Duration::from_secs(15);
             loop {
                 if shutdown_thread.load(Ordering::SeqCst) {
                     let _ = channel.close();
                     break;
                 }
-                // 1. 非阻塞处理输入/尺寸/关闭命令
+                // 1. 收集输入/尺寸/关闭命令（写入与 resize 在非阻塞会话上可能短暂
+                //    WouldBlock，必须排队重试，绝不能把 EAGAIN 当作会话断开）。
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        PtyCommand::Write(bytes) => {
-                            let mut offset = 0;
-                            while offset < bytes.len() {
-                                match channel.write(&bytes[offset..]) {
-                                    Ok(0) => {
-                                        on_event(PtyStreamEvent::Closed("PTY 写入 EOF".into()));
-                                        return;
-                                    }
-                                    Ok(n) => offset += n,
-                                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                        wait_fd(fd, true, 20);
-                                    }
-                                    Err(e) => {
-                                        on_event(PtyStreamEvent::Closed(format!("PTY 写入失败: {}", e)));
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        PtyCommand::Resize { rows: r, cols: c } => {
-                            rows = r;
-                            cols = c;
-                            if let Err(e) = channel.request_pty_size(cols, rows, None, None) {
-                                on_event(PtyStreamEvent::Closed(format!("调整 PTY 尺寸失败: {}", e)));
-                                return;
-                            }
-                        }
+                        PtyCommand::Write(bytes) => pending_input.extend(bytes),
+                        PtyCommand::Resize { rows, cols } => pending_resize = Some((rows, cols)),
                         PtyCommand::Shutdown => {
                             let _ = channel.close();
                             return;
@@ -229,16 +208,58 @@ where
                     }
                 }
 
-                // 2. 尽可能排空当前可读字节，攒批推送
+                // 2. 写输入：遇 EAGAIN 保留剩余字节，下一轮继续（避免阻塞读线程）
+                let mut write_blocked = false;
+                while !pending_input.is_empty() {
+                    let (front_len, write_result) = {
+                        let (front, _) = pending_input.as_slices();
+                        (front.len(), channel.write(front))
+                    };
+                    match write_result {
+                        Ok(0) => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            pending_input.drain(..n.min(front_len));
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Err(e) => {
+                            on_event(PtyStreamEvent::Closed(format!("PTY 写入失败: {}", e)));
+                            return;
+                        }
+                    }
+                }
+
+                // 3. 窗口尺寸变更：window-change 在非阻塞 libssh2 上可能 EAGAIN，排队重试；
+                //    失败不终止会话（终端仍需继续收发）。
+                let mut resize_blocked = false;
+                if let Some((rows, cols)) = pending_resize {
+                    match channel.request_pty_size(cols, rows, None, None) {
+                        Ok(()) => pending_resize = None,
+                        Err(e) => {
+                            let io_err: std::io::Error = e.into();
+                            if io_err.kind() == std::io::ErrorKind::WouldBlock {
+                                resize_blocked = true;
+                            } else {
+                                eprintln!("[supertool-core] PTY resize 失败: {}", io_err);
+                                pending_resize = None;
+                            }
+                        }
+                    }
+                }
+
+                // 4. 尽可能排空当前可读字节，攒批推送
                 let mut batch = Vec::new();
+                let mut eof = false;
                 loop {
                     match channel.read(&mut buf) {
                         Ok(0) => {
-                            if !batch.is_empty() {
-                                on_event(PtyStreamEvent::Data(batch));
-                            }
-                            on_event(PtyStreamEvent::Closed("远端 shell 已退出".into()));
-                            return;
+                            eof = true;
+                            break;
                         }
                         Ok(n) => {
                             batch.extend_from_slice(&buf[..n]);
@@ -258,13 +279,38 @@ where
                 }
                 if !batch.is_empty() {
                     on_event(PtyStreamEvent::Data(batch));
-                    // 数据仍可能连续到达，先再给命令一个机会（低输入延迟）
-                    continue;
+                }
+                if eof {
+                    on_event(PtyStreamEvent::Closed("远端 shell 已退出".into()));
+                    return;
                 }
 
-                // 3. 无数据可读：在 socket 上 poll，事件到达即醒（≤20ms 仅用于响应关闭/命令）
-                wait_fd(fd, false, 20);
+                // 5. 非阻塞会话下主动驱动 libssh2 keepalive 计时
+                if Instant::now() >= next_keepalive {
+                    let _ = session.keepalive_send();
+                    next_keepalive = Instant::now() + Duration::from_secs(15);
+                }
+
+                // 6. 根据 libssh2 的阻塞方向轮询 socket（≤20ms 兼顾问卷/关闭延迟）
+                let has_pending = !pending_input.is_empty() || pending_resize.is_some();
+                let (mut want_read, mut want_write) = if has_pending || write_blocked || resize_blocked {
+                    match session.block_directions() {
+                        ssh2::BlockDirections::Inbound => (true, false),
+                        ssh2::BlockDirections::Outbound => (false, true),
+                        ssh2::BlockDirections::Both => (true, true),
+                        ssh2::BlockDirections::None => (true, write_blocked || resize_blocked),
+                    }
+                } else {
+                    (true, false)
+                };
+                if !has_pending && !write_blocked && !resize_blocked {
+                    want_read = true;
+                    want_write = false;
+                }
+                wait_fd(fd, want_read, want_write, 20);
             }
+            let _ = channel.close();
+            let _ = session.disconnect(None, "PTY closed", None);
         })
         .map_err(|e| format!("启动 PTY reader 线程失败: {}", e))?;
 
@@ -276,11 +322,18 @@ where
 }
 
 #[cfg(unix)]
-fn wait_fd(fd: std::os::unix::io::RawFd, writable: bool, timeout_ms: i32) {
+fn wait_fd(fd: std::os::unix::io::RawFd, readable: bool, writable: bool, timeout_ms: i32) {
     use libc::{POLLIN, POLLOUT, poll, pollfd};
+    let mut events = 0i16;
+    if readable {
+        events |= POLLIN;
+    }
+    if writable {
+        events |= POLLOUT;
+    }
     let mut pfd = pollfd {
         fd,
-        events: if writable { POLLOUT } else { POLLIN },
+        events,
         revents: 0,
     };
     unsafe {
@@ -289,7 +342,7 @@ fn wait_fd(fd: std::os::unix::io::RawFd, writable: bool, timeout_ms: i32) {
 }
 
 #[cfg(not(unix))]
-fn wait_fd(_fd: i32, _writable: bool, timeout_ms: i32) {
+fn wait_fd(_fd: i32, _readable: bool, _writable: bool, timeout_ms: i32) {
     std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
 }
 
