@@ -1,6 +1,6 @@
 [package]
 name = "supertool-core"
-version = "7.111.11"
+version = "7.112.0"
 edition = "2024"
 
 [dependencies]
@@ -56,8 +56,17 @@ socket2 = "0.5"
 if-addrs = "0.13"
 # 移植自 lanchat：由 MAC 派生稳定设备 ID
 mac_address = "1.1"
-# 移植自 lanchat：文件服务生成图片缩略图
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+# 移植自 lanchat：文件服务生成图片缩略图；多格式图片压缩引擎
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "qoi", "pnm", "tga", "avif"] }
+# PNG 无损优化（重压缩 deflate / 调色板 / 位深规约，纯 Rust）
+oxipng = { version = "10", default-features = false }
+# 有损 PNG 调色板量化（pngquant 同算法，纯 Rust）
+imagequant = "4.4"
+# 直接读写 PNG / GIF 的调色板与透明块
+png = "0.18"
+gif = "0.14"
+# WebP 有损编码（libwebp-sys 自带 C 源码）
+webp = { version = "0.3", default-features = false }
 # 移植自 lanchat：mDNS 服务发现
 mdns-sd = "0.20"
 shellexpand = "3.1.2"

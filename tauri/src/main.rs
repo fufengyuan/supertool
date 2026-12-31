@@ -1257,6 +1257,7 @@ fn main() {
             // Agent commands (direct DB access)
             // Image commands
             commands::image::image_compress,
+            commands::image::image_compress_with_options,
             commands::image::image_resize,
             commands::image::image_convert,
             commands::image::image_crop,

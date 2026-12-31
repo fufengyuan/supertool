@@ -2451,8 +2451,10 @@ export interface TauriAPI {
   scanProjectModules: (projectPath: string) => Promise<any>
   testSsh: (config: Record<string, unknown>) => Promise<any>
   // ===== 图片处理 =====
-  /** 压缩图片，返回输出路径。 */
-  imageCompress: (path: string, quality: number, format: string) => Promise<string>
+  /** 压缩图片（兼容旧签名），返回体积统计与输出路径。 */
+  imageCompress: (path: string, quality: number, format: string) => Promise<ImageCompressResult>
+  /** 完整参数压缩：质量/目标格式/最大宽高/仅无损，返回体积统计。 */
+  imageCompressWithOptions: (path: string, options?: ImageCompressOptions) => Promise<ImageCompressResult>
   /** 缩放图片。 */
   imageResize: (path: string, width: number | null, height: number | null, keepAspect: boolean, percent?: number) => Promise<string>
   /** 格式转换。 */
@@ -3976,6 +3978,29 @@ export const adminApi = {
   },
 }
 
+/** 图片压缩参数（与 core::logic::image_compress::CompressOptions 对齐）。 */
+export interface ImageCompressOptions {
+  quality?: number
+  targetFormat?: string | null
+  maxWidth?: number | null
+  maxHeight?: number | null
+  lossless?: boolean
+}
+
+/** 图片压缩结果（与 core::logic::image_compress::CompressResult 对齐）。 */
+export interface ImageCompressResult {
+  outputPath: string
+  originalBytes: number
+  compressedBytes: number
+  savedBytes: number
+  savedPercent: number
+  format: string
+  unchanged: boolean
+  width: number
+  height: number
+  note?: string | null
+}
+
 /** 图片处理 API（桌面端专属：依赖本机 Python 与图像库）。 */
 export function useImageAPI() {
   return {
@@ -3984,9 +4009,17 @@ export function useImageAPI() {
     // 走统一层而非裸 invoke 的价值：Web 模式下能给出**可读的降级提示**，
     // 而不是让 `invoke is not a function` 之类的底层错误冒到界面上。
     imageCompress: async (path: string, quality: number, format: string) => {
-      const res = await tauriInvoke<string>('image_compress', { path, quality, format })
+      const res = await tauriInvoke<ImageCompressResult>('image_compress', { path, quality, format })
       if (!res.success) {throw new Error(res.error || '压缩失败')}
-      return res.data as string
+      return res.data as ImageCompressResult
+    },
+    imageCompressWithOptions: async (path: string, options: ImageCompressOptions = {}) => {
+      const res = await tauriInvoke<ImageCompressResult>('image_compress_with_options', {
+        path,
+        options,
+      })
+      if (!res.success) {throw new Error(res.error || '压缩失败')}
+      return res.data as ImageCompressResult
     },
     imageResize: async (
       path: string,

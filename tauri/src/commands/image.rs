@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use image::{ImageReader, ImageDecoder};
 use image::imageops::FilterType;
+use supertool_core::logic::image_compress::{CompressOptions, CompressResult};
 use uuid::Uuid;
 
 fn output_dir() -> PathBuf {
@@ -72,65 +73,52 @@ fn save_image(img: &image::DynamicImage, output_path: &str) -> Result<(), String
     Ok(())
 }
 
-/// 压缩图片为指定格式
+/// 压缩图片（兼容旧签名 path/quality/format，返回详细体积统计）。
+///
+/// 真正的多格式压缩引擎在 `core::logic::image_compress`：PNG 走 oxipng 无损优化
+/// + imagequant 调色板量化，所有格式都有「输出不增大」兜底。
 #[tauri::command(rename_all = "camelCase")]
-pub fn image_compress(path: String, quality: u8, format: String) -> Result<String, String> {
+pub fn image_compress(path: String, quality: u8, format: String) -> Result<CompressResult, String> {
+    run_compress(
+        &path,
+        CompressOptions {
+            quality,
+            target_format: Some(format),
+            ..Default::default()
+        },
+    )
+}
+
+/// 完整参数压缩（质量 / 目标格式 / 最大宽高 / 仅无损）。
+#[tauri::command(rename_all = "camelCase")]
+pub fn image_compress_with_options(
+    path: String,
+    options: Option<CompressOptions>,
+) -> Result<CompressResult, String> {
+    run_compress(&path, options.unwrap_or_default())
+}
+
+fn run_compress(path: &str, opts: CompressOptions) -> Result<CompressResult, String> {
     ensure_output_dir()?;
-
-    let mut img = ImageReader::open(&path)
-        .map_err(|e| format!("打开图片失败: {}", e))?
-        .decode()
-        .map_err(|e| format!("解码图片失败: {}", e))?;
-    // EXIF 方向修正：浏览器预览已自动旋转，裁剪/处理需对齐用户所见
-    match ImageReader::open(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.into_decoder().map_err(|e| e.to_string()))
-        .and_then(|mut d| d.orientation().map_err(|e| e.to_string()))
-    {
-        Ok(o) => { img.apply_orientation(o); }
-        Err(_) => {}
-    }
-
-    let fmt = format.to_lowercase();
-    let ext = match fmt.as_str() {
-        "jpeg" | "jpg" => "jpg",
-        "png" => "png",
-        "webp" => "webp",
-        _ => return Err(format!("不支持的压缩格式: {}", format)),
-    };
-    let output_path = output_path("compress", ext)?;
-
-    let q = quality.min(100).max(1);
-    match fmt.as_str() {
-        "jpeg" | "jpg" => {
-            let rgb = img.to_rgb8();
-            let (w, h) = rgb.dimensions();
-            let mut file =
-                std::fs::File::create(&output_path).map_err(|e| format!("创建文件失败: {}", e))?;
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, q);
-            encoder
-                .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
-                .map_err(|e| format!("JPEG编码失败: {}", e))?;
+    let target_ext = opts.target_format.as_deref().filter(|s| !s.trim().is_empty()).map(|s| {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => "jpg".to_string(),
+            "tiff" | "tif" => "tif".to_string(),
+            other => other.to_string(),
         }
-        "png" => {
-            // PNG 使用无损压缩，但可以通过 reduce_colors 降低位数来"压缩"
-            img.save(&output_path)
-                .map_err(|e| format!("保存PNG失败: {}", e))?;
-        }
-        "webp" => {
-            // WebP: image crate 0.25 仅支持无损编码（有损需 image_webp crate）
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            let mut file =
-                std::fs::File::create(&output_path).map_err(|e| format!("创建文件失败: {}", e))?;
-            image::codecs::webp::WebPEncoder::new_lossless(&mut file)
-                .encode(&rgba, w, h, image::ExtendedColorType::Rgba8)
-                .map_err(|e| format!("WebP编码失败: {}", e))?;
-        }
-        _ => unreachable!(),
-    }
-
-    Ok(output_path)
+    });
+    let src_ext = get_extension(path).ok();
+    let ext = target_ext
+        .as_deref()
+        .or(src_ext.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("png");
+    let output = output_path("compress", ext)?;
+    supertool_core::logic::image_compress::compress_image_file(
+        std::path::Path::new(path),
+        std::path::Path::new(&output),
+        &opts,
+    )
 }
 
 /// 调整图片尺寸

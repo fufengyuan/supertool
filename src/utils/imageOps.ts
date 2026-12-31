@@ -2782,6 +2782,28 @@ export const DEFAULT_EXPORT: ExportConfig = {
   width: null,
 }
 
+/** 文件压缩参数（桌面端后端压缩引擎，作用于原始文件而非画布导出）。 */
+export interface ImageCompressConfig {
+  /** 空串 = 保持源格式。 */
+  targetFormat: string
+  /** 1..100，PNG 低于 100 启用有损调色板量化。 */
+  quality: number
+  /** 仅无损：PNG 不做调色板量化、WebP 走无损。 */
+  lossless: boolean
+  /** 最大宽度（等比缩放，超过才生效），null = 不限。 */
+  maxWidth: number | null
+  /** 最大高度（等比缩放，超过才生效），null = 不限。 */
+  maxHeight: number | null
+}
+
+export const DEFAULT_COMPRESS: ImageCompressConfig = {
+  targetFormat: '',
+  quality: 80,
+  lossless: false,
+  maxWidth: null,
+  maxHeight: null,
+}
+
 /** 格式 → MIME。 */
 export function formatToMime(f: ExportFormat): string {
   switch (f) {

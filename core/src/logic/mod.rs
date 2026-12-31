@@ -51,6 +51,7 @@ pub mod cicd_tools;
 pub mod db_connections;
 pub mod sql_safety;
 pub mod file_ops;
+pub mod image_compress;
 pub mod log_presets;
 pub mod mfa;
 pub mod user_totp;

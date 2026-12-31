@@ -60,6 +60,8 @@ vi.mock('@/utils/tauri-api', () => ({
     removeBgCancel: () => callInvoke('remove_bg_cancel', {}),
     imageRemoveBg: (path: string, options: unknown) =>
       callInvoke('image_remove_bg', { path, options: options ?? null }),
+    imageCompressWithOptions: (path: string, options: unknown) =>
+      callInvoke('image_compress_with_options', { path, options: options ?? {} }),
     // AI（D 档）：默认返回"环境就绪、模型已下载"，便于测交互而非引导分支
     aiImageStatus: () =>
       Promise.resolve({
@@ -999,6 +1001,75 @@ describe('ImageProcessor - 美颜（磨皮 / 液化）', () => {
     for (const n of names) {
       expect(btn(w, n)).toBeTruthy()
     }
+  })
+})
+
+
+describe('ImageProcessor - 图片压缩', () => {
+  it('工具区提供「图片压缩」入口且未载图时禁用', async () => {
+    const w = await mountPage()
+    expect(btn(w, '图片压缩')).toBeTruthy()
+    expect(btn(w, '图片压缩')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('载入图片后可进入压缩面板，展示格式/质量/仅无损/不增大保证', async () => {
+    const w = await mountPage()
+    await dropImage(w, 'photo.png')
+    await btn(w, '图片压缩')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('目标格式')
+    expect(w.text()).toContain('原格式')
+    expect(w.text()).toContain('仅无损压缩')
+    expect(w.text()).toContain('绝不越压越大')
+    expect(btn(w, '开始压缩')).toBeTruthy()
+  })
+
+  it('点击开始压缩调用后端并展示体积变化', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'image_compress_with_options') {
+        return Promise.resolve({
+          success: true,
+          data: {
+            outputPath: '/tmp/compressed.png',
+            originalBytes: 100000,
+            compressedBytes: 32000,
+            savedBytes: 68000,
+            savedPercent: 68,
+            format: 'png',
+            unchanged: false,
+            width: 800,
+            height: 600,
+            note: null,
+          },
+        })
+      }
+      return Promise.resolve({ success: true, data: null })
+    })
+    const w = await mountPage()
+    await dropImage(w, 'photo.png')
+    await btn(w, '图片压缩')!.trigger('click')
+    await btn(w, '开始压缩')!.trigger('click')
+    await flushPromises()
+    expect(invokeMock).toHaveBeenCalledWith(
+      'image_compress_with_options',
+      expect.objectContaining({
+        path: '/tmp/photo.png',
+        options: expect.objectContaining({ quality: 80, targetFormat: null, lossless: false }),
+      }),
+    )
+    expect(w.text()).toContain('节省 68%')
+    expect(w.text()).toContain('另存压缩结果')
+  })
+
+  it('Web 端给出友好守卫而不是裸调后端', async () => {
+    const mod = await import('@/utils/tauri-api')
+    vi.spyOn(mod, 'isTauri').mockReturnValue(false)
+    const w = await mountPage()
+    await dropImage(w, 'photo.png')
+    await btn(w, '图片压缩')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('图片压缩需要桌面端支持')
+    expect(invokeMock).not.toHaveBeenCalledWith('image_compress_with_options', expect.anything())
   })
 })
 

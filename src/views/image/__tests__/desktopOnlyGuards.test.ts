@@ -55,6 +55,7 @@ const DESKTOP_ONLY_APIS = [
   'rembgInstall',
   'aiModelEnsure',
   'removeBgCancel',
+  'imageCompressWithOptions',
 ]
 
 function source(): string {

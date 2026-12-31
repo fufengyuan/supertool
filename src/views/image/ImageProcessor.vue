@@ -296,6 +296,21 @@
           />
         </div>
 
+        <!-- ============ 图片压缩 ============ -->
+        <div v-else-if="activeTool === 'compress'">
+          <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
+          <CompressPanel
+            v-else
+            :cfg="compressCfg"
+            :result="compressResult"
+            :running="compressRunning"
+            :is-desktop="isTauri()"
+            @config="onCompressConfig"
+            @run="runCompress"
+            @save="saveCompressResult"
+          />
+        </div>
+
         <!-- ============ 导出设置 ============ -->
         <div v-else-if="activeTool === 'export'">
           <div v-if="!hasImage" class="text-[10px] text-base-content/40 py-2">请先选择一张图片。</div>
@@ -433,6 +448,25 @@
         >
           <SvgIcon name="x" size="12" />
           取消
+        </button>
+
+        <!-- 压缩：主按钮（依赖桌面端 Rust 压缩引擎） -->
+        <button
+          v-if="activeTool === 'compress' && hasImage && !compressRunning"
+          class="btn btn-primary btn-sm w-full gap-1.5 text-[11px]"
+          :disabled="!isTauri()"
+          @click="runCompress"
+        >
+          <SvgIcon name="compress" size="12" />
+          开始压缩
+        </button>
+        <button
+          v-else-if="activeTool === 'compress' && compressRunning"
+          class="btn btn-error btn-sm w-full gap-1.5 text-[11px]"
+          disabled
+        >
+          <span class="loading loading-spinner loading-xs"></span>
+          正在压缩…
         </button>
 
         <!-- 历史 -->
@@ -606,6 +640,7 @@ import CollagePanel from '@/components/image/CollagePanel.vue'
 import WatermarkPanel from '@/components/image/WatermarkPanel.vue'
 import CropPanel from '@/components/image/CropPanel.vue'
 import ExportPanel from '@/components/image/ExportPanel.vue'
+import CompressPanel from '@/components/image/CompressPanel.vue'
 import CropOverlay from '@/components/image/CropOverlay.vue'
 import OverlayLayer from '@/components/image/OverlayLayer.vue'
 import LayersPanel from '@/components/image/LayersPanel.vue'
@@ -622,6 +657,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { parseDownloadPercent } from '@/utils/downloadProgress'
 import { tauriCall } from '@/utils/tauri-api'
 import { getTauriAPI, isTauri } from '@/utils/tauri-api'
+import type { ImageCompressResult } from '@/utils/tauri-api'
 import { useImageEditor } from '@/composables/useImageEditor'
 import { useCollage } from '@/composables/useCollage'
 import type {
@@ -634,6 +670,7 @@ import type {
   CropConfig,
   CropRect,
   ExportConfig,
+  ImageCompressConfig,
   OverlayElement,
   Stroke,
   StrokeKind,
@@ -645,6 +682,7 @@ import type {
 } from '@/utils/imageOps'
 import {
   DEFAULT_EXPORT,
+  DEFAULT_COMPRESS,
   DEFAULT_OVERLAY,
   DEFAULT_STROKE,
   DEFAULT_LIQUIFY,
@@ -703,6 +741,7 @@ type ToolId =
   | 'watermark'
   | 'crop'
   | 'collage'
+  | 'compress'
   | 'export'
 
 const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage: boolean }[] = [
@@ -718,6 +757,7 @@ const TOOLS: { id: ToolId; label: string; icon: string; hint: string; needsImage
   { id: 'watermark', label: '水印', icon: 'droplet', hint: '文字或图片水印，可平铺', needsImage: true },
   { id: 'crop', label: '裁剪', icon: 'crop', hint: '拖框裁剪，支持固定比例', needsImage: true },
   { id: 'collage', label: '图片拼接', icon: 'layers', hint: '多图排版成一张', needsImage: false },
+  { id: 'compress', label: '图片压缩', icon: 'compress', hint: '多格式压缩，PNG 优化不增大', needsImage: true },
   { id: 'export', label: '导出设置', icon: 'download', hint: '格式/质量/输出尺寸', needsImage: true },
 ]
 
@@ -864,8 +904,9 @@ async function loadFromPath(path: string) {
       const { stat } = await import('@tauri-apps/plugin-fs')
       sourceSize.value = Number((await stat(path)).size)
     } catch { /* 体积获取失败不影响编辑 */ }
-    // 载入新图后清空抠图状态标记
+    // 载入新图后清空抠图/压缩状态标记
     cutoutDone.value = false
+    compressResult.value = null
     originalFilePath.value = path
     sourceUrl.value = url
   } catch (e: any) {
@@ -881,6 +922,7 @@ async function loadFromBlob(file: File, name: string, size: number) {
     sourceName.value = name
     sourceSize.value = size
     cutoutDone.value = false
+    compressResult.value = null
     originalFilePath.value = ''
     sourceUrl.value = ''
   } catch (e: any) {
@@ -894,6 +936,7 @@ function clearFile() {
   sourceUrl.value = ''
   originalFilePath.value = ''
   cutoutDone.value = false
+  compressResult.value = null
   bgImageName.value = ''
   errorMsg.value = ''
   // 交给编辑器统一复位（含清空撤销栈与画布重绘）
@@ -1221,6 +1264,69 @@ function onCropLive(rect: CropRect) {
   editor.setLive((s) => {
     s.crop.rect = { ...rect }
   })
+}
+
+// ============ 图片压缩 ============
+
+const compressCfg = ref<ImageCompressConfig>({ ...DEFAULT_COMPRESS })
+const compressResult = ref<ImageCompressResult | null>(null)
+const compressRunning = ref(false)
+
+function onCompressConfig(patch: Partial<ImageCompressConfig>) {
+  compressCfg.value = { ...compressCfg.value, ...patch }
+  // 参数变了，旧结果失效
+  compressResult.value = null
+}
+
+/** 压缩原始文件（不是画布导出），依赖本机的多格式压缩引擎。 */
+async function runCompress() {
+  if (!isTauri()) {
+    errorMsg.value = '图片压缩需要桌面端支持（依赖本机图像优化引擎），请在 SuperTool 桌面客户端中使用。'
+    return
+  }
+  if (!originalFilePath.value) {
+    errorMsg.value = '当前图片缺少本地路径，请重新选择文件后再压缩。'
+    return
+  }
+  errorMsg.value = ''
+  compressResult.value = null
+  compressRunning.value = true
+  try {
+    const cfg = compressCfg.value
+    const result = await getTauriAPI().imageCompressWithOptions(originalFilePath.value, {
+      quality: cfg.quality,
+      targetFormat: cfg.targetFormat || null,
+      maxWidth: cfg.maxWidth,
+      maxHeight: cfg.maxHeight,
+      lossless: cfg.lossless,
+    })
+    compressResult.value = result
+  } catch (e: any) {
+    errorMsg.value = '压缩失败：' + (e?.message || String(e))
+  } finally {
+    compressRunning.value = false
+  }
+}
+
+/** 把压缩结果另存到用户指定位置。 */
+async function saveCompressResult() {
+  const res = compressResult.value
+  if (!res || !isTauri()) { return }
+  errorMsg.value = ''
+  try {
+    const { save } = await import('@tauri-apps/plugin-dialog')
+    const { readFile, writeFile } = await import('@tauri-apps/plugin-fs')
+    const base = (sourceName.value || 'image').replace(/\.\w+$/, '')
+    const dest = await save({
+      defaultPath: `${base}_compressed.${res.format === 'jpeg' ? 'jpg' : res.format}`,
+      filters: [{ name: '图片', extensions: [res.format === 'jpeg' ? 'jpg' : res.format] }],
+    })
+    if (!dest) { return }
+    const bytes = await readFile(res.outputPath)
+    await writeFile(dest as string, bytes)
+  } catch (e: any) {
+    errorMsg.value = '保存压缩结果失败：' + (e?.message || String(e))
+  }
 }
 
 // ============ 导出设置 ============
