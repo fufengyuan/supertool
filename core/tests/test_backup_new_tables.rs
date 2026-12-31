@@ -80,7 +80,8 @@ fn backup_exports_and_restores_new_tables() {
         "导出结果应含 dbConnections，实际键: {:?}",
         obj.keys().collect::<Vec<_>>()
     );
-    assert!(obj.contains_key("auditLogs"), "导出结果应含 auditLogs");
+    // 审计日志属于运行日志，不进备份（2026-12-31 调整备份范围）
+    assert!(obj.get("auditLogs").is_none(), "运行日志 auditLogs 不应进入备份");
 
     let db_rows = obj["dbConnections"].as_array().unwrap();
     assert_eq!(db_rows.len(), 1);
@@ -89,9 +90,6 @@ fn backup_exports_and_restores_new_tables() {
     // lanSettings 已废弃（旧 LAN 删除，2026-12-04）：备份不再导出该字段
     assert!(obj.get("lanSettings").is_none(), "备份不应再导出已废弃的 lanSettings");
 
-    let audit = obj["auditLogs"].as_array().unwrap();
-    assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0]["command"], "SELECT 1");
 }
 
 #[test]
@@ -289,6 +287,9 @@ fn test_all_business_tables_are_covered_by_backup() {
         .iter()
         .filter(|t| !covered.contains(t.as_str()))
         .filter(|t| !INTERNAL_TABLES.contains(&t.as_str()))
+        .filter(|t| {
+            !supertool_core::logic::backup::BACKUP_EXCLUDED_TABLES.contains(&t.as_str())
+        })
         .collect();
     missing.sort();
 
