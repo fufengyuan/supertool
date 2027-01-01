@@ -3,6 +3,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use super::ai_view::AiView;
 use super::alert_view::AlertView;
+use super::messages_view::MessagesView;
 use super::backup_view_aligned::BackupView;
 use super::nginx_view::NginxView;
 use super::notes_view::NotesView;
@@ -84,16 +85,17 @@ pub enum NavId {
     DevTools,
     Vpn,
     DiskCleaner,
+    Messages,
 }
 
 impl NavId {
-    pub const ALL: [NavId; 24] = [
+    pub const ALL: [NavId; 25] = [
         NavId::Overview, NavId::Todos, NavId::Servers, NavId::Database,
         NavId::SqlEditor, NavId::Terminal, NavId::AiChat, NavId::Settings,
         NavId::Projects, NavId::CiCd, NavId::Git, NavId::Logs, NavId::Audit,
         NavId::Alert, NavId::Backup, NavId::Nginx, NavId::Notes, NavId::Accounting,
         NavId::Weekly, NavId::MoreHub, NavId::Mfa, NavId::DevTools, NavId::Vpn,
-        NavId::DiskCleaner,
+        NavId::DiskCleaner, NavId::Messages,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -106,6 +108,7 @@ impl NavId {
             NavId::Notes => "笔记", NavId::Accounting => "记账", NavId::Weekly => "周报",
             NavId::MoreHub => "更多功能", NavId::Mfa => "MFA",
             NavId::DevTools => "开发工具", NavId::Vpn => "VPN", NavId::DiskCleaner => "磁盘清理",
+            NavId::Messages => "消息",
         }
     }
     /// 原版侧栏/TabBar 的 viewId（用于映射 Tabler 图标与导航色）。
@@ -134,6 +137,7 @@ impl NavId {
             NavId::DevTools => "devtools",
             NavId::Vpn => "vpn",
             NavId::DiskCleaner => "disk-cleaner",
+            NavId::Messages => "im",
         }
     }
     #[allow(dead_code)]
@@ -148,6 +152,7 @@ impl NavId {
             NavId::Notes => IconName::File, NavId::Accounting => IconName::FileText, NavId::Weekly => IconName::FileText,
             NavId::MoreHub => IconName::Folder, NavId::Mfa => IconName::Settings,
             NavId::DevTools => IconName::Settings, NavId::Vpn => IconName::Settings, NavId::DiskCleaner => IconName::HardDrive,
+            NavId::Messages => IconName::Inbox,
         }
     }
     pub fn from_u8(id: u8) -> Option<Self> {
@@ -195,6 +200,7 @@ pub struct LiteShell {
     vpn_view: Entity<VpnView>,
     disk_cleaner_view: Entity<DiskCleanerView>,
     devtools_view: Entity<DevToolsView>,
+    messages_view: Entity<MessagesView>,
     status: String,
     terminal_counter: usize,
     server_host: String,
@@ -227,6 +233,7 @@ impl LiteShell {
         let vpn_view = cx.new(|cx| VpnView::new(window, cx, bridge.clone()));
         let disk_cleaner_view = cx.new(|cx| DiskCleanerView::new(window, cx, bridge.clone()));
         let devtools_view = cx.new(|cx| DevToolsView::new(window, cx, bridge.clone(), shell_handle));
+        let messages_view = cx.new(|cx| MessagesView::new(window, cx, bridge.clone()));
         cx.subscribe(&settings_view, |this, _s, ev: &TerminalFontSizeEvent, cx| {
             for (_, tv) in &this.terminals {
                 tv.update(cx, |t, cx| t.set_font_size(ev.0, cx));
@@ -266,6 +273,7 @@ impl LiteShell {
             vpn_view,
             disk_cleaner_view,
             devtools_view,
+            messages_view,
             status: "SuperTool Lite · 隔离数据目录 · CoreService 直连".to_string(),
             terminal_counter: 0,
             server_host: String::new(),
@@ -300,6 +308,21 @@ impl LiteShell {
         if let Ok(server_id) = std::env::var("SUPERTOOL_LITE_M2_DEMO") {
             shell.open_terminal(&server_id, "本地测试 sshd", cx);
         }
+        if let Ok(mode) = std::env::var("SUPERTOOL_LITE_S09_DEMO") {
+            if let Some((_, view)) = shell.terminals.last().cloned() {
+                let mode = mode.clone();
+                view.update(cx, |v, cx| match mode.as_str() {
+                    "monitor" => v.toggle_monitor(cx),
+                    "split-h" => v.split(super::terminal_view::SplitDir::Horizontal, cx),
+                    "split-v" => v.split(super::terminal_view::SplitDir::Vertical, cx),
+                    "snippets" => v.toggle_snippets(cx),
+                    "sftp" => v.toggle_sftp(cx),
+                    "search" => v.toggle_search(cx),
+                    "multi" => { v.toggle_multi_input(cx); v.split(super::terminal_view::SplitDir::Horizontal, cx); }
+                    _ => {}
+                });
+            }
+        }
         if std::env::var("SUPERTOOL_LITE_M3_DEMO").is_ok()
             || std::env::var("SUPERTOOL_LITE_M7_DEMO").is_ok()
         {
@@ -311,10 +334,7 @@ impl LiteShell {
         if let Ok(mode) = std::env::var("SUPERTOOL_LITE_ALIGN2_DEMO") {
             match mode.as_str() {
                 "w8-messages" => {
-                    shell.open_handoff(HandoffPage {
-                        label: "消息（局域网聊天）",
-                        reason: "原版 messages 路由直连独立 lanchat 库与 mDNS/TCP/UDP、WebRTC、远控画面，Rust 侧有 225 处 AppHandle 宿主耦合；Lite 不强行接 Tauri 桥接，也不做假聊天窗口，请使用原版 SuperTool。",
-                    }, cx);
+                    shell.open_nav(NavId::Messages, cx);
                 }
                 "w8-light-git" => {
                     shell.settings_view.update(cx, |v, cx| v.set_light(true, window, cx));
@@ -584,7 +604,7 @@ impl LiteShell {
                 }
                 "w3-cicd-demo" => {
                     shell.open_nav(NavId::CiCd, cx);
-                    shell.cicd_view.update(cx, |v, cx| { v.reload(cx); v.demo_trigger_local(cx); });
+                    shell.cicd_view.update(cx, |v, cx| v.reload(cx));
                 }
                 "todo-batch" => {
                     shell.open_nav(NavId::Todos, cx);
@@ -1050,6 +1070,7 @@ impl LiteShell {
             self.close_tab(idx, cx);
         }
         if nav == NavId::Audit { self.audit_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Messages { self.messages_view.update(cx, |v, cx| v.reload(cx)); }
         self.status = format!("当前模块：{}", nav.label());
         cx.notify();
     }
@@ -1057,7 +1078,7 @@ impl LiteShell {
     fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(TabKind::Terminal { index: ti, .. }) = self.tabs.tabs.get(index).cloned() {
             if let Some((_, view)) = self.terminals.get(ti) {
-                view.update(cx, |terminal, _| terminal.close_session());
+                view.update(cx, |terminal, cx| terminal.close_all_sessions(cx));
             }
         }
         if let Some(removed) = self.tabs.close(index) {
@@ -1083,27 +1104,34 @@ impl LiteShell {
     }
 
     fn open_terminal(&mut self, server_id: &str, server_name: &str, cx: &mut Context<Self>) {
-        let (host, port) = self
+        let (host, port, environment) = self
             .bridge
             .core()
             .db_read(|conn| {
                 conn.query_row(
-                    "SELECT host, port FROM servers WHERE id = ?1",
+                    "SELECT host, port, COALESCE(environment, '') FROM servers WHERE id = ?1",
                     rusqlite::params![server_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2).unwrap_or_default(),
+                        ))
+                    },
                 )
                 .map_err(|e| e.to_string())
             })
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or_else(|| ("unknown".into(), 22));
+            .unwrap_or_else(|| ("unknown".into(), 22, String::new()));
         self.server_host = host;
         self.server_port = port.max(1) as u32;
         self.handoff = None;
         self.terminal_counter += 1;
         let title = format!("终端 {} · {}", server_name, self.terminal_counter);
+        let server_view_handle = self.server_view.clone();
         let view = cx.new(|cx| {
-            TerminalView::new(
+            TerminalView::new_full(
                 self.window_handle,
                 cx,
                 self.bridge.clone(),
@@ -1112,8 +1140,12 @@ impl LiteShell {
                 self.server_host.clone(),
                 self.server_port,
                 self.terminals.len() + 1,
+                false,
+                None,
+                Some(server_view_handle),
             )
         });
+        view.update(cx, |v, _| v.server_environment = environment);
         let term_index = self.terminals.len();
         self.terminals.push((title.clone(), view));
         self.tabs.open_terminal(term_index, title.clone());
@@ -1200,6 +1232,7 @@ impl LiteShell {
             NavId::Vpn => self.vpn_view.clone().into_any_element(),
             NavId::DiskCleaner => self.disk_cleaner_view.clone().into_any_element(),
             NavId::DevTools => self.devtools_view.clone().into_any_element(),
+            NavId::Messages => self.messages_view.clone().into_any_element(),
                 NavId::Terminal => {
                     if let Some((_, view)) = self.terminals.last() {
                         view.clone().into_any_element()
@@ -1580,6 +1613,14 @@ impl Render for LiteShell {
                                     TabKind::Terminal { .. } => "terminal",
                                 };
                                 let label = self.tabs.label(i);
+                                let tab_env = match tab {
+                                    TabKind::Terminal { index: ti, .. } => self
+                                        .terminals
+                                        .get(*ti)
+                                        .map(|(_, v)| v.read(cx).server_environment.clone())
+                                        .unwrap_or_default(),
+                                    TabKind::Main(_) => String::new(),
+                                };
                                 let active_text = super::ui_style::text_c();
                                 let inactive_text = {
                                     let mut c = super::ui_style::text_c();
@@ -1608,6 +1649,22 @@ impl Render for LiteShell {
                                             .text_color(hex_color(nav_icon_color(view_id)))
                                             .child(super::icons::tabler_icon(view_id, 14.)),
                                     )
+                                    .when(!super::server_state::env_label(&tab_env).is_empty(), |p| {
+                                        let hex = super::server_state::env_color_hex(&tab_env);
+                                        p.child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(super::ui_style::tinted(hex, if super::server_state::is_prod_env(&tab_env) { 0.9 } else { 0.2 }))
+                                                .child(
+                                                    Label::new(super::server_state::env_label(&tab_env))
+                                                        .text_size(px(9.))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(if super::server_state::is_prod_env(&tab_env) { super::ui_style::color(0x1b1418) } else { super::ui_style::color(hex) }),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(12.))

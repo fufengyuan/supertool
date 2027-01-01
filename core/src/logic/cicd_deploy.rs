@@ -737,6 +737,14 @@ pub async fn execute_deploy(
 
 // =================== Git Sync ===================
 
+/// 统一去掉 Git 远程引用前缀：`remotes/origin/x` / `origin/x` → 短分支名 `x`。
+/// UI 分支下拉也要做同一归一化，避免 `git pull origin remotes/origin/x` 找不到远程引用。
+pub(crate) fn strip_branch_remote_prefix(raw: &str) -> &str {
+    raw.strip_prefix("remotes/origin/")
+        .or_else(|| raw.strip_prefix("origin/"))
+        .unwrap_or(raw)
+}
+
 async fn do_git_sync(
     config: &DeployConfig,
     emit: &impl Fn(&str, &str, &str),
@@ -809,8 +817,8 @@ async fn do_git_sync(
             } else {
                 &config.branch
             };
-            // 剥离 origin/ 前缀，避免 git pull origin origin/xxx 双重前缀
-            let branch = raw_branch.strip_prefix("origin/").unwrap_or(raw_branch);
+            // 剥离 remotes/origin/ 与 origin/ 前缀，避免 git pull 双重前缀或远程引用错误
+            let branch = strip_branch_remote_prefix(raw_branch);
             let output = user_shell_cmd(&crate::logic::git::find_git())
                 .args(["checkout", branch])
                 .current_dir(&path)
@@ -870,10 +878,12 @@ async fn do_git_sync(
                 .await
                 .map_err(|e| format!("git pull 失败: {}", e))?;
 
+            let mut pull_failure: Option<String> = None;
             if !pull_output.status.success() {
                 let err = String::from_utf8_lossy(&pull_output.stderr);
-                // pull 失败，可能是冲突，尝试恢复 stash 后继续
-                emit("git", "warning", &format!("pull 有警告: {}", err.trim()));
+                // 先恢复 stash，再把 pull 失败作为部署失败上报——不能把旧代码部署成功后记 success。
+                emit("git", "warning", &format!("pull 失败: {}", err.trim()));
+                pull_failure = Some(format!("git pull 失败: {}", err.trim()));
             }
 
             // 如果之前有改动，恢复 stash
@@ -903,6 +913,9 @@ async fn do_git_sync(
                 }
             }
 
+            if let Some(err) = pull_failure {
+                return Err(err);
+            }
             emit(
                 "git",
                 "success",
@@ -939,7 +952,7 @@ async fn do_git_sync(
         } else {
             &config.branch
         };
-        let branch = raw_branch.strip_prefix("origin/").unwrap_or(raw_branch);
+        let branch = strip_branch_remote_prefix(raw_branch);
 
         // Fetch latest
         let fetch_output = user_shell_cmd(&crate::logic::git::find_git())
@@ -1021,8 +1034,9 @@ async fn do_git_sync(
     } else {
         emit("git", "cloning", &format!("克隆仓库 {}", repo_url));
 
+        let clone_branch = strip_branch_remote_prefix(if config.branch.is_empty() { "main" } else { &config.branch });
         let output = Command::new(crate::logic::git::find_git())
-            .args(["clone", "-b", &config.branch, repo_url])
+            .args(["clone", "-b", clone_branch, repo_url])
             .current_dir(&workspace)
             .kill_on_drop(true)
             .output()
@@ -4514,5 +4528,19 @@ mod deploy_artifact_rotation_tests {
         std::fs::write(root.join("a/y.bin"), vec![0u8; 50]).unwrap();
         assert_eq!(dir_size(&root), 150, "应递归统计嵌套内容");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+
+#[cfg(test)]
+mod branch_remote_prefix_tests {
+    use super::strip_branch_remote_prefix;
+
+    #[test]
+    fn strips_origin_and_remotes_origin_prefixes() {
+        assert_eq!(strip_branch_remote_prefix("remotes/origin/release-dev"), "release-dev");
+        assert_eq!(strip_branch_remote_prefix("origin/release-dev"), "release-dev");
+        assert_eq!(strip_branch_remote_prefix("release-dev"), "release-dev");
+        assert_eq!(strip_branch_remote_prefix("main"), "main");
     }
 }

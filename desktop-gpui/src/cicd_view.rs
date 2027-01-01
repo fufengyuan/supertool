@@ -6,7 +6,7 @@ use super::file_picker::{render_file_picker, FilePickerHost, FilePickerState};
 use super::cicd_state::{
     ConfigItem, LogLine, PipelineRow, PipelineState, StatusFilter, StepLog, apply_progress_event,
     filter_pipelines, group_configs, parse_step_logs, stage_color, status_color,
-    status_icon, status_label,
+    status_icon, status_label, normalize_branch_options, short_branch_name,
 };
 use super::cicd_wizard::{
     ARTIFACT_TYPES, BUILD_MODE_OPTIONS, BUILD_TOOLS, MODULE_BUILD_TOOLS, WIZARD_STEPS,
@@ -19,9 +19,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
-use gpui_kit::component::{Sizable, h_flex, label::Label, scroll::ScrollableElement, v_flex};
+use gpui_kit::component::{Sizable, h_flex, label::Label, scroll::{Scrollbar, ScrollableElement}, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Context, ElementId, IntoElement, Render, Window, div, px};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Context, ElementId, IntoElement, Render, Window, div, px, relative};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -56,11 +56,16 @@ pub struct CiCdView {
     loading: bool,
     loaded: bool,
 
-    deploy_state: PipelineState,
+    deploy_states: std::collections::HashMap<String, PipelineState>,
+    realtime_scroll: gpui_kit::ScrollHandle,
     event_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Value>>,
     preflight_results: Vec<(String, bool, String)>,
+    preflight_running: bool,
     expanded_log: Option<String>,
     step_logs: std::collections::HashMap<String, Vec<StepLog>>,
+    loaded_log_content: std::collections::HashMap<String, String>,
+    loading_log_ids: std::collections::HashSet<String>,
+    rolling_back_id: Option<String>,
     confirm_action: Option<(String, String)>,
     event_gen: u64,
 
@@ -116,6 +121,7 @@ pub struct CiCdView {
     npm_scripts: Vec<String>,
     d_status_filter: Dropdown,
     d_deploy_branch: Dropdown,
+    d_deploy_env: Dropdown,
     deploy_branches: Vec<String>,
     needs_dropdown_sync: bool,
     needs_repo_change: bool,
@@ -161,11 +167,12 @@ impl CiCdView {
             .and_then(|r| r.data).unwrap_or_default().into_iter()
             .map(|r| RepoOption { id: r.id, name: r.name, path: r.path }).collect();
         let servers: Vec<ServerOption> = bridge.core().db_read(|conn| {
-            let mut stmt = conn.prepare("SELECT id, name, host, groupId FROM servers").map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare("SELECT id, name, host, COALESCE(port, 22), groupId FROM servers").map_err(|e| e.to_string())?;
             let rows = stmt.query_map([], |r| Ok(ServerOption {
                 id: r.get::<_, String>(0)?, name: r.get::<_, String>(1)?,
                 host: r.get::<_, String>(2).unwrap_or_default(),
-                group: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                port: r.get::<_, i64>(3).unwrap_or(22),
+                group: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
             })).map_err(|e| e.to_string())?;
             Ok::<Vec<ServerOption>, String>(rows.filter_map(|r| r.ok()).collect())
         }).ok().and_then(|r| r.ok()).unwrap_or_default();
@@ -176,8 +183,11 @@ impl CiCdView {
             pipelines: Vec::new(), status_filter: StatusFilter::All, pipeline_query: String::new(), pipeline_query_input,
             selected_branch: String::new(), selected_env: String::new(),
             status: "正在加载 CI/CD 配置与流水线…".into(), loading: true, loaded: false,
-            deploy_state: PipelineState::default(), event_rx: None, preflight_results: Vec::new(),
-            expanded_log: None, step_logs: std::collections::HashMap::new(), confirm_action: None, event_gen: 0,
+            deploy_states: std::collections::HashMap::new(), realtime_scroll: gpui_kit::ScrollHandle::new(),
+            event_rx: None, preflight_results: Vec::new(), preflight_running: false,
+            expanded_log: None, step_logs: std::collections::HashMap::new(),
+            loaded_log_content: std::collections::HashMap::new(), loading_log_ids: std::collections::HashSet::new(),
+            rolling_back_id: None, confirm_action: None, event_gen: 0,
             sidebar_collapsed: false, groups: Vec::new(), group_modal: None, pending_delete_group: None,
             group_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("输入分组名称，可用 / 分层")),
             wizard_open: false, wizard: WizardState::default(), wizard_config_id: String::new(),
@@ -223,6 +233,7 @@ impl CiCdView {
             npm_scripts: Vec::new(),
             d_status_filter: Dropdown::new(vec!["全部".into(), "成功".into(), "失败".into(), "运行中".into(), "已取消".into(), "已回滚".into()], Some(0), window, cx),
             d_deploy_branch: Dropdown::new(vec!["main".into()], Some(0), window, cx),
+            d_deploy_env: Dropdown::new(vec!["默认（全局配置）".into()], Some(0), window, cx),
             deploy_branches: vec!["main".into()],
             needs_dropdown_sync: true,
             needs_repo_change: false,
@@ -262,11 +273,12 @@ impl CiCdView {
             .and_then(|r| r.data).unwrap_or_default().into_iter()
             .map(|r| RepoOption { id: r.id, name: r.name, path: r.path }).collect();
         let servers: Vec<ServerOption> = self.bridge.core().db_read(|conn| {
-            let mut stmt = conn.prepare("SELECT id, name, host, groupId FROM servers").map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare("SELECT id, name, host, COALESCE(port, 22), groupId FROM servers").map_err(|e| e.to_string())?;
             let rows = stmt.query_map([], |r| Ok(ServerOption {
                 id: r.get::<_, String>(0)?, name: r.get::<_, String>(1)?,
                 host: r.get::<_, String>(2).unwrap_or_default(),
-                group: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                port: r.get::<_, i64>(3).unwrap_or(22),
+                group: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
             })).map_err(|e| e.to_string())?;
             Ok::<Vec<ServerOption>, String>(rows.filter_map(|r| r.ok()).collect())
         }).ok().and_then(|r| r.ok()).unwrap_or_default();
@@ -372,12 +384,25 @@ impl CiCdView {
                 cx.notify();
             }
         });
-        let mut db_opts = self.deploy_branches.clone();
+        self.selected_branch = short_branch_name(&self.selected_branch);
+        let mut db_opts: Vec<String> = normalize_branch_options(&self.deploy_branches)
+            .into_iter().map(|b| short_branch_name(&b)).collect();
+        db_opts.dedup();
         if !db_opts.contains(&self.selected_branch) { db_opts.insert(0, self.selected_branch.clone()); }
         let db_sel = db_opts.iter().position(|b| *b == self.selected_branch);
         self.d_deploy_branch = Dropdown::new(db_opts, db_sel, window, cx);
         on_select_confirm(&self.d_deploy_branch.state, cx, |view, sel, cx| {
-            if let Some(val) = sel { view.selected_branch = val; cx.notify(); }
+            if let Some(val) = sel { view.selected_branch = short_branch_name(&val); cx.notify(); }
+        });
+        let mut env_opts = vec!["默认（全局配置）".to_string()];
+        if let Some(cfg) = self.selected_item() { env_opts.extend(cfg.environments.clone()); }
+        let env_sel = if self.selected_env.is_empty() { Some(0) } else { env_opts.iter().position(|e| *e == self.selected_env) };
+        self.d_deploy_env = Dropdown::new(env_opts, env_sel, window, cx);
+        on_select_confirm(&self.d_deploy_env.state, cx, |view, sel, cx| {
+            if let Some(val) = sel {
+                view.selected_env = if val.starts_with("默认") { String::new() } else { val };
+                cx.notify();
+            }
         });
         self.d_artifact = Dropdown::new(ARTIFACT_TYPES.iter().map(|(_, v)| v.to_string()).collect(), Some(0), window, cx);
         self.d_module_tool = Dropdown::new(MODULE_BUILD_TOOLS.iter().map(|(_, v)| v.to_string()).collect(), Some(0), window, cx);
@@ -863,9 +888,10 @@ impl CiCdView {
         }, move |res, app| {
             handle.update(app, |v, cx| {
                 if let Ok(list) = res {
-                    let names: Vec<String> = list.iter()
+                    let raw: Vec<String> = list.iter()
                         .filter_map(|b| b.get("name").or_else(|| b.get("branch")).and_then(|x| x.as_str()).map(str::to_string))
                         .collect();
+                    let names = normalize_branch_options(&raw);
                     if !names.is_empty() {
                         v.deploy_branches = names;
                         v.needs_dropdown_sync = true;
@@ -1112,56 +1138,73 @@ impl CiCdView {
 }
 
 impl CiCdView {
+    fn enrich_logs(&self, logs: &Value) -> Vec<PipelineRow> {
+        let cfg_map: std::collections::HashMap<String, ConfigItem> = self.configs.iter().map(|c| (c.id.clone(), c.clone())).collect();
+        logs.as_array().map(|arr| arr.iter().map(|v| {
+            let mut row = PipelineRow::from_value(v);
+            if let Some(c) = cfg_map.get(&row.config_id) {
+                if row.config_name.is_empty() { row.config_name = c.name.clone(); }
+                row.config_group_name = c.group_name.clone();
+                if row.deploy_branch.is_empty() { row.deploy_branch = c.branch.clone(); }
+                row.project_name = self.repos.iter().find(|r| r.id == c.git_repo_id).map(|r| r.name.clone()).unwrap_or_default();
+            }
+            row
+        }).collect()).unwrap_or_default()
+    }
+
+    fn load_config_logs(&mut self, config_id: String, cx: &mut Context<Self>) {
+        let cid_cb = config_id.clone();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(cx, move |core| async move {
+            supertool_core::commands_cicd::get_deploy_logs_core(&core, config_id, Some(50)).await
+        }, move |res, app| {
+            handle.update(app, |this, cx| {
+                if this.selected_config.as_deref() == Some(cid_cb.as_str()) {
+                    if let Ok(v) = res {
+                        let rows = this.enrich_logs(&v);
+                        this.pipelines = rows;
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         cx.notify();
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
-        bridge.request(cx, |core| async move {
+        let selected_hint = self.selected_config.clone();
+        bridge.request(cx, move |core| async move {
             let cfgs = supertool_core::commands_cicd::get_cicd_configs_core(&core).await?;
-            let logs = core.db_read(|conn| {
-                let mut stmt = conn.prepare("SELECT * FROM deploy_logs ORDER BY createdAt DESC LIMIT 100")
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt.query_map([], |r| {
-                    let g = |k: &str| r.get::<_, Option<String>>(k).unwrap_or(None).unwrap_or_default();
-                    Ok(serde_json::json!({
-                        "id": g("id"), "configId": g("configId"), "status": g("status"),
-                        "createdAt": g("createdAt"), "triggeredBy": g("triggeredBy"),
-                        "deployBranch": "", "environment": g("environment"),
-                        "currentStep": "", "progress": r.get::<_, Option<i64>>("progress").unwrap_or(Some(0)).unwrap_or(0),
-                        "errorMessage": g("errorMessage"), "logOutput": g("logOutput"),
-                        "logFilePath": g("logFilePath"), "startTime": g("startTime"),
-                        "endTime": g("endTime"), "artifactPaths": g("artifactPaths"),
-                    }))
-                }).map_err(|e| e.to_string())?;
-                let list: Vec<Value> = rows.filter_map(|r| r.ok()).collect();
-                Ok::<Vec<Value>, String>(list)
-            })??;
-            // 补齐 configName（JOIN cicd_configs，与 get_all_deploy_logs_core 口径一致）
-            let cfg_names: std::collections::HashMap<String, String> = cfgs.as_array().map(|arr| arr.iter()
-                .filter_map(|c| Some((c.get("id")?.as_str()?.to_string(), c.get("name")?.as_str().unwrap_or("").to_string())))
-                .collect()).unwrap_or_default();
-            let logs: Vec<Value> = logs.into_iter().map(|mut l| {
-                let cid = l.get("configId").and_then(Value::as_str).unwrap_or("").to_string();
-                l["configName"] = json!(cfg_names.get(&cid).cloned().unwrap_or_default());
-                if let Some(cid_entry) = cfgs.as_array().and_then(|a| a.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(&cid))) {
-                    l["deployBranch"] = json!(cid_entry.get("deployBranch").and_then(Value::as_str).unwrap_or(""));
-                }
-                l
-            }).collect();
-            Ok((cfgs, logs))
+            let cfg_items: Vec<ConfigItem> = cfgs.as_array().map(|a| a.iter().map(ConfigItem::from_value).collect()).unwrap_or_default();
+            let chosen = selected_hint.or_else(|| cfg_items.iter().max_by(|a, b| a.last_deployed_at.cmp(&b.last_deployed_at)).map(|c| c.id.clone()));
+            let logs = match chosen.clone() {
+                Some(id) => supertool_core::commands_cicd::get_deploy_logs_core(&core, id, Some(50)).await.unwrap_or_else(|_| json!([])),
+                None => json!([]),
+            };
+            Ok((cfgs, logs, chosen))
         }, move |res, app| {
             handle.update(app, |this, cx| {
                 this.loading = false;
                 match res {
-                    Ok((cfgs, logs)) => {
+                    Ok((cfgs, logs, chosen)) => {
                         this.configs = cfgs.as_array().map(|a| a.iter().map(ConfigItem::from_value).collect()).unwrap_or_default();
-                        this.pipelines = logs.iter().map(PipelineRow::from_value).collect();
                         if this.selected_config.is_none() {
-                            this.selected_config = this.configs.first().map(|c| c.id.clone());
-                            if let Some(c) = this.configs.first() { this.selected_branch = c.branch.clone(); }
+                            this.selected_config = chosen.clone();
+                            if let Some(c) = this.selected_config.as_ref().and_then(|id| this.configs.iter().find(|c| &c.id == id)) {
+                                this.selected_branch = c.branch.clone();
+                            }
                         }
-                        this.status = format!("部署配置 {} 个 · 流水线记录 {} 条", this.configs.len(), this.pipelines.len());
+                        let rows = this.enrich_logs(&logs);
+                        this.pipelines = rows;
+                        this.needs_dropdown_sync = true;
+                        if let Some(id) = this.selected_config.clone() {
+                            this.load_deploy_branches(&id, cx);
+                        }
+                        this.status = format!("部署配置 {} 个 · 部署记录 {} 条", this.configs.len(), this.pipelines.len());
                     }
                     Err(e) => this.status = format!("读取 CI/CD 数据失败: {}", e),
                 }
@@ -1175,37 +1218,53 @@ impl CiCdView {
         self.selected_env.clear();
         self.confirm_action = None;
         self.expanded_log = None;
+        self.preflight_results.clear();
+        self.status.clear();
+        self.rolling_back_id = None;
+        self.realtime_scroll = gpui_kit::ScrollHandle::new();
+        self.needs_dropdown_sync = true;
         let Some(cfg) = self.configs.iter().find(|c| c.id == id).cloned() else { cx.notify(); return };
-        self.selected_branch = cfg.branch.clone();
+        self.selected_branch = short_branch_name(&cfg.branch);
         self.load_deploy_branches(&id, cx);
+        self.load_config_logs(id, cx);
         cx.notify();
-        // 选中配置时加载其结构化步骤日志（按需，不轮询）
-        let handle = cx.entity().clone();
-        let bridge = self.bridge.clone();
-        bridge.request(cx, move |core| async move {
-            let logs = supertool_core::commands_cicd::get_deploy_logs_core(&core, id.clone(), Some(20)).await?;
-            let mut steps = std::collections::HashMap::new();
-            if let Some(arr) = logs.as_array() {
-                for l in arr.iter().take(3) {
-                    if let Some(lid) = l.get("id").and_then(Value::as_str) {
-                        if let Ok(s) = supertool_core::commands_cicd::get_deploy_step_logs_core(&core, lid.to_string()).await {
-                            steps.insert(lid.to_string(), parse_step_logs(&s));
-                        }
-                    }
-                }
-            }
-            Ok(steps)
-        }, move |res, app| {
-            handle.update(app, |this, cx| {
-                if let Ok(steps) = res { this.step_logs.extend(steps); }
-                cx.notify();
-            });
-        });
     }
 
     fn selected_item(&self) -> Option<ConfigItem> {
         let id = self.selected_config.as_ref()?;
         self.configs.iter().find(|c| &c.id == id).cloned()
+    }
+
+    fn selected_state(&self) -> Option<&PipelineState> {
+        self.selected_config.as_ref().and_then(|id| self.deploy_states.get(id))
+    }
+
+    fn server_info_text(&self, cfg: &ConfigItem) -> String {
+        let parsed: Result<Vec<Value>, _> = serde_json::from_str(&cfg.servers_json);
+        let Ok(arr) = parsed else { return "未配置".into(); };
+        let names: Vec<String> = arr.iter().filter_map(|v| {
+            let sid = v.get("serverId").and_then(Value::as_str)?;
+            if let Some(s) = self.servers.iter().find(|s| s.id == sid) {
+                let group_tag = if s.group.is_empty() { String::new() } else {
+                    self.server_group_names.get(&s.group).map(|g| format!(" [{}]", g.rsplit(" → ").next().unwrap_or(g))).unwrap_or_default()
+                };
+                Some(format!("{}{} ({}:{})", s.name, group_tag, s.host, s.port))
+            } else {
+                v.get("label").and_then(Value::as_str).map(str::to_string).or_else(|| Some(sid.to_string()))
+            }
+        }).collect();
+        if names.is_empty() { "未配置".into() } else { names.join(", ") }
+    }
+
+    fn build_tool_name(tool: &str) -> &'static str {
+        match tool {
+            "maven" => "Maven",
+            "npm" => "npm",
+            "pnpm" => "pnpm",
+            "yarn" => "Yarn",
+            "gradle" => "Gradle",
+            _ => "未设置",
+        }
     }
 
     fn start_polling_events(&mut self, rx: tokio::sync::mpsc::UnboundedReceiver<Value>, cx: &mut Context<Self>) {
@@ -1220,21 +1279,63 @@ impl CiCdView {
                 app.update(|cx| {
                     handle.update(cx, |this, cx| {
                         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                        let cid = ev.get("configId").and_then(Value::as_str).map(str::to_string)
+                            .unwrap_or_else(|| this.selected_config.clone().unwrap_or_default());
+                        if cid.is_empty() { return; }
                         match kind.as_str() {
                             "progress" => {
-                                this.deploy_state.running = true;
-                                if let Some(fields) = ev.get("fields") { apply_progress_event(&mut this.deploy_state, fields, 500); }
-                                if let Some(lid) = ev.get("deployLogId").and_then(Value::as_str) { this.deploy_state.deploy_log_id = lid.to_string(); }
+                                let follow = {
+                                    let h = &this.realtime_scroll;
+                                    let max_off = h.max_offset().y;
+                                    max_off <= px(0.) || (-h.offset().y) >= (max_off - px(8.))
+                                };
+                                let st = this.deploy_states.entry(cid.clone()).or_default();
+                                st.running = true;
+                                if let Some(fields) = ev.get("fields") { apply_progress_event(st, fields, 500); }
+                                if let Some(lid) = ev.get("deployLogId").and_then(Value::as_str) {
+                                    if !lid.is_empty() { st.deploy_log_id = lid.to_string(); }
+                                }
+                                if this.selected_config.as_deref() == Some(cid.as_str()) && follow {
+                                    this.realtime_scroll.scroll_to_bottom();
+                                }
                             }
                             "log_id" => {
-                                this.deploy_state.running = true;
-                                if let Some(lid) = ev.get("deployLogId").and_then(Value::as_str) { this.deploy_state.deploy_log_id = lid.to_string(); }
+                                let st = this.deploy_states.entry(cid.clone()).or_default();
+                                st.running = true;
+                                if let Some(lid) = ev.get("deployLogId").and_then(Value::as_str) {
+                                    if !lid.is_empty() { st.deploy_log_id = lid.to_string(); }
+                                }
                             }
                             "notification" => {
-                                this.deploy_state.running = false;
-                                this.deploy_state.queued = false;
-                                if let Some(s) = ev.get("success").and_then(Value::as_bool) {
-                                    this.status = if s { "部署完成 ✓".into() } else { "部署失败，请查看实时日志".into() };
+                                let data = ev.get("data").cloned().unwrap_or_else(|| ev.clone());
+                                let success = data.get("success").and_then(Value::as_bool).unwrap_or(false);
+                                let cancelled = data.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
+                                let error = data.get("error").and_then(Value::as_str).unwrap_or("").to_string();
+                                let st = this.deploy_states.entry(cid.clone()).or_default();
+                                st.running = false;
+                                st.queued = false;
+                                if let Some(lid) = ev.get("deployLogId").and_then(Value::as_str) {
+                                    if !lid.is_empty() && lid != "null" { st.deploy_log_id = lid.to_string(); }
+                                }
+                                if cancelled {
+                                    st.current_step = "⏹️ 部署已取消".into();
+                                    this.status = "部署已取消".into();
+                                } else if success {
+                                    st.progress = 100;
+                                    st.current_step = "部署成功！".into();
+                                    st.push_line(LogLine {
+                                        time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                                        stage: "deploy".into(), message: "✅ 部署成功完成".into(), error: false,
+                                    }, 500);
+                                    this.status = "部署完成 ✓".into();
+                                } else {
+                                    let msg = if error.is_empty() { "未知错误".to_string() } else { error };
+                                    st.push_line(LogLine {
+                                        time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                                        stage: "error".into(), message: format!("❌ 部署失败: {}", msg), error: true,
+                                    }, 500);
+                                    st.current_step = format!("部署失败: {}", msg);
+                                    this.status = format!("部署失败: {}", msg);
                                 }
                                 let h = handle.clone();
                                 cx.defer(move |app| { h.update(app, |v, cx| v.reload(cx)); });
@@ -1248,63 +1349,161 @@ impl CiCdView {
         }).detach();
     }
 
-    pub fn run_preflight(&mut self, cx: &mut Context<Self>) {
-        let Some(cfg) = self.selected_item() else { return };
-        let mut results: Vec<(String, bool, String)> = Vec::new();
-        results.push(("部署配置".to_string(), !cfg.name.is_empty(), if cfg.name.is_empty() { "未命名配置".into() } else { cfg.display_name().to_string() }));
-        results.push(("目标服务器".to_string(), cfg.server_count > 0, format!("{} 台服务器", cfg.server_count)));
-        results.push(("分支".to_string(), !cfg.branch.is_empty(), cfg.branch.clone()));
-        self.preflight_results = results;
-        self.status = "部署预检完成（仅本地配置检查，未连接远端）".into();
+    fn run_preflight_inner(&mut self, config_id: String, deploy_if_pass: bool, cx: &mut Context<Self>) {
+        if self.preflight_running { return; }
+        self.preflight_running = true;
+        self.preflight_results.clear();
+        self.status = "正在执行部署预检…".into();
         cx.notify();
+        let cid_cb = config_id.clone();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(cx, move |core| async move {
+            preflight_checks_core(&core, config_id.clone()).await
+        }, move |res, app| {
+            handle.update(app, |this, cx| {
+                this.preflight_running = false;
+                let results = match res {
+                    Ok(r) => r,
+                    Err(e) => vec![("预检执行".to_string(), false, e)],
+                };
+                let passed = results.iter().all(|r| r.1);
+                let failed_count = results.iter().filter(|r| !r.1).count();
+                this.preflight_results = results;
+                if deploy_if_pass {
+                    if passed {
+                        this.trigger_deploy_now(cid_cb.clone(), cx);
+                    } else {
+                        this.confirm_action = Some(("preflight".into(), cid_cb.clone()));
+                        this.status = format!("部署预检未通过（{} 项失败），请确认是否继续部署", failed_count);
+                        cx.notify();
+                    }
+                } else {
+                    this.status = if passed { "部署预检全部通过 ✅".into() } else { format!("部署预检未通过（{} 项失败）", failed_count) };
+                    cx.notify();
+                }
+            });
+        });
     }
 
-    pub fn trigger_deploy(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        let Some(cfg) = self.selected_item() else { return };
-        if cfg.requires_approval && !confirmed {
+    pub fn run_preflight(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.selected_item() else {
+            self.status = "请先选择配置".into();
+            cx.notify();
+            return;
+        };
+        self.run_preflight_inner(cfg.id, false, cx);
+    }
+
+    /// 点击「开始部署 / 审核部署 / 部署中...」入口。
+    pub fn start_deploy_click(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.selected_item() else {
+            self.status = "请先选择配置".into();
+            cx.notify();
+            return;
+        };
+        if self.deploy_states.get(&cfg.id).map(|s| s.running).unwrap_or(false) { return; }
+        if cfg.requires_approval {
             self.confirm_action = Some(("approve".into(), cfg.id.clone()));
             cx.notify();
             return;
         }
+        self.run_preflight_inner(cfg.id, true, cx);
+    }
+
+    pub fn trigger_deploy(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        let Some(cfg) = self.selected_item() else { return; };
         self.confirm_action = None;
-        self.deploy_state = PipelineState { running: true, ..Default::default() };
-        self.deploy_state.push_line(LogLine {
+        if confirmed || !cfg.requires_approval {
+            if confirmed { self.run_preflight_inner(cfg.id, true, cx); }
+            else { self.start_deploy_click(cx); }
+        } else {
+            self.start_deploy_click(cx);
+        }
+    }
+
+    fn trigger_deploy_now(&mut self, config_id: String, cx: &mut Context<Self>) {
+        let Some(cfg) = self.configs.iter().find(|c| c.id == config_id).cloned() else { return; };
+        if self.deploy_states.get(&config_id).map(|s| s.running).unwrap_or(false) { return; }
+        let env = self.selected_env.clone();
+        let branch = short_branch_name(&self.selected_branch);
+        let current_step = if env.is_empty() { "开始部署...".to_string() } else { format!("开始部署（{}）...", env) };
+        let start_msg = if env.is_empty() { "部署任务已启动".to_string() } else { format!("部署任务已启动（环境：{}）", env) };
+        let mut st = PipelineState {
+            running: true, queued: false, progress: 0, stage: "deploy".into(),
+            current_step: current_step.clone(), deploy_log_id: String::new(), logs: Vec::new(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            environment: env.clone(), branch: branch.clone(),
+        };
+        st.push_line(LogLine {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
-            stage: "deploy".into(), message: format!("开始部署 {}（分支 {}）", cfg.display_name(), self.selected_branch), error: false,
+            stage: "deploy".into(), message: start_msg, error: false,
         }, 500);
+        self.deploy_states.insert(config_id.clone(), st);
+        self.realtime_scroll = gpui_kit::ScrollHandle::new();
+        self.realtime_scroll.scroll_to_bottom();
+        self.confirm_action = None;
         self.status = format!("部署已提交：{}（事件驱动日志流）", cfg.display_name());
         cx.notify();
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
-        let config_id = cfg.id.clone();
-        let branch = if self.selected_branch.is_empty() { None } else { Some(self.selected_branch.clone()) };
-        let env = if self.selected_env.is_empty() { None } else { Some(self.selected_env.clone()) };
+        let cid_async = config_id.clone();
+        let cid_log = config_id.clone();
+        let cid_notif = config_id.clone();
+        let cid_err = config_id.clone();
+        let branch_opt = if branch.is_empty() { None } else { Some(branch.clone()) };
+        let env_opt = if env.is_empty() { None } else { Some(env.clone()) };
+        let confirmed = if cfg.requires_approval { Some(true) } else { None };
         self.start_polling_events(rx, cx);
-
-        let tx_prog = tx.clone();
-        let tx_id = tx.clone();
-        let tx_done = tx.clone();
         bridge.request(cx, move |core| async move {
+            let tx_prog = tx.clone();
+            let tx_log = tx.clone();
+            let tx_notif = tx.clone();
             let sink = supertool_core::commands_cicd::DeploySink {
-                progress: Some(Arc::new(move |deploy_id: &str, config_id: &str, fields: Value| {
-                    let _ = tx_prog.send(json!({"kind":"progress","deployLogId":deploy_id,"configId":config_id,"fields":fields}));
+                progress: Some(Arc::new(move |deploy_id: &str, ev_cid: &str, fields: Value| {
+                    let cid = if ev_cid.is_empty() { cid_async.clone() } else { ev_cid.to_string() };
+                    let _ = tx_prog.send(json!({"kind":"progress","deployLogId":deploy_id,"configId":cid,"fields":fields}));
                 })),
                 log_id_created: Some(Arc::new(move |deploy_id: &str| {
-                    let _ = tx_id.send(json!({"kind":"log_id","deployLogId":deploy_id}));
+                    let _ = tx_log.send(json!({"kind":"log_id","deployLogId":deploy_id,"configId":cid_log.clone()}));
                 })),
                 notification: Some(Arc::new(move |n: Value| {
-                    let _ = tx_done.send(json!({"kind":"notification","success":n.get("success").and_then(Value::as_bool).unwrap_or(false)}));
+                    let _ = tx_notif.send(json!({
+                        "kind":"notification","configId":cid_notif.clone(),
+                        "deployLogId": n.get("deployLogId").cloned().unwrap_or(Value::Null),
+                        "data": n
+                    }));
                 })),
                 tray_notify: None,
             };
-            supertool_core::commands_cicd::deploy_core(&core, config_id, Some(true), branch, env, sink).await
+            supertool_core::commands_cicd::deploy_core(&core, config_id, confirmed, branch_opt, env_opt, sink).await
         }, move |res, app| {
-            if let Err(e) = res {
+            let failure: Option<String> = match res {
+                Err(e) => Some(e),
+                Ok(v) => {
+                    if v.get("success").and_then(Value::as_bool) == Some(false) {
+                        Some(v.get("message").and_then(Value::as_str).unwrap_or("部署启动失败").to_string())
+                    } else { None }
+                }
+            };
+            if let Some(e) = failure {
                 handle.update(app, |this, cx| {
-                    this.deploy_state.running = false;
-                    this.status = format!("部署启动失败: {}", e);
+                    let st = this.deploy_states.entry(cid_err.clone()).or_default();
+                    let had_success_banner = st.progress >= 100 || st.current_step.contains("部署成功");
+                    if st.running || had_success_banner {
+                        st.running = false;
+                        st.queued = false;
+                        if st.progress >= 100 { st.progress = 0; }
+                        st.push_line(LogLine {
+                            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                            stage: "error".into(), message: format!("❌ 部署异常: {}", e), error: true,
+                        }, 500);
+                        st.current_step = format!("部署失败: {}", e);
+                    }
+                    this.status = format!("部署失败: {}", e);
+                    this.reload(cx);
                     cx.notify();
                 });
             }
@@ -1319,23 +1518,87 @@ impl CiCdView {
             supertool_core::commands_cicd::cancel_deploy_core(&core, deploy_id).await
         }, move |res, app| {
             handle.update(app, |this, cx| {
-                this.deploy_state.running = false;
-                this.status = match res { Ok(_) => "部署已取消".into(), Err(e) => format!("取消失败: {}", e) };
-                this.reload(cx);
+                let cid = this.selected_config.clone().unwrap_or_default();
+                match res {
+                    Ok(_) => {
+                        if let Some(st) = this.deploy_states.get_mut(&cid) {
+                            st.running = false;
+                            st.queued = false;
+                            st.current_step = "⏹️ 部署已取消".into();
+                            st.push_line(LogLine {
+                                time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                                stage: "info".into(), message: "⏹️ 部署取消请求已发送".into(), error: false,
+                            }, 500);
+                        }
+                        this.status = "部署取消请求已发送".into();
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.status = format!("取消失败: {}", e);
+                        cx.notify();
+                    }
+                }
             });
         });
     }
 
     pub fn rollback_deploy(&mut self, config_id: String, log_id: String, cx: &mut Context<Self>) {
         self.confirm_action = None;
+        self.rolling_back_id = Some(log_id.clone());
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
         bridge.request(cx, move |core| async move {
             supertool_core::commands_cicd::rollback_core(&core, config_id, log_id).await
         }, move |res, app| {
             handle.update(app, |this, cx| {
+                this.rolling_back_id = None;
                 this.status = match res { Ok(_) => "回滚完成".into(), Err(e) => format!("回滚失败: {}", e) };
                 this.reload(cx);
+                cx.notify();
+            });
+        });
+    }
+
+    pub fn clear_realtime_logs(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_config.clone() {
+            if let Some(st) = self.deploy_states.get_mut(&id) {
+                st.logs.clear();
+            }
+            self.realtime_scroll = gpui_kit::ScrollHandle::new();
+        }
+        cx.notify();
+    }
+
+    fn load_log_content(&mut self, log_id: String, file_path: String, cx: &mut Context<Self>) {
+        if file_path.trim().is_empty() || self.loaded_log_content.contains_key(&log_id) || self.loading_log_ids.contains(&log_id) {
+            return;
+        }
+        self.loading_log_ids.insert(log_id.clone());
+        let lid_cb = log_id.clone();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(cx, move |_core| async move {
+            supertool_core::commands_cicd::read_log_file_core(file_path).await
+        }, move |res, app| {
+            handle.update(app, |this, cx| {
+                this.loading_log_ids.remove(&lid_cb);
+                match res {
+                    Ok(v) if v.get("success").and_then(Value::as_bool).unwrap_or(false) => {
+                        let content = v.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+                        if this.loaded_log_content.len() >= 3 {
+                            if let Some(first) = this.loaded_log_content.keys().next().cloned() {
+                                this.loaded_log_content.remove(&first);
+                            }
+                        }
+                        this.loaded_log_content.insert(lid_cb.clone(), content);
+                    }
+                    Ok(v) => {
+                        let msg = v.get("error").and_then(Value::as_str).unwrap_or("未知错误").to_string();
+                        this.status = format!("读取日志失败: {}", msg);
+                    }
+                    Err(e) => { this.status = format!("读取日志失败: {}", e); }
+                }
+                cx.notify();
             });
         });
     }
@@ -1343,12 +1606,14 @@ impl CiCdView {
     fn toggle_log_details(&mut self, id: String, cx: &mut Context<Self>) {
         self.expanded_log = if self.expanded_log.as_deref() == Some(&id) { None } else { Some(id.clone()) };
         cx.notify();
-        if !self.step_logs.contains_key(&id) {
+        if self.expanded_log.is_none() { return; }
+        if !id.starts_with("running-") && !self.step_logs.contains_key(&id) {
             let id_cb = id.clone();
+            let id_core = id.clone();
             let handle = cx.entity().clone();
             let bridge = self.bridge.clone();
             bridge.request(cx, move |core| async move {
-                supertool_core::commands_cicd::get_deploy_step_logs_core(&core, id).await
+                supertool_core::commands_cicd::get_deploy_step_logs_core(&core, id_core).await
             }, move |res, app| {
                 handle.update(app, |this, cx| {
                     if let Ok(v) = res { this.step_logs.insert(id_cb.clone(), parse_step_logs(&v)); }
@@ -1356,25 +1621,11 @@ impl CiCdView {
                 });
             });
         }
-    }
-
-    pub fn demo_trigger_local(&mut self, cx: &mut Context<Self>) {
-        self.deploy_state.running = true;
-        self.deploy_state.progress = 0;
-        let lines = [
-            ("git", "同步本地测试仓库代码..."), ("maven", "mvn -T 1 -Dmaven.build.cache.enabled=false package"),
-            ("collect", "收集构建产物 demo-service.jar"), ("ssh", "上传到本地回环测试目标 127.0.0.1"),
-            ("health", "健康检查通过"), ("info", "部署完成（仅本地 mock 演示，未连接任何生产服务器）"),
-        ];
-        for (i, (stage, msg)) in lines.iter().enumerate() {
-            self.deploy_state.push_line(LogLine {
-                time: format!("00:00:0{}", i), stage: stage.to_string(), message: msg.to_string(), error: false,
-            }, 500);
+        if let Some(p) = self.pipelines.iter().find(|p| p.id == id).cloned() {
+            if !p.log_file_path.trim().is_empty() {
+                self.load_log_content(id, p.log_file_path, cx);
+            }
         }
-        self.deploy_state.progress = 100;
-        self.deploy_state.current_step = "部署完成".into();
-        self.status = "本地 mock 流水线演示完成（事件驱动，无轮询）".into();
-        cx.notify();
     }
 
     pub fn has_switch_repo_modal(&self) -> bool { self.confirm_switch_repo }
@@ -1520,29 +1771,26 @@ impl Render for CiCdView {
         let status = self.status.clone();
         let tab = self.tab;
         let groups = group_configs(&self.configs, &self.config_query);
-        let mut visible = filter_pipelines(&self.pipelines, self.status_filter, &self.pipeline_query);
-        if let Some(cid) = &self.selected_config {
-            visible.retain(|p| p.config_id == *cid);
-        }
         let active_cfg = self.selected_item();
         let sidebar_collapsed = self.sidebar_collapsed;
 
         let top_tabs = h_flex().id("cicd-top-tabs").gap_1().items_center().px_2()
+            .bg(super::ui_style::page_bg())
             .border_b_1().border_color(super::ui_style::border_c())
             .child({
                 let h = this.clone();
-                h_flex().gap_2().items_center().px_4().py_2().id("cicd-tab-deploy")
-                    .border_b_2().border_color(if tab == CiCdTab::Deploy { super::ui_style::color(0x5fc8f5) } else { super::ui_style::border_c() })
+                h_flex().gap_2().items_center().px(px(16.)).py(px(8.)).id("cicd-tab-deploy")
+                    .border_b_2().border_color(if tab == CiCdTab::Deploy { super::ui_style::primary_c() } else { super::ui_style::border_c() })
                     .child(tabler_icon("rocket", 15.))
-                    .child(Label::new("一键部署").text_sm().text_color(if tab == CiCdTab::Deploy { super::ui_style::color(0x5fc8f5) } else { super::ui_style::muted_c() }))
+                    .child(Label::new("一键部署").text_sm().text_color(if tab == CiCdTab::Deploy { super::ui_style::primary_c() } else { super::ui_style::muted_c() }))
                     .on_click(move |_, _, app| { let _ = h.update(app, |v, cx| { v.ensure_loaded(cx); v.tab = CiCdTab::Deploy; cx.notify(); }); })
             })
             .child({
                 let h = this.clone();
-                h_flex().gap_2().items_center().px_4().py_2().id("cicd-tab-config")
-                    .border_b_2().border_color(if tab == CiCdTab::Config { super::ui_style::color(0x5fc8f5) } else { super::ui_style::border_c() })
+                h_flex().gap_2().items_center().px(px(16.)).py(px(8.)).id("cicd-tab-config")
+                    .border_b_2().border_color(if tab == CiCdTab::Config { super::ui_style::primary_c() } else { super::ui_style::border_c() })
                     .child(tabler_icon("settings", 15.))
-                    .child(Label::new("部署配置").text_sm().text_color(if tab == CiCdTab::Config { super::ui_style::color(0x5fc8f5) } else { super::ui_style::muted_c() }))
+                    .child(Label::new("部署配置").text_sm().text_color(if tab == CiCdTab::Config { super::ui_style::primary_c() } else { super::ui_style::muted_c() }))
                     .on_click(move |_, _, app| { let _ = h.update(app, |v, cx| { v.ensure_loaded(cx); v.tab = CiCdTab::Config; cx.notify(); }); })
             });
 
@@ -1595,11 +1843,12 @@ impl Render for CiCdView {
                         node = node.child(
                             h_flex().id(ElementId::Name(format!("cicd-cfg-leaf-{}-{}", gi, c.id).into()))
                                 .gap_2().items_center().px_2().py_1().pl(px(10. + (*depth as f32 * 10.))).rounded(px(4.)).bg(bg)
-                                .child(Label::new(c.display_name().to_string()).text_xs().text_color(super::ui_style::text_c()).flex_1())
-                                .child(Label::new(c.branch.clone()).text_xs().text_color(super::ui_style::muted_c()))
-                                .child(Label::new(format!("{}台", c.server_count)).text_xs().text_color(super::ui_style::muted_c()))
+                                .child(Label::new(c.display_name().to_string()).text_xs().text_color(if selected { super::ui_style::primary_c() } else { super::ui_style::text_c() }).flex_1().overflow_hidden())
+                                .child(div().px(px(5.)).py(px(1.)).rounded(px(3.)).bg(if selected { tinted(0x5fc8f5, 0.18) } else { tinted(0x8b99ad, 0.12) })
+                                    .child(Label::new(if c.branch.is_empty() { "main".to_string() } else { c.branch.clone() }).text_size(px(10.)).text_color(if selected { super::ui_style::primary_c() } else { super::ui_style::muted_c() })))
+                                .child(Label::new(format!("· {}台", c.server_count)).text_size(px(11.)).text_color(super::ui_style::muted_c()))
                                 .when(!c.last_deployed_at.is_empty(), |q| q.child(Label::new("✓").text_xs().text_color(color(0x10b981))))
-                                .when(c.requires_approval, |q| q.child(tabler_icon("lock", 12.)))
+                                .when(c.requires_approval, |q| q.child(tabler_icon("mfa", 12.)))
                                 .child({
                                     let id = c.id.clone(); let h = this.clone();
                                     Button::new(ElementId::Name(format!("cicd-cfg-copy-{}-{}", gi, c.id).into())).ghost().xsmall().label("⧉")
@@ -1654,28 +1903,41 @@ impl Render for CiCdView {
                 .into_any_element()
         };
 
-        let deploy_tree = groups.iter().enumerate().map(|(gi, (gname, depth, count, items))| {
+        let mut deploy_groups: Vec<(String, Vec<ConfigItem>)> = Vec::new();
+        let mut sorted_cfgs: Vec<ConfigItem> = self.configs.clone();
+        sorted_cfgs.sort_by(|a, b| b.last_deployed_at.cmp(&a.last_deployed_at));
+        for c in sorted_cfgs {
+            if let Some((_, list)) = deploy_groups.iter_mut().find(|(g, _)| *g == c.group_name) {
+                list.push(c);
+            } else {
+                deploy_groups.push((c.group_name.clone(), vec![c]));
+            }
+        }
+        let deploy_tree = deploy_groups.iter().enumerate().map(|(gi, (gname, items))| {
             let collapsed = self.collapsed_groups.contains(gname);
             let gkey = gname.clone();
-            let mut node = v_flex().id(ElementId::Name(format!("cicd-dp-group-{}", gi).into())).gap_1()
+            let mut node = v_flex().id(ElementId::Name(format!("cicd-dp-group-{}", gi).into())).gap_0p5()
                 .child(h_flex().id(ElementId::Name(format!("cicd-dp-group-head-{}", gi).into()))
-                    .gap_2().items_center().px_2().py_1().rounded(px(4.)).bg(super::ui_style::card_bg())
+                    .gap_1().items_center().px(px(10.)).py(px(8.)).rounded(px(4.)).bg(tinted(0x8b99ad, 0.08))
                     .child(Label::new(if collapsed { "▸" } else { "▾" }).text_xs().text_color(super::ui_style::muted_c()))
-                    .child(Label::new(gname.rsplit('/').next().unwrap_or(&gname).to_string()).text_xs().text_color(super::ui_style::text_c()).flex_1())
-                    .child(Label::new(count.to_string()).text_xs().text_color(super::ui_style::muted_c()))
+                    .child(Label::new(gname.clone()).text_xs().text_color(super::ui_style::text_c()).flex_1())
+                    .child(Label::new(items.len().to_string()).text_xs().text_color(super::ui_style::muted_c()))
                     .on_click(cx.listener(move |v, _, _, cx| { let g = gkey.clone(); v.toggle_group_tree(g, cx); })));
             if !collapsed {
                 for c in items {
                     let cid = c.id.clone();
                     let selected = self.selected_config.as_deref() == Some(c.id.as_str());
-                    let bg = if selected { tinted_hex(0x5fc8f5, 0.16) } else { super::ui_style::card_bg() };
+                    let bg = if selected { tinted_hex(0x5fc8f5, 0.12) } else { tinted(0x000000, 0.0) };
+                    let name_c = if selected { super::ui_style::primary_c() } else { super::ui_style::text_c() };
                     node = node.child(
                         h_flex().id(ElementId::Name(format!("cicd-dp-cfg-{}-{}", gi, c.id).into()))
-                            .gap_2().items_center().px_2().py_1().pl(px(10. + (*depth as f32 * 8.))).rounded(px(4.)).bg(bg)
-                            .child(Label::new(c.display_name().to_string()).text_xs().text_color(super::ui_style::text_c()).flex_1())
-                            .child(Label::new(c.branch.clone()).text_xs().text_color(super::ui_style::muted_c()))
-                            .child(Label::new(format!("{}台", c.server_count)).text_xs().text_color(super::ui_style::muted_c()))
-                            .when(!c.last_deployed_at.is_empty(), |q| q.child(Label::new("✓").text_xs().text_color(color(0x10b981))))
+                            .gap_2().items_center().px(px(10.)).pl(px(28.)).py(px(6.)).rounded(px(4.)).bg(bg)
+                            .child(Label::new(c.display_name().to_string()).text_xs().text_color(name_c).flex_1().overflow_hidden())
+                            .child(div().px(px(5.)).py(px(1.)).rounded(px(3.)).bg(tinted(0x8b99ad, 0.14))
+                                .child(Label::new(if c.branch.is_empty() { "main".to_string() } else { c.branch.clone() }).text_size(px(10.)).text_color(super::ui_style::muted_c())))
+                            .child(Label::new(format!("· {}台", c.server_count)).text_size(px(11.)).text_color(super::ui_style::muted_c()))
+                            .when(!c.last_deployed_at.is_empty(), |q| q.child(Label::new("✓").text_xs().text_color(ci_tone(0x10b981))))
+                            .when(c.requires_approval, |q| q.child(tabler_icon("mfa", 12.)))
                             .on_click(cx.listener(move |v, _, _, cx| v.select_config(cid.clone(), cx))),
                     );
                 }
@@ -1683,7 +1945,7 @@ impl Render for CiCdView {
             node
         }).collect::<Vec<_>>();
 
-        let root = v_flex().size_full().relative().bg(super::ui_style::page_bg())
+        let root = v_flex().size_full().min_h_0().relative().bg(super::ui_style::page_bg())
             .child(top_tabs)
             .when(tab == CiCdTab::Config, |p| p.child(
                 h_flex().id("cicd-config-main").flex_1().min_h_0().items_start()
@@ -1701,66 +1963,155 @@ impl Render for CiCdView {
                         None,
                     ))
                     .child(
-                        h_flex().id("cicd-deploy-main").gap_4().flex_1().min_h_0().items_start()
-                            .child(
-                                v_flex().id("cicd-dp-left").w(px(340.)).gap_3()
-                                    .child(card("cicd-dp-config-tree").flex().flex_col().gap_2()
+                        h_flex().id("cicd-deploy-main").gap_4().flex_1().min_h_0().h_full().items_stretch()
+                            .child({
+                                let selected_running = self.selected_config.as_ref()
+                                    .and_then(|id| self.deploy_states.get(id))
+                                    .map(|s| s.running).unwrap_or(false);
+                                let can_preflight = !selected_running && !self.preflight_running && active_cfg.is_some();
+                                let can_start = !selected_running && active_cfg.is_some();
+                                let preflight_label = if self.preflight_running { "预检中..." } else { "部署预检" };
+                                let start_label = if selected_running { "部署中..." }
+                                    else if active_cfg.as_ref().map(|c| c.requires_approval).unwrap_or(false) { "审核部署" }
+                                    else { "开始部署" };
+                                let mut pf_btn = secondary_btn("cicd-preflight").label(preflight_label).flex_1();
+                                if !can_preflight { pf_btn = pf_btn.bg(tinted(0x8b99ad, 0.10)).text_color(super::ui_style::muted_c()); }
+                                let mut go_btn = if active_cfg.as_ref().map(|c| c.requires_approval).unwrap_or(false) {
+                                    primary_btn("cicd-trigger").label(start_label).flex_1()
+                                        .bg(ci_tone(0xf59e0b)).text_color(color(0xffffff))
+                                } else {
+                                    primary_btn("cicd-trigger").label(start_label).flex_1()
+                                };
+                                if !can_start { go_btn = go_btn.bg(tinted(0x8b99ad, 0.16)).text_color(super::ui_style::muted_c()); }
+                                let left = v_flex().id("cicd-dp-left").w(px(340.)).h_full().min_h_0().gap_3()
+                                    .child(card("cicd-dp-config-tree").flex_1().min_h_0().flex().flex_col().gap_2()
                                         .child(Label::new("选择部署配置").text_sm().text_color(super::ui_style::text_c()))
-                                        .child(Input::new(&self.config_query_input).w_full())
-                                        .when(groups.is_empty(), |q| q.child(
+                                        .when(deploy_groups.is_empty(), |q| q.child(
                                             div().id("cicd-dp-empty").py_6().flex().flex_col().items_center().gap_2()
-                                                .child(Label::new(if self.loading { "加载中…" } else { "暂无 CI/CD 配置" }).text_xs().text_color(super::ui_style::muted_c()))
-                                                .child(secondary_btn("cicd-dp-goto-cfg").xsmall().label("去创建配置")
+                                                .child(Label::new(if self.loading { "加载中…" } else { "请先在 CI/CD 配置页面创建部署配置" }).text_xs().text_color(super::ui_style::muted_c()))
+                                                .child(secondary_btn("cicd-dp-goto-cfg").xsmall().label("前往配置页面")
                                                     .on_click(cx.listener(|v, _, _, cx| { v.tab = CiCdTab::Config; cx.notify(); }))),
                                         ))
-                                        .children(deploy_tree))
-                                    .when_some(active_cfg.clone(), |q, cfg| q.child(
-                                        card("cicd-dp-actions").flex().gap_2()
-                                            .child(secondary_btn("cicd-preflight").label("部署预检")
-                                                .on_click(cx.listener(|v, _, _, cx| v.run_preflight(cx))))
-                                            .child(primary_btn("cicd-trigger").label(if cfg.requires_approval { "审核部署" } else { "开始部署" })
-                                                .on_click(cx.listener(|v, _, _, cx| v.trigger_deploy(false, cx)))),
-                                    )),
-                            )
-                            .child(self.render_deploy_right(cx, visible)),
+                                        .child(div().id("cicd-dp-tree-scroll").flex_1().min_h_0().overflow_y_scrollbar()
+                                            .border_1().border_color(super::ui_style::border_c()).rounded(px(6.))
+                                            .bg(super::ui_style::surface_alt_c())
+                                            .children(deploy_tree)));
+                                let left = if active_cfg.is_some() {
+                                    left.child(
+                                        card("cicd-dp-actions").flex_shrink_0().flex().gap_2()
+                                            .child(pf_btn.on_click(cx.listener(|v, _, _, cx| {
+                                                let running = v.selected_config.as_ref().and_then(|id| v.deploy_states.get(id)).map(|s| s.running).unwrap_or(false);
+                                                if !running && !v.preflight_running && v.selected_config.is_some() { v.run_preflight(cx); }
+                                            })))
+                                            .child(go_btn.on_click(cx.listener(|v, _, _, cx| {
+                                                let running = v.selected_config.as_ref().and_then(|id| v.deploy_states.get(id)).map(|s| s.running).unwrap_or(false);
+                                                if !running { v.start_deploy_click(cx); }
+                                            }))),
+                                    )
+                                } else { left };
+                                left.into_any_element()
+                            })
+                            .child(self.render_deploy_right(cx)),
                     ),
             ))
             .child(Label::new(status).text_xs().text_color(super::ui_style::muted_c()).px_3().pb_2());
 
         let mut root_el = root;
         if let Some((action, id)) = self.confirm_action.clone() {
-            let title = match action.as_str() {
-                "approve" => format!("确认审核并部署 {}？", id),
-                "cancel" => format!("确认取消部署 {}？", id),
-                "retry" => format!("确认重新部署配置 {}？（请确认目标为测试环境）", id),
-                _ => format!("确认回滚部署 {}？此操作会覆盖当前线上版本", id),
+            // 回滚动作传的是部署日志 id，必须先经日志找到 configId 再判断 requiresApproval；
+            // 其余动作（approve/cancel/preflight/retry）的 id 才是配置 id。
+            let rollback_log = if action == "rollback" { self.pipelines.iter().find(|p| p.id == id).cloned() } else { None };
+            let rollback_cfg_id = rollback_log.as_ref().map(|p| p.config_id.clone())
+                .filter(|c| !c.is_empty())
+                .or_else(|| self.selected_config.clone());
+            let cfg_opt = if action == "rollback" {
+                rollback_cfg_id.as_deref().and_then(|cid| self.configs.iter().find(|c| c.id == cid))
+            } else {
+                self.configs.iter().find(|c| c.id == id)
+            };
+            let cfg_name = cfg_opt.map(|c| c.display_name().to_string()).unwrap_or_else(|| {
+                if action == "rollback" {
+                    rollback_log.as_ref().map(|p| p.config_name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone())
+                } else { id.clone() }
+            });
+            let requires_approval = cfg_opt.map(|c| c.requires_approval).unwrap_or(false);
+            let rollback_approval = action == "rollback" && requires_approval;
+            let (title, subtitle, body_text, confirm_label): (String, Option<&str>, String, &str) = match action.as_str() {
+                "approve" => ("审核确认".into(), Some("此配置已开启部署审核"),
+                    format!("配置「{}」开启了审核模式。\n请确认你已准备好部署，是否继续？", cfg_name), "确认部署"),
+                "preflight" => ("预检未通过".into(), None,
+                    format!("配置「{}」的部署预检未通过，是否继续部署？", cfg_name), "继续部署"),
+                "cancel" => ("确认取消部署".into(), None, "确定要取消当前部署吗？".into(), "确认取消"),
+                "retry" => ("确认重新部署".into(), None, format!("确认重新部署配置「{}」？", cfg_name), "确认部署"),
+                "rollback" => {
+                    let ts = rollback_log.as_ref().map(|p| format_local_datetime(&p.created_at)).unwrap_or_default();
+                    if requires_approval {
+                        ("审核确认".into(), Some("此配置已开启部署审核"),
+                         format!("配置「{}」已开启部署审核。\n\n请确认你要回滚到 {} 的版本，是否继续？", cfg_name, ts), "确认回滚")
+                    } else {
+                        ("确认回滚部署".into(), None,
+                         format!("确定要回滚到 {} 的部署版本吗？\n\n此操作将把服务器恢复到该版本。", ts), "确认回滚")
+                    }
+                }
+                _ => {
+                    let ts = self.pipelines.iter().find(|p| p.id == id).map(|p| format_local_datetime(&p.created_at)).unwrap_or_default();
+                    ("确认回滚部署".into(), None,
+                     format!("确定要回滚到 {} 的部署版本吗？\n\n此操作将把服务器恢复到该版本。", ts), "确认回滚")
+                }
             };
             let act = action.clone(); let aid = id.clone(); let h = this.clone();
-            let confirm = super::ui_style::modal_card("cicd-confirm-dialog").w(px(460.))
+            let warn_color = ci_tone(0xf59e0b);
+            let mut header_left = h_flex().gap_2().items_center();
+            if action == "approve" || rollback_approval {
+                header_left = header_left.child(div().w(px(40.)).h(px(40.)).rounded_full().bg(tinted(0xf59e0b, 0.20))
+                    .flex().items_center().justify_center().child(tabler_icon("mfa", 20.)));
+            }
+            let mut title_block = v_flex().gap_0p5()
+                .child(Label::new(title.clone()).text_lg().text_color(warn_color).font_weight(gpui_kit::FontWeight::SEMIBOLD).id("cicd-confirm-title"));
+            if let Some(sub) = subtitle {
+                title_block = title_block.child(Label::new(sub).text_xs().text_color(super::ui_style::muted_c()));
+            }
+            header_left = header_left.child(title_block);
+            let confirm = super::ui_style::modal_card("cicd-confirm-dialog").w(px(440.))
                 .child(super::ui_style::modal_header(
-                    Label::new(title).text_lg().text_color(color(0xf59e0b)).font_weight(gpui_kit::FontWeight::SEMIBOLD).id("cicd-confirm-title"),
+                    header_left,
                     super::ui_style::modal_close_btn("cicd-confirm-x")
                         .on_click(cx.listener(|v, _, _, cx| { v.confirm_action = None; cx.notify(); })),
                 ))
                 .child(div().px(px(24.)).py(px(18.))
-                    .child(Label::new("操作经 core 执行并刷新状态；请勿在生产目标上做自动化验证。").text_xs().text_color(super::ui_style::muted_c()).id("cicd-confirm-msg")))
+                    .child(Label::new(body_text).text_sm().text_color(super::ui_style::text_c()).whitespace_normal().w_full().id("cicd-confirm-msg")))
                 .child(super::ui_style::modal_footer(
                     h_flex().gap(px(8.)).justify_end()
                         .child(secondary_btn("cicd-confirm-no").label("取消")
                             .on_click(cx.listener(|v, _, _, cx| v.confirm_action = None)))
-                        .child(danger_btn("cicd-confirm-yes").label("确认执行")
-                            .on_click(move |_, _, app| {
+                        .child({
+                            let mut cbtn = if matches!(act.as_str(), "approve" | "preflight" | "retry") || rollback_approval {
+                                primary_btn("cicd-confirm-yes").label(confirm_label)
+                            } else {
+                                danger_btn("cicd-confirm-yes").label(confirm_label)
+                            };
+                            if act == "approve" || act == "preflight" || rollback_approval {
+                                cbtn = cbtn.bg(ci_tone(0xf59e0b)).text_color(color(0xffffff));
+                            }
+                            cbtn.on_click(move |_, _, app| {
                                 let _ = h.update(app, |v, cx| {
                                     let (a, i) = (act.clone(), aid.clone());
                                     v.confirm_action = None;
                                     match a.as_str() {
-                                        "approve" => v.trigger_deploy(true, cx),
+                                        "approve" => { v.run_preflight_inner(i, true, cx); }
+                                        "preflight" => { v.trigger_deploy_now(i, cx); }
                                         "cancel" => v.cancel_deploy(i, cx),
-                                        "retry" => { v.select_config(i, cx); v.trigger_deploy(false, cx); }
-                                        _ => { let cid = v.selected_config.clone().unwrap_or_default(); v.rollback_deploy(cid, i, cx); }
+                                        "retry" => { v.select_config(i, cx); v.start_deploy_click(cx); }
+                                        _ => {
+                                            let cid = v.pipelines.iter().find(|p| p.id == i).map(|p| p.config_id.clone())
+                                                .filter(|c| !c.is_empty())
+                                                .or_else(|| v.selected_config.clone()).unwrap_or_default();
+                                            v.rollback_deploy(cid, i, cx);
+                                        }
                                     }
                                 });
-                            }))),
+                            })
+                        })),
                 );
             root_el = root_el.child(modal_overlay("cicd-confirm-overlay", confirm));
         }
@@ -2127,78 +2478,525 @@ impl CiCdView {
             .into_any_element()
     }
 
-    fn render_deploy_right(&self, cx: &mut Context<Self>, visible: Vec<PipelineRow>) -> gpui_kit::AnyElement {
-        let visible_count = visible.len();
+    fn render_deploy_right(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let active_cfg = self.selected_item();
-        let detail = active_cfg.map(|cfg| {
-            let full = self.bridge.core().db_read(|conn| {
-                conn.query_row("SELECT gitRepoId, deployBranch, restartScript FROM cicd_configs WHERE id = ?1", rusqlite::params![cfg.id],
-                    |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<String>>(2)?.unwrap_or_default())))
-                    .map_err(|e| e.to_string())
-            }).ok().and_then(|r| r.ok()).unwrap_or_default();
-            let repo_name = self.repos.iter().find(|r| r.id == full.0).map(|r| r.name.as_str()).unwrap_or("未指定仓库");
-            let head = v_flex().gap_2()
-                .child(h_flex().gap_4().flex_wrap()
-                    .child(Label::new(format!("名称: {}", cfg.display_name())).text_xs().text_color(super::ui_style::text_c()))
-                    .child(Label::new(format!("仓库: {}", repo_name)).text_xs().text_color(super::ui_style::text_c()))
-                    .child(Label::new(format!("部署路径: {}", cfg.deploy_path)).text_xs().text_color(super::ui_style::text_c()))
-                    .child(Label::new(format!("服务器: {} 台", cfg.server_count)).text_xs().text_color(super::ui_style::text_c()))
-                    .child(Label::new(format!("构建工具: {}", if cfg.build_tool.is_empty() { "自动" } else { &cfg.build_tool })).text_xs().text_color(super::ui_style::text_c()))
-                    .when(!cfg.restart_script.is_empty(), |q| q.child(Label::new(format!("重启脚本: {}", cfg.restart_script)).text_xs().text_color(super::ui_style::muted_c()))))
-                .child(h_flex().gap_2().items_center()
-                    .child(Label::new("部署分支:").text_xs().text_color(super::ui_style::muted_c()))
-                    .child(self.d_deploy_branch.element("cicd-dp-branch-select", 160.))
-                    .child(secondary_btn("cicd-dp-refresh-branches").xsmall().label("刷新分支")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(cid) = v.selected_config.clone() { v.load_deploy_branches(&cid, cx); }
-                            cx.notify();
-                        }))));
-            let cancel_btn = danger_btn("cicd-cancel-active").xsmall().label("取消部署")
-                .on_click(cx.listener(|v, _, _, cx| { let id = v.selected_config.clone().unwrap_or_default(); v.confirm_action = Some(("cancel".into(), id)); }));
-            let progress = h_flex().gap_2()
-                .child(Label::new(format!("{} {}%", self.deploy_state.current_step, self.deploy_state.progress))
-                    .text_xs().text_color(color(0x5fc8f5)))
-                .when(self.deploy_state.running, |s| s.child(cancel_btn));
-            card("cicd-dp-detail").flex().flex_col().gap_2().child(head)
-                .when(self.deploy_state.running || self.deploy_state.progress > 0, |r| r.child(progress))
+        let selected_id = self.selected_config.clone().unwrap_or_default();
+        let cur_state = self.deploy_states.get(&selected_id).cloned();
+
+        let detail = active_cfg.as_ref().map(|cfg| {
+            let repo_name = self.repos.iter().find(|r| r.id == cfg.git_repo_id).map(|r| r.name.clone()).unwrap_or_else(|| "-".into());
+            let server_info = self.server_info_text(cfg);
+            let tool_name = Self::build_tool_name(&cfg.build_tool);
+            let st_running = cur_state.as_ref().map(|s| s.running).unwrap_or(false);
+            let st_queued = cur_state.as_ref().map(|s| s.queued).unwrap_or(false);
+            let st_progress = cur_state.as_ref().map(|s| s.progress).unwrap_or(0);
+            let st_step = cur_state.as_ref().map(|s| s.current_step.clone()).unwrap_or_default();
+            let cancel_log_id = cur_state.as_ref().map(|s| s.deploy_log_id.clone()).unwrap_or_default();
+            let show_progress = cur_state.as_ref().map(|s| s.running || s.progress > 0).unwrap_or(false);
+
+            let mut head = h_flex().id("cicd-dp-meta").gap_4().items_center().flex_wrap();
+            if !cfg.name.is_empty() {
+                head = head.child(meta_field("cicd-meta-name", "名称", cfg.display_name()));
+            }
+            head = head.child(meta_field("cicd-meta-repo", "仓库", &repo_name));
+            // 分支下拉（原版 select-xs w-28 + 刷新按钮）
+            head = head.child(h_flex().gap_1().items_center()
+                .child(Label::new("分支").text_xs().text_color(super::ui_style::muted_c()))
+                .child(self.d_deploy_branch.element("cicd-dp-branch-select", 112.))
+                .child(secondary_btn("cicd-dp-refresh-branches").xsmall().label("⟳")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(cid) = v.selected_config.clone() { v.load_deploy_branches(&cid, cx); }
+                        cx.notify();
+                    }))));
+            if !cfg.environments.is_empty() {
+                head = head.child(h_flex().gap_1().items_center()
+                    .child(Label::new("部署环境").text_xs().text_color(super::ui_style::muted_c()))
+                    .child(self.d_deploy_env.element("cicd-dp-env-select", 144.)));
+            }
+            head = head.child(meta_field("cicd-meta-servers", "服务器", &server_info));
+            head = head.child(meta_field("cicd-meta-tool", "构建工具", tool_name));
+            if !cfg.deploy_path.is_empty() {
+                head = head.child(meta_pill_field("cicd-meta-path", "部署路径", &cfg.deploy_path));
+            }
+            if !cfg.restart_script.is_empty() && cfg.build_tool == "maven" {
+                head = head.child(meta_pill_field("cicd-meta-restart", "重启脚本", &cfg.restart_script));
+            }
+
+            let mut body = card("cicd-dp-detail").flex().flex_col().gap_2().child(head);
+            if show_progress {
+                let mut status_row = h_flex().gap_2().items_center();
+                if st_queued {
+                    status_row = status_row.child(div().px(px(8.)).py(px(2.)).rounded_full()
+                        .border_1().border_color(tinted(0xf59e0b, 0.20)).bg(tinted(0xf59e0b, 0.15))
+                        .child(Label::new("◷ 排队中").text_size(px(10.)).text_color(ci_tone(0xf59e0b)).font_weight(gpui_kit::FontWeight::BOLD)));
+                } else {
+                    let text = format!("{} {}%", if st_step.is_empty() { "准备部署..." } else { &st_step }, st_progress);
+                    status_row = status_row.child(Label::new(text).text_xs().text_color(super::ui_style::primary_c()).font_weight(gpui_kit::FontWeight::MEDIUM));
+                }
+                status_row = status_row.child(div().flex_1());
+                if st_running {
+                    let cid_for_cancel = cancel_log_id.clone();
+                    status_row = status_row.child(danger_btn("cicd-cancel-active").xsmall().label("取消部署")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if cid_for_cancel.is_empty() {
+                                v.status = "部署日志尚未创建，请稍后再取消".into();
+                                cx.notify();
+                            } else {
+                                v.confirm_action = Some(("cancel".into(), cid_for_cancel.clone()));
+                                cx.notify();
+                            }
+                        })));
+                }
+                body = body.child(div().id("cicd-dp-status-row").border_t_1().border_color(super::ui_style::border_c()).pt_2().child(status_row));
+            }
+            if !self.preflight_results.is_empty() {
+                let mut chips = h_flex().gap_2().items_center().flex_wrap();
+                for (i, (name, ok, msg)) in self.preflight_results.iter().enumerate() {
+                    let c_hex = if *ok { 0x10b981 } else { 0xf87171 };
+                    chips = chips.child(h_flex().id(ElementId::Name(format!("cicd-preflight-{}", i).into()))
+                        .gap_1().items_center().px(px(8.)).py(px(2.)).rounded_full()
+                        .border_1().border_color(tinted(c_hex, 0.25)).bg(tinted(c_hex, 0.10))
+                        .child(Label::new(if *ok { "✓" } else { "✗" }).text_xs().text_color(ci_tone(c_hex)))
+                        .child(Label::new(name.clone()).text_xs().text_color(ci_tone(c_hex)).font_weight(gpui_kit::FontWeight::MEDIUM))
+                        .child(Label::new(msg.clone()).text_xs().text_color(tinted(c_hex, 0.85)).max_w(px(240.)).overflow_hidden()));
+                }
+                body = body.child(div().id("cicd-preflight-results").border_t_1().border_color(super::ui_style::border_c()).pt_2()
+                    .flex().flex_col().gap_1()
+                    .child(Label::new("预检结果").text_xs().text_color(super::ui_style::muted_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+                    .child(chips));
+            }
+            body.into_any_element()
         });
-        let history_rows = visible.iter().enumerate().map(|(i, p)| {
+
+        let realtime_panel = cur_state.as_ref().filter(|s| s.running || !s.logs.is_empty()).map(|st| {
+            let rows = realtime_log_rows(&st.logs, st.running, "cicd-rt", false);
+            let at_bottom = {
+                let h = &self.realtime_scroll;
+                let max_off = h.max_offset().y;
+                max_off <= px(0.) || (-h.offset().y) >= (max_off - px(8.))
+            };
+            let body_scroll = div().id("cicd-realtime-scroll").max_h(px(440.)).w_full().overflow_scroll()
+                .track_scroll(&self.realtime_scroll)
+                .px(px(16.)).py(px(10.))
+                .child(v_flex().gap_0p5().children(rows));
+            let body = div().relative().w_full().child(body_scroll)
+                .child(Scrollbar::vertical(&self.realtime_scroll).viewport_from_layout());
+            div().id("cicd-realtime-card").flex().flex_col().overflow_hidden()
+                .rounded(px(8.)).border_1().border_color(super::ui_style::border_c()).bg(super::ui_style::card_bg())
+                .child(h_flex().id("cicd-realtime-head").justify_between().items_center().px(px(16.)).py(px(10.))
+                    .bg(super::ui_style::surface_alt_c()).border_b_1().border_color(super::ui_style::border_c())
+                    .child(h_flex().gap_2().items_center()
+                        .child(tabler_icon("log-aggregator", 14.))
+                        .child(Label::new("实时日志").text_sm().text_color(super::ui_style::text_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD)))
+                    .child(secondary_btn("cicd-rt-clear").xsmall().label("清空")
+                        .on_click(cx.listener(|v, _, _, cx| v.clear_realtime_logs(cx)))))
+                .child(div().relative().child(body)
+                    .when(st.running && !at_bottom, |q| q.child(
+                        div().absolute().bottom(px(8.)).right(px(8.))
+                            .child(primary_btn("cicd-rt-bottom").xsmall().label("回到底部")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.realtime_scroll.scroll_to_bottom();
+                                    cx.notify();
+                                }))))))
+                .into_any_element()
+        });
+
+        // 合并本地运行中的部署状态 + 选中配置的历史记录（对齐原版 combinedLogs）
+        let mut entries: Vec<(PipelineRow, Option<Vec<LogLine>>)> = Vec::new();
+        if let Some(st) = cur_state.as_ref() {
+            if st.running {
+                let running_id = if st.deploy_log_id.is_empty() { format!("running-{}", selected_id) } else { st.deploy_log_id.clone() };
+                let row = PipelineRow {
+                    id: running_id, config_id: selected_id.clone(),
+                    config_name: active_cfg.as_ref().map(|c| c.name.clone()).unwrap_or_default(),
+                    status: "running".into(), created_at: st.started_at.clone(), triggered_by: "user".into(),
+                    deploy_branch: st.branch.clone(), environment: st.environment.clone(),
+                    current_step: st.current_step.clone(), progress: st.progress,
+                    error_message: String::new(), log_output: String::new(), log_file_path: String::new(),
+                    start_time: st.started_at.clone(), end_time: String::new(), artifact_paths: String::new(),
+                    config_group_name: active_cfg.as_ref().map(|c| c.group_name.clone()).unwrap_or_default(),
+                    project_name: active_cfg.as_ref().and_then(|c| self.repos.iter().find(|r| r.id == c.git_repo_id)).map(|r| r.name.clone()).unwrap_or_default(),
+                };
+                entries.push((row, Some(st.logs.clone())));
+            }
+        }
+        for p in &self.pipelines {
+            if let Some(st) = cur_state.as_ref() {
+                if st.running && (p.id == st.deploy_log_id || (p.status == "running" && p.config_id == selected_id)) {
+                    continue;
+                }
+            }
+            entries.push((p.clone(), None));
+        }
+        let entry_count = entries.len();
+
+        let history_rows: Vec<gpui_kit::AnyElement> = entries.into_iter().enumerate().map(|(i, (p, local_rt))| {
             let pid = p.id.clone();
             let is_open = self.expanded_log.as_deref() == Some(p.id.as_str());
-            let mut row = v_flex().id(ElementId::Name(format!("cicd-pipe-{}", i).into())).gap_1().p_2()
-                .rounded(px(6.)).bg(super::ui_style::card_bg()).border_1().border_color(super::ui_style::border_c())
-                .child(h_flex().gap_2().items_center()
-                    .child(Button::new(ElementId::Name(format!("cicd-pipe-toggle-{}", i).into())).ghost().xsmall()
-                        .label(if is_open { "▾" } else { "▸" })
-                        .on_click(cx.listener({ let id = pid.clone(); move |v, _, _, cx| v.toggle_log_details(id.clone(), cx) })))
-                    .child(Label::new(format!("{} · {}", p.config_name, status_label(&p.status))).text_xs()
-                        .text_color(color(status_color(&p.status))).flex_1())
-                    .child(Label::new(p.created_at.clone()).text_xs().text_color(super::ui_style::muted_c())));
-            if is_open {
-                row = row.child(Label::new(if p.log_output.is_empty() { "暂无日志数据".into() } else { p.log_output.chars().take(600).collect::<String>() })
-                    .text_xs().text_color(super::ui_style::code_muted_c()));
+            let status_hex = status_color(&p.status);
+            let status_c = ci_tone(status_hex);
+            let status_icon_char = status_icon(&p.status);
+            let is_rolling = self.rolling_back_id.as_deref() == Some(p.id.as_str());
+            let mut top_left = h_flex().gap_2().items_center().flex_1().min_w(px(0.)).flex_wrap();
+            top_left = top_left.child(Label::new(status_icon_char).text_base().text_color(status_c));
+            if !p.config_name.is_empty() {
+                top_left = top_left.child(Label::new(p.config_name.clone()).text_sm()
+                    .text_color(super::ui_style::primary_c()).font_weight(gpui_kit::FontWeight::BOLD)
+                    .max_w(px(240.)).overflow_hidden());
             }
-            row
-        }).collect::<Vec<_>>();
-        v_flex().id("cicd-deploy-right").flex_1().min_w_0().gap_3()
+            if !p.config_group_name.is_empty() {
+                top_left = top_left.child(div().px(px(6.)).py(px(2.)).rounded(px(3.)).bg(tinted(0x8b99ad, 0.14))
+                    .child(Label::new(p.config_group_name.clone()).text_size(px(10.)).text_color(super::ui_style::muted_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD)));
+            }
+            if !p.project_name.is_empty() {
+                top_left = top_left.child(Label::new(format!("({})", p.project_name)).text_xs().text_color(tinted(0x8b99ad, 0.75)));
+            }
+            top_left = top_left.child(Label::new(format_local_datetime(&p.created_at)).text_xs().text_color(super::ui_style::muted_c()));
+            top_left = top_left.child(Label::new(format!("触发: {}", if p.triggered_by.is_empty() { "-" } else { &p.triggered_by }))
+                .text_xs().text_color(super::ui_style::muted_c()));
+            if !p.deploy_branch.is_empty() {
+                top_left = top_left.child(div().flex().gap_1().items_center().px(px(6.)).py(px(2.)).rounded(px(3.)).bg(tinted(0x8b99ad, 0.14))
+                    .child(tabler_icon("git", 12.))
+                    .child(Label::new(p.deploy_branch.clone()).text_xs().text_color(super::ui_style::muted_c())));
+            }
+            if !p.environment.is_empty() {
+                top_left = top_left.child(div().flex().gap_1().items_center().px(px(6.)).py(px(2.)).rounded(px(3.))
+                    .border_1().border_color(tinted(0x5fc8f5, 0.25)).bg(tinted(0x5fc8f5, 0.10))
+                    .child(Label::new("▤").text_xs().text_color(super::ui_style::primary_c()))
+                    .child(Label::new(p.environment.clone()).text_xs().text_color(super::ui_style::primary_c()).font_weight(gpui_kit::FontWeight::MEDIUM)));
+            }
+
+            let mut top = h_flex().gap_2().items_center().flex_wrap().child(top_left);
+            if p.status == "success" {
+                let id_for_rb = p.id.clone();
+                let rolling = is_rolling;
+                let mut rb_label = "↻ 回滚";
+                if rolling { rb_label = "◷ 回滚中"; }
+                let mut btn = secondary_btn(ElementId::Name(format!("cicd-rollback-{}", i).into())).xsmall().label(rb_label);
+                if !rolling { btn = btn.bg(ci_tone(0x5fc8f5)).text_color(color(0xffffff)); }
+                top = top.child(btn.on_click(cx.listener(move |v, _, _, cx| {
+                    if v.rolling_back_id.is_some() { return; }
+                    v.confirm_action = Some(("rollback".into(), id_for_rb.clone()));
+                    cx.notify();
+                })));
+            }
+            if p.status == "running" && !p.id.starts_with("running-") {
+                let id_for_cancel = p.id.clone();
+                top = top.child(danger_btn(ElementId::Name(format!("cicd-cancel-hist-{}", i).into())).xsmall().label("■ 取消")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.confirm_action = Some(("cancel".into(), id_for_cancel.clone()));
+                        cx.notify();
+                    })));
+            }
+
+            let mut row = v_flex().id(ElementId::Name(format!("cicd-history-row-{}", i).into()))
+                .gap_2().p_3().rounded(px(8.)).bg(super::ui_style::surface_alt_c())
+                .border_l_4().border_color(status_c)
+                .child(top);
+
+            if p.status == "failed" {
+                let err_msg = if p.error_message.is_empty() { "未知错误".to_string() } else { p.error_message.clone() };
+                row = row.child(div().id(ElementId::Name(format!("cicd-history-error-{}", i).into()))
+                    .p_2().rounded(px(4.)).bg(tinted(0xf87171, 0.10))
+                    .child(Label::new(err_msg).text_sm().text_color(super::ui_style::error_c()).font_weight(gpui_kit::FontWeight::MEDIUM).whitespace_normal().w_full()));
+            }
+            if p.status == "running" {
+                let step = if p.current_step.is_empty() { "部署中...".to_string() } else { p.current_step.clone() };
+                let frac = (p.progress.clamp(0, 100) as f32) / 100.0;
+                row = row.child(div().id(ElementId::Name(format!("cicd-history-progress-{}", i).into()))
+                    .p_2().rounded(px(4.)).bg(tinted(0x5fc8f5, 0.10)).flex().flex_col().gap_2()
+                    .child(h_flex().justify_between().items_center()
+                        .child(Label::new(step).text_sm().text_color(super::ui_style::primary_c()).font_weight(gpui_kit::FontWeight::MEDIUM))
+                        .child(Label::new(format!("{}%", p.progress)).text_xs().text_color(super::ui_style::primary_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD)))
+                    .child(div().h(px(6.)).w_full().rounded_full().bg(tinted(0x8b99ad, 0.18))
+                        .child(div().h_full().w(relative(frac)).rounded_full().bg(super::ui_style::primary_c()))));
+            }
+            if p.status == "cancelled" {
+                row = row.child(div().id(ElementId::Name(format!("cicd-history-cancel-{}", i).into()))
+                    .p_2().rounded(px(4.)).bg(tinted(0x8b99ad, 0.10))
+                    .child(Label::new("部署已取消").text_sm().text_color(super::ui_style::muted_c()).italic()));
+            }
+
+            if is_open {
+                let steps = self.step_logs.get(&p.id).cloned().unwrap_or_default();
+                let rt_logs: Option<Vec<LogLine>> = if p.status == "running" {
+                    local_rt.clone().or_else(|| {
+                        cur_state.as_ref().filter(|s| s.running && selected_id == p.config_id).map(|s| s.logs.clone())
+                    })
+                } else { None };
+                let mut detail_inner = v_flex().id(ElementId::Name(format!("cicd-history-detail-{}", i).into()))
+                    .p_2().rounded(px(4.)).bg(tinted(0x8b99ad, 0.10)).flex().flex_col().gap_2();
+                if !steps.is_empty() {
+                    for (si, step) in steps.iter().enumerate() {
+                        let step_hex = match step.status.as_str() {
+                            "success" => 0x10b981, "failed" => 0xf87171, "running" => 0x5fc8f5, _ => 0x94a3b8,
+                        };
+                        let step_c = ci_tone(step_hex);
+                        let step_icon = match step.status.as_str() {
+                            "success" => "✓", "failed" => "✗", "running" => "◷", _ => "⏸",
+                        };
+                        let mut sc = v_flex().id(ElementId::Name(format!("cicd-step-{}-{}", i, si).into()))
+                            .gap_1().p_2().rounded(px(6.)).bg(super::ui_style::card_bg())
+                            .border_l_4().border_color(step_c)
+                            .child(h_flex().justify_between().items_center().gap_2()
+                                .child(Label::new(step.stage.clone()).text_xs().text_color(super::ui_style::text_c())
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD).min_w(px(120.)))
+                                .child(div().px(px(8.)).py(px(2.)).rounded_full().bg(tinted(step_hex, 0.15))
+                                    .child(h_flex().gap_1().items_center()
+                                        .child(Label::new(step_icon).text_size(px(11.)).text_color(step_c))
+                                        .child(Label::new(if step.status.is_empty() { "-".to_string() } else { step.status.clone() })
+                                            .text_size(px(10.)).text_color(step_c).font_weight(gpui_kit::FontWeight::SEMIBOLD)))));
+                        if !step.timestamp.is_empty() {
+                            sc = sc.child(Label::new(format_local_datetime(&step.timestamp)).text_size(px(11.)).text_color(super::ui_style::muted_c()));
+                        }
+                        if !step.message.is_empty() {
+                            sc = sc.child(div().p_2().rounded(px(4.)).bg(super::ui_style::page_bg())
+                                .max_h(px(260.)).overflow_y_scrollbar()
+                                .child(Label::new(step.message.clone()).text_xs().text_color(super::ui_style::text_c()).whitespace_normal().w_full()));
+                        }
+                        detail_inner = detail_inner.child(sc);
+                    }
+                } else if p.status == "running" && rt_logs.is_some() {
+                    let logs = rt_logs.clone().unwrap_or_default();
+                    let prefix = format!("cicd-detail-rt-{}", i);
+                    let rows = realtime_log_rows(&logs, false, &prefix, true);
+                    detail_inner = detail_inner.child(v_flex().gap_1()
+                        .child(h_flex().justify_between().items_center().px(px(10.)).py(px(6.)).rounded(px(4.))
+                            .bg(super::ui_style::card_bg())
+                            .child(h_flex().gap_2().items_center()
+                                .child(tabler_icon("log-aggregator", 14.))
+                                .child(Label::new("实时日志").text_sm().text_color(super::ui_style::text_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD)))
+                            .child(Label::new(format!("{} 行", logs.len())).text_xs().text_color(super::ui_style::muted_c())))
+                        .child(div().p_2().rounded(px(4.)).bg(color(0x1e1e1e)).max_h(px(380.)).overflow_y_scrollbar()
+                            .child(v_flex().gap_0p5().children(rows))));
+                } else if let Some(content) = self.loaded_log_content.get(&p.id).cloned() {
+                    let line_count = content.lines().count();
+                    detail_inner = detail_inner.child(log_content_panel("cicd-detail-file", "部署日志", line_count, &content));
+                } else if !p.log_output.is_empty() {
+                    let line_count = p.log_output.lines().count();
+                    detail_inner = detail_inner.child(log_content_panel("cicd-detail-output", "部署日志", line_count, &p.log_output));
+                } else if !p.log_file_path.is_empty() {
+                    detail_inner = detail_inner.child(h_flex().gap_2().items_center().justify_center().p_4()
+                        .child(Label::new("◷").text_xs().text_color(super::ui_style::muted_c()))
+                        .child(Label::new("读取日志中...").text_sm().text_color(super::ui_style::muted_c())));
+                } else {
+                    detail_inner = detail_inner.child(h_flex().gap_2().items_center().justify_center().p_4()
+                        .child(Label::new("✉").text_xs().text_color(super::ui_style::muted_c()))
+                        .child(Label::new("暂无日志数据").text_sm().text_color(super::ui_style::muted_c())));
+                }
+                row = row.child(detail_inner);
+            }
+
+            let id_for_toggle = pid.clone();
+            row = row.child(h_flex().w_full().justify_start()
+                .child(secondary_btn(ElementId::Name(format!("cicd-expand-{}", i).into())).xsmall()
+                    .label(if is_open { "收起" } else { "展开详情" })
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle_log_details(id_for_toggle.clone(), cx)))));
+            row.into_any_element()
+        }).collect();
+
+        let mut history = card("cicd-history").flex().flex_col().gap_3();
+        history = history.child(h_flex().justify_between().items_center()
+            .child(Label::new("部署历史").text_sm().text_color(super::ui_style::text_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+            .child(Label::new(format!("{} 条记录", entry_count)).text_xs().text_color(super::ui_style::muted_c())));
+        if history_rows.is_empty() {
+            history = history.child(div().id("cicd-history-empty").py_4().flex().justify_center()
+                .child(Label::new("暂无部署记录").text_sm().text_color(super::ui_style::muted_c())));
+        } else {
+            history = history.child(v_flex().id("cicd-history-list").gap_2().children(history_rows));
+        }
+
+        v_flex().id("cicd-deploy-right").flex_1().min_w(px(0.)).h_full().min_h_0().gap_3().overflow_y_scrollbar()
             .children(detail)
-            .when(!self.preflight_results.is_empty(), |q| q.child(
-                card("cicd-preflight-results").flex().flex_col().gap_1()
-                    .children(self.preflight_results.iter().enumerate().map(|(i, (name, ok, msg))| {
-                        Label::new(format!("{} {} · {}", if *ok { "✓" } else { "✗" }, name, msg)).text_xs()
-                            .text_color(color(if *ok { 0x10b981 } else { 0xef4444 }))
-                            .id(ElementId::Name(format!("cicd-preflight-{}", i).into()))
-                    }))))
-            .child(card("cicd-history").flex().flex_col().gap_2()
-                .child(h_flex().justify_between().items_center()
-                    .child(Label::new(format!("部署历史 · 流水线 ({} 条)", visible_count)).text_base().text_color(super::ui_style::text_c())))
-                .child(h_flex().id("cicd-status-chips").gap_2().items_center().flex_wrap()
-                    .child(self.d_status_filter.element("cicd-status-select", 140.))
-                    .child(Input::new(&self.pipeline_query_input).w(px(220.))))
-                .when(visible.is_empty(), |q| q.child(Label::new("暂无部署记录").text_xs().text_color(super::ui_style::muted_c())))
-                .children(history_rows))
+            .children(realtime_panel)
+            .child(history)
             .into_any_element()
     }
+
+}
+
+fn ci_tone(hex: u32) -> gpui_kit::Hsla {
+    color(super::logs_view::theme_tone_for(super::ui_style::is_light_mode(), hex))
+}
+
+fn format_local_datetime(raw: &str) -> String {
+    if raw.trim().is_empty() { return "-".into(); }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y/%m/%d %H:%M:%S").to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn meta_field(id: &str, key: &str, value: &str) -> gpui_kit::AnyElement {
+    h_flex().id(ElementId::Name(id.into())).gap_1().items_center().min_w(px(0.))
+        .child(Label::new(key.to_string()).text_xs().text_color(super::ui_style::muted_c()).font_weight(gpui_kit::FontWeight::MEDIUM)
+            .id(ElementId::Name(format!("{}-k", id).into())))
+        .child(Label::new(value.to_string()).text_sm().text_color(super::ui_style::text_c()).font_weight(gpui_kit::FontWeight::MEDIUM)
+            .max_w(px(280.)).overflow_hidden().id(ElementId::Name(format!("{}-v", id).into())))
+        .into_any_element()
+}
+
+fn meta_pill_field(id: &str, key: &str, value: &str) -> gpui_kit::AnyElement {
+    h_flex().id(ElementId::Name(id.into())).gap_1().items_center().min_w(px(0.))
+        .child(Label::new(key.to_string()).text_xs().text_color(super::ui_style::muted_c()).font_weight(gpui_kit::FontWeight::MEDIUM)
+            .id(ElementId::Name(format!("{}-k", id).into())))
+        .child(div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(tinted(0x8b99ad, 0.14))
+            .child(Label::new(value.to_string()).text_xs().text_color(super::ui_style::text_c()).max_w(px(260.)).overflow_hidden()
+                .id(ElementId::Name(format!("{}-v", id).into()))))
+        .into_any_element()
+}
+
+fn realtime_log_rows(logs: &[LogLine], deploying: bool, prefix: &str, dark: bool) -> Vec<gpui_kit::AnyElement> {
+    let mut out: Vec<gpui_kit::AnyElement> = Vec::new();
+    let time_c = if dark { color(0x8b99ad) } else { super::ui_style::code_muted_c() };
+    let default_stage_c = if dark { color(0x8b99ad) } else { super::ui_style::muted_c() };
+    for (i, line) in logs.iter().enumerate() {
+        let stage_c = if dark { color(0x8b99ad) } else { ci_tone(stage_color(&line.stage)) };
+        let msg_c = if dark { color(0xd4d4d4) } else if line.error { super::ui_style::error_c() } else { super::ui_style::text_c() };
+        let stage = if line.stage.is_empty() { "info".to_string() } else { line.stage.clone() };
+        out.push(h_flex().id(ElementId::Name(format!("{}-row-{}", prefix, i).into()))
+            .gap_2().items_start().py(px(1.)).w_full()
+            .child(Label::new(line.time.clone()).text_xs().text_color(time_c).w(px(75.)).flex_shrink_0()
+                .id(ElementId::Name(format!("{}-time-{}", prefix, i).into())))
+            .child(Label::new(format!("[{}]", stage)).text_xs().text_color(if stage_c == default_stage_c { default_stage_c } else { stage_c })
+                .w(px(55.)).flex_shrink_0().id(ElementId::Name(format!("{}-stage-{}", prefix, i).into())))
+            .child(Label::new(line.message.clone()).text_xs().text_color(msg_c).flex_1().min_w(px(0.)).whitespace_normal()
+                .id(ElementId::Name(format!("{}-msg-{}", prefix, i).into())))
+            .into_any_element());
+    }
+    if deploying {
+        let now = chrono::Local::now().format("%H:%M:%S").to_string();
+        out.push(h_flex().id(ElementId::Name(format!("{}-running-row", prefix).into()))
+            .gap_2().items_start().py(px(1.)).w_full()
+            .child(Label::new(now).text_xs().text_color(time_c).w(px(75.)).flex_shrink_0()
+                .id(ElementId::Name(format!("{}-running-time", prefix).into())))
+            .child(Label::new("[deploy]").text_xs().text_color(super::ui_style::primary_c())
+                .w(px(55.)).flex_shrink_0().id(ElementId::Name(format!("{}-running-stage", prefix).into())))
+            .child(Label::new("⠋ 部署进行中...").text_xs().text_color(super::ui_style::muted_c()).flex_1().min_w(px(0.))
+                .id(ElementId::Name(format!("{}-running-msg", prefix).into())))
+            .into_any_element());
+    }
+    out
+}
+
+fn log_content_panel(id: &str, title: &str, line_count: usize, content: &str) -> gpui_kit::AnyElement {
+    v_flex().id(ElementId::Name(id.into())).gap_1()
+        .child(h_flex().justify_between().items_center().px(px(10.)).py(px(6.)).rounded(px(4.)).bg(super::ui_style::card_bg())
+            .child(h_flex().gap_2().items_center()
+                .child(tabler_icon("log-aggregator", 14.))
+                .child(Label::new(title.to_string()).text_sm().text_color(super::ui_style::text_c()).font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .id(ElementId::Name(format!("{}-title", id).into()))))
+            .child(Label::new(format!("{} 行", line_count)).text_xs().text_color(super::ui_style::muted_c())
+                .id(ElementId::Name(format!("{}-count", id).into()))))
+        .child(div().p_2().rounded(px(4.)).bg(color(0x1e1e1e)).max_h(px(400.)).overflow_y_scrollbar()
+            .child(Label::new(content.to_string()).text_xs().text_color(color(0xd4d4d4)).whitespace_normal().w_full()
+                .id(ElementId::Name(format!("{}-content", id).into()))))
+        .into_any_element()
+}
+
+static VERSION_PAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\d+(?:\.\d+)+").unwrap());
+
+fn short_version(raw: &str) -> String {
+    VERSION_PAT.find(raw).map(|m| m.as_str().to_string()).unwrap_or_else(|| raw.lines().next().unwrap_or(raw).trim().to_string())
+}
+
+fn local_tool_version(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(program).args(args).output()
+        .map_err(|e| format!("{}: {}", program, e))?;
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let first = combined.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    if out.status.success() {
+        Ok(first)
+    } else {
+        Err(if first.is_empty() { format!("{} 退出码 {:?}", program, out.status.code()) } else { first })
+    }
+}
+
+fn home_bin(home: &str, bin: &str, default: &str) -> String {
+    let h = home.trim();
+    if h.is_empty() { default.to_string() } else {
+        std::path::Path::new(h).join(bin).to_string_lossy().to_string()
+    }
+}
+
+async fn preflight_checks_core(core: &supertool_core::logic::CoreService, config_id: String) -> Result<Vec<(String, bool, String)>, String> {
+    let cfg = core.db_read(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(deployPath,''), COALESCE(servers,''), COALESCE(buildTool,''), COALESCE(mavenHome,''), COALESCE(javaHome,''), COALESCE(nodeHome,'') FROM cicd_configs WHERE id = ?1",
+            rusqlite::params![config_id],
+            |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+            )),
+        ).map_err(|e| e.to_string())
+    })??;
+    let (deploy_path, servers_json, build_tool, maven_home, java_home, node_home) = cfg;
+    let mut results: Vec<(String, bool, String)> = Vec::new();
+
+    let parsed_servers: Result<Vec<Value>, _> = serde_json::from_str(&servers_json);
+    let server_ids: Vec<String> = match &parsed_servers {
+        Ok(arr) => arr.iter().filter_map(|s| s.get("serverId").and_then(Value::as_str).map(str::to_string)).filter(|s| !s.is_empty()).collect(),
+        Err(_) => Vec::new(),
+    };
+    if deploy_path.trim().is_empty() {
+        results.push(("配置完整性".into(), false, "缺少必要配置: 部署路径".into()));
+    } else if servers_json.trim().is_empty() {
+        results.push(("配置完整性".into(), false, "未配置服务器".into()));
+    } else if parsed_servers.is_err() {
+        results.push(("配置完整性".into(), false, "服务器配置格式错误".into()));
+    } else if server_ids.is_empty() {
+        results.push(("配置完整性".into(), false, "未选择有效服务器".into()));
+    } else {
+        results.push(("配置完整性".into(), true, "配置完整".into()));
+    }
+
+    if let Some(first_sid) = server_ids.first() {
+        let meta: Option<(String, String, i64)> = core.db_read(|conn| {
+            conn.query_row(
+                "SELECT name, host, COALESCE(port, 22) FROM servers WHERE id = ?1",
+                rusqlite::params![first_sid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            ).ok()
+        }).ok().flatten();
+        match core.ssh_test_connection(json!({"serverId": first_sid})).await {
+            Ok(_) => {
+                let msg = meta.map(|(_, host, port)| format!("SSH 连接成功 ({}:{})", host, port))
+                    .unwrap_or_else(|| "SSH 连接成功".to_string());
+                results.push(("SSH 连接".into(), true, msg));
+            }
+            Err(e) => results.push(("SSH 连接".into(), false, format!("连接失败: {}", e))),
+        }
+    } else {
+        results.push(("SSH 连接".into(), false, "未配置有效服务器".into()));
+    }
+
+    let bt = build_tool.to_lowercase();
+    let tool_checks = tokio::task::spawn_blocking(move || -> Vec<(String, bool, String)> {
+        let mut out = Vec::new();
+        if bt == "maven" {
+            let mvn = home_bin(&maven_home, "bin/mvn", "mvn");
+            match local_tool_version(&mvn, &["-v"]) {
+                Ok(v) => out.push(("Maven 可用性".into(), true, format!("Maven 可用 ({})", short_version(&v)))),
+                Err(e) => out.push(("Maven 可用性".into(), false, format!("Maven 不可用: {}", e))),
+            }
+            let java = home_bin(&java_home, "bin/java", "java");
+            let label = if java_home.trim().is_empty() { "JDK 可用性".to_string() } else { format!("JDK 路径 ({})", java_home) };
+            match local_tool_version(&java, &["-version"]) {
+                Ok(v) => out.push((label, true, format!("Java 可用 (v{})", short_version(&v)))),
+                Err(e) => out.push((label, false, format!("Java 不可用: {}", e))),
+            }
+        } else if matches!(bt.as_str(), "npm" | "pnpm" | "yarn") {
+            let node = home_bin(&node_home, "bin/node", "node");
+            let label = if node_home.trim().is_empty() { "Node.js 可用性".to_string() } else { format!("Node.js 路径 ({})", node_home) };
+            match local_tool_version(&node, &["-v"]) {
+                Ok(v) => out.push((label, true, format!("Node.js 可用 (v{})", short_version(&v)))),
+                Err(e) => out.push((label, false, format!("Node.js 不可用: {}", e))),
+            }
+        }
+        out
+    }).await.unwrap_or_else(|e| vec![("工具可用性".into(), false, format!("检查任务失败: {}", e))]);
+    results.extend(tool_checks);
+
+    Ok(results)
 }
 
 fn tinted_hex(hex: u32, alpha: f32) -> gpui_kit::Hsla {

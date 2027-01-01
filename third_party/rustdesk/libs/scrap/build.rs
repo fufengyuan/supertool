@@ -119,6 +119,33 @@ fn link_homebrew_m1(name: &str) -> PathBuf {
     include
 }
 
+/// SuperTool fork: locate the local vcpkg shim when `VCPKG_ROOT` is not exported.
+/// `scripts/build-vcpkg-shim.sh` materialises the shim either in-repo (`vcpkg-shim/`) or
+/// under `~/.local/share/supertool-build/vcpkg-shim`; discovery here lets plain
+/// `cargo build -p desktop-gpui --offline` work without an explicit environment variable.
+fn fallback_vcpkg_shim() -> Option<PathBuf> {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let triplet = match (target_os.as_str(), target_arch.as_str()) {
+        ("macos", "aarch64") => "arm64-osx".to_string(),
+        ("macos", "x86_64") => "x64-osx".to_string(),
+        ("linux", "x86_64") => "x64-linux".to_string(),
+        ("linux", "aarch64") => "arm64-linux".to_string(),
+        ("windows", "x86_64") => "x64-windows-static".to_string(),
+        _ => return None,
+    };
+    let mut candidates = Vec::new();
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        candidates.push(Path::new(&manifest).join("../../../vcpkg-shim"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/supertool-build/vcpkg-shim"));
+    }
+    candidates
+        .into_iter()
+        .find(|root| root.join("installed").join(&triplet).join("lib").is_dir())
+}
+
 /// Find package. By default, it will try to find vcpkg first, then homebrew(currently only for Mac M1).
 /// If building for linux and feature "linux-pkg-config" is enabled, will try to use pkg-config
 /// unless check fails (e.g. NO_PKG_CONFIG_libyuv=1)
@@ -131,6 +158,8 @@ fn find_package(name: &str) -> Vec<PathBuf> {
         link_pkg_config(name)
     } else if let Ok(vcpkg_root) = std::env::var("VCPKG_ROOT") {
         vec![link_vcpkg(vcpkg_root.into(), name)]
+    } else if let Some(shim) = fallback_vcpkg_shim() {
+        vec![link_vcpkg(shim, name)]
     } else {
         // Try using homebrew
         vec![link_homebrew_m1(name)]
@@ -156,6 +185,11 @@ fn generate_bindings(
 
     for dir in include_paths {
         b = b.clang_arg(format!("-I{}", dir.display()));
+    }
+    if std::env::var_os("BINDGEN_EXTRA_CLANG_ARGS").is_none() {
+        if let Some(include) = fallback_clang_resource_include() {
+            b = b.clang_arg("-isystem").clang_arg(include.to_string_lossy().to_string());
+        }
     }
 
     b.generate().unwrap().write_to_file(ffi_rs).unwrap();
@@ -226,7 +260,45 @@ fn ffmpeg() {
 }
 */
 
+/// SuperTool fork: when LIBCLANG_PATH / BINDGEN_EXTRA_CLANG_ARGS are not exported,
+/// discover the build shim under `~/.local/share/supertool-build` created by
+/// `scripts/build-vcpkg-shim.sh` / the Linux deb build environment.
+fn fallback_libclang_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/supertool-build/libclang/lib");
+    let has = ["libclang.so", "libclang.dylib", "libclang.dll"]
+        .iter()
+        .any(|name| dir.join(name).exists());
+    has.then_some(dir)
+}
+
+fn fallback_clang_resource_include() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let clang_dir = PathBuf::from(home).join(".local/share/supertool-build/clang/usr/lib");
+    let llvm_dir = std::fs::read_dir(clang_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("llvm-")).unwrap_or(false))?;
+    let lib_clang = llvm_dir.join("lib/clang");
+    let version_dir = std::fs::read_dir(lib_clang)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.join("include/stddef.h").exists())?;
+    Some(version_dir.join("include"))
+}
+
+fn configure_bindgen_fallbacks() {
+    if std::env::var_os("LIBCLANG_PATH").is_none() {
+        if let Some(dir) = fallback_libclang_dir() {
+            std::env::set_var("LIBCLANG_PATH", &dir);
+        }
+    }
+}
+
 fn main() {
+    configure_bindgen_fallbacks();
     // in this crate, these are also valid configurations
     println!("cargo:rustc-check-cfg=cfg(dxgi,quartz,x11)");
 

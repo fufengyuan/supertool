@@ -872,7 +872,7 @@ pub const MORE_HUB_ENTRIES: &[HubEntry] = &[
     HubEntry { label: "记账", desc: "收支账目、月度汇总与分类占比", group: "财务", target: HubTarget::Native(17) },
     HubEntry { label: "磁盘清理", desc: "目录占用排行、风险标签与隔离清理", group: "系统", target: HubTarget::Native(23) },
     HubEntry { label: "设置", desc: "AI 模型配置、数据备份、磁盘清理与审计日志", group: "系统", target: HubTarget::Native(7) },
-    HubEntry { label: "消息", desc: "局域网聊天（含 WebRTC），由原版承接", group: "业务", target: HubTarget::Handoff },
+    HubEntry { label: "消息", desc: "局域网聊天、LocalSend 文件互传与 RustDesk 远控", group: "业务", target: HubTarget::Native(24) },
     HubEntry { label: "开发工具", desc: "16 个离线纯 Rust 工具（JSON/Base64/哈希/正则/Diff 等）", group: "开发", target: HubTarget::Native(21) },
     HubEntry { label: "VPN", desc: "WireGuard 隧道与脱敏配置（隔离 mock 状态）", group: "安全", target: HubTarget::Native(22) },
 ];
@@ -944,7 +944,7 @@ mod w6_tests {
         assert!(MORE_HUB_ENTRIES.iter().any(|e| e.label == "记账" && matches!(e.target, HubTarget::Native(17))));
         assert!(MORE_HUB_ENTRIES.iter().any(|e| e.label == "设置" && matches!(e.target, HubTarget::Native(7))));
         // 防止以后再漏同步：全部已迁原生模块（NavId）在更多功能清单中必须 native 且可直达
-        let native_only = [1u8, 7, 8, 12, 13, 14, 17, 18, 21, 22, 23];
+        let native_only = [1u8, 7, 8, 12, 13, 14, 17, 18, 21, 22, 23, 24];
         let hub_navs: Vec<u8> = MORE_HUB_ENTRIES.iter().filter_map(|e| match e.target { HubTarget::Native(n) => Some(n), _ => None }).collect();
         for nav in native_only {
             assert!(hub_navs.contains(&nav), "已迁模块 nav={} 必须出现在更多功能清单且为 native", nav);

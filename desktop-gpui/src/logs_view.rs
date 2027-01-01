@@ -15,13 +15,14 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Sizable, VirtualListScrollHandle, h_flex, label::Label, scroll::ScrollableElement, v_flex, v_virtual_list};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Context, ElementId, IntoElement, Pixels, Render, ScrollStrategy, Size, Window, div, px, relative, size};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Context, ElementId, FontStyle, HighlightStyle, IntoElement, Pixels, Render, ScrollStrategy, SharedString, Size, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, px, relative, rems, size};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use regex::{Regex, RegexBuilder};
 
 // ======================= 原版字段与下拉选项 =======================
 
@@ -327,58 +328,600 @@ pub fn server_palette_color(server_id: &str) -> u32 {
     PALETTE[(sum as usize) % PALETTE.len()]
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StyledSeg { pub text: String, pub color: u32 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyledSeg {
+    pub text: String,
+    pub color: u32,
+    pub alpha: f32,
+    pub bg: Option<(u32, f32)>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
 
-/// 日志行着色：级别词 token 着色 + 搜索关键字高亮（对应原版 formatLogLine 的级别/关键字配色）。
-pub fn styled_segments(line: &str, keyword: &str) -> Vec<StyledSeg> {
-    const NORMAL: u32 = 0xdce3ec;
-    const KEYWORD: u32 = 0xfde047;
-    let kw_spans = highlight_ranges(line, keyword);
-    let upper = line.as_bytes().to_ascii_uppercase();
-    let tokens = [
-        ("ERROR", 0xf87171u32), ("FATAL", 0xf87171), ("WARNING", 0xf59e0b), ("WARN", 0xf59e0b),
-        ("DEBUG", 0x8b99ad), ("TRACE", 0x8b99ad), ("INFO", 0x5fc8f5),
-    ];
-    let mut spans: Vec<(usize, usize, u32, u8)> = kw_spans.iter().map(|(s, e)| (*s, *e, KEYWORD, 2u8)).collect();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    for (tok, col) in tokens {
-        let tb = tok.as_bytes();
-        let mut i = 0usize;
-        while i + tb.len() <= upper.len() {
-            if &upper[i..i + tb.len()] == tb {
-                let before_ok = i == 0 || !is_word(upper[i - 1]);
-                let after_ok = i + tb.len() >= upper.len() || !is_word(upper[i + tb.len()]);
-                if before_ok && after_ok {
-                    spans.push((i, i + tb.len(), col, 1u8));
-                    i += tb.len();
-                    continue;
-                }
+#[derive(Clone, Debug, PartialEq)]
+struct SpanStyle {
+    color: u32,
+    alpha: f32,
+    bg: Option<(u32, f32)>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Piece {
+    start: usize,
+    end: usize,
+    style: SpanStyle,
+}
+
+const LOG_BASE_DARK: u32 = 0xdce3ec;
+const LOG_INFO_DARK: u32 = 0x5fc8f5;
+const LOG_WARN_DARK: u32 = 0xfbbf24;
+const LOG_ERROR_DARK: u32 = 0xf87171;
+const LOG_SUCCESS_DARK: u32 = 0x34d399;
+const LOG_PRIMARY_DARK: u32 = 0x60a5fa;
+const LOG_SECONDARY_DARK: u32 = 0xa78bfa;
+
+fn plain_style(light: bool) -> SpanStyle {
+    SpanStyle {
+        color: theme_tone_for(light, LOG_BASE_DARK),
+        alpha: 1.0,
+        bg: None,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    }
+}
+
+// ======================= 日志着色：对齐原版 src/utils/logFormatter.ts =======================
+//
+// 原版渲染链路：ANSI 日志 → ansi-to-html（仅 ANSI 配色，不再套 token/关键字）；
+// 非 ANSI → 识别 JSON / XML / SQL 载荷（载荷段按各自 token 着色，前缀仍按普通 token 着色），
+// 普通 token：时间戳 / 级别 / 线程 / Logger / 键名 / UUID / URL / IP；关键字由 <mark> 覆盖。
+
+static RE_ANSI_DETECT: LazyLock<Regex> = LazyLock::new(|| Regex::new("\x1b\\[[0-9;]*m").unwrap());
+static RE_TS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?").unwrap());
+static RE_LEVEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:WARNING|TRACE|DEBUG|INFO|WARN|ERROR|FATAL)").unwrap());
+static RE_THREAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Za-z][A-Za-z0-9_.-]{1,60}\]").unwrap());
+static RE_LOGGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z][a-z0-9_$]*(?:\.[A-Za-z0-9_$]+){2,}").unwrap());
+static RE_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Z][A-Z0-9_]{1,}:").unwrap());
+static RE_UUID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})").unwrap());
+static RE_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>]+"#).unwrap());
+static RE_IP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{1,3}(?:\.\d{1,3}){3}").unwrap());
+
+static RE_JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*"(\s*:)?|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\b(?:true|false|null)\b|[\{\}\[\],:]"#).unwrap());
+static RE_XML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|</?[A-Za-z][\w:.-]*(?:\s+[\w:.-]+\s*=\s*"[^"]*")*\s*/?>"#).unwrap());
+static RE_XML_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</?([A-Za-z][\w:.-]*)").unwrap());
+static RE_XML_ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"([\w:.-]+)(\s*=\s*)("[^"]*")"#).unwrap());
+static RE_SQL_TOKEN: LazyLock<Regex> = LazyLock::new(|| RegexBuilder::new(
+    r#"--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b|\b(?:SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|UNION|ALL|DISTINCT|AS|AND|OR|NOT|NULL|IS|IN|LIKE|BETWEEN|EXISTS|CREATE|TABLE|ALTER|DROP|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES|DEFAULT|CASE|WHEN|THEN|ELSE|END|COUNT|SUM|AVG|MIN|MAX|CONCAT|COALESCE|CAST|BEGIN|COMMIT|ROLLBACK|TRANSACTION|TRUNCATE)\b"#
+).case_insensitive(true).build().unwrap());
+static RE_SQL_START: LazyLock<Regex> = LazyLock::new(|| RegexBuilder::new(
+    r"\b(SELECT|INSERT\s+INTO|UPDATE\s+[A-Za-z_]\w*\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|TRUNCATE\s+TABLE|WITH\s+[A-Za-z_]\w*\s+AS)\b"
+).case_insensitive(true).build().unwrap());
+static RE_SQL_LOOKS: LazyLock<Regex> = LazyLock::new(|| RegexBuilder::new(
+    r"\b(FROM|WHERE|SET|VALUES|JOIN|INTO|UPDATE|SELECT)\b"
+).case_insensitive(true).build().unwrap());
+
+fn ascii_word_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn boundary_before(s: &str, i: usize) -> bool { i == 0 || !ascii_word_byte(s.as_bytes()[i - 1]) }
+fn boundary_after(s: &str, i: usize) -> bool { i >= s.len() || !ascii_word_byte(s.as_bytes()[i]) }
+
+#[derive(Clone, Copy, Debug)]
+enum TokenKind { Ts, Level, Thread, Logger, Key, Uuid, Url, Ip }
+
+#[derive(Clone, Copy, Debug)]
+struct Cand { start: usize, end: usize, prio: u8, kind: TokenKind }
+
+fn token_style(kind: TokenKind, text: &str, light: bool) -> SpanStyle {
+    let mut st = plain_style(light);
+    match kind {
+        TokenKind::Ts => { st.color = theme_tone_for(light, LOG_BASE_DARK); st.alpha = 0.42; }
+        TokenKind::Level => {
+            match text.to_ascii_uppercase().as_str() {
+                "INFO" => { st.color = theme_tone_for(light, LOG_INFO_DARK); st.bold = true; }
+                "WARN" | "WARNING" => { st.color = theme_tone_for(light, LOG_WARN_DARK); st.bold = true; }
+                "ERROR" | "FATAL" => { st.color = theme_tone_for(light, LOG_ERROR_DARK); st.bold = true; }
+                _ => { st.color = theme_tone_for(light, LOG_BASE_DARK); st.alpha = 0.45; st.bold = true; }
             }
-            i += 1;
+        }
+        TokenKind::Thread => { st.color = theme_tone_for(light, LOG_SECONDARY_DARK); }
+        TokenKind::Logger => { st.color = theme_tone_for(light, LOG_INFO_DARK); st.alpha = 0.85; }
+        TokenKind::Key => { st.color = theme_tone_for(light, LOG_WARN_DARK); st.bold = true; }
+        TokenKind::Uuid => { st.color = theme_tone_for(light, LOG_BASE_DARK); st.alpha = 0.35; }
+        TokenKind::Url => { st.color = theme_tone_for(light, LOG_PRIMARY_DARK); st.underline = true; }
+        TokenKind::Ip => { st.color = theme_tone_for(light, LOG_SUCCESS_DARK); }
+    }
+    st
+}
+
+fn style_range(pieces: &mut Vec<Piece>, start: usize, end: usize, f: impl Fn(&mut SpanStyle)) {
+    if start >= end { return; }
+    let mut out = Vec::with_capacity(pieces.len() + 2);
+    for p in pieces.drain(..) {
+        if p.end <= start || p.start >= end {
+            out.push(p);
+            continue;
+        }
+        if p.start < start {
+            out.push(Piece { start: p.start, end: start, style: p.style.clone() });
+        }
+        let mut mid = p.style.clone();
+        f(&mut mid);
+        out.push(Piece { start: start.max(p.start), end: end.min(p.end), style: mid });
+        if p.end > end {
+            out.push(Piece { start: end, end: p.end, style: p.style });
         }
     }
-    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.3.cmp(&a.3)));
-    // 去重叠：关键字优先，其次长 token / 先出现者
-    let mut picked: Vec<(usize, usize, u32)> = Vec::new();
-    let mut occupied: Vec<(usize, usize)> = Vec::new();
-    for (s, e, col, _prio) in spans {
-        if occupied.iter().any(|(os, oe)| *os < e && *oe > s) { continue; }
-        occupied.push((s, e));
-        picked.push((s, e, col));
+    *pieces = out;
+}
+
+fn collect_token_candidates(sub: &str) -> Vec<Cand> {
+    let mut cands = Vec::new();
+    for m in RE_TS.find_iter(sub) {
+        let (s, e) = (m.start(), m.end());
+        if boundary_before(sub, s) && boundary_after(sub, e) {
+            cands.push(Cand { start: s, end: e, prio: 0, kind: TokenKind::Ts });
+        }
     }
-    picked.sort_by_key(|(s, _, _)| *s);
-    let mut out = Vec::new();
+    for m in RE_LEVEL.find_iter(sub) {
+        let (s, e) = (m.start(), m.end());
+        if boundary_before(sub, s) && boundary_after(sub, e) {
+            cands.push(Cand { start: s, end: e, prio: 1, kind: TokenKind::Level });
+        }
+    }
+    for m in RE_THREAD.find_iter(sub) {
+        cands.push(Cand { start: m.start(), end: m.end(), prio: 2, kind: TokenKind::Thread });
+    }
+    for m in RE_LOGGER.find_iter(sub) {
+        let (s, e) = (m.start(), m.end());
+        if boundary_before(sub, s) && boundary_after(sub, e) {
+            cands.push(Cand { start: s, end: e, prio: 3, kind: TokenKind::Logger });
+        }
+    }
+    for m in RE_KEY.find_iter(sub) {
+        let (s, end_with_colon) = (m.start(), m.end());
+        if s < end_with_colon && boundary_before(sub, s) {
+            cands.push(Cand { start: s, end: end_with_colon - 1, prio: 4, kind: TokenKind::Key });
+        }
+    }
+    for m in RE_UUID.find_iter(sub) {
+        let (s, e) = (m.start(), m.end());
+        if boundary_before(sub, s) && boundary_after(sub, e) {
+            cands.push(Cand { start: s, end: e, prio: 5, kind: TokenKind::Uuid });
+        }
+    }
+    for m in RE_URL.find_iter(sub) {
+        cands.push(Cand { start: m.start(), end: m.end(), prio: 6, kind: TokenKind::Url });
+    }
+    for m in RE_IP.find_iter(sub) {
+        let (s, e) = (m.start(), m.end());
+        if boundary_before(sub, s) && boundary_after(sub, e) {
+            cands.push(Cand { start: s, end: e, prio: 7, kind: TokenKind::Ip });
+        }
+    }
+    cands
+}
+
+fn apply_token_styles(pieces: &mut Vec<Piece>, full: &str, range_start: usize, range_end: usize, light: bool) {
+    if range_start >= range_end { return; }
+    let sub = &full[range_start..range_end];
+    let mut cands = collect_token_candidates(sub);
+    // 原版 JS 单正则按位置从左到右扫描：起点最先者优先，同起点按 alternation 顺序（prio）优先。
+    cands.sort_by(|a, b| a.start.cmp(&b.start).then(a.prio.cmp(&b.prio)).then(b.end.cmp(&a.end)));
     let mut cursor = 0usize;
-    for (s, e, col) in picked {
-        if s < cursor || e > line.len() || !line.is_char_boundary(s) || !line.is_char_boundary(e) { continue; }
-        if s > cursor { out.push(StyledSeg { text: line[cursor..s].to_string(), color: NORMAL }); }
-        out.push(StyledSeg { text: line[s..e].to_string(), color: col });
-        cursor = e;
+    for c in cands {
+        if c.start < cursor || c.end <= c.start { continue; }
+        let abs_s = range_start + c.start;
+        let abs_e = range_start + c.end;
+        let text_slice = &full[abs_s..abs_e];
+        let style = token_style(c.kind, text_slice, light);
+        style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+        cursor = c.end;
     }
-    if cursor < line.len() { out.push(StyledSeg { text: line[cursor..].to_string(), color: NORMAL }); }
-    if out.is_empty() { out.push(StyledSeg { text: line.to_string(), color: NORMAL }); }
+}
+
+fn apply_keyword_spans(pieces: &mut Vec<Piece>, full: &str, range_start: usize, range_end: usize, kw: &str, light: bool) {
+    if kw.is_empty() || range_start >= range_end { return; }
+    let mark = (theme_tone_for(light, LOG_WARN_DARK), 0.38f32);
+    let sub = &full[range_start..range_end];
+    let mut pos = 0usize;
+    while pos <= sub.len() {
+        let Some(idx) = sub[pos..].find(kw) else { break; };
+        let s = pos + idx;
+        let e = s + kw.len();
+        if full.is_char_boundary(range_start + s) && full.is_char_boundary(range_start + e) {
+            style_range(pieces, range_start + s, range_start + e, |st| st.bg = Some(mark));
+        }
+        pos = if kw.is_empty() { break; } else { e };
+    }
+}
+
+fn apply_plain(pieces: &mut Vec<Piece>, full: &str, start: usize, end: usize, kw: &str, light: bool) {
+    apply_token_styles(pieces, full, start, end, light);
+    if !kw.is_empty() { apply_keyword_spans(pieces, full, start, end, kw, light); }
+}
+
+fn split_json(text: &str) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next()?;
+        if ch == '{' || ch == '[' {
+            let mut cand = text[i..].trim();
+            if cand.ends_with(',') || cand.ends_with(';') {
+                cand = &cand[..cand.len() - 1];
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(cand) {
+                if matches!(v, Value::Object(_) | Value::Array(_)) {
+                    return Some((i, i + cand.len()));
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn apply_json_payload(pieces: &mut Vec<Piece>, full: &str, start: usize, end: usize, light: bool) {
+    if start >= end { return; }
+    let sub = &full[start..end];
+    for caps in RE_JSON.captures_iter(sub) {
+        let m = caps.get(0).unwrap();
+        let token = m.as_str();
+        let abs_s = start + m.start();
+        let abs_e = start + m.end();
+        if token.starts_with('"') {
+            if caps.get(1).is_some() {
+                if let Some(colon_idx) = token.rfind(':') {
+                    let key_part = token[..colon_idx].trim_end();
+                    let key_end = abs_s + key_part.len();
+                    let style = SpanStyle { color: theme_tone_for(light, LOG_PRIMARY_DARK), ..plain_style(light) };
+                    style_range(pieces, abs_s, key_end, |st| *st = style.clone());
+                    let punct = SpanStyle { color: theme_tone_for(light, LOG_BASE_DARK), alpha: 0.45, ..plain_style(light) };
+                    style_range(pieces, abs_s + colon_idx, abs_s + colon_idx + 1, |st| *st = punct.clone());
+                } else {
+                    let style = SpanStyle { color: theme_tone_for(light, LOG_PRIMARY_DARK), ..plain_style(light) };
+                    style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+                }
+            } else {
+                let style = SpanStyle { color: theme_tone_for(light, LOG_SUCCESS_DARK), ..plain_style(light) };
+                style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+            }
+        } else if token.starts_with('-') || token.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+            let style = SpanStyle { color: theme_tone_for(light, LOG_WARN_DARK), ..plain_style(light) };
+            style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+        } else if token == "true" || token == "false" || token == "null" {
+            let style = SpanStyle { color: theme_tone_for(light, LOG_SECONDARY_DARK), bold: true, ..plain_style(light) };
+            style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+        } else if token.chars().all(|c| "{}[],:".contains(c)) {
+            let style = SpanStyle { color: theme_tone_for(light, LOG_BASE_DARK), alpha: 0.45, ..plain_style(light) };
+            style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+        }
+    }
+}
+
+fn split_xml(text: &str) -> Option<usize> {
+    RE_XML.find(text).map(|m| m.start())
+}
+
+fn apply_xml_payload(pieces: &mut Vec<Piece>, full: &str, start: usize, end: usize, light: bool) {
+    if start >= end { return; }
+    let sub = &full[start..end];
+    let punct_style = SpanStyle { color: theme_tone_for(light, LOG_BASE_DARK), alpha: 0.45, ..plain_style(light) };
+    let comment_style = SpanStyle { color: theme_tone_for(light, LOG_BASE_DARK), alpha: 0.40, italic: true, ..plain_style(light) };
+    let tag_style = SpanStyle { color: theme_tone_for(light, LOG_PRIMARY_DARK), bold: true, ..plain_style(light) };
+    let attr_style = SpanStyle { color: theme_tone_for(light, LOG_WARN_DARK), ..plain_style(light) };
+    let string_style = SpanStyle { color: theme_tone_for(light, LOG_SUCCESS_DARK), ..plain_style(light) };
+    for m in RE_XML.find_iter(sub) {
+        let token = m.as_str();
+        let abs_s = start + m.start();
+        let abs_e = start + m.end();
+        if token.starts_with("<!--") || token.starts_with("<![CDATA[") {
+            style_range(pieces, abs_s, abs_e, |st| *st = comment_style.clone());
+            continue;
+        }
+        let Some(name_caps) = RE_XML_NAME.captures(token) else { continue; };
+        let Some(name_m) = name_caps.get(1) else { continue; };
+        let prefix_len = if token.starts_with("</") { 2 } else { 1 };
+        style_range(pieces, abs_s, abs_s + prefix_len, |st| *st = punct_style.clone());
+        let name_start = abs_s + name_m.start();
+        let name_end = abs_s + name_m.end();
+        style_range(pieces, name_start, name_end, |st| *st = tag_style.clone());
+        let self_close = token.ends_with("/>");
+        let suffix_len = if self_close { 2 } else { 1 };
+        let attrs_end = token.len().saturating_sub(suffix_len);
+        if attrs_end > name_end - abs_s {
+            let attr_start = name_m.end();
+            let attr_sub = &token[attr_start..attrs_end];
+            for a in RE_XML_ATTR.captures_iter(attr_sub) {
+                if let (Some(g1), Some(g2), Some(g3)) = (a.get(1), a.get(2), a.get(3)) {
+                    let b = abs_s + attr_start;
+                    style_range(pieces, b + g1.start(), b + g1.end(), |st| *st = attr_style.clone());
+                    style_range(pieces, b + g2.start(), b + g2.end(), |st| *st = punct_style.clone());
+                    style_range(pieces, b + g3.start(), b + g3.end(), |st| *st = string_style.clone());
+                }
+            }
+        }
+        let suffix_start = abs_s + attrs_end;
+        style_range(pieces, suffix_start, abs_e, |st| *st = punct_style.clone());
+    }
+}
+
+fn split_sql(text: &str) -> Option<usize> {
+    let m = RE_SQL_START.find(text)?;
+    let idx = m.start();
+    let before = text[..idx].trim();
+    let rest = &text[idx..];
+    if before.is_empty() || RE_SQL_LOOKS.is_match(rest) {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn apply_sql_payload(pieces: &mut Vec<Piece>, full: &str, start: usize, end: usize, light: bool) {
+    if start >= end { return; }
+    let sub = &full[start..end];
+    let keyword_style = SpanStyle { color: theme_tone_for(light, LOG_PRIMARY_DARK), bold: true, ..plain_style(light) };
+    let string_style = SpanStyle { color: theme_tone_for(light, LOG_SUCCESS_DARK), ..plain_style(light) };
+    let number_style = SpanStyle { color: theme_tone_for(light, LOG_WARN_DARK), ..plain_style(light) };
+    let comment_style = SpanStyle { color: theme_tone_for(light, LOG_BASE_DARK), alpha: 0.40, italic: true, ..plain_style(light) };
+    for m in RE_SQL_TOKEN.find_iter(sub) {
+        let token = m.as_str();
+        let abs_s = start + m.start();
+        let abs_e = start + m.end();
+        let style = if token.starts_with("--") || token.starts_with("/*") {
+            comment_style.clone()
+        } else if token.starts_with('\'') {
+            string_style.clone()
+        } else if token.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+            number_style.clone()
+        } else {
+            keyword_style.clone()
+        };
+        style_range(pieces, abs_s, abs_e, |st| *st = style.clone());
+    }
+}
+
+// ---------- ANSI 解析（对齐 ansi-to-html：LIGHT_ANSI / DARK_ANSI 16 色 + 256 色 + truecolor） ----------
+
+const LIGHT_ANSI: [u32; 16] = [
+    0x475569, 0xdc2626, 0x16a34a, 0xca8a04, 0x2563eb, 0x9333ea, 0x0891b2, 0x334155,
+    0x64748b, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xa855f7, 0x06b6d4, 0x0f172a,
+];
+const DARK_ANSI: [u32; 16] = [
+    0x94a3b8, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe2e8f0,
+    0xcbd5e1, 0xfca5a5, 0x86efac, 0xfde047, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
+];
+
+fn ansi_palette_color(idx: usize, light: bool) -> u32 {
+    if idx < 16 {
+        return if light { LIGHT_ANSI[idx] } else { DARK_ANSI[idx] };
+    }
+    if idx < 232 {
+        let c = idx - 16;
+        let r = c / 36;
+        let g = (c % 36) / 6;
+        let b = c % 6;
+        let ch = |v: usize| -> u32 { if v == 0 { 0 } else { (v * 40 + 55) as u32 } };
+        return (ch(r) << 16) | (ch(g) << 8) | ch(b);
+    }
+    let v = ((idx - 232) * 10 + 8) as u32;
+    (v << 16) | (v << 8) | v
+}
+
+#[derive(Clone)]
+struct AnsiState {
+    fg: Option<u32>,
+    bg: Option<u32>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+impl Default for AnsiState {
+    fn default() -> Self {
+        Self { fg: None, bg: None, bold: false, dim: false, italic: false, underline: false, strike: false }
+    }
+}
+
+impl AnsiState {
+    fn to_span(&self, light: bool) -> SpanStyle {
+        SpanStyle {
+            color: self.fg.unwrap_or_else(|| theme_tone_for(light, LOG_BASE_DARK)),
+            alpha: if self.dim { 0.6 } else { 1.0 },
+            bg: self.bg.map(|c| (c, 1.0)),
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strike,
+        }
+    }
+}
+
+fn apply_sgr(st: &mut AnsiState, params: &str, light: bool) {
+    let nums: Vec<i64> = if params.is_empty() {
+        vec![0]
+    } else {
+        params.split(';').map(|p| p.trim().parse::<i64>().unwrap_or(0)).collect()
+    };
+    let mut k = 0usize;
+    while k < nums.len() {
+        let code = nums[k];
+        match code {
+            0 => *st = AnsiState::default(),
+            1 => st.bold = true,
+            2 => st.dim = true,
+            3 => st.italic = true,
+            4 => st.underline = true,
+            9 => st.strike = true,
+            22 => { st.bold = false; st.dim = false; st.italic = false; st.underline = false; }
+            23 => st.italic = false,
+            24 => st.underline = false,
+            29 => st.strike = false,
+            38 | 48 => {
+                let is_fg = code == 38;
+                if k + 1 < nums.len() {
+                    match nums[k + 1] {
+                        5 if k + 2 < nums.len() => {
+                            let idx = nums[k + 2].clamp(0, 255) as usize;
+                            let c = ansi_palette_color(idx, light);
+                            if is_fg { st.fg = Some(c); } else { st.bg = Some(c); }
+                            k += 2;
+                        }
+                        2 if k + 4 < nums.len() => {
+                            let r = nums[k + 2].clamp(0, 255) as u32;
+                            let g = nums[k + 3].clamp(0, 255) as u32;
+                            let b = nums[k + 4].clamp(0, 255) as u32;
+                            let c = (r << 16) | (g << 8) | b;
+                            if is_fg { st.fg = Some(c); } else { st.bg = Some(c); }
+                            k += 4;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            30..=37 => st.fg = Some(ansi_palette_color((code - 30) as usize, light)),
+            39 => st.fg = None,
+            40..=47 => st.bg = Some(ansi_palette_color((code - 40) as usize, light)),
+            49 => st.bg = None,
+            90..=97 => st.fg = Some(ansi_palette_color((8 + code - 90) as usize, light)),
+            100..=107 => st.bg = Some(ansi_palette_color((8 + code - 100) as usize, light)),
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+fn parse_escape(text: &str, i: usize) -> Option<(usize, &str, char)> {
+    let b = text.as_bytes();
+    if b.get(i) != Some(&0x1b) { return None; }
+    match b.get(i + 1).copied() {
+        Some(b'[') => {
+            let mut j = i + 2;
+            while j < b.len() {
+                let c = b[j];
+                if (0x30..=0x3f).contains(&c) || (0x20..=0x2f).contains(&c) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j < b.len() && (0x40..=0x7e).contains(&b[j]) {
+                Some((j + 1, &text[i + 2..j], b[j] as char))
+            } else {
+                None
+            }
+        }
+        Some(b']') => {
+            let mut j = i + 2;
+            while j < b.len() {
+                if b[j] == 0x07 { return Some((j + 1, "", '\0')); }
+                if b[j] == 0x1b && b.get(j + 1) == Some(&b'\\') { return Some((j + 2, "", '\0')); }
+                j += 1;
+            }
+            Some((b.len(), "", '\0'))
+        }
+        Some(c) if c.is_ascii() => Some((i + 2, "", '\u{0}')),
+        _ => None,
+    }
+}
+
+fn parse_ansi(text: &str, light: bool) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut st = AnsiState::default();
+    let mut run_start = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        if text.as_bytes()[i] == 0x1b {
+            if let Some((end, params, final_ch)) = parse_escape(text, i) {
+                if run_start < i {
+                    pieces.push(Piece { start: run_start, end: i, style: st.to_span(light) });
+                }
+                if final_ch == 'm' {
+                    apply_sgr(&mut st, params, light);
+                }
+                i = end;
+                run_start = end;
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+    if run_start < text.len() {
+        pieces.push(Piece { start: run_start, end: text.len(), style: st.to_span(light) });
+    }
+    pieces
+}
+
+fn pieces_to_segments(pieces: Vec<Piece>, full: &str) -> Vec<StyledSeg> {
+    let mut out: Vec<StyledSeg> = Vec::new();
+    for p in pieces {
+        if p.start >= p.end || p.end > full.len() { continue; }
+        if !full.is_char_boundary(p.start) || !full.is_char_boundary(p.end) { continue; }
+        let text = full[p.start..p.end].to_string();
+        let seg = StyledSeg {
+            text,
+            color: p.style.color,
+            alpha: p.style.alpha,
+            bg: p.style.bg,
+            bold: p.style.bold,
+            italic: p.style.italic,
+            underline: p.style.underline,
+            strike: p.style.strike,
+        };
+        if let Some(last) = out.last_mut() {
+            if last.color == seg.color && last.alpha == seg.alpha && last.bg == seg.bg
+                && last.bold == seg.bold && last.italic == seg.italic
+                && last.underline == seg.underline && last.strike == seg.strike
+            {
+                last.text.push_str(&seg.text);
+                continue;
+            }
+        }
+        out.push(seg);
+    }
     out
+}
+
+/// 纯规则入口：给定主题（light）与关键字，返回带完整样式（ANSI/token/JSON/XML/SQL/关键字 mark）的分段。
+pub fn styled_segments_for(line: &str, keyword: &str, light: bool) -> Vec<StyledSeg> {
+    if line.is_empty() { return Vec::new(); }
+    if RE_ANSI_DETECT.is_match(line) {
+        return pieces_to_segments(parse_ansi(line, light), line);
+    }
+    let mut pieces = vec![Piece { start: 0, end: line.len(), style: plain_style(light) }];
+    let kw = keyword.trim();
+    if let Some((js, je)) = split_json(line) {
+        apply_plain(&mut pieces, line, 0, js, kw, light);
+        apply_json_payload(&mut pieces, line, js, je, light);
+        return pieces_to_segments(pieces, line);
+    }
+    if let Some(xs) = split_xml(line) {
+        apply_plain(&mut pieces, line, 0, xs, kw, light);
+        apply_xml_payload(&mut pieces, line, xs, line.len(), light);
+        return pieces_to_segments(pieces, line);
+    }
+    if let Some(ss) = split_sql(line) {
+        apply_plain(&mut pieces, line, 0, ss, kw, light);
+        apply_sql_payload(&mut pieces, line, ss, line.len(), light);
+        return pieces_to_segments(pieces, line);
+    }
+    apply_plain(&mut pieces, line, 0, line.len(), kw, light);
+    pieces_to_segments(pieces, line)
+}
+
+/// 日志行着色：按当前主题解析 ANSI/token/JSON/XML/SQL 与关键字高亮（对齐原版 formatLogLine）。
+pub fn styled_segments(line: &str, keyword: &str) -> Vec<StyledSeg> {
+    styled_segments_for(line, keyword, super::ui_style::is_light_mode())
 }
 
 /// 浅色主题下的语义色映射：原版硬编码亮色在 aurora 白底对比不足，映射为高对比深色；
@@ -601,6 +1144,9 @@ pub struct LogsView {
     main_item_sizes: Rc<Vec<Size<Pixels>>>,
     main_list_count: usize,
     main_rendered_range: Option<Range<usize>>,
+    main_sizes_dirty: bool,
+    main_sizes_key: Option<(bool, i32)>,
+    follow_tail: bool,
     // 离线查看
     offline_entry_open: bool,
     offline_viewer_open: bool,
@@ -709,6 +1255,7 @@ impl LogsView {
             confirm_delete: None, pending_demo: None, pending_inputs: Vec::new(), pending_textareas: Vec::new(),
             main_scroll: VirtualListScrollHandle::new(),
             main_item_sizes: fixed_row_sizes(0, LOG_ROW_HEIGHT), main_list_count: 0, main_rendered_range: None,
+            main_sizes_dirty: true, main_sizes_key: None, follow_tail: true,
             offline_entry_open: false, offline_viewer_open: false, offline_gen: 0,
             offline_sessions: Vec::new(), offline_active: 0, offline_pending: 0, offline_first_shown: false,
             offline_error: None, offline_status: String::new(), offline_keyword: String::new(),
@@ -765,6 +1312,8 @@ impl LogsView {
                     "ERROR" => LogLevel::Error, "WARN" => LogLevel::Warn,
                     "INFO" => LogLevel::Info, "DEBUG" => LogLevel::Debug, _ => LogLevel::All,
                 };
+                v.main_sizes_dirty = true;
+                v.follow_tail = true;
                 cx.notify();
             }
         });
@@ -802,6 +1351,7 @@ impl LogsView {
             if let Some(label) = sel {
                 if let Some(idx) = v.d_server_filter.options.iter().position(|o| o == &label) {
                     v.server_filter = v.server_filter_ids.get(idx).cloned().flatten();
+                    v.main_sizes_dirty = true;
                     cx.notify();
                 }
             }
@@ -899,6 +1449,7 @@ impl LogsView {
         self.needs_dropdown_sync = true;
         if self.mode == QueryMode::Search {
             self.status = format!("已选预设「{}」", preset.name);
+            self.main_sizes_dirty = true;
             cx.notify();
             return;
         }
@@ -940,7 +1491,15 @@ impl LogsView {
             self.summary_rows.clear();
             self.summary_total = 0;
             self.current_match_index = 0;
+            self.main_scroll = VirtualListScrollHandle::new();
+            self.main_rendered_range = None;
+            self.main_list_count = 0;
+            self.main_item_sizes = fixed_row_sizes(0, LOG_ROW_HEIGHT);
+            self.main_sizes_dirty = true;
+            self.main_sizes_key = None;
         }
+        // 新开/切引流式查询始终恢复贴底跟随，避免搜索把视口置顶后滞留
+        self.follow_tail = true;
         self.active_servers.clear();
         self.stream_error = None;
         self.search_partial_failed = false;
@@ -1005,7 +1564,8 @@ impl LogsView {
                 if content.is_empty() { return; }
                 let max_off = self.main_scroll.max_offset().y;
                 let off = self.main_scroll.offset().y;
-                let follow = max_off <= px(0.) || (-off) >= (max_off - px(8.));
+                let near_bottom = max_off <= px(0.) || (-off) >= (max_off - px(8.));
+                if !near_bottom { self.follow_tail = false; }
                 let server_id = payload.get("serverId").and_then(Value::as_str).unwrap_or("").to_string();
                 let server_name = payload.get("serverName").and_then(Value::as_str).unwrap_or(&server_id).to_string();
                 self.active_servers.insert(server_id.clone());
@@ -1018,7 +1578,11 @@ impl LogsView {
                     let overflow = self.lines.len() - max;
                     self.lines.drain(0..overflow);
                 }
-                if follow { self.main_scroll.scroll_to_bottom(); }
+                self.main_sizes_dirty = true;
+                if self.follow_tail || near_bottom {
+                    self.follow_tail = true;
+                    self.main_scroll.scroll_to_bottom();
+                }
                 cx.notify();
             }
             "logs:error" => {
@@ -1069,6 +1633,13 @@ impl LogsView {
         self.search_partial_failed = false;
         self.needs_dropdown_sync = true;
         self.mode = mode;
+        self.follow_tail = mode == QueryMode::Stream;
+        self.main_scroll = VirtualListScrollHandle::new();
+        self.main_rendered_range = None;
+        self.main_list_count = 0;
+        self.main_item_sizes = fixed_row_sizes(0, LOG_ROW_HEIGHT);
+        self.main_sizes_dirty = true;
+        self.main_sizes_key = None;
         if mode == QueryMode::Stream {
             if let Some(p) = self.selected_preset() {
                 self.start_stream_for_preset(p, true, cx);
@@ -1145,6 +1716,8 @@ impl LogsView {
         self.summary_total = 0;
         self.current_match_index = 0;
         self.summary_total = 0;
+        self.follow_tail = false;
+        self.main_sizes_dirty = true;
         self.status = "正在搜索...".into();
         cx.notify();
         let handle = cx.entity().clone();
@@ -1194,6 +1767,7 @@ impl LogsView {
                                     this.status = format!("{}（{}）", this.status, hint);
                                 }
                             }
+                            this.main_sizes_dirty = true;
                             this.main_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                     }
@@ -1202,6 +1776,7 @@ impl LogsView {
                         this.search_partial_failed = false;
                         this.lines.clear();
                         this.summary_rows.clear();
+                        this.main_sizes_dirty = true;
                         this.status = format!("搜索失败: {}", e);
                     }
                 }
@@ -1253,7 +1828,13 @@ impl LogsView {
         self.summary_total = 0;
         self.current_match_index = 0;
         self.server_filter = None;
-        self.main_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.follow_tail = true;
+        self.main_scroll = VirtualListScrollHandle::new();
+        self.main_rendered_range = None;
+        self.main_list_count = 0;
+        self.main_item_sizes = fixed_row_sizes(0, LOG_ROW_HEIGHT);
+        self.main_sizes_dirty = true;
+        self.main_sizes_key = None;
         self.needs_dropdown_sync = true;
         self.status = "已清空当前日志缓冲（未触碰任何系统/日志文件）".into();
         cx.notify();
@@ -1925,6 +2506,110 @@ impl LogsView {
     }
 }
 
+fn render_styled_segments(segs: Vec<StyledSeg>, container_id: String, seg_prefix: String) -> gpui_kit::AnyElement {
+    h_flex().id(ElementId::Name(container_id.into()))
+        .flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().gap_0()
+        .children(segs.into_iter().enumerate().map(move |(si, seg)| {
+            let mut label = Label::new(seg.text)
+                .text_xs()
+                .text_color(tinted(seg.color, seg.alpha.max(0.01)))
+                .whitespace_nowrap()
+                .id(ElementId::Name(format!("{}-{}", seg_prefix, si).into()));
+            if seg.bold { label = label.font_weight(gpui_kit::FontWeight::BOLD); }
+            if seg.italic { label = label.italic(); }
+            if seg.underline { label = label.underline(); }
+            if seg.strike { label = label.line_through(); }
+            if let Some((bg_hex, bg_alpha)) = seg.bg {
+                div().bg(tinted(bg_hex, bg_alpha)).rounded(px(2.)).child(label).into_any_element()
+            } else {
+                label.into_any_element()
+            }
+        }))
+        .into_any_element()
+}
+
+/// 用单个 StyledText + highlight runs 渲染整行（保留 token/ANSI 颜色、粗斜体、下划线、删除线、mark 底色），
+/// 让 GPUI 原生按可用宽度自动换行（对齐原版 `whitespace-pre-wrap break-all`，避免长行信息被裁掉）。
+fn render_styled_text(segs: Vec<StyledSeg>) -> gpui_kit::AnyElement {
+    let mut full = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        if seg.text.is_empty() { continue; }
+        let start = full.len();
+        full.push_str(&seg.text);
+        let end = full.len();
+        let fg = tinted(seg.color, seg.alpha.max(0.01));
+        let hs = HighlightStyle {
+            color: Some(fg),
+            font_weight: if seg.bold { Some(gpui_kit::FontWeight::BOLD) } else { None },
+            font_style: if seg.italic { Some(FontStyle::Italic) } else { None },
+            background_color: seg.bg.map(|(hex, alpha)| tinted(hex, alpha)),
+            underline: if seg.underline { Some(UnderlineStyle { thickness: px(1.), color: Some(fg), wavy: false }) } else { None },
+            strikethrough: if seg.strike { Some(StrikethroughStyle { thickness: px(1.), color: Some(fg) }) } else { None },
+            fade_out: None,
+        };
+        highlights.push((start..end, hs));
+    }
+    div().flex_1().min_w(px(0.)).whitespace_normal().line_height(rems(1.25))
+        .child(StyledText::new(full).with_highlights(highlights))
+        .into_any_element()
+}
+
+/// 主日志区文本可用宽度的保守下界：逐项扣除 shell 侧栏(232)、logs 根 padding(24)、
+/// 输出边框(2)、行区 padding(16)、行 padding(8)、`[节点]` 列上限(160)、列间 gap(8/16)、
+/// 搜索行号列(50+gap8)、滚动条(14) 与安全余量(18)，保证 shape_text 计算宽度 <= 实际文本区宽度。
+fn main_text_wrap_width(viewport_w: f32, sidebar_extra: f32, search_mode: bool) -> f32 {
+    let search_extra = if search_mode { 50.0 + 8.0 } else { 0.0 };
+    (viewport_w - 232.0 - 24.0 - 2.0 - 16.0 - 8.0 - 160.0 - 8.0 - 14.0 - 18.0 - sidebar_extra - search_extra).max(180.0)
+}
+
+/// 逐行计算换行后的真实行高（保持虚拟滚动）；使用 GPUI 自身的 shape_text 与**与渲染同源的**
+/// `StyledSeg` 字体 runs（含 bold/italic/ANSI 样式）测量，宽度取 `main_text_wrap_width`
+/// 的保守下界，确保测量行数 >= StyledText 实际行数，内容完整可见且不重叠下一行。
+fn wrapped_row_sizes(window: &Window, lines: &[LogLine], wrap_width: Pixels, keyword: &str) -> Rc<Vec<Size<Pixels>>> {
+    let rem = window.rem_size();
+    let font_size = rem * 0.75;
+    let line_height = rem * 1.25;
+    let base_style = window.text_style();
+    let light = super::ui_style::is_light_mode();
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        // 快速路径：极短且确定单行的行无需正则/styled 解析
+        let cols = unicode_width::UnicodeWidthStr::width(line.content.as_str());
+        let n_lines = if (cols as f32) * 8.2 <= wrap_width.as_f32() - 12.0 {
+            1usize
+        } else {
+            let segs = styled_segments_for(&line.content, keyword, light);
+            let mut runs: Vec<TextRun> = Vec::with_capacity(segs.len());
+            let mut covered = 0usize;
+            for seg in &segs {
+                if seg.text.is_empty() { continue; }
+                covered += seg.text.len();
+                let mut run = base_style.to_run(seg.text.len());
+                if seg.bold { run.font.weight = gpui_kit::FontWeight::BOLD; }
+                if seg.italic { run.font.style = FontStyle::Italic; }
+                runs.push(run);
+            }
+            if covered != line.content.len() || runs.is_empty() {
+                runs = vec![base_style.to_run(line.content.len())];
+            }
+            match window.text_system().shape_text(
+                SharedString::from(line.content.clone()),
+                font_size,
+                &runs,
+                Some(wrap_width),
+                None,
+            ) {
+                Ok(shaped) => shaped.iter().map(|w| w.wrap_boundaries().len() + 1).sum::<usize>().max(1),
+                Err(_) => 1,
+            }
+        };
+        let h = (line_height * n_lines as f32 + px(2.)).max(px(LOG_ROW_HEIGHT));
+        out.push(size(px(0.), h));
+    }
+    Rc::new(out)
+}
+
 pub fn match_indices(lines: &[LogLine]) -> Vec<usize> {
     lines.iter().enumerate().filter(|(_, l)| l.is_match).map(|(i, _)| i).collect()
 }
@@ -2179,12 +2864,25 @@ impl Render for LogsView {
             body = body.child(v_flex().id("logs-no-match").flex_1().gap_2().items_center().justify_center().py(px(60.))
                 .child(Label::new(msg).text_sm().text_color(msg_color)));
         }
+        let at_bottom = {
+            let max_off = self.main_scroll.max_offset().y;
+            max_off <= px(0.) || (-self.main_scroll.offset().y) >= (max_off - px(8.))
+        };
         if !display_empty {
-            if self.main_list_count != display_lines.len() {
+            let viewport_w = window.viewport_size().width.as_f32();
+            let sidebar_extra = if self.sidebar_visible && !self.fullscreen { 232.0 } else { 0.0 };
+            let wrap_w = main_text_wrap_width(viewport_w, sidebar_extra, search_mode);
+            let sizes_key = (search_mode, (wrap_w * 2.0).round() as i32);
+            if self.main_sizes_dirty || self.main_sizes_key != Some(sizes_key)
+                || self.main_list_count != display_lines.len() || self.main_item_sizes.len() != display_lines.len()
+            {
+                self.main_sizes_dirty = false;
+                self.main_sizes_key = Some(sizes_key);
                 self.main_list_count = display_lines.len();
-                self.main_item_sizes = fixed_row_sizes(display_lines.len(), LOG_ROW_HEIGHT);
+                self.main_item_sizes = wrapped_row_sizes(window, &display_lines, px(wrap_w), &keyword_hl);
             }
             let item_sizes = self.main_item_sizes.clone();
+            let row_sizes = self.main_item_sizes.clone();
             let main_handle = self.main_scroll.clone();
             let lines_snap: Rc<Vec<LogLine>> = Rc::new(display_lines);
             let keyword_snap = keyword_hl.clone();
@@ -2199,9 +2897,10 @@ impl Render for LogsView {
                 for i in range {
                     let Some(line) = lines_snap.get(i) else { continue; };
                     let is_current = current_row == Some(i);
+                    let row_h = row_sizes.get(i).map(|s| s.height).unwrap_or(px(LOG_ROW_HEIGHT));
                     let mut row = h_flex().id(ElementId::Name(format!("logs-line-{}", i).into()))
-                        .h(px(LOG_ROW_HEIGHT)).w_full().flex_shrink_0().gap_2().items_center().px(px(4.))
-                        .overflow_hidden().rounded(px(2.))
+                        .h(row_h).w_full().flex_shrink_0().gap_2().items_start().px(px(4.)).py(px(1.))
+                        .rounded(px(2.))
                         .when(is_current, |r| r.bg(tinted(super::ui_style::primary_hex(), 0.14)).border_l_4().border_color(super::ui_style::primary_c()))
                         .when(!is_current && line.is_match, |r| r.bg(tinted(theme_tone(0xf59e0b), 0.10)).border_l_4().border_color(tone_c(0xf59e0b)));
                     if search_mode {
@@ -2214,12 +2913,7 @@ impl Render for LogsView {
                         .whitespace_nowrap()
                         .id(ElementId::Name(format!("logs-srv-{}", i).into())));
                     let segs = styled_segments(&line.content, &keyword_snap);
-                    row = row.child(h_flex().id(ElementId::Name(format!("logs-content-{}", i).into()))
-                        .flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().gap_0()
-                        .children(segs.into_iter().enumerate().map(move |(si, seg)| {
-                            Label::new(seg.text).text_xs().text_color(tone_c(seg.color)).whitespace_nowrap()
-                                .id(ElementId::Name(format!("logs-seg-{}-{}", i, si).into()))
-                        })));
+                    row = row.child(render_styled_text(segs));
                     out.push(row.into_any_element());
                 }
                 out
@@ -2227,6 +2921,15 @@ impl Render for LogsView {
             body = body.child(div().id("logs-virtual-wrap").relative().flex_1().min_h(px(0.)).w_full().overflow_hidden()
                 .child(vlist)
                 .child(Scrollbar::vertical(&main_handle).viewport_from_layout()));
+            if self.mode == QueryMode::Stream && !at_bottom {
+                body = body.child(div().id("logs-scroll-bottom-wrap").absolute().bottom(px(10.)).right(px(14.))
+                    .child(primary_btn("logs-scroll-bottom").xsmall().rounded_full().label("↓ 回到底部")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.follow_tail = true;
+                            v.main_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }))));
+            }
         }
         lines_area = lines_area.child(body);
 
@@ -2566,11 +3269,7 @@ impl Render for LogsView {
                                 row = row.child(Label::new((i + 1).to_string()).text_xs()
                                     .text_color(super::ui_style::code_muted_c()).w(px(52.)).whitespace_nowrap());
                                 let segs = styled_segments(text, &kw_snap);
-                                row = row.child(h_flex().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().gap_0()
-                                    .children(segs.into_iter().enumerate().map(move |(si, seg)| {
-                                        Label::new(seg.text).text_xs().text_color(tone_c(seg.color)).whitespace_nowrap()
-                                            .id(ElementId::Name(format!("logs-offline-seg-{}-{}", i, si).into()))
-                                    })));
+                                row = row.child(render_styled_segments(segs, format!("logs-offline-content-{}", i), format!("logs-offline-seg-{}", i)));
                                 out.push(row.into_any_element());
                             }
                             out
@@ -2728,12 +3427,13 @@ mod tests {
     #[test]
     fn log_level_and_keyword_coloring_and_search_parsing() {
         let line = "2026-01-01 INFO ok ERROR fail";
-        let segs = styled_segments(line, "fail");
+        let segs = styled_segments_for(line, "fail", false);
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, line);
-        assert!(segs.iter().any(|s| s.text == "INFO" && s.color == 0x5fc8f5));
-        assert!(segs.iter().any(|s| s.text == "ERROR" && s.color == 0xf87171));
-        assert!(segs.iter().any(|s| s.text == "fail" && s.color == 0xfde047));
+        assert!(segs.iter().any(|s| s.text == "INFO" && s.color == 0x5fc8f5 && s.bold));
+        assert!(segs.iter().any(|s| s.text == "ERROR" && s.color == 0xf87171 && s.bold));
+        assert!(segs.iter().any(|s| s.text == "fail" && s.color == 0xdce3ec
+            && s.bg == Some((0xfbbf24, 0.38))));
         assert_eq!(split_keywords(" ERROR, Exception ,  "), vec!["ERROR", "Exception"]);
         assert!(is_real_date("2026-12-30"));
         assert!(!is_real_date("2026-02-30"));
@@ -2885,6 +3585,19 @@ mod tests {
     }
 
     #[test]
+    fn main_wrap_width_reserves_columns_and_scrollbar_safely() {
+        // 1280 窗口、预设侧栏收起：文本宽度下界应明显小于实际内容区，临界长行宁可多算一行不裁切
+        let stream_w = main_text_wrap_width(1280.0, 0.0, false);
+        let search_w = main_text_wrap_width(1280.0, 0.0, true);
+        assert!(stream_w > 700.0 && stream_w <= 810.0, "stream wrap {stream_w}");
+        assert!(search_w <= stream_w - 58.0, "search 需额外扣除行号列与 gap");
+        // 预设侧栏展开再扣 232
+        assert_eq!(main_text_wrap_width(1280.0, 232.0, false), stream_w - 232.0);
+        // 窄窗口下限保护
+        assert_eq!(main_text_wrap_width(300.0, 232.0, true), 180.0);
+    }
+
+    #[test]
     fn light_theme_tone_maps_semantic_colors_to_high_contrast() {
         // 纯规则函数不依赖全局主题态：浅色映射高对比深色，深色保持原亮色。
         assert_eq!(theme_tone_for(true, 0xdce3ec), 0x1e293b);
@@ -2895,4 +3608,150 @@ mod tests {
         assert_eq!(theme_tone_for(false, 0xdce3ec), 0xdce3ec);
         assert_eq!(theme_tone_for(false, 0xf87171), 0xf87171);
     }
+
+    fn seg_containing<'a>(segs: &'a [StyledSeg], needle: &str) -> &'a StyledSeg {
+        segs.iter().find(|s| s.text.contains(needle)).unwrap_or_else(|| panic!("missing segment containing {needle:?} in {:?}", segs.iter().map(|s| &s.text).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn log_formatter_tokens_match_original() {
+        let line = "2026-11-06 10:11:37 [tomcat-handler-1866] INFO c.e.a.j.s.aspect.ControllerLogAspect - \\
+            [(0123456789abcdef0123456789abcdef)] IP: 203.0.113.10 URL: http://api.example.com/a HTTP_METHOD: GET";
+        let segs = styled_segments_for(line, "", false);
+        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, line);
+        let ts = seg_containing(&segs, "2026-11-06 10:11:37");
+        assert_eq!((ts.color, ts.alpha), (0xdce3ec, 0.42));
+        let level = seg_containing(&segs, "INFO");
+        assert_eq!(level.color, 0x5fc8f5);
+        assert!(level.bold);
+        let thread = seg_containing(&segs, "[tomcat-handler-1866]");
+        assert_eq!(thread.color, 0xa78bfa);
+        let logger = seg_containing(&segs, "c.e.a.j.s.aspect.ControllerLogAspect");
+        assert_eq!(logger.color, 0x5fc8f5);
+        assert_eq!(logger.alpha, 0.85);
+        let key = seg_containing(&segs, "HTTP_METHOD");
+        assert_eq!(key.color, 0xfbbf24);
+        assert!(key.bold);
+        let id = seg_containing(&segs, "0123456789abcdef0123456789abcdef");
+        assert_eq!(id.alpha, 0.35);
+        let url = seg_containing(&segs, "http://api.example.com/a");
+        assert_eq!(url.color, 0x60a5fa);
+        assert!(url.underline);
+        let ip = seg_containing(&segs, "203.0.113.10");
+        assert_eq!(ip.color, 0x34d399);
+    }
+
+    #[test]
+    fn log_formatter_levels_and_keyword_mark_overlay() {
+        let segs = styled_segments_for("ERROR fail ERROR", "ERROR", false);
+        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "ERROR fail ERROR");
+        let errors: Vec<&StyledSeg> = segs.iter().filter(|s| s.text == "ERROR").collect();
+        assert_eq!(errors.len(), 2);
+        for e in errors {
+            assert_eq!(e.color, 0xf87171);
+            assert_eq!(e.bg, Some((0xfbbf24, 0.38)));
+            assert!(e.bold);
+        }
+        let warn = styled_segments_for("WARNING TRACE DEBUG FATAL", "", false);
+        assert_eq!(seg_containing(&warn, "WARNING").color, 0xfbbf24);
+        assert_eq!(seg_containing(&warn, "TRACE").alpha, 0.45);
+        assert_eq!(seg_containing(&warn, "DEBUG").alpha, 0.45);
+        assert_eq!(seg_containing(&warn, "FATAL").color, 0xf87171);
+    }
+
+    #[test]
+    fn log_formatter_json_payload_coloring() {
+        let line = "2026-11-06 10:11:37 INFO response {\"code\":0,\"ok\":true,\"msg\":\"done\"}";
+        let segs = styled_segments_for(line, "done", false);
+        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, line);
+        assert_eq!(seg_containing(&segs, "INFO").color, 0x5fc8f5);
+        let key = seg_containing(&segs, "\"code\"");
+        assert_eq!(key.color, 0x60a5fa);
+        assert_eq!(segs.iter().find(|s| s.text == "0").unwrap().color, 0xfbbf24);
+        assert_eq!(seg_containing(&segs, "true").color, 0xa78bfa);
+        assert!(seg_containing(&segs, "true").bold);
+        assert_eq!(seg_containing(&segs, "\"done\"").color, 0x34d399);
+        assert_eq!(seg_containing(&segs, "{").alpha, 0.45);
+        // 原版 JSON 载荷段不做关键字 mark，关键字只作用于前缀
+        assert!(seg_containing(&segs, "done").bg.is_none());
+        let arr = styled_segments_for("[{\"id\":1},{\"id\":2}]", "", false);
+        assert_eq!(seg_containing(&arr, "\"id\"").color, 0x60a5fa);
+        assert_eq!(arr.iter().find(|s| s.text == "1").unwrap().color, 0xfbbf24);
+        let bad = styled_segments_for("payload {not json} end", "", false);
+        assert!(bad.iter().all(|s| s.color == 0xdce3ec && !s.bold));
+    }
+
+    #[test]
+    fn log_formatter_xml_and_sql_coloring() {
+        let xml = "INFO <bean id=\"x\"><property name=\"p\" value=\"v\"/></bean>";
+        let segs = styled_segments_for(xml, "", false);
+        assert_eq!(seg_containing(&segs, "bean").color, 0x60a5fa);
+        assert!(seg_containing(&segs, "bean").bold);
+        assert_eq!(seg_containing(&segs, "id").color, 0xfbbf24);
+        assert_eq!(seg_containing(&segs, "\"x\"").color, 0x34d399);
+        assert_eq!(seg_containing(&segs, "INFO").color, 0x5fc8f5);
+        let sql = "SELECT id, name FROM users WHERE id = 1 AND name = 'a' -- note";
+        let segs = styled_segments_for(sql, "", false);
+        assert_eq!(seg_containing(&segs, "SELECT").color, 0x60a5fa);
+        assert!(seg_containing(&segs, "SELECT").bold);
+        assert_eq!(seg_containing(&segs, "'a'").color, 0x34d399);
+        assert_eq!(seg_containing(&segs, "1").color, 0xfbbf24);
+        let note = seg_containing(&segs, "-- note");
+        assert_eq!(note.alpha, 0.40);
+        assert!(note.italic);
+        let plain = styled_segments_for("INFO message from remote server about update", "", false);
+        assert!(plain.iter().all(|s| s.color == 0xdce3ec || s.text == "INFO"));
+        let html = styled_segments_for("<img src=x onerror=\"alert(1)\">", "", false);
+        let joined: String = html.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "<img src=x onerror=\"alert(1)\">");
+    }
+
+    #[test]
+    fn log_formatter_ansi_colors_and_styles() {
+        let dark = styled_segments_for("\u{1b}[31mERROR\u{1b}[0m 红色错误", "", false);
+        let joined: String = dark.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "ERROR 红色错误");
+        assert!(!joined.contains('\u{1b}'));
+        let red = seg_containing(&dark, "ERROR");
+        assert_eq!(red.color, 0xf87171);
+        assert_eq!(seg_containing(&dark, "红色错误").color, 0xdce3ec);
+        // 原版 ANSI 分支不再叠加关键字 mark
+        let kw = styled_segments_for("\u{1b}[32mOK\u{1b}[0m OK", "OK", false);
+        assert!(seg_containing(&kw, "OK").bg.is_none());
+
+        let styled = styled_segments_for("\u{1b}[1;3;4mBold\u{1b}[0m", "", false);
+        let s = seg_containing(&styled, "Bold");
+        assert!(s.bold && s.italic && s.underline);
+        assert_eq!(s.color, 0xdce3ec);
+        let reset = styled_segments_for("\u{1b}[1m\u{1b}[0mplain", "", false);
+        assert!(!seg_containing(&reset, "plain").bold);
+
+        let tc = styled_segments_for("\u{1b}[38;2;1;2;3mRGB\u{1b}[0m", "", false);
+        assert_eq!(seg_containing(&tc, "RGB").color, 0x010203);
+        let c256 = styled_segments_for("\u{1b}[38;5;196mRED\u{1b}[0m", "", false);
+        assert_eq!(seg_containing(&c256, "RED").color, 0xff0000);
+        let bg = styled_segments_for("\u{1b}[48;2;10;20;30mBG\u{1b}[0m", "", false);
+        assert_eq!(seg_containing(&bg, "BG").bg, Some((0x0a141e, 1.0)));
+        let light_red = styled_segments_for("\u{1b}[31mX\u{1b}[0m", "", true);
+        assert_eq!(seg_containing(&light_red, "X").color, 0xdc2626);
+    }
+
+    #[test]
+    fn log_formatter_light_theme_high_contrast_palette() {
+        let light = styled_segments_for("ERROR INFO WARN 2026-11-06 10:11:37.123 light", "light", true);
+        assert_eq!(seg_containing(&light, "ERROR").color, 0xdc2626);
+        assert_eq!(seg_containing(&light, "INFO").color, 0x0369a1);
+        assert_eq!(seg_containing(&light, "WARN").color, 0xb45309);
+        assert_eq!(seg_containing(&light, "2026-11-06 10:11:37.123").color, 0x1e293b);
+        let mark = seg_containing(&light, "light");
+        assert_eq!(mark.bg, Some((0xb45309, 0.38)));
+        assert_eq!(mark.color, 0x1e293b);
+        let dark = styled_segments_for("ERROR INFO", "", false);
+        assert_eq!(seg_containing(&dark, "ERROR").color, 0xf87171);
+        assert_eq!(seg_containing(&dark, "INFO").color, 0x5fc8f5);
+    }
 }
+

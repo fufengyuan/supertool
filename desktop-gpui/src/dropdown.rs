@@ -21,7 +21,16 @@ impl Dropdown {
         cx: &mut Context<impl Render>,
     ) -> Self {
         let delegate = SearchableVec::new(options.clone());
-        let state = cx.new(|cx| SelectState::new(delegate, selected.map(IndexPath::new), window, cx));
+        let initial = selected.map(IndexPath::new);
+        let state = cx.new(|cx| {
+            let mut state = SelectState::new(delegate, initial, window, cx);
+            // gpui-component 的 SelectState::new 只设置 list 选中项，不填充
+            // state.selection，导致预选值显示为 placeholder；显式设置一次。
+            if let Some(ix) = initial {
+                state.set_selected_index(Some(ix), window, cx);
+            }
+            state
+        });
         Self { options, state }
     }
 

@@ -40,6 +40,7 @@ pub struct ServerOption {
     pub id: String,
     pub name: String,
     pub host: String,
+    pub port: i64,
     pub group: String,
 }
 
@@ -327,7 +328,7 @@ mod wizard_tests {
         w.environments[0].name = "prod".into();
         w.environments[0].env_vars = "SPRING_PROFILES_ACTIVE=prod".into();
         let repos = vec![RepoOption { id: "repo-mall".into(), name: "商城后端".into(), path: "/tmp/mall".into() }];
-        let servers = vec![ServerOption { id: "srv-1".into(), name: "支付网关-01".into(), host: "203.0.113.11".into(), group: "生产".into() }];
+        let servers = vec![ServerOption { id: "srv-1".into(), name: "支付网关-01".into(), host: "203.0.113.11".into(), port: 22, group: "生产".into() }];
         let p = w.to_full_payload(&repos, &servers, "cicd_test".into()).unwrap();
         assert_eq!(p["buildMode"], "local");
         assert_eq!(p["parentBuildMode"], true);

@@ -79,7 +79,7 @@ pub use hbb_common::{rendezvous_proto::ConnType as EmbedConnType, SessionID as E
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, RwLock,
     },
 };
@@ -469,6 +469,22 @@ impl crate::ui_session_interface::InvokeUiSession for TauriHandler {
 /// deliberate non-feature: the value is part of the contract the host UI reports.
 pub const EMBED_DIRECT_PORT: i32 = 29116;
 
+/// SuperTool Lite: optional per-process override of the direct-access port.
+/// Defaults to [`EMBED_DIRECT_PORT`]; a non-zero override lets two embedded instances
+/// run on the same machine without racing on SO_REUSEPORT (and keeps the main app's
+/// constant behaviour untouched).
+static DIRECT_PORT_OVERRIDE: AtomicI32 = AtomicI32::new(0);
+
+pub fn set_direct_port(port: i32) {
+    let value = if (1024..=65535).contains(&port) { port } else { 0 };
+    DIRECT_PORT_OVERRIDE.store(value, Ordering::SeqCst);
+}
+
+pub fn direct_port() -> i32 {
+    let value = DIRECT_PORT_OVERRIDE.load(Ordering::SeqCst);
+    if value > 0 { value } else { EMBED_DIRECT_PORT }
+}
+
 /// Startup diagnostics for the host's UI.
 ///
 /// Plain data only: the bridge serialises it and the frontend decides how to present it.
@@ -656,12 +672,12 @@ pub fn get_server_info() -> ServerInfo {
     let (ipc_failed, ipc_error) = get_ipc_status();
     ServerInfo {
         app_name: crate::get_app_name(),
-        direct_port: EMBED_DIRECT_PORT,
+        direct_port: direct_port(),
         direct_server: Config::get_bool_option(base::config::keys::OPTION_DIRECT_SERVER),
         ipc_ok: !ipc_failed,
         ipc_error,
         ipc_path: Config::ipc_path(""),
-        listening: is_listening_on_localhost(EMBED_DIRECT_PORT as u16),
+        listening: is_listening_on_localhost(direct_port() as u16),
         pid: std::process::id(),
         // The one-time password lives in `password_security`'s process-global lock, not in the
         // config file. Read it here so the host UI can show the exact value the server will
@@ -698,7 +714,7 @@ pub fn start_server() -> hbb_common::ResultType<()> {
     // Pin the direct-access port before the server thread starts, because the listener reads this
     // option once when it comes up. Only write when the value actually differs: `set_option`
     // serialises the whole config to disk, and doing that on every launch is pointless churn.
-    let want_port = EMBED_DIRECT_PORT.to_string();
+    let want_port = direct_port().to_string();
     let current_port = Config::get_option(base::config::keys::OPTION_DIRECT_ACCESS_PORT);
     if current_port != want_port {
         Config::set_option(

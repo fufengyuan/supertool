@@ -280,6 +280,9 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             tags TEXT NOT NULL DEFAULT '',
             groupId TEXT,
             requiresApproval INTEGER NOT NULL DEFAULT 0,
+            environment TEXT NOT NULL DEFAULT '',
+            favorite INTEGER NOT NULL DEFAULT 0,
+            lastConnectedAt TEXT NOT NULL DEFAULT '',
             createdAt TEXT NOT NULL,
             updatedAt TEXT NOT NULL
         );
@@ -1336,6 +1339,22 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         "UPDATE servers SET sshKeyPath = NULL WHERE sshKeyPath IS NOT NULL AND TRIM(sshKeyPath) = ''",
         [],
     );
+    // Migration: 服务器管理对齐 MyXterm 体验所需元数据：
+    //   environment = 环境标签（''/prod/stg/lab，空表示未标记）
+    //   favorite    = 收藏夹标记
+    //   lastConnectedAt = 最近一次成功连接时间（用于「最近连接」分组）
+    let _ = conn.execute(
+        "ALTER TABLE servers ADD COLUMN environment TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE servers ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE servers ADD COLUMN lastConnectedAt TEXT NOT NULL DEFAULT ''",
+        [],
+    );
 
     cicd_tables::init_cicd_tables(conn)?;
     // 旧 LAN 表已废弃（2026-12-04 改用 lanchat，独立数据库）
@@ -1428,6 +1447,15 @@ pub struct Server {
     pub group_id: Option<String>,
     #[serde(rename = "requiresApproval")]
     pub requires_approval: bool,
+    /// 环境标签：'' | 'prod' | 'stg' | 'lab'（对齐 MyXterm 的 environment 标记）
+    #[serde(default)]
+    pub environment: String,
+    /// 收藏标记（对齐 MyXterm 的 favorites）
+    #[serde(default)]
+    pub favorite: bool,
+    /// 最近一次成功连接时间（ISO8601，对齐 MyXterm 的 recent）
+    #[serde(default, rename = "lastConnectedAt")]
+    pub last_connected_at: String,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     #[serde(rename = "updatedAt")]

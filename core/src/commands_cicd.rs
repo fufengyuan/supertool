@@ -2007,9 +2007,11 @@ pub async fn get_deploy_step_logs_core(
     core: &CoreService,
     deploy_log_id: String,
 ) -> Result<serde_json::Value, String> {
+    // db_read 的闭包返回 Result<Vec, String>，外层还有一层 Result；少解一层会把
+    // Result<Vec, String> 序列化成 {"Ok": [...]}，前端按数组解析永远得到空列表。
     let logs = core.db_read(|conn| {
         crate::db::cicd::get_deploy_step_logs(conn, &deploy_log_id).map_err(|e| e.to_string())
-    })?;
+    })??;
     serde_json::to_value(&logs).map_err(|e| e.to_string())
 }
 
@@ -2360,5 +2362,39 @@ mod deploy_log_dir_tests {
         );
         assert!(s.contains(".supertool") || std::path::Path::new(&*s).is_absolute(),
             "回退目录应是绝对路径的持久位置（实际: {}）", s);
+    }
+}
+
+#[cfg(test)]
+mod step_logs_core_tests {
+    use super::*;
+    use crate::logic::CoreService;
+
+    fn temp_core(tag: &str) -> CoreService {
+        let dir = std::env::temp_dir().join(format!("st_step_core_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        CoreService::new(crate::db::Database::new(&dir.join("t.db")).unwrap(), dir)
+    }
+
+    #[tokio::test]
+    async fn get_deploy_step_logs_core_returns_json_array_not_result_wrapper() {
+        let core = temp_core("array");
+        core.db_write(|conn| {
+            conn.execute(
+                "INSERT INTO deploy_step_logs (id, deployLogId, stage, status, message, timestamp) \
+                 VALUES ('step-1', 'log-1', 'git', 'success', 'checkout ok', '2027-01-01T00:00:00+08:00')",
+                [],
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let v = get_deploy_step_logs_core(&core, "log-1".into()).await.unwrap();
+        let arr = v.as_array().expect("必须直接返回数组，不能是 {\"Ok\":[...]} 包装");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["stage"], "git");
+        assert_eq!(arr[0]["status"], "success");
+        assert_eq!(arr[0]["message"], "checkout ok");
+        let _ = std::fs::remove_dir_all(core.app_dir());
     }
 }

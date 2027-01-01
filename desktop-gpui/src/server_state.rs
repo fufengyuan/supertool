@@ -17,6 +17,10 @@ pub struct ServerForm {
     pub tags: Vec<String>,
     pub description: String,
     pub requires_approval: bool,
+    /// 环境标签：'' | 'prod' | 'stg' | 'lab'
+    pub environment: String,
+    pub favorite: bool,
+    pub last_connected_at: String,
 }
 
 impl ServerForm {
@@ -32,6 +36,9 @@ impl ServerForm {
         }
         if self.username.trim().is_empty() {
             return Err("用户名不能为空".into());
+        }
+        if !matches!(self.environment.trim().to_ascii_lowercase().as_str(), "" | "prod" | "stg" | "lab") {
+            return Err("环境标签只能是 无 / PROD / STG / LAB".into());
         }
         match self.auth_type.as_str() {
             "password" => {
@@ -68,6 +75,9 @@ impl ServerForm {
             "description": self.description.trim(),
             "tags": tags,
             "requiresApproval": self.requires_approval,
+            "environment": self.environment.trim().to_ascii_lowercase(),
+            "favorite": self.favorite,
+            "lastConnectedAt": self.last_connected_at,
             "updatedAt": chrono::Utc::now().to_rfc3339(),
             "createdAt": chrono::Utc::now().to_rfc3339(),
         });
@@ -138,6 +148,76 @@ pub struct ServerRow {
     pub ssh_key_path: String,
     pub has_password: bool,
     pub requires_approval: bool,
+    pub environment: String,
+    pub favorite: bool,
+    pub last_connected_at: String,
+}
+
+/// 规范化环境标签（大小写/别名）：'' | 'prod' | 'stg' | 'lab'
+pub fn normalize_env(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prod" | "production" | "生产" | "生产环境" => "prod".into(),
+        "stg" | "stage" | "staging" | "预发" | "测试" | "测试环境" => "stg".into(),
+        "lab" | "实验" | "实验环境" | "开发" => "lab".into(),
+        _ => String::new(),
+    }
+}
+
+/// 环境标签显示文案（None 返回空串，不显示环境牌）。
+pub fn env_label(env: &str) -> &'static str {
+    match normalize_env(env).as_str() {
+        "prod" => "PROD",
+        "stg" => "STG",
+        "lab" => "LAB",
+        _ => "",
+    }
+}
+
+/// 环境标签主色（对齐 MyXterm：PROD 红 / STG 琥珀 / LAB 青）。
+pub fn env_color_hex(env: &str) -> u32 {
+    match normalize_env(env).as_str() {
+        "prod" => 0xe5484d,
+        "stg" => 0xe6a700,
+        "lab" => 0x2bb5a0,
+        _ => 0x8b99ad,
+    }
+}
+
+pub fn is_prod_env(env: &str) -> bool {
+    normalize_env(env) == "prod"
+}
+
+/// 一组服务器的环境计数：[prod, stg, lab]。
+pub fn env_counts(rows: &[ServerRow]) -> [usize; 3] {
+    let mut out = [0usize; 3];
+    for r in rows {
+        match normalize_env(&r.environment).as_str() {
+            "prod" => out[0] += 1,
+            "stg" => out[1] += 1,
+            "lab" => out[2] += 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 收藏服务器（按名称排序）。
+pub fn favorite_servers(rows: &[ServerRow]) -> Vec<ServerRow> {
+    let mut out: Vec<ServerRow> = rows.iter().filter(|r| r.favorite).cloned().collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// 最近连接服务器（lastConnectedAt 非空，倒序，至多 limit 条）。
+pub fn recent_servers(rows: &[ServerRow], limit: usize) -> Vec<ServerRow> {
+    let mut out: Vec<ServerRow> = rows
+        .iter()
+        .filter(|r| !r.last_connected_at.trim().is_empty())
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| b.last_connected_at.cmp(&a.last_connected_at));
+    out.truncate(limit);
+    out
 }
 
 pub fn parse_servers(value: &Value) -> Result<Vec<ServerRow>, String> {
@@ -156,6 +236,19 @@ pub fn parse_servers(value: &Value) -> Result<Vec<ServerRow>, String> {
             ssh_key_path: v.get("sshKeyPath").and_then(Value::as_str).unwrap_or_default().into(),
             has_password: v.get("hasPassword").and_then(Value::as_bool).unwrap_or(false),
             requires_approval: v.get("requiresApproval").and_then(Value::as_bool).unwrap_or(false),
+            environment: normalize_env(
+                v.get("environment").and_then(Value::as_str).unwrap_or_default(),
+            ),
+            favorite: match v.get("favorite") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+                _ => false,
+            },
+            last_connected_at: v
+                .get("lastConnectedAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         })
         .collect())
 }
@@ -184,6 +277,249 @@ fn matches_query(s: &ServerRow, q: &str) -> bool {
         || s.name.to_lowercase().contains(q)
         || s.host.to_lowercase().contains(q)
         || s.username.to_lowercase().contains(q)
+        || s.tags.iter().any(|t| t.to_lowercase().contains(q))
+        || s.description.to_lowercase().contains(q)
+        || env_label(&s.environment).to_lowercase().contains(q)
+}
+
+/// 将搜索串按空白分词（支持 `folder:"DC East"` 这类带引号的值）。
+pub fn tokenize_search(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for ch in query.trim().chars() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            c if c.is_whitespace() && !in_quote => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn searchable_text(s: &ServerRow, groups: &[ServerGroupRow]) -> String {
+    let mut parts = vec![
+        s.name.clone(),
+        s.host.clone(),
+        s.username.clone(),
+        s.port.to_string(),
+        s.description.clone(),
+        s.tags.join(" "),
+        env_label(&s.environment).to_string(),
+        group_path(groups, &s.group_id),
+    ];
+    if s.favorite {
+        parts.push("favorite".into());
+    }
+    parts.join(" ").to_lowercase()
+}
+
+fn matches_token(s: &ServerRow, groups: &[ServerGroupRow], raw: &str) -> bool {
+    let text = searchable_text(s, groups);
+    if let Some(rest) = raw.strip_prefix('-') {
+        return !matches_token(s, groups, rest);
+    }
+    let lower = raw.to_lowercase();
+    if let Some(v) = lower.strip_prefix("env:") {
+        return match v {
+            "none" | "" => normalize_env(&s.environment).is_empty(),
+            other => normalize_env(&s.environment) == normalize_env(other),
+        };
+    }
+    if lower == "is:favorite" || lower == "is:fav" {
+        return s.favorite;
+    }
+    if let Some(v) = lower.strip_prefix("kind:") {
+        // Lite 的服务器只有 SSH 连接类型；kind:ssh 命中，其余类型不命中。
+        return v == "ssh";
+    }
+    if let Some(v) = lower.strip_prefix("host:") {
+        return s.host.to_lowercase().contains(v);
+    }
+    if let Some(v) = lower.strip_prefix("user:") {
+        return s.username.to_lowercase().contains(v);
+    }
+    if let Some(v) = lower.strip_prefix("name:") {
+        return s.name.to_lowercase().contains(v);
+    }
+    if let Some(v) = lower.strip_prefix("port:") {
+        return s.port.to_string().contains(v);
+    }
+    if let Some(v) = lower
+        .strip_prefix("folder:")
+        .or_else(|| lower.strip_prefix("group:"))
+    {
+        return group_path(groups, &s.group_id).to_lowercase().contains(v);
+    }
+    text.contains(&lower)
+}
+
+/// 服务器是否命中 MyXterm 风格搜索语法（env:/host:/user:/name:/port:/folder:/is:favorite/-取反/纯文本）。
+pub fn server_matches_search(s: &ServerRow, groups: &[ServerGroupRow], query: &str) -> bool {
+    tokenize_search(query).iter().all(|t| matches_token(s, groups, t))
+}
+
+/// 主机页搜索 + 分组过滤（分组涵盖所有后代分组）。
+pub fn search_hosts(
+    rows: &[ServerRow],
+    groups: &[ServerGroupRow],
+    query: &str,
+    group_filter: &str,
+) -> Vec<ServerRow> {
+    let allowed: Option<HashSet<String>> = if group_filter.is_empty() {
+        None
+    } else if group_filter == UNGROUPED_KEY {
+        let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+        Some(
+            rows.iter()
+                .filter(|r| r.group_id.is_empty() || !known.contains(r.group_id.as_str()))
+                .map(|r| r.id.clone())
+                .collect(),
+        )
+    } else {
+        let ids = descendant_group_ids(groups, group_filter);
+        Some(rows.iter().filter(|r| ids.contains(&r.group_id)).map(|r| r.id.clone()).collect())
+    };
+    rows.iter()
+        .filter(|r| allowed.as_ref().is_none_or(|set| set.contains(&r.id)))
+        .filter(|r| server_matches_search(r, groups, query))
+        .cloned()
+        .collect()
+}
+
+/// 分组在树中的服务器总数（含后代分组、按搜索词过滤）。
+pub fn group_tree_count(rows: &[ServerRow], groups: &[ServerGroupRow], group_id: &str, query: &str) -> usize {
+    let ids = descendant_group_ids(groups, group_id);
+    rows.iter()
+        .filter(|r| ids.contains(&r.group_id) && server_matches_search(r, groups, query))
+        .count()
+}
+
+/// 树节点是否应显示（分组名/路径命中，或后代有命中的服务器）。
+pub fn group_matches_search(
+    group: &ServerGroupRow,
+    rows: &[ServerRow],
+    groups: &[ServerGroupRow],
+    query: &str,
+) -> bool {
+    let tokens = tokenize_search(query);
+    if tokens.is_empty() {
+        return true;
+    }
+    let path = group_path(groups, &group.id).to_lowercase();
+    if tokens.iter().all(|t| !t.starts_with('-') && path.contains(&t.to_lowercase())) {
+        return true;
+    }
+    group_tree_count(rows, groups, &group.id, query) > 0
+}
+
+/// 主机页分组区块（对齐 MyXterm Hosts 页：收藏 / 最近连接 / 分组（根分组聚合含子分组）/ 未分组）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSection {
+    pub key: String,
+    pub title: String,
+    pub color: String,
+    pub servers: Vec<ServerRow>,
+}
+
+pub fn host_sections(
+    rows: &[ServerRow],
+    groups: &[ServerGroupRow],
+    query: &str,
+    group_filter: &str,
+) -> Vec<HostSection> {
+    let q = query.trim();
+    let mut out = Vec::new();
+    if !group_filter.is_empty() {
+        let matching = search_hosts(rows, groups, q, group_filter);
+        if !matching.is_empty() {
+            let (key, title, color) = if group_filter == UNGROUPED_KEY {
+                ("sec-ungrouped".to_string(), "未分组".to_string(), "#94a3b8".to_string())
+            } else if let Some(g) = groups.iter().find(|g| g.id == group_filter) {
+                (format!("sec-g-{}", g.id), group_path(groups, &g.id), normalize_group_color(&g.color))
+            } else {
+                ("sec-unknown".to_string(), "未知分组".to_string(), "#94a3b8".to_string())
+            };
+            out.push(HostSection { key, title, color, servers: matching });
+        }
+        return out;
+    }
+    // 搜索时不显示收藏/最近重复区块，只显示命中的分组区块
+    if q.is_empty() {
+        let favs = favorite_servers(rows);
+        if !favs.is_empty() {
+            out.push(HostSection { key: "sec-favorites".into(), title: "收藏".into(), color: "#e6a700".into(), servers: favs });
+        }
+        let recent = recent_servers(rows, 6);
+        if !recent.is_empty() {
+            out.push(HostSection { key: "sec-recent".into(), title: "最近连接".into(), color: "#5fc8f5".into(), servers: recent });
+        }
+    }
+    let mut covered: HashSet<String> = HashSet::new();
+    let roots: Vec<&ServerGroupRow> = groups.iter().filter(|g| is_root_group(g, groups)).collect();
+    for root in roots {
+        let ids = descendant_group_ids(groups, &root.id);
+        let list: Vec<ServerRow> = rows
+            .iter()
+            .filter(|r| ids.contains(&r.group_id))
+            .filter(|r| server_matches_search(r, groups, q))
+            .cloned()
+            .collect();
+        for id in &ids {
+            covered.insert(id.clone());
+        }
+        if !list.is_empty() {
+            out.push(HostSection {
+                key: format!("sec-g-{}", root.id),
+                title: root.name.clone(),
+                color: normalize_group_color(&root.color),
+                servers: list,
+            });
+        }
+    }
+    let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+    let loose: Vec<ServerRow> = rows
+        .iter()
+        .filter(|r| r.group_id.is_empty() || !known.contains(r.group_id.as_str()) || !covered.contains(&r.group_id))
+        .filter(|r| server_matches_search(r, groups, q))
+        .cloned()
+        .collect();
+    if !loose.is_empty() {
+        out.push(HostSection {
+            key: "sec-ungrouped".into(),
+            title: "未分组".into(),
+            color: "#94a3b8".into(),
+            servers: loose,
+        });
+    }
+    out
+}
+
+pub fn normalize_group_color(color: &str) -> String {
+    if color.trim().is_empty() { "#94a3b8".to_string() } else { color.to_string() }
+}
+
+/// 在分组内新增服务器 / 机器上「最近连接」显示用：(根分组 id, 名称, 颜色)。
+pub fn root_group_of(groups: &[ServerGroupRow], group_id: &str) -> Option<ServerGroupRow> {
+    let mut seen = HashSet::new();
+    let mut cur = groups.iter().find(|g| g.id == group_id)?;
+    while let Some(pid) = cur.parent_id.as_deref() {
+        if !seen.insert(cur.id.clone()) {
+            break;
+        }
+        match groups.iter().find(|g| g.id == pid) {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    Some(cur.clone())
 }
 
 /// 生产库文件指纹（字节长度 + mtime），用于安全测试断言「测试绝未触碰生产库」。
@@ -218,6 +554,9 @@ mod tests {
             tags: vec!["生产".into(), "Web".into()],
             description: "demo".into(),
             requires_approval: false,
+            environment: String::new(),
+            favorite: false,
+            last_connected_at: String::new(),
         }
     }
 
@@ -286,6 +625,72 @@ mod tests {
         assert_eq!(filter_servers(&rows, "192.0.2", "").len(), 1);
         assert_eq!(filter_servers(&rows, "", "dev")[0].name, "dev-app");
         assert_eq!(filter_servers(&rows, "root", "dev").len(), 0);
+    }
+
+    #[test]
+    fn environment_normalization_and_labels() {
+        assert_eq!(normalize_env("production"), "prod");
+        assert_eq!(normalize_env("生产"), "prod");
+        assert_eq!(normalize_env("STAGING"), "stg");
+        assert_eq!(normalize_env("预发"), "stg");
+        assert_eq!(normalize_env("lab"), "lab");
+        assert_eq!(normalize_env("bogus"), "");
+        assert_eq!(env_label("prod"), "PROD");
+        assert_eq!(env_label("bogus"), "");
+        assert_eq!(env_color_hex("prod"), 0xe5484d);
+        let mut rows = vec![favorite_row("a", true, "prod", "2026-01-01T00:00:00Z"), favorite_row("b", false, "stg", "")];
+        rows.push(favorite_row("c", true, "lab", "2026-01-02T00:00:00Z"));
+        assert_eq!(env_counts(&rows), [1, 1, 1]);
+        assert_eq!(favorite_servers(&rows).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["a", "c"]);
+        assert_eq!(recent_servers(&rows, 1).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["c"]);
+    }
+
+    fn favorite_row(id: &str, favorite: bool, env: &str, last: &str) -> ServerRow {
+        ServerRow {
+            id: id.into(),
+            name: format!("host-{}", id),
+            host: "192.0.2.1".into(),
+            port: 22,
+            username: "root".into(),
+            group_id: "ops".into(),
+            description: String::new(),
+            tags: vec!["prod".into()],
+            ssh_key_path: String::new(),
+            has_password: false,
+            requires_approval: false,
+            environment: env.into(),
+            favorite,
+            last_connected_at: last.into(),
+        }
+    }
+
+    #[test]
+    fn myxterm_search_syntax_and_sections() {
+        let groups = vec![
+            ServerGroupRow { id: "g1".into(), name: "DC East".into(), parent_id: None, description: String::new(), color: "#e5484d".into() },
+            ServerGroupRow { id: "g2".into(), name: "Web".into(), parent_id: Some("g1".into()), description: String::new(), color: "#5fc8f5".into() },
+        ];
+        let rows = vec![
+            ServerRow { id: "1".into(), name: "prod-db".into(), host: "203.0.113.1".into(), port: 22, username: "root".into(), group_id: "g1".into(), tags: vec!["db".into()], environment: "prod".into(), favorite: true, ..Default::default() },
+            ServerRow { id: "2".into(), name: "dev-app".into(), host: "192.0.2.8".into(), port: 2222, username: "fufy".into(), group_id: "g2".into(), tags: vec!["api".into()], environment: "stg".into(), favorite: false, ..Default::default() },
+            ServerRow { id: "3".into(), name: "loose".into(), host: "198.51.100.3".into(), port: 22, username: "ops".into(), group_id: String::new(), environment: String::new(), ..Default::default() },
+        ];
+        assert!(server_matches_search(&rows[0], &groups, "env:prod is:favorite"));
+        assert!(server_matches_search(&rows[0], &groups, "folder:\"DC East\""));
+        assert!(!server_matches_search(&rows[1], &groups, "env:prod"));
+        assert!(server_matches_search(&rows[1], &groups, "user:fufy port:2222 kind:ssh"));
+        assert!(server_matches_search(&rows[0], &groups, "host:203.0.113 -name:dev"));
+        assert_eq!(search_hosts(&rows, &groups, "env:prod", "").len(), 1);
+        assert_eq!(search_hosts(&rows, &groups, "", "g1").len(), 2, "根分组过滤应包含后代分组");
+        assert_eq!(search_hosts(&rows, &groups, "", UNGROUPED_KEY).len(), 1);
+        assert_eq!(group_tree_count(&rows, &groups, "g1", ""), 2);
+        let sections = host_sections(&rows, &groups, "", "");
+        assert_eq!(sections.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), vec!["收藏", "DC East", "未分组"]);
+        assert_eq!(sections[1].servers.len(), 2);
+        let filtered = host_sections(&rows, &groups, "env:prod", "");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "DC East");
+        assert_eq!(root_group_of(&groups, "g2").unwrap().id, "g1");
     }
 
     #[test]

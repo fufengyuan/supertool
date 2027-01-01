@@ -11,7 +11,7 @@
 | `/database` | 数据库 DBManager.vue | ⚠️ 原生部分 | 高 | `screenshots/align2a-compare-database.png`, `screenshots/align2b-db-sqlite-browse.png` |
 | `/image` | 图像处理 ImageTool.vue | ❌ 承接页 | — | — | 独立路由承接；DevTools「图像处理」工具已真实实现压缩/格式/尺寸，输出 `*_lite.ext`；二维码图片解析明确边界 |
 | `/login` `/pair` | 登录/配对 | ❌ 承接页 | — | — | 多用户 JWT 与设备配对属原版账号体系，Lite 单机隔离免登录 |
-| `/messages` | 消息 LanChatApp.vue | ❌ 承接页 | — | `screenshots/w8-compare-messages-or-hub.png` |
+| `/messages` | 消息 LanChatApp.vue | ✅ 原生（核心三项） | 高 | `qa-notes/MSG-messages/chat-view.png` | 仅迁局域网聊天 / LocalSend 互传 / RustDesk 远控，不迁游戏/模型/桌宠；本机 Wayland portal 缺屏幕共享能力时抓屏需 `RUSTDESK_FORCED_DISPLAY_SERVER=x11`；详见 `qa-notes/MSG-messages.md` |
 | `/alert` | 告警 AlertView.vue | ⚠️ 原生部分 | 中高 | `screenshots/w5-compare-alert.png`, `screenshots/w5-alert-history.png` |
 | `/git` | Git 仓库管理 GitRepoList.vue + GitManager.vue | ⚠️ 原生部分 | 高 | `screenshots/w4-compare-git.png`, `screenshots/w4-git-commit-diff.png` |
 | `/logs` | 日志聚合 LogAggregator.vue | ⚠️ 原生部分 | 中高 | `screenshots/w4-compare-logs.png`, `screenshots/w4-logs-stream.png` |

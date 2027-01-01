@@ -875,6 +875,61 @@ impl SshService {
         Ok(content.len() as u64)
     }
 
+    /// 解析远端路径（展开 `~`；不跟随不存在的路径）。
+    pub fn resolve_remote_path(&self, server_id: &str, remote_path: &str) -> Result<String, String> {
+        let sftp_lock = self.get_sftp(server_id)?;
+        let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+        Self::expand_remote_path(&sftp, remote_path)
+    }
+
+    /// 重命名/移动远端路径（SFTP rename）。
+    pub fn rename_remote_path(
+        &self,
+        server_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, String> {
+        let sftp_lock = self.get_sftp(server_id)?;
+        let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+        let from = Self::expand_remote_path(&sftp, from)?;
+        let to = Self::expand_remote_path(&sftp, to)?;
+        // 绝不静默覆盖已有文件/链接（MyXterm F2 同语义）
+        if sftp.lstat(Path::new(&to)).is_ok() {
+            return Err(format!("目标已存在，拒绝覆盖: {}", to));
+        }
+        sftp.rename(Path::new(&from), Path::new(&to), None)
+            .map(|_| true)
+            .map_err(|e| format!("重命名失败: {}", e))
+    }
+
+    /// 删除远端文件或目录（目录递归删除，符号链接只删链接本身不跟随）。
+    pub fn delete_remote_path(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+        is_dir: bool,
+    ) -> Result<bool, String> {
+        let sftp_lock = self.get_sftp(server_id)?;
+        let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+        let expanded = Self::expand_remote_path(&sftp, remote_path)?;
+        // 必须先 lstat 根路径：指向目录的符号链接绝不能被当成目录递归（会清空目标内容）。
+        let root_stat = sftp
+            .lstat(Path::new(&expanded))
+            .map_err(|e| format!("读取远端路径失败: {}", e))?;
+        if matches!(root_stat.perm, Some(p) if p & 0o170000 == 0o120000) {
+            sftp.unlink(Path::new(&expanded))
+                .map_err(|e| format!("删除符号链接失败: {}", e))?;
+            return Ok(true);
+        }
+        if is_dir {
+            delete_sftp_tree(&sftp, Path::new(&expanded))?;
+        } else {
+            sftp.unlink(Path::new(&expanded))
+                .map_err(|e| format!("删除文件失败: {}", e))?;
+        }
+        Ok(true)
+    }
+
     /// 创建远程目录
     pub fn create_remote_dir(&self, server_id: &str, remote_path: &str) -> Result<bool, String> {
         let sftp_lock = self.get_sftp(server_id)?;
@@ -1177,6 +1232,127 @@ impl SshService {
     }
 
     /// 递归上传目录
+    /// 递归统计远端目录下的项目数（不跟随符号链接；用于删除确认卡片的递归范围）。
+    pub fn count_remote_tree(&self, server_id: &str, remote_path: &str) -> Result<u64, String> {
+        let root = self.resolve_remote_path(server_id, remote_path)?;
+        let sftp_lock = self.get_sftp(server_id)?;
+        let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+        let stat = sftp
+            .lstat(Path::new(&root))
+            .map_err(|e| format!("读取远端路径失败: {}", e))?;
+        if matches!(stat.perm, Some(p) if p & 0o170000 == 0o120000) {
+            return Err(format!("目标是符号链接，不递归统计: {}", root));
+        }
+        if !stat.is_dir() {
+            return Ok(1);
+        }
+        count_sftp_tree(&sftp, Path::new(&root), 0)
+    }
+
+    /// 递归下载远端目录（跳过符号链接，强制本地路径为相对顺序，不跟随链接防止环）。
+    /// 返回 (下载字节总数, 下载文件数)。
+    pub fn download_dir_recursive(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+        local_path: &str,
+    ) -> Result<(u64, u64), String> {
+        let root = self.resolve_remote_path(server_id, remote_path)?;
+        {
+            let sftp_lock = self.get_sftp(server_id)?;
+            let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+            let stat = sftp
+                .lstat(Path::new(&root))
+                .map_err(|e| format!("读取远端路径失败: {}", e))?;
+            if matches!(stat.perm, Some(p) if p & 0o170000 == 0o120000) {
+                return Err(format!("目标是符号链接，拒绝递归下载: {}", root));
+            }
+            if !stat.is_dir() {
+                return Err(format!("远端路径不是文件夹: {}", root));
+            }
+        }
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u64;
+        self.download_dir_recursive_inner(
+            server_id,
+            &root,
+            Path::new(local_path),
+            &mut total_bytes,
+            &mut total_files,
+            0,
+        )?;
+        Ok((total_bytes, total_files))
+    }
+
+    fn download_dir_recursive_inner(
+        &self,
+        server_id: &str,
+        remote_dir: &str,
+        local_dir: &Path,
+        total_bytes: &mut u64,
+        total_files: &mut u64,
+        depth: u32,
+    ) -> Result<(), String> {
+        if depth > 32 {
+            return Err("远端目录层级过深（超过 32 层），已中止下载".to_string());
+        }
+        std::fs::create_dir_all(local_dir)
+            .map_err(|e| format!("创建本地目录失败 {}: {}", local_dir.display(), e))?;
+        let entries: Vec<(String, bool, bool)> = {
+            let sftp_lock = self.get_sftp(server_id)?;
+            let sftp = sftp_lock.lock().map_err(|e| e.to_string())?;
+            let readdir = sftp
+                .readdir(Path::new(remote_dir))
+                .map_err(|e| format!("读取远端目录失败 {}: {}", remote_dir, e))?;
+            let mut out = Vec::new();
+            for (path, stat) in readdir.iter() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if name == "." || name == ".." || name.is_empty() {
+                    continue;
+                }
+                out.push((
+                    name,
+                    stat.is_dir(),
+                    Self::mode_is_symlink(stat.perm),
+                ));
+            }
+            out
+        };
+        let mut entries = entries;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let base = remote_dir.trim_end_matches('/');
+        for (name, is_dir, is_symlink) in entries {
+            if is_symlink {
+                // 不跟随符号链接，避免越界或目录环
+                continue;
+            }
+            let remote_child = format!("{}/{}", base, name);
+            let local_child = local_dir.join(&name);
+            if is_dir {
+                self.download_dir_recursive_inner(
+                    server_id,
+                    &remote_child,
+                    &local_child,
+                    total_bytes,
+                    total_files,
+                    depth + 1,
+                )?;
+            } else {
+                let size = self.download_file(
+                    server_id,
+                    &remote_child,
+                    &local_child.to_string_lossy(),
+                )?;
+                *total_bytes += size;
+                *total_files += 1;
+            }
+        }
+        Ok(())
+    }
+
     pub fn upload_dir_recursive(
         &self,
         server_id: &str,
@@ -1287,37 +1463,31 @@ impl SshService {
     /// openssh sftp-server 支持 ~ 语法；某些嵌入式/受限 sftp-server 不支持，
     /// 此时分两步：realpath(".") 拿到 home 目录，再手工替换 ~ 前缀。
     fn expand_remote_path(sftp: &Sftp, remote_path: &str) -> Result<String, String> {
+        let remote_path = remote_path.trim();
         if !remote_path.starts_with('~') {
             return Ok(remote_path.to_string());
         }
-
-        // 先尝试直接 realpath（openssh 支持 ~ 语法）
-        match sftp.realpath(Path::new(remote_path)) {
-            Ok(p) => Ok(p.to_string_lossy().to_string()),
-            Err(e) => {
-                // 降级：realpath(".") 通常返回用户的 home 目录
-                let home = sftp
-                    .realpath(Path::new("."))
-                    .map_err(|e2| {
-                        format!(
-                            "展开路径 '~' 失败: {}（且无法获取 home 目录: {}）",
-                            e, e2
-                        )
-                    })?;
-                let home_str = home.to_string_lossy();
-
-                // 仅处理 ~ 和 ~/xxx 两种形式；~user/xxx 不展开，让后续操作抛原始错误
-                let expanded = if remote_path == "~" {
-                    home_str.to_string()
-                } else if let Some(rest) = remote_path.strip_prefix("~/") {
-                    format!("{}/{}", home_str.trim_end_matches('/'), rest)
-                } else {
-                    // ~user/xxx 不支持，保留原路径让 sftp.open 自己抛错
-                    return Ok(remote_path.to_string());
-                };
-                Ok(expanded)
+        if remote_path == "~" || remote_path.starts_with("~/") {
+            // 不能用 realpath("~")：OpenSSH sftp-server 会把它当作当前目录下名为 "~" 的路径，
+            // 返回 "/home/user/~" 这类不存在的路径（实测）。SFTP 初始工作目录即用户 home，
+            // 所以用 realpath(".") 获取 home 后再拼接。
+            let home = sftp
+                .realpath(Path::new("."))
+                .map_err(|e| format!("展开路径 '{}' 失败: 无法获取 home 目录: {}", remote_path, e))?
+                .to_string_lossy()
+                .to_string();
+            let home = home.trim_end_matches('/');
+            let home = if home.is_empty() { "/" } else { home };
+            if remote_path == "~" {
+                return Ok(home.to_string());
             }
+            let rest = remote_path.strip_prefix("~/").unwrap_or("");
+            if home == "/" {
+                return Ok(format!("/{}", rest));
+            }
+            return Ok(format!("{}/{}", home, rest));
         }
+        Err(format!("不支持 ~user 形式路径: {}", remote_path))
     }
 }
 
@@ -1340,6 +1510,61 @@ fn resume_offset(part_size: Option<u64>, file_size: u64) -> u64 {
         None => 0,
     }
 }
+
+/// 递归统计远端目录下的项目数（含每层子目录与文件；符号链接计 1 项但不跟随）。
+fn count_sftp_tree(sftp: &Sftp, path: &Path, depth: u32) -> Result<u64, String> {
+    if depth > 32 {
+        return Err("目录层级过深（超过 32 层）".to_string());
+    }
+    let entries = sftp
+        .readdir(path)
+        .map_err(|e| format!("读取目录失败: {}", e))?;
+    let mut total = 0u64;
+    for (entry_path, stat) in entries {
+        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == "." || name == ".." {
+            continue;
+        }
+        total += 1;
+        let is_link = matches!(stat.perm, Some(p) if p & 0o170000 == 0o120000);
+        if stat.is_dir() && !is_link {
+            total += count_sftp_tree(sftp, &entry_path, depth + 1)?;
+        }
+    }
+    Ok(total)
+}
+
+/// 递归删除 SFTP 目录：符号链接只 unlink，不跟随目录链接；`.`/`..` 跳过。
+fn delete_sftp_tree(sftp: &Sftp, path: &Path) -> Result<(), String> {
+    // 根路径自身是符号链接：只 unlink 链接，绝不 readdir 跟随目标目录。
+    let root_stat = sftp
+        .lstat(path)
+        .map_err(|e| format!("读取路径失败: {}", e))?;
+    if matches!(root_stat.perm, Some(p) if p & 0o170000 == 0o120000) {
+        sftp.unlink(path)
+            .map_err(|e| format!("删除符号链接失败: {}", e))?;
+        return Ok(());
+    }
+    let entries = sftp
+        .readdir(path)
+        .map_err(|e| format!("读取目录失败: {}", e))?;
+    for (entry_path, stat) in entries {
+        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == "." || name == ".." {
+            continue;
+        }
+        let is_link = matches!(stat.perm, Some(p) if p & 0o170000 == 0o120000);
+        if stat.is_dir() && !is_link {
+            delete_sftp_tree(sftp, &entry_path)?;
+        } else {
+            sftp.unlink(&entry_path)
+                .map_err(|e| format!("删除 {} 失败: {}", entry_path.display(), e))?;
+        }
+    }
+    sftp.rmdir(path)
+        .map_err(|e| format!("删除目录失败: {}", e))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1416,4 +1641,70 @@ mod tests {
             Some("/Users/me/.ssh/id_rsa")
         );
     }
+
+    /// 回归：删除指向目录的符号链接只能 unlink 链接本身，绝不能递归清空目标目录；
+    /// 递归下载也必须拒绝跟随根符号链接。
+    /// 依赖本地隔离 sshd（127.0.0.1:22222 + /tmp/term-sshd/client_key）；环境不存在时跳过。
+    #[test]
+    #[cfg(unix)]
+    fn deleting_directory_symlink_never_touches_target() {
+        let key = Path::new("/tmp/term-sshd/client_key");
+        if !key.exists() {
+            eprintln!("skip: 本地隔离 sshd 密钥不存在");
+            return;
+        }
+        let addr = "127.0.0.1:22222".parse().unwrap();
+        if TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_err() {
+            eprintln!("skip: 本地隔离 sshd 未监听 127.0.0.1:22222");
+            return;
+        }
+        let user = std::env::var("USER").unwrap_or_else(|_| "fufy".to_string());
+        let svc = SshService::new();
+        let cfg = SshServerConfig {
+            id: format!("sftp-symlink-test-{}", std::process::id()),
+            name: "sftp-symlink-test".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 22222,
+            username: user,
+            password: None,
+            ssh_key_path: Some(key.to_string_lossy().to_string()),
+        };
+        if let Err(e) = svc.connect(&cfg) {
+            eprintln!("skip: 连接本地隔离 sshd 失败: {}", e);
+            return;
+        }
+
+        let root = format!("/tmp/supertool-sftp-symlink-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(format!("{}/victim", root)).unwrap();
+        std::fs::write(format!("{}/victim/important.txt", root), "PRECIOUS").unwrap();
+        let link = format!("{}/victim-link", root);
+        std::os::unix::fs::symlink("victim", &link).unwrap();
+
+        // 即使调用方错误地传入 is_dir=true，也必须只 unlink 根链接。
+        let result = svc.delete_remote_path(&cfg.id, &link, true);
+        assert!(result.is_ok(), "删除目录符号链接应成功: {:?}", result);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "链接本身必须被删除"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{}/victim/important.txt", root)).unwrap(),
+            "PRECIOUS",
+            "目标目录里的真实文件绝不能被触碰"
+        );
+
+        // 递归下载遇到根符号链接必须拒绝，且不得在本地创建目标目录内容。
+        std::os::unix::fs::symlink("victim", &link).unwrap();
+        let local = format!("{}/download-link", root);
+        let dl = svc.download_dir_recursive(&cfg.id, &link, &local);
+        assert!(dl.is_err(), "递归下载根符号链接必须被拒绝");
+        assert!(
+            !Path::new(&local).join("important.txt").exists(),
+            "不得跟随根符号链接下载目标内容"
+        );
+        let _ = svc.delete_remote_path(&cfg.id, &link, false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

@@ -265,13 +265,7 @@ pub const SIDEBAR_GROUPS: &[MenuGroup] = &[
         items: &[
             MenuItem { label: "综合看板", view_id: "dashboard", kind: MenuKind::Implemented { nav: 0 } },
             MenuItem { label: "任务", view_id: "todo", kind: MenuKind::Implemented { nav: 1 } },
-            MenuItem {
-                label: "消息", view_id: "im",
-                kind: MenuKind::Handoff {
-                    label: "消息（局域网聊天）",
-                    reason: "含 WebRTC 音视频通话、摄像头与 181 处 AppHandle 耦合，由原版 SuperTool / Web 端承接，Lite 不原生重写。",
-                },
-            },
+            MenuItem { label: "消息", view_id: "im", kind: MenuKind::Implemented { nav: 24 } },
         ],
     },
     MenuGroup {
@@ -317,6 +311,7 @@ pub fn nav_icon_color(view_id: &str) -> u32 {
         "mfa" => 0xef4444,
         "vpn" => 0xa855f7,
         "assistant" => 0xd946ef,
+        "im" => 0x06b6d4,
         "more" | "settings" => 0x6366f1,
         _ => 0x94a3b8,
     }
@@ -367,6 +362,6 @@ mod tests {
         );
         // 已实现入口必须唯一且覆盖 4 个核心模块
         let implemented: Vec<u8> = SIDEBAR_GROUPS.iter().flat_map(|g| g.items.iter()).filter_map(|i| match i.kind { MenuKind::Implemented { nav } => Some(nav), _ => None }).collect();
-        assert_eq!(implemented, vec![0, 1, 2, 9, 11, 15, 3, 21, 16, 10, 20, 22]);
+        assert_eq!(implemented, vec![0, 1, 24, 2, 9, 11, 15, 3, 21, 16, 10, 20, 22]);
     }
 }

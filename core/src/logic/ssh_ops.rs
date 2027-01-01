@@ -313,13 +313,88 @@ impl super::CoreService {
         }
         Ok(json!({ "success": true, "results": json_results }))
     }
+    /// 使用独立 SSH 连接按服务器 id 批量执行只读/监控等命令（凭据由 core 从库中解析，不经过 UI）。
+    /// 与 `exec_ssh_commands_independent` 共用同一安全护栏（高危命令整批拒绝）。
+    pub async fn exec_ssh_commands_for_server(
+        &self,
+        server_id: &str,
+        commands: Vec<String>,
+    ) -> Result<Value, String> {
+        crate::logic::ssh_guard::ensure_commands_safe(&commands)?;
+        let config = self.resolve_ssh_config(server_id)?;
+        let ssh = self.ssh.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            ssh.exec_commands_independent(&config, &commands)
+        })
+        .await
+        .map_err(|e| format!("SSH 批量命令执行失败: {}", e))??;
+        let mut json_results = serde_json::Map::new();
+        for (cmd, result) in results {
+            json_results.insert(
+                cmd,
+                json!({
+                    "output": result.output,
+                    "errorOutput": result.error_output,
+                    "success": result.success,
+                    "exitCode": result.exit_code,
+                    "truncated": result.truncated,
+                }),
+            );
+        }
+        Ok(json!({ "success": true, "results": json_results }))
+    }
+
+    /// 在一条可复用的命名 SSH 连接（连接池 alias）上执行命令：
+    /// 未连接时按 server_id 从库解析凭据连接；执行失败自动清理并重连一次。
+    /// 供 Lite 主机监视轮询等场景复用，避免每次采样都重新握手；凭据不离开 core。
+    pub async fn exec_ssh_command_with_alias(
+        &self,
+        alias: &str,
+        server_id: &str,
+        command: &str,
+    ) -> Result<Value, String> {
+        crate::logic::ssh_guard::ensure_commands_safe(&[command.to_string()])?;
+        let mut config = self.resolve_ssh_config(server_id)?;
+        config.id = alias.to_string();
+        let ssh = self.ssh.clone();
+        let alias_s = alias.to_string();
+        let cmd_s = command.to_string();
+        let res = tokio::task::spawn_blocking(move || -> Result<crate::logic::ssh::ExecResult, String> {
+            if !ssh.is_connected(&alias_s) {
+                ssh.connect(&config)?;
+            }
+            match ssh.exec_command(&alias_s, &cmd_s) {
+                Ok(r) => Ok(r),
+                Err(first) => {
+                    ssh.disconnect(&alias_s);
+                    ssh.connect(&config)
+                        .map_err(|e| format!("{}（重连失败：{}）", first, e))?;
+                    ssh.exec_command(&alias_s, &cmd_s)
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("SSH 命令执行失败: {}", e))??;
+        Ok(json!({
+            "output": res.output,
+            "errorOutput": res.error_output,
+            "success": res.success,
+            "exitCode": res.exit_code,
+            "truncated": res.truncated,
+        }))
+    }
     pub async fn sftp_list_dir(&self, server_id: &str, remote_path: &str) -> Result<Value, String> {
         let sid = server_id.to_string();
         let rp = remote_path.to_string();
-        let files = self
-            .run_ssh_with_retry(server_id, move |ssh| ssh.list_remote_dir(&sid, &rp))
+        // 同时解析真实路径（如 "~" → /home/user），供 UI 面包屑与后续拼接路径使用。
+        let (resolved, files) = self
+            .run_ssh_with_retry(server_id, move |ssh| {
+                let resolved = ssh.resolve_remote_path(&sid, &rp)?;
+                let files = ssh.list_remote_dir(&sid, &rp)?;
+                Ok((resolved, files))
+            })
             .await?;
-        Ok(json!({"success": true, "files": files}))
+        Ok(json!({"success": true, "path": resolved, "files": files}))
     }
     pub async fn sftp_download_file(
         &self,
@@ -404,6 +479,40 @@ impl super::CoreService {
         }))
     }
 
+    pub async fn sftp_rename(
+        &self,
+        server_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Value, String> {
+        let from = crate::logic::nginx::validate_delete_path(from)?;
+        let to = crate::logic::nginx::validate_delete_path(to)?;
+        if from == to {
+            return Err("源路径与目标路径相同".to_string());
+        }
+        let sid = server_id.to_string();
+        self.run_ssh_with_retry(server_id, move |ssh| {
+            ssh.rename_remote_path(&sid, &from, &to)
+        })
+        .await?;
+        Ok(json!({"success": true}))
+    }
+
+    pub async fn sftp_delete_path(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+        is_dir: bool,
+    ) -> Result<Value, String> {
+        let rp = crate::logic::nginx::validate_delete_path(remote_path)?;
+        let sid = server_id.to_string();
+        self.run_ssh_with_retry(server_id, move |ssh| {
+            ssh.delete_remote_path(&sid, &rp, is_dir)
+        })
+        .await?;
+        Ok(json!({"success": true}))
+    }
+
     pub async fn sftp_create_dir(
         &self,
         server_id: &str,
@@ -436,6 +545,38 @@ impl super::CoreService {
             .await?;
         Ok(json!({"success": true}))
     }
+    /// SFTP: 递归统计远端目录项目数（不跟随符号链接，删除确认卡片用）
+    pub async fn sftp_count_tree(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+    ) -> Result<Value, String> {
+        let rp = validate_remote_path(remote_path)?.to_string();
+        let sid = server_id.to_string();
+        let count = self
+            .run_ssh_with_retry(server_id, move |ssh| ssh.count_remote_tree(&sid, &rp))
+            .await?;
+        Ok(json!({"success": true, "count": count}))
+    }
+
+    /// SFTP: 递归下载远端文件夹到本地目录（跳过符号链接）
+    pub async fn sftp_download_dir(
+        &self,
+        server_id: &str,
+        remote_path: &str,
+        local_path: &str,
+    ) -> Result<Value, String> {
+        let rp = validate_remote_path(remote_path)?.to_string();
+        let lp = local_path.to_string();
+        let sid = server_id.to_string();
+        let (bytes, files) = self
+            .run_ssh_with_retry(server_id, move |ssh| {
+                ssh.download_dir_recursive(&sid, &rp, &lp)
+            })
+            .await?;
+        Ok(json!({"success": true, "data": {"bytesDownloaded": bytes, "filesDownloaded": files}}))
+    }
+
     /// SFTP: 下载到本地路径
     pub async fn sftp_download_to_local(
         &self,

@@ -9,6 +9,10 @@ pub fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
         tags_str.split(',').map(|s| s.to_string()).collect()
     };
     let requires_approval: i64 = row.get("requiresApproval")?;
+    // 新列在迁移后一定存在，但旧夹具/临时查询可能缺列：读失败用默认值，避免整行查询失败。
+    let environment: String = row.get("environment").unwrap_or_default();
+    let favorite: i64 = row.get("favorite").unwrap_or(0);
+    let last_connected_at: String = row.get("lastConnectedAt").unwrap_or_default();
 
     Ok(Server {
         id: row.get("id")?,
@@ -28,6 +32,9 @@ pub fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
         tags,
         group_id: row.get("groupId").ok(),
         requires_approval: requires_approval == 1,
+        environment,
+        favorite: favorite != 0,
+        last_connected_at,
         created_at: row.get("createdAt")?,
         updated_at: row.get("updatedAt")?,
     })
@@ -101,8 +108,8 @@ pub fn add_server(db: &mut Database, server: Server) -> ApiResponse<Server> {
     let encrypted_pw = server.password.clone();
 
     let result = db.conn_mut().execute(
-        "INSERT INTO servers (id, name, host, port, username, sshKeyPath, password, description, tags, groupId, requiresApproval, createdAt, updatedAt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO servers (id, name, host, port, username, sshKeyPath, password, description, tags, groupId, requiresApproval, environment, favorite, lastConnectedAt, createdAt, updatedAt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             server.id,
             server.name,
@@ -115,6 +122,9 @@ pub fn add_server(db: &mut Database, server: Server) -> ApiResponse<Server> {
             server.tags.join(","),
             server.group_id,
             if server.requires_approval { 1 } else { 0 },
+            server.environment,
+            if server.favorite { 1 } else { 0 },
+            server.last_connected_at,
             server.created_at,
             server.updated_at,
         ],
@@ -152,7 +162,7 @@ pub fn update_server(db: &mut Database, server: Server) -> ApiResponse<Server> {
     };
 
     let result = db.conn_mut().execute(
-        "UPDATE servers SET name=?2, host=?3, port=?4, username=?5, sshKeyPath=?6, password=?7, description=?8, tags=?9, groupId=?10, requiresApproval=?11, updatedAt=?12 WHERE id=?1",
+        "UPDATE servers SET name=?2, host=?3, port=?4, username=?5, sshKeyPath=?6, password=?7, description=?8, tags=?9, groupId=?10, requiresApproval=?11, environment=?12, favorite=?13, lastConnectedAt=?14, updatedAt=?15 WHERE id=?1",
         params![
             server.id,
             server.name,
@@ -165,6 +175,9 @@ pub fn update_server(db: &mut Database, server: Server) -> ApiResponse<Server> {
             server.tags.join(","),
             server.group_id,
             if server.requires_approval { 1 } else { 0 },
+            server.environment,
+            if server.favorite { 1 } else { 0 },
+            server.last_connected_at,
             server.updated_at,
         ],
     );
@@ -181,6 +194,30 @@ pub fn delete_server(db: &mut Database, server_id: String) -> ApiResponse<String
     match result {
         Ok(_) => ApiResponse::ok(server_id),
         Err(e) => ApiResponse::err(format!("Delete failed: {}", e)),
+    }
+}
+
+/// 收藏 / 取消收藏（只改 favorite 列，不动其它字段与凭据）
+pub fn set_server_favorite(db: &mut Database, server_id: String, favorite: bool) -> ApiResponse<()> {
+    let result = db.conn_mut().execute(
+        "UPDATE servers SET favorite=?2 WHERE id=?1",
+        params![server_id, if favorite { 1 } else { 0 }],
+    );
+    match result {
+        Ok(_) => ApiResponse::ok(()),
+        Err(e) => ApiResponse::err(format!("Update favorite failed: {}", e)),
+    }
+}
+
+/// 记录最近一次成功连接时间（只改 lastConnectedAt 列）
+pub fn touch_server_last_connected(db: &mut Database, server_id: String, at: String) -> ApiResponse<()> {
+    let result = db.conn_mut().execute(
+        "UPDATE servers SET lastConnectedAt=?2 WHERE id=?1",
+        params![server_id, at],
+    );
+    match result {
+        Ok(_) => ApiResponse::ok(()),
+        Err(e) => ApiResponse::err(format!("Update lastConnectedAt failed: {}", e)),
     }
 }
 

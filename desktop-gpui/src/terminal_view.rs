@@ -1,8 +1,15 @@
 //! GPUI 自绘 SSH 终端视图：事件驱动 PTY + alacritty 网格 + 自绘 canvas + 中文 IME。
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement;
 use super::bridge::CoreBridge;
-use super::file_picker::FilePickerState;
+use super::server_view::ServerView;
+use super::snippets::{Snippet, filter_snippets, load_snippets, save_snippets};
+use super::monitor::{MonitorTracker, format_bytes, format_rate, format_uptime};
+use super::ui_icons::icon as ui_icon;
+use super::ui_style::{border_c, card_bg, color, muted_c, primary_c, text_c, tinted};
+use std::sync::atomic::{AtomicBool, Ordering};
 use super::sftp_helper::SftpEntry;
 use super::shell::CloseActiveTerminal;
 use super::terminal_search::SearchMatch;
@@ -13,12 +20,12 @@ use super::terminal_keys::{KeyMode, encode_keystroke, encode_paste, normalize_in
 use super::terminal_ime::{ImeState, KeyRoute, classify_key};
 use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable;
-use gpui_kit::component::{h_flex};
+use gpui_kit::component::{h_flex, v_flex, label::Label, progress::Progress};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle,
+    App, AnyWindowHandle, Bounds, ClipboardItem, Context, ElementId, FocusHandle,
     Font, FontFallbacks, FontStyle, FontWeight, InputHandler, MouseButton,
     IntoElement, KeyDownEvent, Pixels, Point as GpuiPoint, Render, Rgba, ScrollDelta, SharedString, Size,
     Styled, TextAlign, TextRun, UTF16Selection, Window, canvas, div, fill, px,
@@ -57,7 +64,7 @@ enum DemoStep {
 
 /// 终端专用 InputHandler：只把 IME **最终上屏文本**写入 PTY，preedit 不发送。
 struct TerminalInputHandler {
-    sender: Arc<Mutex<Option<PtyStreamHandle>>>,
+    view: gpui_kit::WeakEntity<TerminalView>,
     origin: Arc<Mutex<Bounds<Pixels>>>,
     ime: Arc<Mutex<ImeState>>,
     cursor: (usize, usize),
@@ -67,13 +74,11 @@ struct TerminalInputHandler {
 }
 
 impl TerminalInputHandler {
-    fn send(&self, bytes: &[u8]) {
-        if let Ok(guard) = self.sender.lock()
-            && let Some(handle) = guard.as_ref()
-            && let Err(e) = handle.write(bytes)
-        {
-            eprintln!("[desktop-gpui] PTY 写入失败: {}", e);
-        }
+    fn send(&self, bytes: &[u8], app: &mut App) {
+        let bytes = bytes.to_vec();
+        let _ = self.view.update(app, |view, cx| {
+            view.write_local_bytes(&bytes, cx);
+        });
     }
 
     fn caret_bounds(&self) -> Bounds<Pixels> {
@@ -144,7 +149,7 @@ impl InputHandler for TerminalInputHandler {
         _: Option<Range<usize>>,
         text: &str,
         _: &mut Window,
-        _: &mut App,
+        app: &mut App,
     ) {
         let final_text = self
             .ime
@@ -153,7 +158,7 @@ impl InputHandler for TerminalInputHandler {
             .unwrap_or_else(|_| text.to_string());
         if !final_text.is_empty() {
             let normalized = normalize_input_text(&final_text);
-            self.send(normalized.as_bytes());
+            self.send(normalized.as_bytes(), app);
         }
     }
 
@@ -177,10 +182,10 @@ impl InputHandler for TerminalInputHandler {
         }
     }
 
-    fn paste(&mut self, item: ClipboardItem, _: &mut Window, _: &mut App) {
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, app: &mut App) {
         if let Some(text) = item.text() {
             let encoded = encode_paste(&text, self.bracketed_paste);
-            self.send(encoded.as_bytes());
+            self.send(encoded.as_bytes(), app);
         }
     }
 
@@ -203,6 +208,12 @@ impl InputHandler for TerminalInputHandler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitDir {
+    Horizontal,
+    Vertical,
+}
+
 /// 一条终端会话对应的 GPUI Entity。
 pub struct TerminalView {
     pub(super) window: AnyWindowHandle,
@@ -210,11 +221,12 @@ pub struct TerminalView {
     pub(super) server_name: String,
     pub(super) server_host: String,
     pub(super) server_port: u32,
+    pub(super) server_environment: String,
     pub(super) tab_index: usize,
     pub(super) bridge: CoreBridge,
     handle: Arc<Mutex<Option<PtyStreamHandle>>>,
     pub(super) emulator: TerminalEmulator,
-    status: String,
+    pub(super) status: String,
     disconnected: bool,
     focus_handle: FocusHandle,
     font_size: Pixels,
@@ -232,21 +244,61 @@ pub struct TerminalView {
     pub(super) sftp_lite_id: String,
     pub(super) sftp_status: String,
     pub(super) sftp_path_input: Option<gpui_kit::Entity<InputState>>,
-    pub(super) sftp_upload_input: Option<gpui_kit::Entity<InputState>>,
+    pub(super) sftp_new_folder_input: Option<gpui_kit::Entity<InputState>>,
+    pub(super) sftp_rename_input: Option<gpui_kit::Entity<InputState>>,
+    pub(super) sftp_selected: Option<String>,
+    pub(super) sftp_sort_key: u8,
+    pub(super) sftp_sort_asc: bool,
+    pub(super) sftp_show_hidden: bool,
+    pub(super) sftp_loading: bool,
+    pub(super) sftp_error: Option<String>,
+    pub(super) sftp_path_editing: bool,
+    pub(super) sftp_new_folder_open: bool,
+    pub(super) sftp_rename_open: bool,
+    pub(super) sftp_rename_target: Option<SftpEntry>,
+    pub(super) sftp_delete_target: Option<SftpEntry>,
+    pub(super) sftp_delete_count: Option<u64>,
+    pub(super) sftp_delete_count_loading: bool,
+    pub(super) sftp_upload_conflict: Option<(String, String, String)>,
+    pub(super) sftp_upload_queue: Vec<(String, String, String)>,
+    pub(super) sftp_uploading: bool,
+    pub(super) pending_inputs: Vec<(gpui_kit::Entity<InputState>, String)>,
+    pub(super) sftp_seq: u64,
+    pub(super) sftp_user: String,
     pub(super) search_open: bool,
     pub(super) search_input: Option<gpui_kit::Entity<InputState>>,
     pub(super) search_matches: Vec<SearchMatch>,
     pub(super) search_index: Option<usize>,
     pub(super) snippets_open: bool,
+    pub(super) snippets: Vec<Snippet>,
+    pub(super) snippets_loaded: bool,
     pub(super) snippet_input: Option<gpui_kit::Entity<InputState>>,
+    pub(super) snippet_name_input: Option<gpui_kit::Entity<InputState>>,
+    pub(super) snippet_search_input: Option<gpui_kit::Entity<InputState>>,
     pub(super) rename_open: bool,
     pub(super) rename_input: Option<gpui_kit::Entity<InputState>>,
     demo_mode: bool,
     demo_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DemoStep>>,
     needs_focus: bool,
-    pub(super) picker: FilePickerState,
-    pub(super) picker_for_dir: bool,
-    pub(super) pending_inputs: std::cell::RefCell<Vec<(gpui_kit::Entity<InputState>, String)>>,
+    // 对齐 MyXterm 的体验扩展
+    pub(super) embedded: bool,
+    parent: Option<gpui_kit::WeakEntity<TerminalView>>,
+    server_view: Option<gpui_kit::Entity<ServerView>>,
+    split_dir: Option<SplitDir>,
+    split_panes: Vec<gpui_kit::Entity<TerminalView>>,
+    pub(super) multi_input: bool,
+    pub(super) monitor_open: bool,
+    pub(super) monitor: MonitorTracker,
+    pub(super) monitor_status: String,
+    monitor_alias: String,
+    monitor_started: bool,
+    monitor_alive: Arc<AtomicBool>,
+    monitor_active: Arc<AtomicBool>,
+    monitor_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    connection_state: String,
+    pub(super) reconnect_attempts: u32,
+    pub(super) manual_close: bool,
+    inputs_bound: bool,
 }
 
 impl TerminalView {
@@ -260,11 +312,29 @@ impl TerminalView {
         server_port: u32,
         tab_index: usize,
     ) -> Self {
+        Self::new_full(window, cx, bridge, server_id, server_name, server_host, server_port, tab_index, false, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_full(
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+        bridge: CoreBridge,
+        server_id: String,
+        server_name: String,
+        server_host: String,
+        server_port: u32,
+        tab_index: usize,
+        embedded: bool,
+        parent: Option<gpui_kit::WeakEntity<TerminalView>>,
+        server_view: Option<gpui_kit::Entity<ServerView>>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let prefs = super::theme::load_prefs(bridge.core().app_dir());
         let term_font = prefs.terminal_font_size.clamp(10.0, 24.0);
         let (size_tx, size_rx) = tokio::sync::mpsc::unbounded_channel();
         let sftp_lite_id = format!("lite-sftp-{}", server_id);
+        let monitor_alias = format!("lite-monitor-{}", server_id);
         let make_input = |_placeholder: &'static str| -> Option<gpui_kit::Entity<InputState>> {
             None
         };
@@ -274,6 +344,7 @@ impl TerminalView {
             server_name,
             server_host,
             server_port,
+            server_environment: String::new(),
             tab_index,
             bridge,
             handle: Arc::new(Mutex::new(None)),
@@ -290,27 +361,66 @@ impl TerminalView {
             size_tx,
             size_rx: Some(size_rx),
             sftp_open: false,
-            sftp_dir: "/".to_string(),
+            sftp_dir: "~".to_string(),
             sftp_files: Vec::new(),
             sftp_lite_id,
             sftp_status: "SFTP 未连接".to_string(),
-            sftp_path_input: make_input("远程目录（如 /home）"),
-            sftp_upload_input: make_input("本地文件路径（上传到当前远程目录）"),
+            sftp_path_input: make_input("输入远端路径，如 /var/www"),
+            sftp_new_folder_input: None,
+            sftp_rename_input: None,
+            sftp_selected: None,
+            sftp_sort_key: 0,
+            sftp_sort_asc: true,
+            sftp_show_hidden: false,
+            sftp_loading: false,
+            sftp_error: None,
+            sftp_path_editing: false,
+            sftp_new_folder_open: false,
+            sftp_rename_open: false,
+            sftp_rename_target: None,
+            sftp_delete_target: None,
+            sftp_delete_count: None,
+            sftp_delete_count_loading: false,
+            sftp_upload_conflict: None,
+            sftp_upload_queue: Vec::new(),
+            sftp_uploading: false,
+            pending_inputs: Vec::new(),
+            sftp_seq: 0,
+            sftp_user: String::new(),
             search_open: false,
             search_input: make_input("搜索回滚内容…"),
             search_matches: Vec::new(),
             search_index: None,
             snippets_open: false,
+            snippets: Vec::new(),
+            snippets_loaded: false,
             snippet_input: make_input("自定义命令片段"),
+            snippet_name_input: make_input("片段名称"),
+            snippet_search_input: make_input("搜索片段…"),
             rename_open: false,
             rename_input: make_input("终端标签名称"),
             demo_mode: std::env::var("SUPERTOOL_LITE_M2_DEMO").is_ok()
                 || std::env::var("SUPERTOOL_LITE_M6_DEMO").is_ok(),
             demo_rx: None,
-            needs_focus: true,
-            picker: FilePickerState::new("term-fp"),
-            picker_for_dir: false,
-            pending_inputs: std::cell::RefCell::new(Vec::new()),
+            needs_focus: !embedded,
+            embedded,
+            parent,
+            server_view,
+            split_dir: None,
+            split_panes: Vec::new(),
+            multi_input: false,
+            monitor_open: false,
+            monitor: MonitorTracker::default(),
+            monitor_status: String::new(),
+            monitor_alias,
+            monitor_started: false,
+            monitor_alive: Arc::new(AtomicBool::new(true)),
+            monitor_active: Arc::new(AtomicBool::new(false)),
+            monitor_rx: None,
+            connection_state: "connecting".to_string(),
+            reconnect_attempts: 0,
+            manual_close: false,
+            inputs_bound: false,
         };
         view.connect(cx);
         // 尺寸变更任务：canvas prepaint 发送新行列，下一帧统一应用，避免 prepaint 重入
@@ -334,7 +444,9 @@ impl TerminalView {
 
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         self.disconnected = false;
+        self.manual_close = false;
         self.status = "正在连接 SSH PTY…".to_string();
+        self.report_connection_state("connecting", cx);
         cx.notify();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = cx.entity().clone();
@@ -365,7 +477,9 @@ impl TerminalView {
                     Ok(pty) => {
                         *view.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(pty);
                         view.event_rx = Some(ev_rx);
+                        view.reconnect_attempts = 0;
                         view.status = format!("已连接 {} · UTF-8 / 事件驱动 PTY", view.server_name);
+                        view.report_connection_state("online", cx);
                         cx.notify();
                         view.spawn_reader(cx);
                         if view.demo_mode {
@@ -374,6 +488,7 @@ impl TerminalView {
                     }
                     Err(e) => {
                         view.status = format!("连接失败: {}", e);
+                        view.report_connection_state("disconnected", cx);
                         cx.notify();
                     }
                 });
@@ -408,8 +523,22 @@ impl TerminalView {
                 PtyStreamEvent::Data(bytes) => self.emulator.feed(&bytes),
                 PtyStreamEvent::Closed(reason) => {
                     self.disconnected = true;
-                    self.status = format!("已断开：{} · 点击「重连」恢复", reason);
                     *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.report_connection_state("disconnected", cx);
+                    if !self.manual_close && self.reconnect_attempts < 2 {
+                        self.reconnect_attempts += 1;
+                        let attempt = self.reconnect_attempts;
+                        let delay_ms = 1500 * attempt as u64;
+                        self.status = format!(
+                            "已断开：{} · {} 秒后自动重连 ({}/2)",
+                            reason,
+                            delay_ms as f64 / 1000.0,
+                            attempt
+                        );
+                        self.schedule_reconnect(delay_ms, cx);
+                    } else {
+                        self.status = format!("已断开：{} · 点击「重连」恢复", reason);
+                    }
                 }
             }
         }
@@ -519,8 +648,7 @@ impl TerminalView {
                             DemoStep::SftpDownload(p, n) => view.sftp_download(p, n, cx),
                             DemoStep::OpenSearch(q) => {
                                 view.toggle_search(cx);
-                                view.set_input(&view.search_input, &q, cx);
-                                view.update_search(cx);
+                                view.set_search_query(&q, cx);
                             }
                             DemoStep::OpenSnippets => view.toggle_snippets(cx),
                             DemoStep::FillSnippet(cmd) => view.send_command(&cmd, cx),
@@ -543,14 +671,14 @@ impl TerminalView {
             && let Some(text) = item.text()
         {
             let encoded = encode_paste(&text, self.key_mode().bracketed_paste);
-            self.send_bytes(encoded.as_bytes());
+            self.write_local_bytes(encoded.as_bytes(), cx);
         }
     }
 
     /// 终端键盘分发：只处理物理序列（Enter/Backspace/方向键/Ctrl 组合/F 键/
     /// 粘贴快捷键），普通可打印文本继续交给平台 InputHandler::replace_text_in_range，
     /// 这样键盘布局、死键和中文 IME 都走同一条文本路径（参考 MyXterm `keys::route`）。
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let ctrl = k.modifiers.control;
         let shift = k.modifiers.shift;
@@ -563,12 +691,40 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        // SFTP 文件坞快捷键：F5 刷新；Ctrl+L 编辑路径（与工具栏提示一致）
+        if self.sftp_open {
+            if k.key.eq_ignore_ascii_case("f5") {
+                self.sftp_list(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ctrl && !shift && !platform && k.key.eq_ignore_ascii_case("l") {
+                self.sftp_begin_path_edit(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // 对齐 MyXterm 的全局快捷键
+        if ctrl && shift {
+            let key = k.key.to_lowercase();
+            match key.as_str() {
+                "f" => { self.toggle_search(cx); cx.stop_propagation(); return; }
+                "d" => { self.split(SplitDir::Horizontal, cx); cx.stop_propagation(); return; }
+                "e" => { self.split(SplitDir::Vertical, cx); cx.stop_propagation(); return; }
+                "i" => { self.toggle_multi_input(cx); cx.stop_propagation(); return; }
+                "m" => { self.toggle_monitor(cx); cx.stop_propagation(); return; }
+                "s" => { self.toggle_snippets(cx); cx.stop_propagation(); return; }
+                "c" => { self.copy_screen(cx); cx.stop_propagation(); return; }
+                "l" => { self.clear_screen(cx); cx.stop_propagation(); return; }
+                _ => {}
+            }
+        }
         if classify_key(k) != KeyRoute::PtySequence {
             return;
         }
         let mode = self.key_mode();
         if let Some(seq) = encode_keystroke(k, mode) {
-            self.send_bytes(seq.as_bytes());
+            self.write_local_bytes(seq.as_bytes(), cx);
             cx.stop_propagation();
         } else {
             // 例如未知修饰键组合：仍需阻止默认快捷键处理
@@ -577,12 +733,37 @@ impl TerminalView {
     }
 
     pub fn close_session(&mut self) {
+        self.manual_close = true;
+        self.monitor_alive.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.handle.lock() {
             if let Some(mut handle) = guard.take() {
                 handle.close();
             }
         }
         self.status = "会话已关闭".to_string();
+    }
+
+    pub fn close_session_with_state(&mut self, cx: &mut Context<Self>) {
+        self.close_session();
+        if !self.embedded {
+            self.report_connection_state("disconnected", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_all_sessions(&mut self, cx: &mut Context<Self>) {
+        let panes = self.split_panes.clone();
+        for child in panes {
+            child.update(cx, |c, cx| {
+                c.monitor_alive.store(false, Ordering::Relaxed);
+                c.close_session();
+                cx.notify();
+            });
+        }
+        self.split_panes.clear();
+        self.split_dir = None;
+        self.monitor_active.store(false, Ordering::Relaxed);
+        self.close_session_with_state(cx);
     }
 
     /// 供无头测试/人工复测模拟 IME 最终上屏（等价于 InputHandler::replace_text_in_range）。
@@ -592,41 +773,677 @@ impl TerminalView {
         }
     }
 
+    fn report_connection_state(&mut self, state: &str, cx: &mut Context<Self>) {
+        self.connection_state = state.to_string();
+        if let Some(sv) = self.server_view.clone() {
+            let sid = self.server_id.clone();
+            let st = state.to_string();
+            sv.update(cx, |view, cx| view.on_terminal_state(&sid, &st, cx));
+        }
+    }
+
+    fn schedule_reconnect(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        bridge.tokio_handle().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let _ = tx.send(());
+        });
+        cx.spawn(async move |_this, app| {
+            let _ = rx.await;
+            let _ = handle.update(app, |view, cx| {
+                if view.disconnected && !view.manual_close {
+                    view.connect(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 本地写入 + 多输入模式时向同组分屏的所有窗格广播。
+    pub(super) fn write_local_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.send_bytes(bytes);
+        if !self.multi_input {
+            return;
+        }
+        if let Some(parent) = self.parent.as_ref().and_then(|p| p.upgrade()) {
+            let me = cx.entity().entity_id();
+            parent.update(cx, |p, cx| p.broadcast_except(me, bytes, cx));
+        } else if !self.embedded {
+            let panes = self.split_panes.clone();
+            for child in panes {
+                child.update(cx, |c, _| c.send_bytes(bytes));
+            }
+        }
+    }
+
+    fn broadcast_except(&mut self, sender: gpui_kit::EntityId, bytes: &[u8], cx: &mut Context<Self>) {
+        if !self.multi_input {
+            return;
+        }
+        if cx.entity().entity_id() != sender {
+            self.send_bytes(bytes);
+        }
+        let panes = self.split_panes.clone();
+        for child in panes {
+            if child.entity_id() != sender {
+                child.update(cx, |c, _| c.send_bytes(bytes));
+            }
+        }
+    }
+
+    pub fn split(&mut self, dir: SplitDir, cx: &mut Context<Self>) {
+        if self.embedded {
+            if let Some(parent) = self.parent.as_ref().and_then(|p| p.upgrade()) {
+                parent.update(cx, |p, cx| p.split(dir, cx));
+            }
+            return;
+        }
+        if self.split_panes.len() >= 2 {
+            self.status = "最多支持 3 个分屏窗格".to_string();
+            cx.notify();
+            return;
+        }
+        self.split_dir = Some(dir);
+        let window = self.window;
+        let bridge = self.bridge.clone();
+        let server_id = self.server_id.clone();
+        let server_name = self.server_name.clone();
+        let server_host = self.server_host.clone();
+        let server_port = self.server_port;
+        let tab_index = self.tab_index;
+        let server_view = self.server_view.clone();
+        let parent = cx.entity().downgrade();
+        let multi = self.multi_input;
+        let child = cx.new(|cx| {
+            TerminalView::new_full(
+                window,
+                cx,
+                bridge,
+                server_id,
+                server_name,
+                server_host,
+                server_port,
+                tab_index,
+                true,
+                Some(parent),
+                server_view,
+            )
+        });
+        child.update(cx, |c, _| c.multi_input = multi);
+        self.split_panes.push(child);
+        self.status = format!("已分屏（{} 个窗格）", self.split_panes.len() + 1);
+        cx.notify();
+    }
+
+    pub fn close_pane_by_id(&mut self, id: gpui_kit::EntityId, cx: &mut Context<Self>) {
+        if let Some(pos) = self.split_panes.iter().position(|c| c.entity_id() == id) {
+            let child = self.split_panes.remove(pos);
+            child.update(cx, |c, cx| {
+                c.monitor_alive.store(false, Ordering::Relaxed);
+                c.close_session();
+                cx.notify();
+            });
+            if self.split_panes.is_empty() {
+                self.split_dir = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_multi_input(&mut self, cx: &mut Context<Self>) {
+        if self.embedded {
+            if let Some(parent) = self.parent.as_ref().and_then(|p| p.upgrade()) {
+                parent.update(cx, |p, cx| p.toggle_multi_input(cx));
+            }
+            return;
+        }
+        self.multi_input = !self.multi_input;
+        let multi = self.multi_input;
+        let panes = self.split_panes.clone();
+        for child in panes {
+            child.update(cx, |c, _| c.multi_input = multi);
+        }
+        self.status = if multi { "多输入已开启".into() } else { "多输入已关闭".into() };
+        self.request_focus(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.embedded {
+            if let Some(parent) = self.parent.as_ref().and_then(|p| p.upgrade()) {
+                parent.update(cx, |p, cx| p.toggle_monitor(cx));
+            }
+            return;
+        }
+        self.monitor_open = !self.monitor_open;
+        self.monitor_active.store(self.monitor_open, Ordering::Relaxed);
+        if self.monitor_open {
+            if !self.monitor_started {
+                self.start_monitor_poll(cx);
+            }
+            self.fetch_monitor(cx);
+        }
+        self.request_focus(cx);
+        cx.notify();
+    }
+
+    fn start_monitor_poll(&mut self, cx: &mut Context<Self>) {
+        self.monitor_started = true;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.monitor_rx = Some(rx);
+        let alive = self.monitor_alive.clone();
+        let active = self.monitor_active.clone();
+        self.bridge.tokio_handle().spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                if active.load(Ordering::Relaxed) && tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        let handle = cx.entity().clone();
+        cx.spawn(async move |_this, app| {
+            let rx = app.update(|cx| handle.update(cx, |v, _| v.monitor_rx.take()));
+            let Some(mut rx) = rx else { return };
+            while rx.recv().await.is_some() {
+                let _ = handle.update(app, |v, cx| {
+                    if v.monitor_open {
+                        v.fetch_monitor(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn fetch_monitor(&mut self, cx: &mut Context<Self>) {
+        if !self.monitor_open {
+            return;
+        }
+        let alias = self.monitor_alias.clone();
+        let sid = self.server_id.clone();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        if self.monitor.snapshot.has_values() {
+            self.monitor_status = "正在采样…".into();
+        } else {
+            self.monitor_status = "正在连接并采集主机指标…".into();
+        }
+        cx.notify();
+        bridge.request(
+            cx,
+            move |core| async move {
+                core.exec_ssh_command_with_alias(&alias, &sid, super::monitor::MONITOR_COMMAND).await
+            },
+            move |res, app| {
+                handle.update(app, |view, cx| {
+                    if !view.monitor_open {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let output = v.get("output").and_then(|x| x.as_str()).unwrap_or("");
+                            let truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let success = v.get("success").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let err = v.get("errorOutput").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                            let parsed = view.monitor.apply(output);
+                            if parsed {
+                                let now = chrono::Local::now().format("%H:%M:%S").to_string();
+                                if truncated {
+                                    view.monitor_status = "采样输出被截断，指标可能不完整".into();
+                                } else if !success && !err.is_empty() {
+                                    view.monitor_status = format!("采样部分失败（{}）· {}", now, err.lines().next().unwrap_or(""));
+                                } else {
+                                    view.monitor_status = format!("最近采样 {}", now);
+                                }
+                            } else {
+                                view.monitor_status = view.monitor.snapshot.error.clone().unwrap_or_else(|| "无法解析主机监视输出".into());
+                            }
+                        }
+                        Err(e) => {
+                            view.monitor.set_error(e.clone());
+                            view.monitor_status = format!("监视失败: {}", e);
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    pub(super) fn copy_screen(&mut self, cx: &mut Context<Self>) {
+        let text = self.emulator.snapshot().rows.iter().map(|r| r.text.trim_end().to_string()).collect::<Vec<_>>().join("\n");
+        let text = text.trim_end().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "已复制当前屏幕内容".into();
+        cx.notify();
+    }
+
+    pub(super) fn copy_all(&mut self, cx: &mut Context<Self>) {
+        let text = self.emulator.all_lines().join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "已复制全部回滚内容".into();
+        cx.notify();
+    }
+
+    pub(super) fn clear_screen(&mut self, cx: &mut Context<Self>) {
+        self.send_bytes(b"\x0c");
+        self.status = "已发送清屏".into();
+        cx.notify();
+    }
+
+    pub(super) fn close_self_pane(&mut self, cx: &mut Context<Self>) {
+        if self.embedded {
+            if let Some(parent) = self.parent.as_ref().and_then(|p| p.upgrade()) {
+                let me = cx.entity().entity_id();
+                parent.update(cx, |p, cx| p.close_pane_by_id(me, cx));
+            }
+        } else {
+            self.close_session_with_state(cx);
+        }
+    }
+
     /// 构造当前可见区每行的 styled snapshot，避免 paint 闭包持有 Entity 引用。
     fn snapshot_rows(&self) -> Vec<StyledRow> {
         self.emulator.snapshot().rows
     }
 }
 
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 窗口首次 paint 时才创建 InputState（open_window 的 build 阶段 window handle 尚未注册）
-        let mut init = |slot: &mut Option<gpui_kit::Entity<InputState>>,
-                    placeholder: &'static str,
-                    cx: &mut Context<Self>| {
-            if slot.is_none() {
-                *slot = Some(cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
+impl TerminalView {
+    fn pane_chrome(
+        id: &str,
+        title: String,
+        env: &str,
+        content: gpui_kit::AnyElement,
+        close_button: Button,
+        active: bool,
+    ) -> gpui_kit::AnyElement {
+        v_flex()
+            .id(ElementId::Name(format!("term-pane-{}", id).into()))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .h_full()
+            .overflow_hidden()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if active { tinted(0x5fc8f5, 0.55) } else { tinted(0x2a2a31, 1.0) })
+            .child(
+                h_flex()
+                    .id(ElementId::Name(format!("term-pane-header-{}", id).into()))
+                    .w_full()
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .bg(gpui_kit::rgb(0x1b1b21))
+                    .border_b_1()
+                    .border_color(gpui_kit::rgb(0x2a2a31))
+                    .child(
+                        h_flex().gap(px(6.)).items_center().min_w(px(0.))
+                            .child(Label::new(title).text_size(px(11.)).text_color(gpui_kit::rgb(0xbfc7d5)).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                            .when(super::server_state::is_prod_env(env), |h| {
+                                let hex = super::server_state::env_color_hex(env);
+                                h.child(
+                                    div().px(px(4.)).py(px(1.)).rounded(px(3.)).bg(color(hex))
+                                        .child(Label::new(super::server_state::env_label(env)).text_size(px(9.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(gpui_kit::rgb(0x1b1418))),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex().gap(px(4.)).items_center()
+                            .child(Label::new("PTY").text_size(px(9.)).text_color(gpui_kit::rgb(0x6f7a8a)))
+                            .child(close_button),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("term-pane-body-{}", id).into()))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn render_split_area(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let me = cx.entity().clone();
+        let self_title = format!("会话 1 · {}@{}", self.server_name, self.server_host);
+        let self_close = Button::new("term-pane-close-self")
+            .ghost()
+            .xsmall()
+            .w(px(18.))
+            .h(px(18.))
+            .p_0()
+            .child(ui_icon("x", 11.))
+            .on_click(|_, window, app| {
+                window.dispatch_action(Box::new(CloseActiveTerminal), app);
+            });
+        let self_pane = Self::pane_chrome(
+            "self",
+            self_title,
+            &self.server_environment,
+            self.render_grid(cx),
+            self_close,
+            self.split_panes.is_empty(),
+        );
+        if self.split_panes.is_empty() {
+            return div()
+                .id("term-split-single")
+                .size_full()
+                .child(self_pane)
+                .into_any_element();
+        }
+        let mut panes: Vec<gpui_kit::AnyElement> = vec![self_pane];
+        for (i, child) in self.split_panes.iter().enumerate() {
+            let (name, host, env) = {
+                let c = child.read(cx);
+                (c.server_name.clone(), c.server_host.clone(), c.server_environment.clone())
+            };
+            let title = format!("会话 {} · {}@{}", i + 2, name, host);
+            let h = me.clone();
+            let cid = child.entity_id();
+            let close = Button::new(ElementId::Name(format!("term-pane-close-{}", i).into()))
+                .ghost()
+                .xsmall()
+                .w(px(18.))
+                .h(px(18.))
+                .p_0()
+                .child(ui_icon("x", 11.))
+                .on_click(move |_, _, app| {
+                    let _ = h.update(app, |v, cx| v.close_pane_by_id(cid, cx));
+                });
+            panes.push(Self::pane_chrome(
+                &format!("child-{}", i),
+                title,
+                &env,
+                child.clone().into_any_element(),
+                close,
+                false,
+            ));
+        }
+        let dir = self.split_dir.unwrap_or(SplitDir::Horizontal);
+        if dir == SplitDir::Horizontal {
+            h_flex()
+                .id("term-split-h")
+                .w_full()
+                .h_full()
+                .gap(px(2.))
+                .bg(gpui_kit::rgb(0x0b0b0e))
+                .items_stretch()
+                .children(panes)
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("term-split-v")
+                .w_full()
+                .h_full()
+                .gap(px(2.))
+                .bg(gpui_kit::rgb(0x0b0b0e))
+                .children(panes)
+                .into_any_element()
+        }
+    }
+
+    fn render_monitor_panel(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let snap = &self.monitor.snapshot;
+        let mut col = v_flex()
+            .id("term-monitor-panel")
+            .w(px(286.))
+            .h_full()
+            .flex_shrink_0()
+            .gap(px(10.))
+            .p(px(10.))
+            .border_l_1()
+            .border_color(border_c())
+            .bg(card_bg())
+            .overflow_y_scrollbar()
+            .child(
+                h_flex().w_full().justify_between().items_center()
+                    .child(
+                        h_flex().gap(px(6.)).items_center()
+                            .child(ui_icon("monitor", 14.).text_color(primary_c()))
+                            .child(Label::new("主机监视").text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c())),
+                    )
+                    .child(
+                        Button::new("monitor-close-btn").ghost().xsmall().w(px(22.)).h(px(22.)).p_0()
+                            .child(ui_icon("x", 12.).text_color(muted_c()))
+                            .on_click(cx.listener(|v, _, _, cx| v.toggle_monitor(cx))),
+                    ),
+            )
+            .child(
+                Label::new(format!("{}@{}", self.server_name, self.server_host))
+                    .text_size(px(10.))
+                    .text_color(muted_c())
+                    .id("monitor-host-label"),
+            );
+
+        if let Some(err) = &snap.error {
+            col = col.child(
+                v_flex().w_full().gap(px(3.)).p(px(8.)).rounded(px(6.))
+                    .border_1().border_color(tinted(0xf87171, 0.45)).bg(tinted(0xf87171, 0.08))
+                    .child(Label::new("监视数据不可用").text_size(px(11.)).text_color(color(0xf87171)))
+                    .child(Label::new(err.clone()).text_size(px(10.)).text_color(muted_c())),
+            );
+        }
+
+        if snap.has_values() {
+            let cpu = snap.cpu_percent;
+            let mem_pct = snap.mem_percent();
+            let cpu_hex: u32 = 0x5fc8f5;
+            let mut cpu_card = v_flex()
+                .id("monitor-cpu-card")
+                .w_full().gap(px(4.)).p(px(8.)).rounded(px(6.))
+                .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                .child(
+                    h_flex().w_full().justify_between().items_center()
+                        .child(Label::new("CPU").text_size(px(11.)).text_color(muted_c()))
+                        .child(Label::new(match snap.cpu_percent {
+                            Some(v) => format!("{:.0}%", v),
+                            None => "采样中…".to_string(),
+                        }).text_size(px(15.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(color(cpu_hex)).id("monitor-cpu-value")),
+                );
+            if let Some(v) = cpu {
+                cpu_card = cpu_card.child(Progress::new("monitor-cpu-progress").value(v).h(px(4.)));
             }
-        };
-        init(&mut self.sftp_path_input, "远程目录（如 /home）", cx);
-        init(&mut self.sftp_upload_input, "本地文件路径（上传到当前远程目录）", cx);
-        init(&mut self.search_input, "搜索回滚内容…", cx);
-        init(&mut self.snippet_input, "自定义命令片段", cx);
-        init(&mut self.rename_input, "终端标签名称", cx);
-        if !self.pending_inputs.borrow().is_empty() {
-            let pairs = std::mem::take(&mut *self.pending_inputs.borrow_mut());
-            cx.defer_in(window, move |_v, win, app| {
-                for (e, val) in pairs {
-                    e.update(app, |s, cx| s.set_value(val.clone(), win, cx));
+            cpu_card = cpu_card.child(
+                h_flex()
+                    .id("monitor-cpu-history")
+                    .w_full().h(px(26.)).items_end().gap(px(1.))
+                    .children(self.monitor.history.iter().map(|p| {
+                        let h = p.map(|v| 3.0 + v.clamp(0.0, 100.0) / 100.0 * 22.0).unwrap_or(2.0);
+                        let bg = p.map(|_| color(cpu_hex)).unwrap_or_else(|| tinted(0x6f7a8a, 0.4));
+                        div().w(px(3.)).h(px(h)).rounded_t(px(1.)).bg(bg).into_any_element()
+                    })),
+            );
+            col = col.child(cpu_card);
+
+            // 内存 / Swap
+            let mem_used = snap.mem_used.unwrap_or(0) as f64;
+            let mem_total = snap.mem_total.unwrap_or(0) as f64;
+            let mut mem_card = v_flex()
+                .id("monitor-mem-card")
+                .w_full().gap(px(4.)).p(px(8.)).rounded(px(6.))
+                .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                .child(
+                    h_flex().w_full().justify_between().items_center()
+                        .child(Label::new("内存").text_size(px(11.)).text_color(muted_c()))
+                        .child(Label::new(format!("{:.0}% · {} / {}", mem_pct.unwrap_or(0.0), format_bytes(mem_used), format_bytes(mem_total)))
+                            .text_size(px(11.)).text_color(text_c()).id("monitor-mem-value")),
+                );
+            if let Some(v) = mem_pct {
+                mem_card = mem_card.child(Progress::new("monitor-mem-progress").value(v).h(px(4.)));
+            }
+            let swap_pct = if snap.swap_total > 0 { snap.swap_used as f32 / snap.swap_total as f32 * 100.0 } else { 0.0 };
+            mem_card = mem_card.child(
+                h_flex().w_full().justify_between().items_center()
+                    .child(Label::new("Swap").text_size(px(10.)).text_color(muted_c()))
+                    .child(Label::new(format!("{:.0}% · {} / {}", swap_pct, format_bytes(snap.swap_used as f64), format_bytes(snap.swap_total as f64)))
+                        .text_size(px(10.)).text_color(text_c()).id("monitor-swap-value")),
+            );
+            if snap.swap_total > 0 {
+                mem_card = mem_card.child(Progress::new("monitor-swap-progress").value(swap_pct).h(px(3.)));
+            }
+            col = col.child(mem_card);
+
+            // 网络 / 负载 / 运行时长
+            let net_text = match (snap.net_rx_bps, snap.net_tx_bps) {
+                (Some(rx), Some(tx)) => format!("↓ {}  ↑ {}", format_rate(rx), format_rate(tx)),
+                _ => "采样中…".to_string(),
+            };
+            let load_text = snap.load.map(|l| format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2])).unwrap_or_else(|| "—".into());
+            let up_text = snap.uptime_secs.map(format_uptime).unwrap_or_else(|| "—".into());
+            col = col.child(
+                v_flex()
+                    .id("monitor-net-card")
+                    .w_full().gap(px(4.)).p(px(8.)).rounded(px(6.))
+                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                    .child(
+                        h_flex().w_full().justify_between().items_center()
+                            .child(Label::new("网络").text_size(px(11.)).text_color(muted_c()))
+                            .child(Label::new(net_text).text_size(px(11.)).text_color(color(0x10b981)).id("monitor-net-value")),
+                    )
+                    .child(
+                        h_flex().w_full().justify_between().items_center()
+                            .child(Label::new("负载").text_size(px(10.)).text_color(muted_c()))
+                            .child(Label::new(load_text).text_size(px(10.)).text_color(text_c()).id("monitor-load-value")),
+                    )
+                    .child(
+                        h_flex().w_full().justify_between().items_center()
+                            .child(Label::new("运行时长").text_size(px(10.)).text_color(muted_c()))
+                            .child(Label::new(up_text).text_size(px(10.)).text_color(text_c()).id("monitor-uptime-value")),
+                    ),
+            );
+
+            // 磁盘
+            if !snap.disks.is_empty() {
+                let mut disks = v_flex()
+                    .id("monitor-disks-card")
+                    .w_full().gap(px(5.)).p(px(8.)).rounded(px(6.))
+                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                    .child(Label::new("磁盘").text_size(px(11.)).text_color(muted_c()));
+                for d in &snap.disks {
+                    let pct_color = if d.percent >= 90 { 0xf87171 } else if d.percent >= 75 { 0xf59e0b } else { 0x10b981 };
+                    disks = disks.child(
+                        v_flex().id(ElementId::Name(format!("monitor-disk-row-{}", d.mount).into())).w_full().gap(px(2.))
+                            .child(
+                                h_flex().w_full().justify_between().items_center()
+                                    .child(Label::new(d.mount.clone()).text_size(px(10.)).text_color(text_c()).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                                    .child(Label::new(format!("{}% · {}", d.percent, format_bytes(d.used_kb as f64 * 1024.0)))
+                                        .text_size(px(10.)).text_color(color(pct_color))),
+                            )
+                            .child(Progress::new(ElementId::Name(format!("monitor-disk-{}", d.mount).into())).value(d.percent as f32).h(px(3.))),
+                    );
                 }
-            });
+                col = col.child(disks);
+            }
+
+            // 进程
+            if !snap.processes.is_empty() {
+                let mut ps = v_flex()
+                    .id("monitor-proc-card")
+                    .w_full().gap(px(3.)).p(px(8.)).rounded(px(6.))
+                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                    .child(
+                        h_flex().w_full().justify_between()
+                            .child(Label::new("进程 TOP").text_size(px(11.)).text_color(muted_c()))
+                            .child(Label::new("CPU% / MEM%").text_size(px(9.)).text_color(muted_c())),
+                    );
+                for p in &snap.processes {
+                    ps = ps.child(
+                        h_flex().id(ElementId::Name(format!("monitor-proc-row-{}", p.pid).into())).w_full().gap(px(6.)).items_center()
+                            .child(Label::new(format!("{}", p.pid)).text_size(px(9.)).text_color(muted_c()).w(px(54.)).whitespace_nowrap().overflow_hidden())
+                            .child(Label::new(format!("{:.1}/{:.1}", p.cpu_percent, p.mem_percent)).text_size(px(9.)).text_color(color(0x5fc8f5)).w(px(68.)).whitespace_nowrap().overflow_hidden())
+                            .child(Label::new(p.command.clone()).text_size(px(10.)).text_color(text_c()).flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis()),
+                    );
+                }
+                col = col.child(ps);
+            }
+        } else if snap.error.is_none() {
+            col = col.child(
+                Label::new("等待首次采样…").text_size(px(11.)).text_color(muted_c()).id("monitor-waiting"),
+            );
         }
-        if self.needs_focus {
-            self.needs_focus = false;
-            cx.defer_in(window, |this, window, cx| {
-                window.focus(&this.focus_handle, cx);
-            });
+
+        col.child(
+            Label::new(self.monitor_status.clone())
+                .text_size(px(10.))
+                .text_color(muted_c())
+                .id("monitor-status"),
+        )
+        .into_any_element()
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let (state_label, state_hex) = match self.connection_state.as_str() {
+            "online" => ("已连接", 0x10b981u32),
+            "connecting" => ("连接中", 0xf59e0b),
+            _ => ("已断开", 0xf87171),
+        };
+        let snap = &self.monitor.snapshot;
+        let mut metrics: Vec<gpui_kit::AnyElement> = Vec::new();
+        if snap.has_values() {
+            if let Some(cpu) = snap.cpu_percent {
+                metrics.push(Label::new(format!("CPU {:.0}%", cpu)).text_size(px(10.)).text_color(color(0x5fc8f5)).id("status-cpu").into_any_element());
+            }
+            if let (Some(used), Some(total)) = (snap.mem_used, snap.mem_total) {
+                metrics.push(Label::new(format!("RAM {}", format_bytes(used as f64).replace(' ', ""))).text_size(px(10.)).text_color(color(0xa78bfa)).id("status-mem").into_any_element());
+                let _ = total;
+            }
+            if let (Some(rx), Some(tx)) = (snap.net_rx_bps, snap.net_tx_bps) {
+                metrics.push(Label::new(format!("↓{} ↑{}", format_rate(rx).replace(' ', ""), format_rate(tx).replace(' ', ""))).text_size(px(10.)).text_color(color(0x10b981)).id("status-net").into_any_element());
+            }
+            if let Some(l) = snap.load {
+                metrics.push(Label::new(format!("Load {:.2}", l[0])).text_size(px(10.)).text_color(muted_c()).id("status-load").into_any_element());
+            }
         }
+        let close_self = !self.embedded;
+        let _ = cx;
+        h_flex()
+            .id("terminal-status-bar")
+            .w_full()
+            .h(px(22.))
+            .flex_shrink_0()
+            .px(px(10.))
+            .gap(px(10.))
+            .items_center()
+            .bg(gpui_kit::rgb(0x101014))
+            .border_t_1()
+            .border_color(gpui_kit::rgb(0x26262c))
+            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color(state_hex)))
+            .child(Label::new(state_label).text_size(px(10.)).text_color(color(state_hex)).id("status-conn"))
+            .child(Label::new(format!("{}@{}:{}", self.server_name, self.server_host, self.server_port)).text_size(px(10.)).text_color(gpui_kit::rgb(0xbfc7d5)).id("status-host"))
+            .when(super::server_state::is_prod_env(&self.server_environment), |h| {
+                h.child(
+                    div().px(px(4.)).py(px(1.)).rounded(px(3.)).bg(color(0xe5484d))
+                        .child(Label::new(super::server_state::env_label(&self.server_environment)).text_size(px(9.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(gpui_kit::rgb(0x1b1418))),
+                )
+            })
+            .when(self.split_panes.len() > 0, |h| {
+                h.child(Label::new(format!("分屏 {} 窗格", self.split_panes.len() + 1)).text_size(px(10.)).text_color(gpui_kit::rgb(0x8fb3c7)).id("status-split"))
+            })
+            .when(self.multi_input, |h| {
+                h.child(Label::new("多输入 ON").text_size(px(10.)).text_color(color(0xf59e0b)).id("status-multi"))
+            })
+            .children(metrics)
+            .child(div().flex_1())
+            .when(close_self, |h| {
+                h.child(Label::new("Ctrl+Shift+F 搜索 · D 右分屏 · E 下分屏 · I 多输入 · M 监视").text_size(px(9.)).text_color(gpui_kit::rgb(0x6f7a8a)))
+            })
+            .into_any_element()
+    }
+
+    fn render_grid(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let snapshot = self.emulator.snapshot();
         let rows = snapshot.rows;
         let cursor = snapshot.cursor;
@@ -634,12 +1451,7 @@ impl Render for TerminalView {
         let highlight = self
             .search_index
             .and_then(|i| self.search_matches.get(i).cloned());
-        let status = self.status.clone();
-        let disconnected = self.disconnected;
-        let host_info = format!("{}:{} · {}", self.server_host, self.server_port, self.server_name);
-        let rename_open = self.rename_open;
         let focus_handle = self.focus_handle.clone();
-        let sender = self.handle.clone();
         let origin = self.origin.clone();
         let ime_state = self.ime_state.clone();
         let origin_prepaint = origin.clone();
@@ -656,69 +1468,499 @@ impl Render for TerminalView {
             )
         });
         let size_tx = self.size_tx.clone();
-        let _view_handle = cx.entity().clone();
+        let view_handle = cx.entity().downgrade();
 
-        let root = div()
+        let grid = div()
+            .id("terminal-grid-container")
             .size_full()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.handle_key_down(event, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                window.focus(&view.focus_handle, cx);
+            }))
+            .on_mouse_down(MouseButton::Middle, cx.listener(|view, _, window, cx| {
+                window.focus(&view.focus_handle, cx);
+                view.paste_clipboard(cx);
+            }))
+            .on_scroll(cx.listener(|view, event: &gpui_kit::ScrollEvent, _, cx| {
+                let delta = match &event.delta {
+                    ScrollDelta::Pixels(p) => (p.y / view.line_height) as i32,
+                    ScrollDelta::Lines(l) => l.y as i32,
+                };
+                if delta != 0 {
+                    view.emulator.scroll(delta);
+                    cx.notify();
+                }
+            }))
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        let new_cols = ((bounds.size.width / cell_width).floor() as usize).max(20);
+                        let new_rows = ((bounds.size.height / line_height).floor() as usize).max(5);
+                        let _ = size_tx.send((new_rows, new_cols));
+                        *origin_prepaint.lock().unwrap_or_else(|e| e.into_inner()) = bounds;
+                    },
+                    move |bounds, _, window, cx| {
+                        let bg = gpui_kit::rgb(0x141418);
+                        window.paint_quad(fill(bounds, bg));
+
+                        let input_mode = key_mode;
+                        window.handle_input(
+                            &focus_handle,
+                            TerminalInputHandler {
+                                view: view_handle.clone(),
+                                origin: origin.clone(),
+                                ime: ime_state.clone(),
+                                cursor: cursor.unwrap_or((0, 0)),
+                                cell_width,
+                                line_height,
+                                bracketed_paste: input_mode.bracketed_paste,
+                            },
+                            cx,
+                        );
+
+                        let font = terminal_font();
+                        let default_bg = color_to_rgb(Color::Named(NamedColor::Background), false);
+                        let focused = focus_handle.is_focused(window);
+                        for (row_idx, row) in rows.iter().enumerate() {
+                            let origin_y = bounds.origin.y + line_height * row_idx as f32;
+                            if origin_y + line_height > bounds.origin.y + bounds.size.height {
+                                break;
+                            }
+                            for run in &row.runs {
+                                if run.bg == default_bg {
+                                    continue;
+                                }
+                                let width = cell_width
+                                    * run.col_end.saturating_sub(run.col_start) as f32;
+                                if width <= px(0.) {
+                                    continue;
+                                }
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: GpuiPoint::new(
+                                            bounds.origin.x + cell_width * run.col_start as f32,
+                                            origin_y,
+                                        ),
+                                        size: Size {
+                                            width,
+                                            height: line_height,
+                                        },
+                                    },
+                                    rgb_to_hsla(run.bg),
+                                ));
+                            }
+                            if !row.text.is_empty() {
+                                paint_styled_row(
+                                    row,
+                                    &font,
+                                    font_size,
+                                    bounds.origin.x,
+                                    origin_y,
+                                    cell_width,
+                                    line_height,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            if let Some((hrow, hcol, hlen)) = highlight_display
+                                && hrow == row_idx
+                            {
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: GpuiPoint::new(
+                                            bounds.origin.x + cell_width * hcol as f32,
+                                            origin_y,
+                                        ),
+                                        size: Size {
+                                            width: cell_width * hlen as f32,
+                                            height: line_height,
+                                        },
+                                    },
+                                    Rgba { r: 0.95, g: 0.8, b: 0.2, a: 0.35 },
+                                ));
+                            }
+                        }
+                        if cursor_visible && let Some((col, row)) = cursor {
+                            let origin_y = bounds.origin.y + line_height * row as f32;
+                            window.paint_quad(
+                                fill(
+                                    Bounds {
+                                        origin: GpuiPoint::new(
+                                            bounds.origin.x + cell_width * col as f32,
+                                            origin_y + px(2.),
+                                        ),
+                                        size: Size {
+                                            width: cell_width,
+                                            height: line_height - px(4.),
+                                        },
+                                    },
+                                    Rgba {
+                                        r: 0.8,
+                                        g: 0.8,
+                                        b: 0.9,
+                                        a: if focused { 0.55 } else { 0.22 },
+                                    },
+                                ),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            );
+
+        let embedded = self.embedded;
+        let menu_handle = cx.entity().clone();
+        div()
+            .size_full()
+            .child(grid)
+            .context_menu(move |menu, _, _| {
+                let h = menu_handle.clone();
+                let mut m = menu.item(
+                    PopupMenuItem::new("复制屏幕 (Ctrl+Shift+C)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.copy_screen(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("复制全部回滚").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.copy_all(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("粘贴 (Ctrl+Shift+V)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.paste_clipboard(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("清屏 (Ctrl+Shift+L)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.clear_screen(cx));
+                        }
+                    }),
+                );
+                m = m.separator();
+                m = m.item(
+                    PopupMenuItem::new("搜索 (Ctrl+Shift+F)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.toggle_search(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("向右分屏 (Ctrl+Shift+D)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.split(SplitDir::Horizontal, cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("向下分屏 (Ctrl+Shift+E)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.split(SplitDir::Vertical, cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("多输入模式 (Ctrl+Shift+I)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.toggle_multi_input(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("主机监视 (Ctrl+Shift+M)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.toggle_monitor(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("命令片段 (Ctrl+Shift+S)").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.toggle_snippets(cx));
+                        }
+                    }),
+                );
+                m = m.item(
+                    PopupMenuItem::new("重连").on_click({
+                        let h = h.clone();
+                        move |_, _, app| {
+                            let _ = h.update(app, |v, cx| v.reconnect(cx));
+                        }
+                    }),
+                );
+                if embedded {
+                    m = m.separator().item(
+                        PopupMenuItem::new("关闭此窗格").danger().on_click({
+                            let h = h.clone();
+                            move |_, _, app| {
+                                let _ = h.update(app, |v, cx| v.close_self_pane(cx));
+                            }
+                        }),
+                    );
+                } else {
+                    m = m.separator().item(
+                        PopupMenuItem::new("关闭会话").danger().on_click(move |_, window, app| {
+                            window.dispatch_action(Box::new(CloseActiveTerminal), app);
+                        }),
+                    );
+                }
+                m
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut init = |slot: &mut Option<gpui_kit::Entity<InputState>>,
+                    placeholder: &'static str,
+                    cx: &mut Context<Self>| {
+            if slot.is_none() {
+                *slot = Some(cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
+            }
+        };
+        init(&mut self.sftp_path_input, "输入远端路径，如 /var/www", cx);
+        init(&mut self.sftp_new_folder_input, "文件夹名称", cx);
+        init(&mut self.sftp_rename_input, "新名称", cx);
+        init(&mut self.search_input, "搜索回滚内容…", cx);
+        init(&mut self.snippet_input, "命令片段（如 df -h）", cx);
+        init(&mut self.snippet_name_input, "片段名称", cx);
+        init(&mut self.snippet_search_input, "搜索片段…", cx);
+        init(&mut self.rename_input, "终端标签名称", cx);
+        if !self.pending_inputs.is_empty() {
+            let items = std::mem::take(&mut self.pending_inputs);
+            cx.defer_in(window, move |_v, win, app| {
+                for (inp, val) in items {
+                    inp.update(app, |s, cx| s.set_value(val.clone(), win, cx));
+                }
+            });
+        }
+        if !self.inputs_bound {
+            self.inputs_bound = true;
+            if let Some(input) = self.sftp_path_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.sftp_goto(cx);
+                    }
+                }).detach();
+            }
+            if let Some(input) = self.sftp_new_folder_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.sftp_submit_new_folder(cx);
+                    }
+                }).detach();
+            }
+            if let Some(input) = self.sftp_rename_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.sftp_submit_rename(cx);
+                    }
+                }).detach();
+            }
+            if let Some(input) = self.search_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| match event {
+                    InputEvent::Change => this.update_search(cx),
+                    InputEvent::PressEnter { .. } => this.search_step(1, cx),
+                    _ => {}
+                }).detach();
+            }
+            if let Some(input) = self.snippet_search_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| {
+                    if let InputEvent::Change = event {
+                        cx.notify();
+                    }
+                }).detach();
+            }
+            if let Some(input) = self.snippet_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.add_snippet(cx);
+                    }
+                }).detach();
+            }
+            if let Some(input) = self.snippet_name_input.clone() {
+                cx.subscribe(&input, |this, _, event, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.add_snippet(cx);
+                    }
+                }).detach();
+            }
+        }
+        if self.needs_focus {
+            self.needs_focus = false;
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
+        if self.snippets_open && !self.snippets_loaded {
+            self.snippets = load_snippets(self.bridge.core().app_dir());
+            self.snippets_loaded = true;
+        }
+
+        if self.embedded {
+            return div()
+                .id("term-embedded-root")
+                .size_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .bg(gpui_kit::rgb(0x141418))
+                .child(self.render_grid(cx))
+                .into_any_element();
+        }
+
+        let disconnected = self.disconnected;
+        let status = self.status.clone();
+        let host_info = format!("{}:{} · {}", self.server_host, self.server_port, self.server_name);
+        let rename_open = self.rename_open;
+        let monitor_on = self.monitor_open;
+        let sftp_open = self.sftp_open;
+        let multi = self.multi_input;
+        let split_area = self.render_split_area(cx);
+        let sftp_delete_modal = if self.sftp_delete_target.is_some() {
+            Some(self.render_sftp_delete_modal(cx))
+        } else {
+            None
+        };
+        let sftp_upload_modal = if self.sftp_upload_conflict.is_some() {
+            Some(self.render_sftp_upload_conflict_modal(cx))
+        } else {
+            None
+        };
+
+        let multi_button = if multi {
+            Button::new("term-multi-input").xsmall().primary().label("多输入").tooltip("多输入模式：键盘输入广播到所有分屏窗格 (Ctrl+Shift+I)")
+        } else {
+            Button::new("term-multi-input").xsmall().label("多输入").tooltip("多输入模式：键盘输入广播到所有分屏窗格 (Ctrl+Shift+I)")
+        };
+        let monitor_button = if monitor_on {
+            Button::new("term-monitor").xsmall().primary().label("监视").tooltip("主机监视面板：CPU/内存/磁盘/网络/进程 (Ctrl+Shift+M)")
+        } else {
+            Button::new("term-monitor").xsmall().label("监视").tooltip("主机监视面板：CPU/内存/磁盘/网络/进程 (Ctrl+Shift+M)")
+        };
+
+        let toolbar = div()
+            .id("terminal-toolbar-row")
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(gpui_kit::rgb(0x26262c))
+            .child(
+                h_flex().gap(px(6.)).items_center().min_w(px(0.))
+                    .child(Label::new(format!("SSH {} · {}", host_info, status)).text_size(px(12.)).text_color(gpui_kit::rgb(0xaaaaaa)).overflow_hidden().whitespace_nowrap().text_ellipsis().id("term-status-label"))
+                    .when(super::server_state::is_prod_env(&self.server_environment), |h| {
+                        h.child(
+                            div().px(px(4.)).py(px(1.)).rounded(px(3.)).bg(color(0xe5484d))
+                                .child(Label::new(super::server_state::env_label(&self.server_environment)).text_size(px(9.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(gpui_kit::rgb(0x1b1418))),
+                        )
+                    })
+                    .when(multi, |h| {
+                        h.child(
+                            div().px(px(5.)).py(px(1.)).rounded(px(3.)).bg(tinted(0xf59e0b, 0.25))
+                                .child(Label::new("多输入").text_size(px(9.)).text_color(color(0xf59e0b))),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("term-toolbar")
+                    .gap_1()
+                    .items_center()
+                    .flex_wrap()
+                    .when(disconnected, |this| {
+                        this.child(
+                            Button::new("term-reconnect")
+                                .xsmall()
+                                .primary()
+                                .label("重连")
+                                .on_click(cx.listener(|view, _, _, cx| view.reconnect(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("term-sftp")
+                            .xsmall()
+                            .label("SFTP")
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_sftp(cx))),
+                    )
+                    .child(
+                        Button::new("term-search")
+                            .xsmall()
+                            .label("搜索")
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_search(cx))),
+                    )
+                    .child(
+                        Button::new("term-snippets")
+                            .xsmall()
+                            .label("片段")
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_snippets(cx))),
+                    )
+                    .child(
+                        monitor_button.on_click(cx.listener(|view, _, _, cx| view.toggle_monitor(cx))),
+                    )
+                    .child(
+                        Button::new("term-split-h")
+                            .xsmall()
+                            .label("右分屏")
+                            .tooltip("向右分屏 (Ctrl+Shift+D)")
+                            .on_click(cx.listener(|view, _, _, cx| view.split(SplitDir::Horizontal, cx))),
+                    )
+                    .child(
+                        Button::new("term-split-v")
+                            .xsmall()
+                            .label("下分屏")
+                            .tooltip("向下分屏 (Ctrl+Shift+E)")
+                            .on_click(cx.listener(|view, _, _, cx| view.split(SplitDir::Vertical, cx))),
+                    )
+                    .child(
+                        multi_button.on_click(cx.listener(|view, _, _, cx| view.toggle_multi_input(cx))),
+                    )
+                    .child(
+                        Button::new("term-rename")
+                            .xsmall()
+                            .label("重命名")
+                            .on_click(cx.listener(|view, _, window, cx| view.toggle_rename(window, cx))),
+                    )
+                    .child(
+                        Button::new("terminal-close-session")
+                            .xsmall()
+                            .label("关闭会话")
+                            .on_click(|_, window, app| {
+                                window.dispatch_action(Box::new(CloseActiveTerminal), app);
+                            }),
+                    ),
+            );
+
+        div()
+            .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(gpui_kit::rgb(0x141418))
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_sm()
-                    .text_color(gpui_kit::rgb(0xaaaaaa))
-                    .child(format!("SSH {} · {}", host_info, status))
-                    .child(
-                        h_flex()
-                            .id("term-toolbar")
-                            .gap_1()
-                            .when(disconnected, |this| {
-                                this.child(
-                                    Button::new("term-reconnect")
-                                        .xsmall()
-                                        .label("重连")
-                                        .on_click(cx.listener(|view, _, _, cx| view.reconnect(cx))),
-                                )
-                            })
-                            .child(
-                                Button::new("term-sftp")
-                                    .xsmall()
-                                    .label("SFTP")
-                                    .on_click(cx.listener(|view, _, _, cx| view.toggle_sftp(cx))),
-                            )
-                            .child(
-                                Button::new("term-search")
-                                    .xsmall()
-                                    .label("搜索")
-                                    .on_click(cx.listener(|view, _, _, cx| view.toggle_search(cx))),
-                            )
-                            .child(
-                                Button::new("term-snippets")
-                                    .xsmall()
-                                    .label("片段")
-                                    .on_click(cx.listener(|view, _, _, cx| view.toggle_snippets(cx))),
-                            )
-                            .child(
-                                Button::new("term-rename")
-                                    .xsmall()
-                                    .label("重命名")
-                                    .on_click(cx.listener(|view, _, window, cx| view.toggle_rename(window, cx))),
-                            )
-                            .child(
-                                Button::new("terminal-close-session")
-                                    .xsmall()
-                                    .label("关闭会话")
-                                    .on_click(|_, window, app| {
-                                        window.dispatch_action(Box::new(CloseActiveTerminal), app);
-                                    }),
-                            ),
-                    ),
-            )
+            .child(toolbar)
             .when(rename_open, |this| {
                 this.child(
                     h_flex()
@@ -738,164 +1980,28 @@ impl Render for TerminalView {
             })
             .child(self.render_panels(cx))
             .child(
-                div()
-                    .id("terminal-grid-container")
+                h_flex()
+                    .id("term-main")
+                    .w_full()
                     .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .track_focus(&self.focus_handle)
-                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                        view.handle_key_down(event, window, cx);
-                    }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
-                        window.focus(&view.focus_handle, cx);
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|view, _, window, cx| {
-                        window.focus(&view.focus_handle, cx);
-                        view.paste_clipboard(cx);
-                    }))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(|view, _, window, cx| {
-                        window.focus(&view.focus_handle, cx);
-                        view.paste_clipboard(cx);
-                    }))
-                    .on_scroll(cx.listener(|view, event: &gpui_kit::ScrollEvent, _, cx| {
-                        let delta = match &event.delta {
-                            ScrollDelta::Pixels(p) => (p.y / view.line_height) as i32,
-                            ScrollDelta::Lines(l) => l.y as i32,
-                        };
-                        if delta != 0 {
-                            view.emulator.scroll(delta);
-                            cx.notify();
-                        }
-                    }))
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .items_stretch()
                     .child(
-                        canvas(
-                            move |bounds, _window, _cx| {
-                                // 通知尺寸变化（canvas bounds 即终端实际可用区域）
-                                let new_cols = ((bounds.size.width / cell_width).floor() as usize).max(20);
-                                let new_rows = ((bounds.size.height / line_height).floor() as usize).max(5);
-                                let _ = size_tx.send((new_rows, new_cols));
-                                *origin_prepaint.lock().unwrap_or_else(|e| e.into_inner()) = bounds;
-                            },
-                            move |bounds, _, window, cx| {
-                                let bg = gpui_kit::rgb(0x141418);
-                                window.paint_quad(fill(bounds, bg));
-
-                                // IME / 文本输入 handler 必须在 paint 阶段注册
-                                let input_mode = key_mode;
-                                window.handle_input(
-                                    &focus_handle,
-                                    TerminalInputHandler {
-                                        sender: sender.clone(),
-                                        origin: origin.clone(),
-                                        ime: ime_state.clone(),
-                                        cursor: cursor.unwrap_or((0, 0)),
-                                        cell_width,
-                                        line_height,
-                                        bracketed_paste: input_mode.bracketed_paste,
-                                    },
-                                    cx,
-                                );
-
-                                let font = terminal_font();
-                                let default_bg = color_to_rgb(Color::Named(NamedColor::Background), false);
-                                let focused = focus_handle.is_focused(window);
-                                for (row_idx, row) in rows.iter().enumerate() {
-                                    let origin_y = bounds.origin.y + line_height * row_idx as f32;
-                                    if origin_y + line_height > bounds.origin.y + bounds.size.height {
-                                        break;
-                                    }
-                                    // 单元格背景（非默认背景才画 quad）
-                                    for run in &row.runs {
-                                        if run.bg == default_bg {
-                                            continue;
-                                        }
-                                        let width = cell_width
-                                            * run.col_end.saturating_sub(run.col_start) as f32;
-                                        if width <= px(0.) {
-                                            continue;
-                                        }
-                                        window.paint_quad(fill(
-                                            Bounds {
-                                                origin: GpuiPoint::new(
-                                                    bounds.origin.x + cell_width * run.col_start as f32,
-                                                    origin_y,
-                                                ),
-                                                size: Size {
-                                                    width,
-                                                    height: line_height,
-                                                },
-                                            },
-                                            rgb_to_hsla(run.bg),
-                                        ));
-                                    }
-                                    // 按行 shape 文本（含 CJK 字体回退），统一定宽到单元格宽度
-                                    if !row.text.is_empty() {
-                                        paint_styled_row(
-                                            row,
-                                            &font,
-                                            font_size,
-                                            bounds.origin.x,
-                                            origin_y,
-                                            cell_width,
-                                            line_height,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    // 搜索匹配高亮
-                                    if let Some((hrow, hcol, hlen)) = highlight_display
-                                        && hrow == row_idx
-                                    {
-                                        window.paint_quad(fill(
-                                            Bounds {
-                                                origin: GpuiPoint::new(
-                                                    bounds.origin.x + cell_width * hcol as f32,
-                                                    origin_y,
-                                                ),
-                                                size: Size {
-                                                    width: cell_width * hlen as f32,
-                                                    height: line_height,
-                                                },
-                                            },
-                                            Rgba { r: 0.95, g: 0.8, b: 0.2, a: 0.35 },
-                                        ));
-                                    }
-                                }
-                                // 光标块（聚焦实心，失焦半透明）
-                                if cursor_visible && let Some((col, row)) = cursor {
-                                    let origin_y = bounds.origin.y + line_height * row as f32;
-                                    window.paint_quad(
-                                        fill(
-                                            Bounds {
-                                                origin: GpuiPoint::new(
-                                                    bounds.origin.x + cell_width * col as f32,
-                                                    origin_y + px(2.),
-                                                ),
-                                                size: Size {
-                                                    width: cell_width,
-                                                    height: line_height - px(4.),
-                                                },
-                                            },
-                                            Rgba {
-                                                r: 0.8,
-                                                g: 0.8,
-                                                b: 0.9,
-                                                a: if focused { 0.55 } else { 0.22 },
-                                            },
-                                        ),
-                                    );
-                                }
-                            },
-                        )
-                        .size_full(),
-                    ),
-            );
-        let mut root = root;
-        if let Some(modal) = super::file_picker::render_file_picker(&self.picker, cx) {
-            root = root.child(modal);
-        }
-        root
+                        div()
+                            .id("term-split-host")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .child(split_area),
+                    )
+                    .when(monitor_on && !sftp_open, |h| h.child(self.render_monitor_panel(cx)))
+                    .when(sftp_open, |h| h.child(self.render_sftp_panel(cx))),
+            )
+            .child(self.render_status_bar(cx))
+            .when_some(sftp_delete_modal, |d, modal| d.child(modal))
+            .when_some(sftp_upload_modal, |d, modal| d.child(modal))
+            .into_any_element()
     }
 }
 
@@ -1008,11 +2114,14 @@ fn paint_styled_row(
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
+        self.monitor_alive.store(false, Ordering::Relaxed);
         self.close_session();
         let core = self.bridge.core().clone();
         let sid = self.sftp_lite_id.clone();
+        let mid = self.monitor_alias.clone();
         let _ = self.bridge.runtime_handle().spawn_blocking(move || {
             core.ssh().disconnect(&sid);
+            core.ssh().disconnect(&mid);
         });
     }
 }

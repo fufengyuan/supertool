@@ -192,6 +192,15 @@ impl super::CoreService {
         if params.get("requiresApproval").is_none() {
             params["requiresApproval"] = json!(false);
         }
+        if params.get("environment").is_none() {
+            params["environment"] = json!("");
+        }
+        if params.get("favorite").is_none() {
+            params["favorite"] = json!(false);
+        }
+        if params.get("lastConnectedAt").is_none() {
+            params["lastConnectedAt"] = json!("");
+        }
         let mut server =
             serde_json::from_value::<Server>(params.clone()).map_err(|e| e.to_string())?;
         // CLI 发送明文密码，需要加密后存储
@@ -213,6 +222,41 @@ impl super::CoreService {
     pub async fn update_server(&self, params: Value) -> Result<Value, String> {
         let mut params = params.clone();
         normalize_server_auth(&mut params);
+        // 新字段（environment/favorite/lastConnectedAt）在旧调用方（CLI/Web/MCP）的 payload 里可能缺省：
+        // 缺省 ≠ 清空，必须保留库里现值，避免一次编辑把环境/收藏/最近连接静默抹掉。
+        if params.get("environment").is_none()
+            || params.get("favorite").is_none()
+            || params.get("lastConnectedAt").is_none()
+        {
+            let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let existing: Option<(String, i64, String)> = self.with_db(|db| {
+                db.conn()
+                    .query_row(
+                        "SELECT environment, favorite, lastConnectedAt FROM servers WHERE id = ?1",
+                        rusqlite::params![id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0).unwrap_or_default(),
+                                row.get::<_, i64>(1).unwrap_or(0),
+                                row.get::<_, String>(2).unwrap_or_default(),
+                            ))
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+            })
+            .ok();
+            if let Some((env, fav, last)) = existing {
+                if params.get("environment").is_none() {
+                    params["environment"] = json!(env);
+                }
+                if params.get("favorite").is_none() {
+                    params["favorite"] = json!(fav != 0);
+                }
+                if params.get("lastConnectedAt").is_none() {
+                    params["lastConnectedAt"] = json!(last);
+                }
+            }
+        }
         let mut server =
             serde_json::from_value::<Server>(params.clone()).map_err(|e| e.to_string())?;
         // 只在明文密码时加密，避免重复加密已加密的密码
@@ -232,6 +276,27 @@ impl super::CoreService {
         let result = self.with_db(|db| servers::delete_server(db, id.to_string()));
         if result.success {
             Ok(json!({"id": id}))
+        } else {
+            Err(result.error.unwrap_or_default())
+        }
+    }
+    /// 收藏 / 取消收藏服务器（只改 favorite 列）
+    pub async fn set_server_favorite(&self, id: &str, favorite: bool) -> Result<Value, String> {
+        let sid = id.to_string();
+        let result = self.with_db(|db| servers::set_server_favorite(db, sid, favorite));
+        if result.success {
+            Ok(json!({"id": id, "favorite": favorite}))
+        } else {
+            Err(result.error.unwrap_or_default())
+        }
+    }
+    /// 记录最近一次成功连接时间（只改 lastConnectedAt 列）
+    pub async fn touch_server_last_connected(&self, id: &str) -> Result<Value, String> {
+        let sid = id.to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        let result = self.with_db(|db| servers::touch_server_last_connected(db, sid, now.clone()));
+        if result.success {
+            Ok(json!({"id": id, "lastConnectedAt": now}))
         } else {
             Err(result.error.unwrap_or_default())
         }
@@ -387,6 +452,9 @@ mod tests {
             tags: vec![],
             group_id: None,
             requires_approval: false,
+            environment: String::new(),
+            favorite: false,
+            last_connected_at: String::new(),
             created_at: "2026-10-03 10:00:00".into(),
             updated_at: "2026-10-03 10:00:00".into(),
         };

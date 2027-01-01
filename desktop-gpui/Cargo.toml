@@ -32,6 +32,10 @@ unicode-width = "0.2"
 aes = "0.8"
 serde_yaml = { workspace = true }
 reqwest = { workspace = true }
+socket2 = "0.6"
+smallvec = "1"
+futures-util = "0.3"
+rustdesk = { path = "../third_party/rustdesk", default-features = false, features = ["tauri-embed"] }
 qrcodegen = "1.8"
 num-bigint = "0.4"
 num-traits = "0.2"
