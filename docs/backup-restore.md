@@ -64,3 +64,23 @@
 - replace 模式仍整键 `INSERT OR REPLACE` 覆盖。
 - 值可能是 `String`（JSON 数组串）或 `Value::Array`，统一解析。
 - 回归测试：`core/tests/test_backup_new_tables.rs::merge_import_merges_db_connections_in_settings`。
+
+## 备份范围与跨机器路径改写（2026-12-31）
+
+### 备份只保留配置与业务数据，排除运行日志/历史表
+
+`BACKUP_EXCLUDED_TABLES`（`core/src/logic/backup.rs`）：`deploy_step_logs` / `deploy_logs` / `deploy_history` / `audit_logs` / `alert_history`。
+- 实测某真实库 `deploy_step_logs` 288 万行、近 1GB JSON，占整份备份 99%，恢复后无配置价值。
+- 这些表不在 `EXPORT_TABLES` / `GENERIC_TABLES` 中：导出不写、导入忽略。
+- 旧备份文件仍带这些键时：导入跳过（不会清空本地该表、也不会插入旧日志）。
+- 回归测试：`core/tests/test_backup_scope_and_paths.rs`、`test_backup_new_tables.rs` 覆盖判据测试（白名单引用 `BACKUP_EXCLUDED_TABLES`）。
+
+### 跨机器路径改写（导入时）
+
+把所有「本机路径」列里别的机器的用户 home 前缀换成本机 home：
+- 支持 `/Users/<源用户>/...`、`/home/<源用户>/...`；本机同为 Windows 盘符路径时也支持 `X:\Users\<源用户>\...`。本机 home 路径原样保留。
+- 字段清单集中在 `GENERIC_TABLES` 的 `pathFields`（导入时统一消费）：`servers.sshKeyPath`、`projects.repoPath/repoPath2`、`gitRepos.path`、`cicdConfigs.localPath/parentBuildPath/buildPath/outputPath/javaHome/mavenHome/nodeHome/npmHome/pnpmHome/yarnHome`、`deployModules.buildPath/modulePath/outputPath`、`chatMessages.filePath`、`fileTransfers.filePath`、`imFiles.storage_path`、`dbConnections.path`、`accountingRecords.attachmentPath/receipt_path`。
+- `settings`：普通值单行/多行逐行改写（如 `git_scan_directories` 每行一个目录）；`settings.db_connections` 是 JSON 数组串，解析后改写其中的本机路径字段（如 sqlite 连接的 `path`）。
+- **远端服务器路径不改写**：`cicdConfigs.deployPath`、`cicd_configs.environments`、`deployModules.deployPath`、全部 `nginx_*` 列、`logPresets.logPath` 保持原样（它们指向远端服务器，改了反而错）。
+- 只做前缀改写，不验证目标目录是否存在：若新机器目录布局不同（如 `~/IdeaProjects` ≠ `~/WebstormProjects`），导入后仍需手工改配置路径。
+- 回归测试：`core/tests/test_backup_scope_and_paths.rs::import_rewrites_local_machine_paths_and_keeps_remote_paths`。

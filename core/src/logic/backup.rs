@@ -1,5 +1,18 @@
 use serde_json::{Value, json};
 
+/// 不参与备份的运行日志 / 历史表：导出跳过、导入忽略。
+///
+/// 备份只保存「换台机器还要用」的配置与业务数据；部署步骤日志实测 288 万行、
+/// 近 1GB JSON（占整份备份体积 99%），恢复后也没有配置价值。旧备份文件若仍带
+/// 这些键，导入时因不在 `GENERIC_TABLES` 中自然被忽略（也不会清空本地该表）。
+pub const BACKUP_EXCLUDED_TABLES: &[&str] = &[
+    "deploy_step_logs", // 部署步骤逐行日志（巨型）
+    "deploy_logs",      // 部署记录日志
+    "deploy_history",   // 已废弃的部署历史表
+    "audit_logs",       // 操作审计日志
+    "alert_history",    // 告警历史记录
+];
+
 /// 通用导出的表清单（导出与导入**必须**一致，见 IMPORT_TABLES）。
 ///
 /// 抽为 `pub const` 而非函数内局部变量，是为了让测试能断言
@@ -33,14 +46,11 @@ pub const EXPORT_TABLES: &[&str] = &[
     "alert_email_config",
     "alert_services",
     "alert_resources",
-    "alert_history",
     // 数据库管理连接（遗留表；GUI 实际走 settings.db_connections，但该表仍有
     // 完整 CRUD，纳入导出以免将来写入了数据却静默丢失）
     "db_connections",
     // 局域网设置：含 my_user_id / 同事备注 peer_remark，丢了要重新备注一遍
     "lan_settings",
-    // 审计日志
-    "audit_logs",
     // 2026-10 补齐：下列表此前**完全未被备份**，用户数据在「备份→恢复」后静默丢失
     // （账户与 AI 技能尤其明显：web_users 有登录账号含 admin、assistant_skills 有自定义技能）
     "web_users",
@@ -75,14 +85,14 @@ pub const GENERIC_TABLES: &[(&str, &str, &str, &[&str])] = &[
     ("noteGroups", "note_groups", "id", &[]),
     ("weeklyReports", "weekly_reports", "id", &[]),
     ("accountingCategories", "accounting_categories", "id", &[]),
-    ("accountingRecords", "accounting_records", "id", &[]),
+    ("accountingRecords", "accounting_records", "id", &["attachmentPath", "receipt_path"]),
     ("accountingBudgets", "budgets", "id", &[]),
     ("accountingTemplates", "templates", "id", &[]),
     ("logPresets", "log_presets", "id", &[]),
     ("users", "users", "id", &[]),
     ("messages", "messages", "id", &[]),
-    ("chatMessages", "chat_messages", "id", &[]),
-    ("fileTransfers", "file_transfers", "id", &[]),
+    ("chatMessages", "chat_messages", "id", &["filePath"]),
+    ("fileTransfers", "file_transfers", "id", &["filePath"]),
     ("wireguardConfigs", "wireguard_configs", "id", &[]),
     ("gitRepos", "git_repos", "id", &["path"]),
     ("calculatorHistory", "calculator_history", "id", &[]),
@@ -108,28 +118,34 @@ pub const GENERIC_TABLES: &[(&str, &str, &str, &[&str])] = &[
     ("alertEmailConfig", "alert_email_config", "id", &[]),
     ("alertServices", "alert_services", "id", &[]),
     ("alertResources", "alert_resources", "id", &[]),
-    ("alertHistory", "alert_history", "id", &[]),
     // 2026-10 补齐：与导出清单保持一致
-    // username 不是路径字段——pathFields 仅用于路径重写（且当前导入循环未消费它），
-    // 填错会让后来者误以为用户名会被改写，故留空
+    // username 不是路径字段；pathFields 用于导入时的跨机器路径改写，
+    // 只列「本机路径」列（远端服务器路径如 deployPath / nginx* 绝不能填，会被误改成目标机 home）
     ("webUsers", "web_users", "id", &[]),
     ("webOwnership", "web_ownership", "id", &[]),
     ("userTotp", "user_totp", "id", &[]),
     ("assistantSkills", "assistant_skills", "id", &[]),
     ("assistantSessions", "assistant_sessions", "id", &[]),
     ("imConversations", "im_conversations", "id", &[]),
-    ("imFiles", "im_files", "id", &[]),
+    ("imFiles", "im_files", "id", &["storage_path"]),
     ("imMessages", "im_messages", "id", &[]),
     // 与导出端 export_extra_tables 的 db_connections / audit_logs 对应
     // （lan_settings 已随旧 LAN 删除，2026-12-04 改用 lanchat 独立库）
-    ("dbConnections", "db_connections", "id", &[]),
-    ("auditLogs", "audit_logs", "id", &[]),
+    ("dbConnections", "db_connections", "id", &["path"]),
     // CICD 五表（此前走独立 import_cicd_data，硬编码列清单漏 5 个新列静默丢配置，现统一走通用引擎）
-    ("cicdConfigs", "cicd_configs", "id", &["localPath"]),
-    ("deployModules", "deploy_modules", "id", &[]),
-    ("deployLogs", "deploy_logs", "id", &[]),
-    ("deployHistory", "deploy_history", "id", &[]),
-    ("deployStepLogs", "deploy_step_logs", "id", &[]),
+    ("cicdConfigs", "cicd_configs", "id", &[
+        "localPath",
+        "parentBuildPath",
+        "buildPath",
+        "outputPath",
+        "javaHome",
+        "mavenHome",
+        "nodeHome",
+        "npmHome",
+        "pnpmHome",
+        "yarnHome",
+    ]),
+    ("deployModules", "deploy_modules", "id", &["buildPath", "modulePath", "outputPath"]),
 ];
 
 /// snake_case → camelCase（nginx_servers → nginxServers）
@@ -194,25 +210,122 @@ fn export_table_rows(
     Ok(Some(json!(arr)))
 }
 
-/// 跨机器路径改写：备份里形如 /Users/<其他用户>/... 的路径前缀替换为本机 home。
-/// 仅改写确以「别的用户 home」开头的值，本机路径原样保留。
+/// 跨机器路径改写：把备份里「别的机器的用户 home 前缀」换成本机 home。
+///
+/// 覆盖 POSIX（`/Users/<用户>/...` 与 `/home/<用户>/...`）；本机同为 Windows
+/// 盘符路径时也改写 `X:\Users\<用户>\...`。本机 home 下的路径原样保留。
 fn rewrite_home_path(val: &str) -> Option<String> {
     let home = dirs::home_dir()?;
     rewrite_home_path_with(val, home.to_string_lossy().as_ref())
 }
 
 fn rewrite_home_path_with(val: &str, home_str: &str) -> Option<String> {
-    let prefix = "/Users/";
-    if val.starts_with(home_str) || !val.starts_with(prefix) {
+    let home = home_str.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
         return None;
     }
-    // /Users/<name>/rest → 本机 home + /rest；仅当 <name> 不是本机用户名
-    let rest = &val[prefix.len()..];
-    let first_seg_len = rest.find('/').unwrap_or(rest.len());
-    if first_seg_len == 0 {
+    // 已经是本机 home（本身或子路径）→ 不改写
+    if val == home
+        || val.starts_with(&format!("{}/", home))
+        || val.starts_with(&format!("{}\\", home))
+    {
         return None;
     }
-    Some(format!("{}{}", home_str, &rest[first_seg_len..]))
+    // POSIX 常见用户目录前缀：/Users/<name> 与 /home/<name>
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = val.strip_prefix(prefix) {
+            let seg_end = rest.find('/').unwrap_or(rest.len());
+            if seg_end == 0 {
+                return None;
+            }
+            let tail = &rest[seg_end..]; // "" 或 "/..."
+            return Some(if tail.is_empty() {
+                home.to_string()
+            } else {
+                format!("{}{}", home, tail)
+            });
+        }
+    }
+    // Windows 本机（home 形如 C:\Users\<name>）才改写同风格的其他用户路径
+    if home.contains('\\') && home.as_bytes().get(1) == Some(&b':') {
+        if let Some(new_path) = rewrite_windows_user_path(val, home) {
+            return Some(new_path);
+        }
+    }
+    None
+}
+
+/// `X:\Users\<name>[\rest]` → `<本机 home>[\rest]`（仅当本机 home 也是该风格）
+fn rewrite_windows_user_path(val: &str, home: &str) -> Option<String> {
+    let bytes = val.as_bytes();
+    if bytes.len() < 10 || bytes.get(1) != Some(&b':') {
+        return None;
+    }
+    let rest_all = &val[2..]; // "\Users\<name>..."
+    if !rest_all.to_ascii_lowercase().starts_with("\\users\\") {
+        return None;
+    }
+    let rest = &rest_all[7..]; // 跳过 "\Users\"
+    let seg_end = rest.find('\\').unwrap_or(rest.len());
+    if seg_end == 0 {
+        return None;
+    }
+    let tail = &rest[seg_end..];
+    Some(format!("{}{}", home, tail))
+}
+
+/// 文本型设置可能是多行路径列表（如 `git_scan_directories` 每行一个目录）：
+/// 逐行做 home 前缀改写，有任一行变化才返回 Some。
+fn rewrite_home_paths_in_text(text: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        match rewrite_home_path(line) {
+            Some(p) => {
+                changed = true;
+                out.push(p);
+            }
+            None => out.push(line.to_string()),
+        }
+    }
+    if changed { Some(out.join("\n")) } else { None }
+}
+
+/// `settings.db_connections` 是连接数组的 JSON 字符串：改写其中本机路径字段
+/// （如 sqlite 连接的 `path`）。兼容字符串与 JSON 数组两种存储形态。
+fn rewrite_settings_db_connections(value: &mut Value) -> usize {
+    match value {
+        Value::String(raw) => {
+            let Ok(mut arr) = serde_json::from_str::<Value>(raw) else {
+                return 0;
+            };
+            let n = rewrite_path_tree(&mut arr);
+            if n > 0 {
+                if let Ok(s) = serde_json::to_string(&arr) {
+                    *raw = s;
+                }
+            }
+            n
+        }
+        _ => rewrite_path_tree(value),
+    }
+}
+
+/// 递归改写任意 JSON 里「值是以别的用户 home 开头的字符串」的字段（用于 db_connections 数组）。
+fn rewrite_path_tree(v: &mut Value) -> usize {
+    match v {
+        Value::String(s) => {
+            if let Some(p) = rewrite_home_path(s) {
+                *s = p;
+                1
+            } else {
+                0
+            }
+        }
+        Value::Array(a) => a.iter_mut().map(rewrite_path_tree).sum(),
+        Value::Object(m) => m.values_mut().map(rewrite_path_tree).sum(),
+        _ => 0,
+    }
 }
 
 /// 对 JSON 值递归改写指定列名的路径前缀（server 配置里的 localPath/repoPath 等都是平铺字段，一层即可）
@@ -334,7 +447,7 @@ impl super::CoreService {
             map.insert("logPresets".into(), log_presets);
             // CICD 五表全部走 SELECT * 原样导出（含 environments/outputPath 等新列，
             // 不再用手写列清单 getter——此前漏列导致多环境/增量上传配置静默丢失）
-            for &t in &["cicd_configs", "deploy_modules", "deploy_logs", "deploy_history", "deploy_step_logs"] {
+            for &t in &["cicd_configs", "deploy_modules"] {
                 if let Ok(Ok(Some(rows))) = self.db_read(|conn| export_table_rows(conn, t)) {
                     map.insert(snake_to_camel(t), rows);
                 }
@@ -458,31 +571,28 @@ impl super::CoreService {
 
         let result: Result<Result<(usize, usize, Vec<String>, usize), String>, String> = self.db_write_tx(|conn| {
             let mut path_rewritten = 0usize;
-            // 事务内先做路径改写（纯 JSON 变换，再写库）
-            if let Some(items) = data.get_mut("servers").and_then(|v| v.as_array_mut()) {
-                for item in items.iter_mut() {
-                    path_rewritten += rewrite_path_fields(item, &["sshKeyPath"]);
+            // 事务内先做路径改写（纯 JSON 变换，再写库）：凡 GENERIC_TABLES 里登记了
+            // pathFields 的表，逐条逐字段把「别的机器的 home 前缀」换成本机 home。
+            // 远端服务器路径（cicd deployPath / nginx* / logPresets.logPath）不在
+            // pathFields 里，必须保持原样。
+            for (json_key, _table, _pk, path_fields) in GENERIC_TABLES {
+                if path_fields.is_empty() {
+                    continue;
                 }
-            }
-            if let Some(items) = data.get_mut("projects").and_then(|v| v.as_array_mut()) {
-                for item in items.iter_mut() {
-                    path_rewritten += rewrite_path_fields(item, &["repoPath", "repoPath2"]);
-                }
-            }
-            if let Some(items) = data.get_mut("gitRepos").and_then(|v| v.as_array_mut()) {
-                for item in items.iter_mut() {
-                    path_rewritten += rewrite_path_fields(item, &["path"]);
-                }
-            }
-            if let Some(items) = data.get_mut("cicdConfigs").and_then(|v| v.as_array_mut()) {
-                for item in items.iter_mut() {
-                    path_rewritten += rewrite_path_fields(item, &["localPath"]);
+                if let Some(items) = data.get_mut(*json_key).and_then(|v| v.as_array_mut()) {
+                    for item in items.iter_mut() {
+                        path_rewritten += rewrite_path_fields(item, path_fields);
+                    }
                 }
             }
             if let Some(settings) = data.get_mut("settings").and_then(|v| v.as_object_mut()) {
-                for (_, v) in settings.iter_mut() {
+                for (key, v) in settings.iter_mut() {
+                    if key == "db_connections" {
+                        path_rewritten += rewrite_settings_db_connections(v);
+                        continue;
+                    }
                     if let Some(s) = v.as_str() {
-                        if let Some(p) = rewrite_home_path(s) {
+                        if let Some(p) = rewrite_home_paths_in_text(s) {
                             *v = json!(p);
                             path_rewritten += 1;
                         }
@@ -499,6 +609,18 @@ impl super::CoreService {
             if mode_owned == "replace" {
                 for (json_key, table, _, _) in GENERIC_TABLES {
                     if data.get(*json_key).is_none() {
+                        continue;
+                    }
+                    // 目标库缺少该表（如 Lite 库不建 web_ownership，或旧库还没迁移出备份里的新表）：
+                    // 跳过清空，不能让整个导入事务因此回滚（下方通用循环已按 PRAGMA 判空跳过）。
+                    let exists: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                            rusqlite::params![table],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if exists == 0 {
                         continue;
                     }
                     conn.execute(&format!("DELETE FROM {}", table), [])
@@ -869,6 +991,50 @@ mod tests {
         assert_eq!(rewrite_home_path_with("/Users/", "/Users/fufengyuan"), None);
         // 无后续段不改写
         assert_eq!(rewrite_home_path_with("/Users/otherdev", "/Users/fufengyuan"), Some("/Users/fufengyuan".to_string()));
+    }
+
+    #[test]
+    fn test_rewrite_home_path_linux_and_windows() {
+        // Linux 风格源路径同样改写到本机 home（mac 目标）
+        assert_eq!(
+            rewrite_home_path_with("/home/otherdev/proj", "/Users/fufengyuan").as_deref(),
+            Some("/Users/fufengyuan/proj")
+        );
+        // 本机 home 以 /home 结尾时也正确
+        assert_eq!(
+            rewrite_home_path_with("/Users/otherdev/proj", "/home/runner").as_deref(),
+            Some("/home/runner/proj")
+        );
+        assert_eq!(rewrite_home_path_with("/home/runner/x", "/home/runner"), None);
+        // Windows 本机才改写同风格路径；mac 本机不改写 Windows 路径
+        assert_eq!(
+            rewrite_home_path_with(r"C:\Users\otherdev\proj", r"C:\Users\me").as_deref(),
+            Some(r"C:\Users\me\proj")
+        );
+        assert_eq!(
+            rewrite_home_path_with(r"C:\Users\otherdev\proj", "/Users/me"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rewrite_home_paths_in_text_multiline() {
+        let out = rewrite_home_paths_in_text("/Users/otherdev/a\n/opt/keep\n/home/otherdev/b")
+            .unwrap();
+        assert_eq!(out, "/Users/fufengyuan/a\n/opt/keep\n/Users/fufengyuan/b");
+        assert_eq!(rewrite_home_paths_in_text("/opt/a\n/var/b"), None);
+    }
+
+    #[test]
+    fn test_rewrite_settings_db_connections_json() {
+        let mut v = serde_json::json!(r#"[{"id":"c1","type":"sqlite","path":"/Users/otherdev/.supertool/supertool.db"},{"id":"c2","host":"1.1.1.1"}]"#);
+        assert_eq!(rewrite_settings_db_connections(&mut v), 1);
+        let arr: serde_json::Value = serde_json::from_str(v.as_str().unwrap()).unwrap();
+        assert_eq!(
+            arr[0]["path"].as_str().unwrap(),
+            "/Users/fufengyuan/.supertool/supertool.db"
+        );
+        assert_eq!(arr[1]["host"].as_str().unwrap(), "1.1.1.1");
     }
 
     #[test]
