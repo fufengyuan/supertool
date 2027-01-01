@@ -39,7 +39,14 @@ impl Render for MoreHubView {
                 "低频使用的工具与开关，从菜单收进来集中跳转", "hub-subtitle",
                 None,
                 Some(
-                    h_flex().items_center()
+                    h_flex().items_center().gap_2()
+                        .child(primary_btn("hub-back-home").xsmall().label("← 返回综合看板")
+                            .on_click({
+                                let h = self.shell.clone();
+                                move |_, _, app| {
+                                    let _ = h.update(app, |shell, cx| shell.open_nav(super::shell::NavId::Overview, cx));
+                                }
+                            }))
                         .child(Input::new(&self.query_input).w(px(260.)))
                         .into_any_element(),
                 ),
@@ -61,7 +68,7 @@ impl Render for MoreHubView {
                                     c = c.child(primary_btn(ElementId::Name(format!("hub-open-{}-{}", gi, i).into())).xsmall().label("进入原生页面 →")
                                         .on_click(move |_, _, app| {
                                             if let Some(nav_id) = super::shell::NavId::from_u8(nav) {
-                                                let _ = shell_handle.update(app, |shell, cx| shell.open_nav(nav_id, cx));
+                                                let _ = shell_handle.update(app, |shell, cx| shell.open_nav_from_hub(nav_id, cx));
                                             }
                                         }));
                                 } else {

@@ -18,15 +18,22 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use super::bridge::CoreBridge;
+use super::file_picker::{render_file_picker, FilePickerHost, FilePickerState};
 use super::dropdown::{Dropdown, on_select_confirm};
 use super::ui_style::{
-    border_c, card, color, danger_btn, error_c, modal_overlay, muted_c, page_bg, primary_btn,
+    border_c, card, color, danger_btn, error_c, modal_card, modal_close_btn, modal_footer,
+    modal_header, modal_overlay, modal_title, muted_c, page_bg, primary_btn,
     primary_c, secondary_btn, surface_alt_c, text_c, tinted,
 };
 use super::w5_state::{
     BackupHistoryRow, BackupTask, ProgressState, apply_backup_progress, format_bytes,
     validate_backup_paths,
 };
+use chrono::{Datelike, Local, Timelike, Weekday};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 const ICON_DOWNLOAD: &[u8] = include_bytes!("../assets/icons/download.svg");
 const ICON_CLOCK: &[u8] = include_bytes!("../assets/icons/clock.svg");
@@ -135,12 +142,26 @@ fn auto_freq_index(freq: &str) -> usize {
 }
 
 fn tone_hex(ty: &str) -> u32 {
-    match ty {
-        "success" => 0x10b981,
-        "error" => 0xf87171,
-        "warning" => 0xf59e0b,
-        _ => 0x5fc8f5,
+    if super::ui_style::is_light_mode() {
+        // 浅色主题使用深色语义前景，避免亮绿/亮红/亮黄在白底上对比度不足。
+        match ty {
+            "success" => 0x047857,
+            "error" => 0xb91c1c,
+            "warning" => 0xb45309,
+            _ => 0x0369a1,
+        }
+    } else {
+        match ty {
+            "success" => 0x10b981,
+            "error" => 0xf87171,
+            "warning" => 0xf59e0b,
+            _ => 0x5fc8f5,
+        }
     }
+}
+
+fn muted_tone_hex() -> u32 {
+    super::ui_style::active_theme().muted
 }
 
 fn status_banner(
@@ -400,8 +421,258 @@ fn import_mode_warning(mode: &str) -> &'static str {
     if mode == "merge" {
         "合并导入仅补充本地缺失数据，本地已有的同 ID 记录会保留；建议导入前在「数据导出」保存当前数据备份。"
     } else {
-        "覆盖导入会用备份内容覆盖本地同 ID 数据，且不可撤销；建议先在「数据导出」保存当前数据备份。跨机器备份的路径会自动改写为本机目录。"
+        "覆盖导入会先清空备份中包含的数据表（含 settings）再写入备份内容，本地独有记录会被移除且不可撤销；建议先在「数据导出」保存当前数据备份。跨机器备份的路径会自动改写为本机目录。"
     }
+}
+
+fn format_auto_backup_last_success(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let text = match chrono::DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => dt
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => s.to_string(),
+    };
+    Some(("success".to_string(), format!("自动备份成功: {}", text)))
+}
+
+// ==================== 自动备份后台定时守护（Lite 本地真实实现） ====================
+//
+// 语义对齐原版 `tauri/src/auto_backup.rs`：每 10 分钟 tick，到点（本地 HH:MM >= 设定时间）
+// 后静默执行 `core.run_auto_backup(path, 14)`；daily 每天一次，weekly 仅周一且本周一次；
+// 失败清去重标记、下轮重试；成功后写 `auto_backup_last_success`。
+// 额外约束：只读当前 Lite CoreService（隔离数据目录），空路径默认写入 `app_dir/backups`，
+// 拒绝生产目录 `~/.supertool` / `~/.supertool_dir` 及系统目录，避免落入原版生产目录。
+
+const AUTO_BACKUP_MARKER_KEY: &str = "auto_backup_last_run_date";
+const AUTO_BACKUP_KEEP: usize = 14;
+const AUTO_BACKUP_TICK_SECS: u64 = 600;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutoBackupSettings {
+    enabled: bool,
+    frequency: String,
+    time: String,
+    path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoBackupDecision {
+    Disabled,
+    NotDue,
+    NotMonday,
+    AlreadyRan,
+    Run,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutoBackupTickResult {
+    Skipped(AutoBackupDecision),
+    Ran { path: String },
+}
+
+fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
+    let t = s.trim();
+    let (h, m) = t.split_once(':')?;
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m))
+}
+
+fn auto_backup_target_minutes(time: &str) -> u32 {
+    parse_hhmm(time)
+        .map(|(h, m)| h * 60 + m)
+        .unwrap_or(2 * 60)
+}
+
+/// 纯函数：根据设置、当前本地时间与去重标记判断本轮是否应执行自动备份。
+fn auto_backup_decision(
+    settings: &AutoBackupSettings,
+    now: chrono::DateTime<Local>,
+    marker: &str,
+) -> AutoBackupDecision {
+    if !settings.enabled {
+        return AutoBackupDecision::Disabled;
+    }
+    let now_min = now.hour() * 60 + now.minute();
+    if now_min < auto_backup_target_minutes(&settings.time) {
+        return AutoBackupDecision::NotDue;
+    }
+    if settings.frequency == "weekly" && now.weekday() != Weekday::Mon {
+        return AutoBackupDecision::NotMonday;
+    }
+    let today = now.format("%Y-%m-%d").to_string();
+    if !marker.trim().is_empty() && marker.trim() == today {
+        return AutoBackupDecision::AlreadyRan;
+    }
+    AutoBackupDecision::Run
+}
+
+/// 校验自动备份输出目录：禁止系统目录、`..` 穿越以及原版生产数据目录。
+fn validate_auto_backup_dir(raw: &str) -> Result<(), String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Ok(());
+    }
+    if p.contains("..") {
+        return Err("安全拦截：自动备份路径禁止包含 .. 穿越".into());
+    }
+    for comp in p.split(['/', '\\']) {
+        if comp == ".supertool" || comp == ".supertool_dir" {
+            return Err("安全拦截：自动备份路径不能指向原版生产数据目录".into());
+        }
+    }
+    for bad in ["/etc", "/usr", "/bin", "/var/lib"] {
+        if p == bad || p.starts_with(&format!("{}/", bad)) {
+            return Err(format!("安全拦截：禁止使用系统目录 {}", bad));
+        }
+    }
+    validate_backup_paths(p, p, None)?;
+    Ok(())
+}
+
+/// 解析实际输出目录：空路径必须落到当前 Lite 隔离数据目录，绝不落到原版生产目录。
+fn resolve_auto_backup_dir(app_dir: &Path, raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Ok(app_dir.join("backups").to_string_lossy().to_string());
+    }
+    validate_auto_backup_dir(raw)?;
+    Ok(raw.trim().to_string())
+}
+
+async fn get_setting_str(core: &supertool_core::logic::CoreService, key: &str) -> Result<String, String> {
+    let v = core.get_setting(key).await?;
+    Ok(v.as_str().unwrap_or("").to_string())
+}
+
+async fn load_auto_backup_settings(
+    core: &supertool_core::logic::CoreService,
+) -> Result<AutoBackupSettings, String> {
+    let enabled = matches!(
+        get_setting_str(core, "auto_backup_enabled").await?.as_str(),
+        "true" | "1"
+    );
+    let frequency = {
+        let s = get_setting_str(core, "auto_backup_frequency").await?;
+        if s.trim().is_empty() { "daily".to_string() } else { s.trim().to_string() }
+    };
+    let time = {
+        let s = get_setting_str(core, "auto_backup_time").await?;
+        if s.trim().is_empty() { "02:00".to_string() } else { s.trim().to_string() }
+    };
+    let path = get_setting_str(core, "auto_backup_path").await?.trim().to_string();
+    Ok(AutoBackupSettings { enabled, frequency, time, path })
+}
+
+/// 可注入当前时间的一次 tick（供后台循环与单测复用）。
+async fn auto_backup_tick_at(
+    core: &supertool_core::logic::CoreService,
+    app_dir: &Path,
+    now: chrono::DateTime<Local>,
+) -> Result<AutoBackupTickResult, String> {
+    let settings = load_auto_backup_settings(core).await?;
+    let marker = get_setting_str(core, AUTO_BACKUP_MARKER_KEY).await?;
+    let decision = auto_backup_decision(&settings, now, &marker);
+    if decision != AutoBackupDecision::Run {
+        return Ok(AutoBackupTickResult::Skipped(decision));
+    }
+    let dir = resolve_auto_backup_dir(app_dir, &settings.path)?;
+    let today = now.format("%Y-%m-%d").to_string();
+    // 先占位去重标记，失败时清除，下一轮（10 分钟后）可重试。
+    core.set_setting(AUTO_BACKUP_MARKER_KEY, &today)
+        .await
+        .map_err(|e| format!("写入自动备份去重标记失败: {}", e))?;
+    match core.run_auto_backup(&dir, AUTO_BACKUP_KEEP).await {
+        Ok(path) => {
+            core.set_setting("auto_backup_last_success", &now.to_rfc3339())
+                .await
+                .map_err(|e| format!("写入自动备份成功时间失败: {}", e))?;
+            Ok(AutoBackupTickResult::Ran { path })
+        }
+        Err(e) => {
+            let _ = core.set_setting(AUTO_BACKUP_MARKER_KEY, "").await;
+            Err(format!("自动备份失败: {}", e))
+        }
+    }
+}
+
+struct AutoBackupControl {
+    wake: Notify,
+    cancel: Notify,
+    stopped: AtomicBool,
+}
+
+impl AutoBackupControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            wake: Notify::new(),
+            cancel: Notify::new(),
+            stopped: AtomicBool::new(false),
+        })
+    }
+    fn wake(&self) {
+        self.wake.notify_one();
+    }
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.cancel.notify_one();
+    }
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+static AUTO_BACKUP_LOOP_STARTED: AtomicBool = AtomicBool::new(false);
+static AUTO_BACKUP_CONTROL: std::sync::OnceLock<Arc<AutoBackupControl>> = std::sync::OnceLock::new();
+
+/// 在应用启动时（`BackupView::new`）后台启动一次定时守护：立即 tick 一次（启动时
+/// 已到点的任务无需再等 10 分钟），之后每 10 分钟一次；设置保存时也会唤醒立即 tick。
+/// 同一进程只启动一次；退出时由 `BackupView::drop` 置停止标记并唤醒退出。
+fn start_auto_backup_scheduler(bridge: &CoreBridge) -> Option<Arc<AutoBackupControl>> {
+    if AUTO_BACKUP_LOOP_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let control = AutoBackupControl::new();
+        let _ = AUTO_BACKUP_CONTROL.set(control.clone());
+        let core = bridge.core().clone();
+        let app_dir = core.app_dir().to_path_buf();
+        let ctl = control.clone();
+        bridge.tokio_handle().spawn(async move {
+            loop {
+                if ctl.is_stopped() {
+                    break;
+                }
+                match auto_backup_tick_at(&core, &app_dir, Local::now()).await {
+                    Ok(AutoBackupTickResult::Ran { path }) => {
+                        eprintln!("[AutoBackup] 自动备份完成: {}", path);
+                    }
+                    Ok(AutoBackupTickResult::Skipped(_)) => {}
+                    Err(e) => {
+                        eprintln!("[AutoBackup] {}", e);
+                    }
+                }
+                tokio::select! {
+                    _ = ctl.cancel.notified() => break,
+                    _ = ctl.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(AUTO_BACKUP_TICK_SECS)) => {}
+                }
+            }
+        });
+    }
+    Some(
+        AUTO_BACKUP_CONTROL
+            .get()
+            .cloned()
+            .unwrap_or_else(AutoBackupControl::new),
+    )
 }
 
 pub struct BackupView {
@@ -432,6 +703,7 @@ pub struct BackupView {
 
     // 导入 Modal
     import_open: bool,
+    import_ask_open: bool,
     import_path_input: gpui_kit::Entity<InputState>,
     importing: bool,
 
@@ -477,7 +749,21 @@ pub struct BackupView {
     form_name: gpui_kit::Entity<InputState>,
     form_source: gpui_kit::Entity<InputState>,
     form_target: gpui_kit::Entity<InputState>,
+    form_freq: String,
+    d_form_freq: Dropdown,
+    form_time_input: gpui_kit::Entity<InputState>,
     delete_confirm: Option<String>,
+    picker: FilePickerState,
+    picker_target: Option<InputTarget>,
+    auto_backup_control: Option<Arc<AutoBackupControl>>,
+}
+
+impl Drop for BackupView {
+    fn drop(&mut self) {
+        if let Some(control) = &self.auto_backup_control {
+            control.stop();
+        }
+    }
 }
 
 impl BackupView {
@@ -505,6 +791,57 @@ impl BackupView {
         let form_name = mk(window, cx, "任务名称（必填）");
         let form_source = mk(window, cx, "备份源路径（隔离库或 /tmp 测试目录）");
         let form_target = mk(window, cx, "备份输出目录（隔离目录或 /tmp）");
+        let form_time_input = mk(window, cx, "03:00");
+        let d_form_freq = Dropdown::new(
+            AUTO_FREQ_LABELS.iter().map(|s| s.to_string()).collect(),
+            Some(0),
+            window,
+            cx,
+        );
+        on_select_confirm(&d_form_freq.state, cx, |v, sel, cx| {
+            if let Some(label) = sel {
+                let f = if label == "每周" { "weekly" } else { "daily" };
+                if v.form_freq != f {
+                    v.form_freq = f.to_string();
+                    cx.notify();
+                }
+            }
+        });
+        let auto_backup_control = start_auto_backup_scheduler(&bridge);
+
+        // 后台守护每次成功写入 `auto_backup_last_success` 后，通过 Tokio 通道推送给页面
+        // 实时刷新「最近执行状态」，不阻塞 UI、不重置正在编辑的输入框；View 释放即自动停止。
+        let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let status_core = bridge.core().clone();
+        bridge.tokio_handle().spawn(async move {
+            let mut last_sent = get_setting_str(&status_core, "auto_backup_last_success")
+                .await
+                .unwrap_or_default();
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let val = get_setting_str(&status_core, "auto_backup_last_success")
+                    .await
+                    .unwrap_or_default();
+                if val != last_sent {
+                    last_sent = val.clone();
+                    if status_tx.send(val).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let status_handle = cx.entity().clone();
+        cx.spawn(async move |_this, app| {
+            while let Some(val) = status_rx.recv().await {
+                app.update(|cx| {
+                    status_handle.update(cx, |this, cx| {
+                        this.last_backup_status = format_auto_backup_last_success(&val);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
 
         // 页面导入模式（标准下拉，非 chips）
         let d_import_mode = Dropdown::new(
@@ -580,6 +917,7 @@ impl BackupView {
             export_path_input,
             exporting: false,
             import_open: false,
+            import_ask_open: false,
             import_path_input,
             importing: false,
             restore_open: false,
@@ -615,7 +953,13 @@ impl BackupView {
             form_name,
             form_source,
             form_target,
+            form_freq: "daily".into(),
+            d_form_freq,
+            form_time_input,
             delete_confirm: None,
+            picker: FilePickerState::new("backup-fp"),
+            picker_target: None,
+            auto_backup_control,
         }
     }
 
@@ -663,6 +1007,21 @@ impl BackupView {
                 if v.auto_freq != f {
                     v.auto_freq = f.to_string();
                     v.save_auto_backup_settings(cx);
+                    cx.notify();
+                }
+            }
+        });
+        self.d_form_freq = Dropdown::new(
+            AUTO_FREQ_LABELS.iter().map(|s| s.to_string()).collect(),
+            Some(auto_freq_index(&self.form_freq)),
+            window,
+            cx,
+        );
+        on_select_confirm(&self.d_form_freq.state, cx, |v, sel, cx| {
+            if let Some(label) = sel {
+                let f = if label == "每周" { "weekly" } else { "daily" };
+                if v.form_freq != f {
+                    v.form_freq = f.to_string();
                     cx.notify();
                 }
             }
@@ -785,11 +1144,7 @@ impl BackupView {
                             this.auto_freq = auto_freq;
                             this.set_input(&this.auto_time_input, &auto_time, cx);
                             this.set_input(&this.auto_path_input, &auto_path, cx);
-                            this.last_backup_status = if last_success.trim().is_empty() {
-                                None
-                            } else {
-                                Some(("success".into(), format!("自动备份成功: {}", last_success)))
-                            };
+                            this.last_backup_status = format_auto_backup_last_success(&last_success);
                             this.git_enabled = git.enabled;
                             this.git_status = git.status;
                             this.git_last_sync = git.last_sync;
@@ -819,6 +1174,7 @@ impl BackupView {
         let path = self.input_value(&self.auto_path_input, cx);
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
+        let control = self.auto_backup_control.clone();
         bridge.request(
             cx,
             move |core| async move {
@@ -826,15 +1182,31 @@ impl BackupView {
                 core.set_setting("auto_backup_frequency", &freq).await?;
                 core.set_setting("auto_backup_time", &time).await?;
                 core.set_setting("auto_backup_path", &path).await?;
-                Ok(())
+                if let Some(c) = &control {
+                    c.wake();
+                }
+                // 等待立即唤醒的 tick 执行完成后，回读最近成功时间刷新页面状态。
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                let last = get_setting_str(&core, "auto_backup_last_success").await?;
+                Ok(last)
             },
             move |res, app| {
-                if let Err(e) = res {
-                    handle.update(app, |this, cx| {
-                        this.message = format!("保存自动备份设置失败: {}", e);
-                        this.message_type = "error".into();
-                        cx.notify();
-                    });
+                match res {
+                    Ok(last) => {
+                        handle.update(app, |this, cx| {
+                            if let Some(st) = format_auto_backup_last_success(&last) {
+                                this.last_backup_status = Some(st);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => {
+                        handle.update(app, |this, cx| {
+                            this.message = format!("保存自动备份设置失败: {}", e);
+                            this.message_type = "error".into();
+                            cx.notify();
+                        });
+                    }
                 }
             },
         );
@@ -847,21 +1219,25 @@ impl BackupView {
         prompt: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: !directories,
-            directories,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
-        let handle = cx.entity().clone();
-        cx.spawn(async move |_this, app| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.first().map(|p| p.to_string_lossy().to_string()) {
-                    let _ = handle.update(app, |v, cx| v.apply_picked_path(target, p, cx));
-                }
-            }
-        })
-        .detach();
+        let existing = {
+            let input = match target {
+                InputTarget::ExportPath => &self.export_path_input,
+                InputTarget::ImportPath => &self.import_path_input,
+                InputTarget::RestoreFile => &self.restore_file_input,
+                InputTarget::AutoPath => &self.auto_path_input,
+                InputTarget::DataDir => &self.data_dir_edit_input,
+                InputTarget::TaskSource => &self.form_source,
+                InputTarget::TaskTarget => &self.form_target,
+            };
+            input.read(cx).value().to_string()
+        };
+        let filters: &[&str] = match target {
+            InputTarget::ImportPath | InputTarget::RestoreFile => &["stbackup"],
+            _ => &[],
+        };
+        self.picker_target = Some(target);
+        self.picker.open(prompt, directories, filters, &existing);
+        cx.notify();
     }
 
     fn apply_picked_path(&mut self, target: InputTarget, path: String, cx: &mut Context<Self>) {
@@ -950,6 +1326,24 @@ impl BackupView {
     fn confirm_import(&mut self, cx: &mut Context<Self>) {
         let path = self.input_value(&self.import_path_input, cx);
         let mode = self.import_mode.clone();
+        if mode == "replace" {
+            if let Err(e) = validate_backup_file_path(&path) {
+                self.message = e;
+                self.message_type = "error".into();
+                cx.notify();
+                return;
+            }
+            if !Path::new(&path).is_file() {
+                self.message = format!("备份文件不存在: {}", path);
+                self.message_type = "error".into();
+                cx.notify();
+                return;
+            }
+            self.import_open = false;
+            self.import_ask_open = true;
+            cx.notify();
+            return;
+        }
         self.run_import_from(path, mode, true, cx);
     }
 
@@ -1361,6 +1755,12 @@ impl BackupView {
     pub fn open_form(&mut self, row: Option<BackupTask>, cx: &mut Context<Self>) {
         self.form_id = row.as_ref().map(|r| r.id.clone()).unwrap_or_default();
         self.form_open = true;
+        self.form_freq = row
+            .as_ref()
+            .map(|r| if r.frequency == "weekly" { "weekly" } else { "daily" })
+            .unwrap_or("daily")
+            .to_string();
+        self.needs_dropdown_sync = true;
         self.set_input(
             &self.form_name,
             row.as_ref().map(|r| r.name.as_str()).unwrap_or(""),
@@ -1380,6 +1780,14 @@ impl BackupView {
                 .unwrap_or("/tmp/backup-w5-test-out"),
             cx,
         );
+        self.set_input(
+            &self.form_time_input,
+            row.as_ref()
+                .map(|r| r.time.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("03:00"),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1391,6 +1799,17 @@ impl BackupView {
         let name = self.input_value(&self.form_name, cx);
         let source = self.input_value(&self.form_source, cx);
         let target = self.input_value(&self.form_target, cx);
+        let frequency = self.form_freq.clone();
+        let time_raw = self.input_value(&self.form_time_input, cx);
+        let time = match parse_hhmm(&time_raw) {
+            Some((h, m)) => format!("{:02}:{:02}", h, m),
+            None => {
+                self.message = "备份时间格式应为 HH:MM（如 03:00）".into();
+                self.message_type = "error".into();
+                cx.notify();
+                return;
+            }
+        };
         if name.is_empty() {
             self.message = "任务名称不能为空".into();
             self.message_type = "error".into();
@@ -1423,14 +1842,14 @@ impl BackupView {
                 core.db_write_tx(move |conn| {
                     if is_edit {
                         conn.execute(
-                            "UPDATE lite_backup_tasks SET name=?2, source=?3, target=?4, kind=?5 WHERE id=?1",
-                            rusqlite::params![id, name, source, target, kind],
+                            "UPDATE lite_backup_tasks SET name=?2, source=?3, target=?4, kind=?5, frequency=?6, time=?7 WHERE id=?1",
+                            rusqlite::params![id, name, source, target, kind, frequency, time],
                         )
                         .map_err(|e| e.to_string())?;
                     } else {
                         conn.execute(
-                            "INSERT INTO lite_backup_tasks (id,name,source,target,kind,frequency,time,enabled) VALUES (?1,?2,?3,?4,?5,'daily','03:00',1)",
-                            rusqlite::params![id, name, source, target, kind],
+                            "INSERT INTO lite_backup_tasks (id,name,source,target,kind,frequency,time,enabled) VALUES (?1,?2,?3,?4,?5,?6,?7,1)",
+                            rusqlite::params![id, name, source, target, kind, frequency, time],
                         )
                         .map_err(|e| e.to_string())?;
                     }
@@ -1817,8 +2236,8 @@ impl Render for BackupView {
             );
         if self.snap_loaded {
             let state_text = if self.snap_disabled { "已关闭" } else { "已开启" };
-            let state_hex = if self.snap_disabled { 0x8b99ad } else { 0x10b981 };
-            let total_hex = if self.snap_total_bytes > 0 { 0xf59e0b } else { 0x8b99ad };
+            let state_hex = if self.snap_disabled { muted_tone_hex() } else { tone_hex("success") };
+            let total_hex = if self.snap_total_bytes > 0 { tone_hex("warning") } else { muted_tone_hex() };
             snap_card = snap_card.child(
                 h_flex().w_full().gap_4().flex_wrap().items_center()
                     .px_3().py(px(10.)).rounded(px(8.))
@@ -1907,7 +2326,7 @@ impl Render for BackupView {
             if !self.snap_last_msg.is_empty() {
                 actions = actions.child(
                     Label::new(self.snap_last_msg.clone())
-                        .text_xs().text_color(color(0x10b981))
+                        .text_xs().text_color(color(tone_hex("success")))
                         .id("backup-snapshot-last-msg"),
                 );
             }
@@ -1948,9 +2367,9 @@ impl Render for BackupView {
 
         // 数据目录
         let data_dir_badge = if self.data_dir_is_custom {
-            ("自定义", 0x5fc8f5)
+            ("自定义", tone_hex("info"))
         } else {
-            ("默认", 0x8b99ad)
+            ("默认", muted_tone_hex())
         };
         let mut dir_card = card("backup-data-dir-card")
             .w_full()
@@ -2033,6 +2452,7 @@ impl Render for BackupView {
         // Git 数据同步
         let git_enabled_flag = self.git_enabled;
         let git_ok = git_status_ok(&self.git_status);
+        let git_tone = if git_ok { tone_hex("success") } else { tone_hex("error") };
         let mut git_card = card("backup-git-card")
             .w_full()
             .flex()
@@ -2051,11 +2471,11 @@ impl Render for BackupView {
                         p.child(
                             div()
                                 .px_2().py(px(1.)).rounded(px(999.))
-                                .bg(tinted(if git_ok { 0x10b981 } else { 0xf87171 }, 0.18))
+                                .bg(tinted(git_tone, 0.18))
                                 .child(
                                     Label::new(if git_ok { "✓ 正常" } else { "✗ 错误" })
                                         .text_xs()
-                                        .text_color(color(if git_ok { 0x10b981 } else { 0xf87171 }))
+                                        .text_color(color(git_tone))
                                         .id("backup-git-badge"),
                                 ),
                         )
@@ -2157,14 +2577,14 @@ impl Render for BackupView {
         // 进度条（事件驱动）
         if self.progress.running || self.progress.done || self.progress.failed {
             let pct = self.progress.percent.clamp(0, 100);
-            let bar_hex = if self.progress.failed { 0xf87171 } else { 0x5fc8f5 };
+            let bar_hex = if self.progress.failed { tone_hex("error") } else { tone_hex("info") };
             page = page.child(
                 card("backup-progress-card").w_full().flex().flex_col().gap_2()
                     .child(
                         h_flex().w_full().justify_between().items_center()
                             .child(
                                 Label::new(format!("备份进度 · {}", self.progress.stage))
-                                    .text_sm().text_color(color(0x5fc8f5))
+                                    .text_sm().text_color(color(tone_hex("info")))
                                     .id("backup-progress-stage"),
                             )
                             .child(
@@ -2229,8 +2649,12 @@ impl Render for BackupView {
                                     .child(Label::new(t.name.clone()).text_sm().text_color(text_c()))
                                     .child(
                                         Label::new(format!(
-                                            "[{}] 源: {} → 目标: {} · {}/{}",
-                                            t.kind, t.source, t.target, t.frequency, t.time
+                                            "[{}] 源: {} → 目标: {} · {} {}",
+                                            t.kind,
+                                            t.source,
+                                            t.target,
+                                            if t.frequency == "weekly" { "每周" } else { "每天" },
+                                            t.time
                                         ))
                                         .text_xs().text_color(muted_c()),
                                     ),
@@ -2285,7 +2709,7 @@ impl Render for BackupView {
                             .bg(surface_alt_c())
                             .child(
                                 Label::new(if ok { "✓" } else { "✗" })
-                                    .text_sm().text_color(color(if ok { 0x10b981 } else { 0xf87171 })),
+                                    .text_sm().text_color(color(if ok { tone_hex("success") } else { tone_hex("error") })),
                             )
                             .child(Label::new(h.name.clone()).text_xs().text_color(text_c()))
                             .child(Label::new(format_bytes(h.size)).text_xs().text_color(muted_c()))
@@ -2309,6 +2733,10 @@ impl Render for BackupView {
             );
         }
         page = page.child(tasks_card).child(history_card);
+
+        // 模态层必须放在滚动容器之外：否则页面滚动后 absolute().top_0() 会相对
+        // 滚动内容顶部定位，导致弹窗被顶出可视区/标题被裁剪。
+        let mut root = div().id("backup-viewport").relative().size_full().child(page);
 
         // ==================== 导出 Modal ====================
         if self.export_open {
@@ -2374,7 +2802,7 @@ impl Render for BackupView {
                                 .on_click(cx.listener(|v, _, _, cx| v.confirm_export(cx))),
                         ),
                 );
-            page = page.child(modal_overlay("backup-export-overlay", modal).occlude());
+            root = root.child(modal_overlay("backup-export-overlay", modal).occlude());
         }
 
         // ==================== 导入 Modal ====================
@@ -2468,7 +2896,7 @@ impl Render for BackupView {
                                 .on_click(cx.listener(|v, _, _, cx| v.confirm_import(cx))),
                         ),
                 );
-            page = page.child(modal_overlay("backup-import-overlay", modal).occlude());
+            root = root.child(modal_overlay("backup-import-overlay", modal).occlude());
         }
 
         // ==================== 恢复 Modal ====================
@@ -2579,7 +3007,7 @@ impl Render for BackupView {
                                 .on_click(cx.listener(|v, _, _, cx| v.confirm_restore(cx))),
                         ),
                 );
-            page = page.child(modal_overlay("backup-restore-overlay", modal).occlude());
+            root = root.child(modal_overlay("backup-restore-overlay", modal).occlude());
         }
 
         // ==================== 任务表单 Modal ====================
@@ -2610,6 +3038,25 @@ impl Render for BackupView {
                                 .id("backup-form-name-label"),
                         )
                         .child(Input::new(&self.form_name).id("backup-form-name").w_full()),
+                )
+                .child(
+                    h_flex().w_full().gap_3().items_start()
+                        .child(
+                            v_flex().gap_1().flex_1()
+                                .child(
+                                    Label::new("备份频率").text_xs().text_color(muted_c())
+                                        .id("backup-form-freq-label"),
+                                )
+                                .child(self.d_form_freq.element("backup-form-freq", 180.)),
+                        )
+                        .child(
+                            v_flex().gap_1()
+                                .child(
+                                    Label::new("备份时间（HH:MM）").text_xs().text_color(muted_c())
+                                        .id("backup-form-time-label"),
+                                )
+                                .child(Input::new(&self.form_time_input).id("backup-form-time").w(px(120.))),
+                        ),
                 )
                 .child(
                     v_flex().gap_1()
@@ -2665,7 +3112,7 @@ impl Render for BackupView {
                                 .on_click(cx.listener(|v, _, _, cx| v.save_form(cx))),
                         ),
                 );
-            page = page.child(modal_overlay("backup-form-overlay", modal).occlude());
+            root = root.child(modal_overlay("backup-form-overlay", modal).occlude());
         }
 
         // ==================== 删除任务确认 Modal ====================
@@ -2699,7 +3146,7 @@ impl Render for BackupView {
                     h_flex().gap_3().items_start()
                         .child(
                             Icon::new(IconName::TriangleAlert)
-                                .size(px(20.)) .text_color(color(0xf59e0b)),
+                                .size(px(20.)).text_color(color(tone_hex("warning"))),
                         )
                         .child(
                             Label::new(format!(
@@ -2726,16 +3173,87 @@ impl Render for BackupView {
                                 .on_click(cx.listener(move |v, _, _, cx| v.delete_task(id.clone(), cx))),
                         ),
                 );
-            page = page.child(modal_overlay("backup-delete-overlay", modal).occlude());
+            root = root.child(modal_overlay("backup-delete-overlay", modal).occlude());
         }
 
-        page
+        // ==================== 覆盖导入二次确认 Modal（backup-import-ask / backup-confirm-*） ====================
+        if self.import_ask_open {
+            let h_close = this.clone();
+            let path = self.input_value(&self.import_path_input, cx);
+            let mode = self.import_mode.clone();
+            let modal = modal_card("backup-import-ask")
+                .w(px(480.))
+                .child(modal_header(
+                    modal_title("确认覆盖导入备份").id("backup-confirm-title"),
+                    modal_close_btn("backup-confirm-close").on_click(move |_, _, app| {
+                        let _ = h_close.update(app, |v, cx| {
+                            v.import_ask_open = false;
+                            v.import_open = true;
+                            cx.notify();
+                        });
+                    }),
+                ))
+                .child(
+                    v_flex().px(px(24.)).py(px(18.)).gap_2()
+                        .child(
+                            Label::new("覆盖模式会先清空备份中包含的数据表再写入备份内容，本地独有记录将被删除且不可撤销。")
+                                .text_sm().text_color(text_c()).id("backup-confirm-msg"),
+                        )
+                        .child(
+                            Label::new(format!("备份文件：{}", path))
+                                .text_xs().text_color(muted_c()).id("backup-confirm-file"),
+                        )
+                        .child(warning_panel(
+                            "backup-confirm-warning",
+                            "确认继续执行覆盖导入？仅作用于当前 Lite 隔离数据目录。",
+                        )),
+                )
+                .child(modal_footer(
+                    h_flex().gap_2().items_center()
+                        .child(
+                            secondary_btn("backup-confirm-no").label("取消")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.import_ask_open = false;
+                                    v.import_open = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            danger_btn("backup-confirm-yes").label("确认覆盖导入")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.import_ask_open = false;
+                                    let path = v.input_value(&v.import_path_input, cx);
+                                    let mode = mode.clone();
+                                    v.run_import_from(path, mode, true, cx);
+                                })),
+                        ),
+                ));
+            root = root.child(modal_overlay("backup-confirm-overlay", modal).occlude());
+        }
+
+        if let Some(modal) = render_file_picker(&self.picker, cx) {
+            root = root.child(modal);
+        }
+        root
+    }
+}
+
+impl FilePickerHost for BackupView {
+    fn picker_mut(&mut self) -> &mut FilePickerState {
+        &mut self.picker
+    }
+
+    fn apply_file_picked(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(target) = self.picker_target.take() {
+            self.apply_picked_path(target, path.to_string_lossy().to_string(), cx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn export_import_messages_match_original_copy() {
@@ -2997,5 +3515,239 @@ mod tests {
         assert!(!cfg.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ==================== G02：自动备份后台调度/轮转单测 ====================
+
+    fn auto_test_core(tag: &str) -> (supertool_core::logic::CoreService, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "lite-g02-auto-{}-{}",
+            tag,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".no-auto-bak"), b"test\n").unwrap();
+        let core = supertool_core::logic::CoreService::new(
+            supertool_core::db::Database::new(&dir.join("supertool.db")).unwrap(),
+            dir.clone(),
+        );
+        (core, dir)
+    }
+
+    fn auto_hm_time(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> chrono::DateTime<Local> {
+        Local.with_ymd_and_hms(y, mo, d, h, mi, 0).single().unwrap()
+    }
+
+    #[test]
+    fn auto_backup_decision_covers_due_dedupe_weekly_and_validation() {
+        let daily = AutoBackupSettings {
+            enabled: true,
+            frequency: "daily".into(),
+            time: "02:00".into(),
+            path: String::new(),
+        };
+        // 2027-01-04 周一，2027-01-05 周二
+        let before = auto_hm_time(2027, 1, 4, 1, 59);
+        let due = auto_hm_time(2027, 1, 4, 2, 0);
+        assert_eq!(auto_backup_decision(&daily, before, ""), AutoBackupDecision::NotDue);
+        assert_eq!(auto_backup_decision(&daily, due, ""), AutoBackupDecision::Run);
+        assert_eq!(
+            auto_backup_decision(&daily, due, "2027-01-04"),
+            AutoBackupDecision::AlreadyRan,
+            "daily 同日去重"
+        );
+        assert_eq!(
+            auto_backup_decision(&daily, auto_hm_time(2027, 1, 5, 2, 0), "2027-01-04"),
+            AutoBackupDecision::Run,
+            "daily 次日应再次执行"
+        );
+
+        let weekly = AutoBackupSettings {
+            frequency: "weekly".into(),
+            ..daily.clone()
+        };
+        let tuesday = auto_hm_time(2027, 1, 5, 12, 0);
+        assert_eq!(
+            auto_backup_decision(&weekly, tuesday, ""),
+            AutoBackupDecision::NotMonday,
+            "weekly 非周一不跑"
+        );
+        let monday = auto_hm_time(2027, 1, 4, 9, 30);
+        assert_eq!(auto_backup_decision(&weekly, monday, ""), AutoBackupDecision::Run);
+        assert_eq!(
+            auto_backup_decision(&weekly, monday, "2027-01-04"),
+            AutoBackupDecision::AlreadyRan,
+            "weekly 本周一已跑后不重复"
+        );
+
+        let disabled = AutoBackupSettings { enabled: false, ..daily.clone() };
+        assert_eq!(
+            auto_backup_decision(&disabled, due, ""),
+            AutoBackupDecision::Disabled
+        );
+
+        assert_eq!(format_auto_backup_last_success(""), None);
+        assert_eq!(
+            format_auto_backup_last_success("2027-01-01T05:22:57.39+08:00").unwrap().1,
+            "自动备份成功: 2027-01-01 05:22:57"
+        );
+        assert!(import_mode_warning("replace").contains("清空备份中包含的数据表"));
+        assert_eq!(parse_hhmm("23:59"), Some((23, 59)));
+        assert_eq!(parse_hhmm("2:05"), Some((2, 5)));
+        assert!(parse_hhmm("24:00").is_none());
+        assert!(parse_hhmm("12:60").is_none());
+        assert_eq!(auto_backup_target_minutes("非法"), 120, "非法时间回退 02:00");
+
+        // 安全校验：拒绝生产目录 / 系统目录 / 路径穿越
+        assert!(validate_auto_backup_dir("/tmp/lite-G02-backup/auto").is_ok());
+        assert!(validate_auto_backup_dir("/tmp/lite-G02-backup/home/.supertool/backups").is_err());
+        assert!(validate_auto_backup_dir("/tmp/x/../etc").is_err());
+        assert!(validate_auto_backup_dir("/etc/backup").is_err());
+        assert_eq!(
+            resolve_auto_backup_dir(Path::new("/tmp/lite-data"), "   ").unwrap(),
+            "/tmp/lite-data/backups"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_backup_tick_runs_once_per_day_and_defaults_to_isolated_dir() {
+        let (core, dir) = auto_test_core("daily");
+        core.set_setting("auto_backup_enabled", "true").await.unwrap();
+        core.set_setting("auto_backup_frequency", "daily").await.unwrap();
+        core.set_setting("auto_backup_time", "02:00").await.unwrap();
+        core.set_setting("auto_backup_path", "").await.unwrap();
+
+        let early = auto_hm_time(2027, 1, 4, 1, 0);
+        assert_eq!(
+            auto_backup_tick_at(&core, &dir, early).await.unwrap(),
+            AutoBackupTickResult::Skipped(AutoBackupDecision::NotDue)
+        );
+
+        let now = auto_hm_time(2027, 1, 4, 12, 0);
+        let ran = auto_backup_tick_at(&core, &dir, now).await.unwrap();
+        let backup_path = match ran {
+            AutoBackupTickResult::Ran { path } => path,
+            other => panic!("应执行自动备份，实际 {:?}", other),
+        };
+        // 空路径必须落到当前隔离数据目录的 backups/，而不是原版生产目录。
+        assert!(
+            backup_path.starts_with(dir.join("backups").to_string_lossy().as_ref()),
+            "空路径默认应写入隔离目录: {}",
+            backup_path
+        );
+        assert!(Path::new(&backup_path).is_file(), "应真实生成 .stbackup 文件");
+        assert!(backup_path.ends_with(".stbackup"));
+        assert_eq!(
+            get_setting_str(&core, AUTO_BACKUP_MARKER_KEY).await.unwrap(),
+            "2027-01-04"
+        );
+        let success = get_setting_str(&core, "auto_backup_last_success").await.unwrap();
+        assert!(!success.trim().is_empty(), "成功应写入 auto_backup_last_success");
+        assert!(success.starts_with("2027-01-04T12:00:00"), "{}", success);
+
+        assert_eq!(
+            auto_backup_tick_at(&core, &dir, now).await.unwrap(),
+            AutoBackupTickResult::Skipped(AutoBackupDecision::AlreadyRan),
+            "daily 同日不重复"
+        );
+        // 次日应再次执行
+        let next_day = auto_hm_time(2027, 1, 5, 12, 0);
+        assert!(matches!(
+            auto_backup_tick_at(&core, &dir, next_day).await.unwrap(),
+            AutoBackupTickResult::Ran { .. }
+        ));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_backup_weekly_skips_non_monday_and_failure_clears_marker_for_retry() {
+        let (core, dir) = auto_test_core("weekly");
+        let out_dir = dir.join("auto-out");
+        core.set_setting("auto_backup_enabled", "true").await.unwrap();
+        core.set_setting("auto_backup_frequency", "weekly").await.unwrap();
+        core.set_setting("auto_backup_time", "02:00").await.unwrap();
+        core.set_setting("auto_backup_path", out_dir.to_str().unwrap()).await.unwrap();
+
+        // 周二不跑
+        let tuesday = auto_hm_time(2027, 1, 5, 12, 0);
+        assert_eq!(
+            auto_backup_tick_at(&core, &dir, tuesday).await.unwrap(),
+            AutoBackupTickResult::Skipped(AutoBackupDecision::NotMonday)
+        );
+        assert!(!out_dir.exists(), "非周一不应创建备份产物");
+
+        // 周一：先设置一个不可用目录（普通文件）触发失败 → 清去重标记
+        let bad_path = dir.join("not-a-dir");
+        std::fs::write(&bad_path, b"x").unwrap();
+        core.set_setting("auto_backup_path", bad_path.to_str().unwrap()).await.unwrap();
+        let monday = auto_hm_time(2027, 1, 4, 12, 0);
+        let err = auto_backup_tick_at(&core, &dir, monday).await.unwrap_err();
+        assert!(err.contains("自动备份失败"), "{}", err);
+        assert_eq!(
+            get_setting_str(&core, AUTO_BACKUP_MARKER_KEY).await.unwrap(),
+            "",
+            "失败后应清除去重标记，允许下一轮重试"
+        );
+
+        // 修正路径后同一轮/下一次 tick 重试成功
+        core.set_setting("auto_backup_path", out_dir.to_str().unwrap()).await.unwrap();
+        let ran = auto_backup_tick_at(&core, &dir, monday).await.unwrap();
+        let backup_path = match ran {
+            AutoBackupTickResult::Ran { path } => path,
+            other => panic!("失败重试应成功，实际 {:?}", other),
+        };
+        assert!(Path::new(&backup_path).is_file());
+        assert_eq!(
+            get_setting_str(&core, AUTO_BACKUP_MARKER_KEY).await.unwrap(),
+            "2027-01-04"
+        );
+        assert!(!get_setting_str(&core, "auto_backup_last_success").await.unwrap().is_empty());
+        assert_eq!(
+            auto_backup_tick_at(&core, &dir, monday).await.unwrap(),
+            AutoBackupTickResult::Skipped(AutoBackupDecision::AlreadyRan),
+            "weekly 同一周一成功后不重复"
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_backup_rotation_keeps_latest_14() {
+        let (core, dir) = auto_test_core("rotate");
+        let out_dir = dir.join("auto-out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        for i in 0..16 {
+            let name = format!("supertool-auto-2020-01-{:02}.stbackup", i + 1);
+            std::fs::write(out_dir.join(&name), b"old backup").unwrap();
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        core.set_setting("auto_backup_enabled", "true").await.unwrap();
+        core.set_setting("auto_backup_frequency", "daily").await.unwrap();
+        core.set_setting("auto_backup_time", "00:00").await.unwrap();
+        core.set_setting("auto_backup_path", out_dir.to_str().unwrap()).await.unwrap();
+
+        let now = auto_hm_time(2027, 6, 15, 12, 0);
+        assert!(matches!(
+            auto_backup_tick_at(&core, &dir, now).await.unwrap(),
+            AutoBackupTickResult::Ran { .. }
+        ));
+        let mut files: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| Some(e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.starts_with("supertool-auto-") && n.ends_with(".stbackup"))
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 14, "预置 16 份 + 新增 1 份后应轮转只保留最近 14 份: {:?}", files);
+        for oldest in ["supertool-auto-2020-01-01.stbackup", "supertool-auto-2020-01-02.stbackup", "supertool-auto-2020-01-03.stbackup"] {
+            assert!(!files.iter().any(|f| f == oldest), "最旧 3 份应被删除: {}", oldest);
+        }
+        assert!(files.iter().any(|f| f == "supertool-auto-2020-01-16.stbackup"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

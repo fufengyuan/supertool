@@ -4,7 +4,7 @@
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable, h_flex, label::Label, scroll::ScrollableElement, v_flex};
 use gpui_kit::prelude::*;
@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use super::bridge::CoreBridge;
 use super::dropdown::{Dropdown, on_select_confirm};
+use super::file_picker::{render_file_picker, FilePickerHost, FilePickerState};
 use super::theme::{UiPrefs, apply_theme_with_prefs, load_prefs, save_prefs};
 use super::ui_style::{
     border_c, card, color, danger_btn, error_c, muted_c, page_bg, primary_btn, primary_c,
@@ -48,6 +49,7 @@ const ICON_KEY: &[u8] = include_bytes!("../assets/icons/key.svg");
 const ICON_USER: &[u8] = include_bytes!("../assets/icons/user.svg");
 const ICON_LOCK: &[u8] = include_bytes!("../assets/icons/lock.svg");
 const ICON_UNDO: &[u8] = include_bytes!("../assets/icons/undo.svg");
+const ICON_SKILLS: &[u8] = include_bytes!("../assets/icons/checklist.svg");
 
 const REMINDER_PRESETS: [i64; 5] = [5, 15, 30, 60, 1440];
 const REMINDER_LABELS: [&str; 6] = [
@@ -293,6 +295,27 @@ pub struct SettingsView {
     ai_test_results: HashMap<String, (bool, String)>,
     ai_model_keys: Vec<(String, String)>,
 
+    // 助手技能（对齐 AssistantSkillsSettings.vue，位于设置 · AI 模型页内）
+    skills: Vec<Value>,
+    skills_loaded: bool,
+    skill_form_open: bool,
+    skill_form_id: String,
+    skill_form_builtin: bool,
+    skill_form_sort_order: i64,
+    skill_form_name: gpui_kit::Entity<InputState>,
+    skill_form_id_input: gpui_kit::Entity<InputState>,
+    skill_form_desc: gpui_kit::Entity<InputState>,
+    skill_form_keywords: gpui_kit::Entity<InputState>,
+    skill_form_prompt: gpui_kit::Entity<TextareaState>,
+    skill_form_tools: gpui_kit::Entity<InputState>,
+    skill_form_guides: gpui_kit::Entity<InputState>,
+    skill_form_enabled: bool,
+    skill_status: String,
+    skill_delete_confirm: Option<(String, String, bool)>,
+    skill_reset_confirm: bool,
+    /// 程序化回填 TextareaState 的待应用队列（与 InputState 的 pending_inputs 同理，避免跨弹窗串值）。
+    pending_textareas: std::cell::RefCell<Vec<(gpui_kit::Entity<TextareaState>, String)>>,
+
     // 数据与维护
     encryption_key: Option<String>,
     encryption_reveal: bool,
@@ -301,6 +324,8 @@ pub struct SettingsView {
     backup_import_open: bool,
     backup_import_path: gpui_kit::Entity<InputState>,
     backup_import_mode: String,
+    picker: FilePickerState,
+    picker_target: Option<String>,
     auto_backup_enabled: bool,
     auto_backup_freq: String,
     auto_backup_time: gpui_kit::Entity<InputState>,
@@ -352,6 +377,13 @@ impl SettingsView {
         let auto_backup_time = cx.new(|cx| InputState::new(window, cx).placeholder("03:00"));
         let auto_backup_path = cx.new(|cx| InputState::new(window, cx).placeholder("自动备份输出目录"));
         let disk_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("/tmp/disk-w7-test-*"));
+        let skill_form_name = cx.new(|cx| InputState::new(window, cx).placeholder("如：CICD 部署配置"));
+        let skill_form_id_input = cx.new(|cx| InputState::new(window, cx).placeholder("如：cicd"));
+        let skill_form_desc = cx.new(|cx| InputState::new(window, cx).placeholder("目录里展示的一句话"));
+        let skill_form_keywords = cx.new(|cx| InputState::new(window, cx).placeholder("部署配置, maven, 产物"));
+        let skill_form_prompt = cx.new(|cx| TextareaState::new(window, cx).placeholder("提示词全文（注入系统提示词的操作指导）"));
+        let skill_form_tools = cx.new(|cx| InputState::new(window, cx).placeholder("list_cicd_configs, get_cicd_config"));
+        let skill_form_guides = cx.new(|cx| InputState::new(window, cx).placeholder("cicd-build-vs-output-dir"));
 
         let d_language = Dropdown::new(vec!["中文".to_string(), "English".to_string()], Some(0), window, cx);
         let d_reminder = Dropdown::new(REMINDER_LABELS.iter().map(|s| s.to_string()).collect(), Some(1), window, cx);
@@ -420,6 +452,24 @@ impl SettingsView {
             ai_testing: None,
             ai_test_results: HashMap::new(),
             ai_model_keys: Vec::new(),
+            skills: Vec::new(),
+            skills_loaded: false,
+            skill_form_open: false,
+            skill_form_id: String::new(),
+            skill_form_builtin: false,
+            skill_form_sort_order: 500,
+            skill_form_name,
+            skill_form_id_input,
+            skill_form_desc,
+            skill_form_keywords,
+            skill_form_prompt,
+            skill_form_tools,
+            skill_form_guides,
+            skill_form_enabled: true,
+            skill_status: String::new(),
+            skill_delete_confirm: None,
+            skill_reset_confirm: false,
+            pending_textareas: std::cell::RefCell::new(Vec::new()),
             encryption_key: None,
             encryption_reveal: false,
             encryption_status: String::new(),
@@ -427,6 +477,8 @@ impl SettingsView {
             backup_import_open: false,
             backup_import_path,
             backup_import_mode: "replace".into(),
+            picker: FilePickerState::new("settings-fp"),
+            picker_target: None,
             auto_backup_enabled: false,
             auto_backup_freq: "daily".into(),
             auto_backup_time,
@@ -491,12 +543,16 @@ impl SettingsView {
         view.reload_notifications(cx);
         view.reload_shortcuts(cx);
         view.reload_ai(cx);
+        view.reload_skills(cx);
         view.reload_data(cx);
         view
     }
 
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.tab = tab;
+        if tab == SettingsTab::Ai {
+            self.reload_skills(cx);
+        }
         cx.notify();
     }
 
@@ -508,6 +564,10 @@ impl SettingsView {
 
     fn set_input(&self, input: &gpui_kit::Entity<InputState>, value: &str, _cx: &mut Context<Self>) {
         self.pending_inputs.borrow_mut().push((input.clone(), value.to_string()));
+    }
+
+    fn set_textarea(&self, area: &gpui_kit::Entity<TextareaState>, value: &str, _cx: &mut Context<Self>) {
+        self.pending_textareas.borrow_mut().push((area.clone(), value.to_string()));
     }
 
     fn input_value(&self, input: &gpui_kit::Entity<InputState>, cx: &App) -> String {
@@ -1084,6 +1144,56 @@ fn format_tokens(n: u32) -> String {
     }
 }
 
+// ============ 助手技能辅助（对齐 AssistantSkillsSettings.vue 的 splitList / joinList） ============
+
+/// 逗号分隔文本 → 列表（同时识别中文逗号，trim 并过滤空项）。
+fn skill_split_list(text: &str) -> Vec<String> {
+    text.split(|c| c == ',' || c == '，')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 技能字段（库内存 JSON 数组字符串，偶尔为 JSON 数组）→ 逗号分隔展示文本。
+fn skill_join_list(raw: &Value) -> String {
+    let arr: Vec<String> = match raw {
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                let t = s.trim();
+                if t.is_empty() { Vec::new() } else { vec![t.to_string()] }
+            }),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    arr.join(", ")
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// 列表行描述：优先 description，空则退回 prompt；折叠空白并截断，避免长提示词撑破行。
+fn skill_summary(description: &str, prompt: &str, max: usize) -> String {
+    let base = if description.trim().is_empty() { prompt.trim() } else { description.trim() };
+    let collapsed = base.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, max)
+}
+
 // CHUNK3
 
 enum DiskScanEvent {
@@ -1118,6 +1228,200 @@ impl SettingsView {
                             this.needs_dropdown_sync = true;
                         }
                         Err(e) => this.ai_status = format!("读取模型配置失败：{}", e),
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    // ============ 助手技能（core assistant_skills_ops 真实读写） ============
+
+    fn reload_skills(&mut self, cx: &mut Context<Self>) {
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            |core| async move { core.assistant_list_skills().await },
+            move |res, app| {
+                handle.update(app, |this, cx| {
+                    match res {
+                        Ok(v) => {
+                            this.skills = v.as_array().cloned().unwrap_or_default();
+                            this.skills_loaded = true;
+                        }
+                        Err(e) => {
+                            this.skills_loaded = true;
+                            this.skill_status = format!("读取技能失败：{}", e);
+                            this.status = this.skill_status.clone();
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    fn open_skill_form(&mut self, skill: Option<Value>, cx: &mut Context<Self>) {
+        self.skill_status.clear();
+        let is_edit = skill.is_some();
+        let s = skill.unwrap_or_else(|| json!({}));
+        self.skill_form_id = if is_edit {
+            s["id"].as_str().unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        self.skill_form_builtin = if is_edit { s["builtin"].as_bool().unwrap_or(false) } else { false };
+        self.skill_form_sort_order = s["sortOrder"].as_i64().unwrap_or(500);
+        self.skill_form_enabled = if is_edit { s["enabled"].as_bool().unwrap_or(true) } else { true };
+        let name = if is_edit { s["name"].as_str().unwrap_or("").to_string() } else { String::new() };
+        let id_input = if is_edit { s["id"].as_str().unwrap_or("").to_string() } else { String::new() };
+        let desc = if is_edit { s["description"].as_str().unwrap_or("").to_string() } else { String::new() };
+        let kw = if is_edit { skill_join_list(&s["keywords"]) } else { String::new() };
+        let tools = if is_edit { skill_join_list(&s["tools"]) } else { String::new() };
+        let guides = if is_edit { skill_join_list(&s["guideIds"]) } else { String::new() };
+        let prompt = if is_edit { s["prompt"].as_str().unwrap_or("").to_string() } else { String::new() };
+        // 全字段重置回填，避免上一次编辑的内容串到新建/另一条技能
+        self.set_input(&self.skill_form_name, &name, cx);
+        self.set_input(&self.skill_form_id_input, &id_input, cx);
+        self.set_input(&self.skill_form_desc, &desc, cx);
+        self.set_input(&self.skill_form_keywords, &kw, cx);
+        self.set_textarea(&self.skill_form_prompt, &prompt, cx);
+        self.set_input(&self.skill_form_tools, &tools, cx);
+        self.set_input(&self.skill_form_guides, &guides, cx);
+        self.skill_form_open = true;
+        cx.notify();
+    }
+
+    fn close_skill_form(&mut self, cx: &mut Context<Self>) {
+        self.skill_form_open = false;
+        self.skill_status.clear();
+        cx.notify();
+    }
+
+    fn save_skill_form(&mut self, cx: &mut Context<Self>) {
+        let name = self.input_value(&self.skill_form_name, cx).trim().to_string();
+        let prompt = self.skill_form_prompt.read(cx).value().to_string();
+        if name.is_empty() {
+            self.skill_status = "名称不能为空".into();
+            cx.notify();
+            return;
+        }
+        if prompt.trim().is_empty() {
+            self.skill_status = "提示词全文不能为空".into();
+            cx.notify();
+            return;
+        }
+        let id = self.input_value(&self.skill_form_id_input, cx).trim().to_string();
+        let description = self.input_value(&self.skill_form_desc, cx).trim().to_string();
+        let keywords = skill_split_list(&self.input_value(&self.skill_form_keywords, cx));
+        let tools: Vec<String> = skill_split_list(&self.input_value(&self.skill_form_tools, cx))
+            .into_iter()
+            .map(|t| t.to_lowercase())
+            .collect();
+        let guide_ids = skill_split_list(&self.input_value(&self.skill_form_guides, cx));
+        let payload = json!({
+            "id": id,
+            "name": name,
+            "description": description,
+            "keywords": serde_json::to_string(&keywords).unwrap_or_else(|_| "[]".to_string()),
+            "tools": serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string()),
+            "guideIds": serde_json::to_string(&guide_ids).unwrap_or_else(|_| "[]".to_string()),
+            "prompt": prompt,
+            "enabled": self.skill_form_enabled,
+            "sortOrder": self.skill_form_sort_order,
+        });
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move { core.assistant_save_skill(payload).await },
+            move |res, app| {
+                handle.update(app, |this, cx| {
+                    match res {
+                        Ok(_) => {
+                            this.skill_form_open = false;
+                            this.skill_status.clear();
+                            this.status = "技能已保存".into();
+                            this.reload_skills(cx);
+                        }
+                        Err(e) => this.skill_status = e,
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    /// 启停必须走独立命令 assistant_set_skill_enabled：不得调用 save_skill，
+    /// 否则内置技能会被清零 builtinVersion 标记为「用户已改动」，阻断后续文案升级。
+    fn toggle_skill(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move { core.assistant_set_skill_enabled(&id, enabled).await },
+            move |res, app| {
+                handle.update(app, |this, cx| {
+                    match res {
+                        Ok(_) => {
+                            this.status = if enabled { "技能已启用".into() } else { "技能已停用".into() };
+                        }
+                        Err(e) => this.status = format!("操作失败：{}", e),
+                    }
+                    this.reload_skills(cx);
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    fn ask_delete_skill(&mut self, id: String, name: String, builtin: bool, cx: &mut Context<Self>) {
+        self.skill_delete_confirm = Some((id, name, builtin));
+        cx.notify();
+    }
+
+    fn confirm_delete_skill(&mut self, cx: &mut Context<Self>) {
+        let Some((id, _, _)) = self.skill_delete_confirm.take() else { return; };
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move { core.assistant_delete_skill(&id).await },
+            move |res, app| {
+                handle.update(app, |this, cx| {
+                    match res {
+                        Ok(_) => this.status = "已删除".into(),
+                        Err(e) => this.status = format!("删除失败：{}", e),
+                    }
+                    this.reload_skills(cx);
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    fn ask_reset_builtin_skills(&mut self, cx: &mut Context<Self>) {
+        self.skill_reset_confirm = true;
+        cx.notify();
+    }
+
+    fn confirm_reset_builtin_skills(&mut self, cx: &mut Context<Self>) {
+        self.skill_reset_confirm = false;
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move { core.assistant_reset_builtin_skills().await },
+            move |res, app| {
+                handle.update(app, |this, cx| {
+                    match res {
+                        Ok(v) => {
+                            this.skills = v.as_array().cloned().unwrap_or_default();
+                            this.skills_loaded = true;
+                            this.status = "已恢复默认技能（仅重置内置技能，用户自建技能不受影响）".into();
+                        }
+                        Err(e) => this.status = format!("恢复失败：{}", e),
                     }
                     cx.notify();
                 });
@@ -1429,8 +1733,13 @@ impl SettingsView {
     }
 
     fn save_auto_backup(&mut self, cx: &mut Context<Self>) {
-        let time = self.input_value(&self.auto_backup_time, cx).trim().to_string();
         let path = self.input_value(&self.auto_backup_path, cx).trim().to_string();
+        self.save_auto_backup_with_path(path, cx);
+    }
+
+    fn save_auto_backup_with_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let time = self.input_value(&self.auto_backup_time, cx).trim().to_string();
+        let path = path.trim().to_string();
         let enabled = if self.auto_backup_enabled { "true" } else { "false" }.to_string();
         let freq = self.auto_backup_freq.clone();
         let time = if time.is_empty() { "03:00".into() } else { time };
@@ -1756,6 +2065,10 @@ impl Render for SettingsView {
         for (input, value) in pending_pairs {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
+        let pending_areas = self.pending_textareas.borrow_mut().split_off(0);
+        for (area, value) in pending_areas {
+            area.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
         let this = cx.entity().clone();
         let status = self.status.clone();
         let tab = self.tab;
@@ -1828,13 +2141,18 @@ impl Render for SettingsView {
             .size_full()
             .relative()
             .bg(page_bg())
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
-            .child(header)
-            .child(tabs_bar)
-            .child(panel)
-            .child(Label::new(status).text_xs().text_color(muted_c()).id("settings-status"))
+            .child(
+                v_flex()
+                    .id("settings-scroll")
+                    .size_full()
+                    .p_4()
+                    .gap_3()
+                    .overflow_y_scrollbar()
+                    .child(header)
+                    .child(tabs_bar)
+                    .child(panel)
+                    .child(Label::new(status).text_xs().text_color(muted_c()).id("settings-status")),
+            )
             .children(self.render_modals(&this, cx))
     }
 }
@@ -2431,7 +2749,7 @@ impl SettingsView {
 // CHUNK6
 
 impl SettingsView {
-    fn render_ai(&self, this: &gpui_kit::Entity<Self>, _cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn render_ai(&self, this: &gpui_kit::Entity<Self>, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let active_detail = self.ai_active.as_ref().and_then(|(pid, mid)| {
             let p = self.ai_providers.iter().find(|p| p["id"].as_str() == Some(pid.as_str()))?;
             let m = p["models"].as_array()?.iter().find(|m| m["id"].as_str() == Some(mid.as_str()))?;
@@ -2708,6 +3026,9 @@ impl SettingsView {
                 ),
         );
 
+        // 助手技能（对齐原版 AiModelSettings.vue 末尾的 AssistantSkillsSettings）
+        panel = panel.child(self.render_skills_section(this, cx));
+
         panel.into_any_element()
     }
 }
@@ -2785,7 +3106,10 @@ impl SettingsView {
                 .child(
                     h_flex().gap_2().items_center()
                         .child(Label::new("自动备份目录").text_xs().text_color(muted_c()).id("settings-auto-backup-path-label"))
-                        .child(Input::new(&self.auto_backup_path).flex_1()),
+                        .child(Input::new(&self.auto_backup_path).flex_1())
+                        .child(secondary_btn("settings-auto-backup-pick").xsmall().label("选择").on_click(cx.listener(|v, _, _, cx| {
+                            v.open_path_picker("auto", true, &[], "选择自动备份目录", cx);
+                        }))),
                 ),
         );
 
@@ -3286,6 +3610,375 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn render_skills_section(&self, this: &gpui_kit::Entity<Self>, _cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let h_reset = this.clone();
+        let h_add = this.clone();
+        let mut list = v_flex().id("ai-skills-list").gap_2();
+        if !self.skills_loaded {
+            list = list.child(
+                Label::new("正在加载技能…")
+                    .text_sm()
+                    .text_color(muted_c())
+                    .id("ai-skills-loading"),
+            );
+        } else if self.skills.is_empty() {
+            list = list.child(
+                Label::new("还没有技能，点「恢复默认」找回内置技能。")
+                    .text_sm()
+                    .text_color(muted_c())
+                    .id("ai-skills-empty"),
+            );
+        } else {
+            for (i, s) in self.skills.iter().enumerate() {
+                let sid = s["id"].as_str().unwrap_or("").to_string();
+                let sname = s["name"].as_str().unwrap_or("").to_string();
+                let sdesc = s["description"].as_str().unwrap_or("");
+                let sprompt = s["prompt"].as_str().unwrap_or("");
+                let skw = skill_join_list(&s["keywords"]);
+                let sbuiltin = s["builtin"].as_bool().unwrap_or(false);
+                let senabled = s["enabled"].as_bool().unwrap_or(true);
+                let summary = skill_summary(sdesc, sprompt, 160);
+                let kw_display = if skw.is_empty() { "（无）".to_string() } else { skw };
+                let h_toggle = this.clone();
+                let h_edit = this.clone();
+                let h_del = this.clone();
+                let sid_toggle = sid.clone();
+                let s_edit = s.clone();
+                let sid_del = sid.clone();
+                let sname_del = sname.clone();
+                let mut row = h_flex()
+                    .id(ElementId::Name(format!("ai-skill-row-{}", i).into()))
+                    .gap_3()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border_c())
+                    .bg(page_bg())
+                    .child(
+                        Switch::new(ElementId::Name(format!("ai-skill-toggle-{}", i).into()))
+                            .checked(senabled)
+                            .on_click(move |checked, _, app| {
+                                let c = *checked;
+                                let id = sid_toggle.clone();
+                                let _ = h_toggle.update(app, |v, cx| v.toggle_skill(id, c, cx));
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        Label::new(sname.clone())
+                                            .text_sm()
+                                            .text_color(text_c())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .id(ElementId::Name(format!("ai-skill-name-{}", i).into())),
+                                    )
+                                    .child(
+                                        Label::new(sid.clone())
+                                            .text_xs()
+                                            .text_color(muted_c())
+                                            .font_family("monospace")
+                                            .id(ElementId::Name(format!("ai-skill-id-{}", i).into())),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(999.))
+                                            .border_1()
+                                            .border_color(if sbuiltin { tinted(primary_hex(), 0.35) } else { border_c() })
+                                            .bg(if sbuiltin { tinted(primary_hex(), 0.12) } else { super::ui_style::surface_alt_c() })
+                                            .child(
+                                                Label::new(if sbuiltin { "内置" } else { "自定义" })
+                                                    .text_xs()
+                                                    .text_color(if sbuiltin { primary_c() } else { muted_c() })
+                                                    .id(ElementId::Name(format!("ai-skill-badge-{}", i).into())),
+                                            ),
+                                    )
+                                    .when(!senabled, |r| {
+                                        r.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(999.))
+                                                .bg(tinted(0x8b99ad, 0.18))
+                                                .child(
+                                                    Label::new("已停用")
+                                                        .text_xs()
+                                                        .text_color(muted_c())
+                                                        .id(ElementId::Name(format!("ai-skill-off-{}", i).into())),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Label::new(summary)
+                                    .text_xs()
+                                    .text_color(muted_c())
+                                    .id(ElementId::Name(format!("ai-skill-desc-{}", i).into())),
+                            )
+                            .child(
+                                Label::new(format!("关键词：{}", kw_display))
+                                    .text_xs()
+                                    .text_color(muted_c())
+                                    .id(ElementId::Name(format!("ai-skill-keywords-{}", i).into())),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                secondary_btn(ElementId::Name(format!("ai-skill-edit-{}", i).into()))
+                                    .xsmall()
+                                    .label("编辑")
+                                    .on_click(move |_, _, app| {
+                                        let val = s_edit.clone();
+                                        let _ = h_edit.update(app, |v, cx| v.open_skill_form(Some(val), cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("ai-skill-del-{}", i).into()))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("删除")
+                                    .text_color(error_c())
+                                    .on_click(move |_, _, app| {
+                                        let id = sid_del.clone();
+                                        let nm = sname_del.clone();
+                                        let _ = h_del.update(app, |v, cx| v.ask_delete_skill(id, nm, sbuiltin, cx));
+                                    }),
+                            ),
+                    );
+                list = list.child(row);
+            }
+        }
+        card("settings-ai-skills")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(svg_icon(ICON_SKILLS, 16., text_c()))
+                            .child(
+                                Label::new("助手技能")
+                                    .text_base()
+                                    .text_color(text_c())
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .id("ai-skills-title"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                secondary_btn("ai-skills-reset")
+                                    .xsmall()
+                                    .label("恢复默认")
+                                    .on_click(move |_, _, app| {
+                                        let _ = h_reset.update(app, |v, cx| v.ask_reset_builtin_skills(cx));
+                                    }),
+                            )
+                            .child(
+                                primary_btn("ai-skills-add")
+                                    .xsmall()
+                                    .label("+ 新增技能")
+                                    .on_click(move |_, _, app| {
+                                        let _ = h_add.update(app, |v, cx| v.open_skill_form(None, cx));
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                Label::new("技能 = 按功能拆分的提示词指导。助手每轮会按用户话题自动加载命中的技能（其余只留目录，模型可用 load_skill 主动拉取）。改文案立即生效，无需重启。")
+                    .text_sm()
+                    .text_color(muted_c())
+                    .id("ai-skills-desc"),
+            )
+            .when(!self.skill_status.is_empty() && !self.skill_form_open, |c| {
+                c.child(
+                    Label::new(self.skill_status.clone())
+                        .text_xs()
+                        .text_color(error_c())
+                        .id("ai-skills-status"),
+                )
+            })
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_skill_form_modal(&self, this: &gpui_kit::Entity<Self>, _cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if !self.skill_form_open {
+            return None;
+        }
+        let editing_existing = !self.skill_form_id.is_empty();
+        let h_close = this.clone();
+        let h_cancel = this.clone();
+        let h_save = this.clone();
+        let header = super::ui_style::modal_header(
+            Label::new(if editing_existing { "编辑技能" } else { "新增技能" })
+                .text_lg()
+                .text_color(text_c())
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .id("skill-form-title"),
+            super::ui_style::modal_close_btn("skill-form-close").on_click(move |_, _, app| {
+                let _ = h_close.update(app, |v, cx| v.close_skill_form(cx));
+            }),
+        );
+        let body = v_flex()
+            .id("skill-form-body")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .px(px(24.))
+            .py(px(16.))
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(Label::new("名称 *").text_xs().text_color(muted_c()).id("skill-form-name-label"))
+                            .child(Input::new(&self.skill_form_name).id("skill-form-name").w_full()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(Label::new("ID（留空自动生成）").text_xs().text_color(muted_c()).id("skill-form-id-label"))
+                            .child(
+                                Input::new(&self.skill_form_id_input)
+                                    .id("skill-form-id")
+                                    .w_full()
+                                    .font_family("monospace")
+                                    .disabled(self.skill_form_builtin),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Label::new("描述（目录里展示的一句话）").text_xs().text_color(muted_c()).id("skill-form-desc-label"))
+                    .child(Input::new(&self.skill_form_desc).id("skill-form-desc").w_full()),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Label::new("触发关键词（逗号分隔，命中即自动注入；不区分大小写）").text_xs().text_color(muted_c()).id("skill-form-keywords-label"))
+                    .child(Input::new(&self.skill_form_keywords).id("skill-form-keywords").w_full().font_family("monospace")),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Label::new("提示词全文 *（注入系统提示词的操作指导）").text_xs().text_color(muted_c()).id("skill-form-prompt-label"))
+                    .child(
+                        Textarea::new(&self.skill_form_prompt)
+                            .w_full()
+                            .h(px(220.))
+                            .font_family("monospace"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(Label::new("关联工具（逗号分隔，仅提示用）").text_xs().text_color(muted_c()).id("skill-form-tools-label"))
+                            .child(Input::new(&self.skill_form_tools).id("skill-form-tools").w_full().font_family("monospace")),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(Label::new("关联知识条目 id（load_skill 时附带正文）").text_xs().text_color(muted_c()).id("skill-form-guides-label"))
+                            .child(Input::new(&self.skill_form_guides).id("skill-form-guides").w_full().font_family("monospace")),
+                    ),
+            )
+            .child({
+                let h_enabled = this.clone();
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Switch::new("skill-form-enabled")
+                            .checked(self.skill_form_enabled)
+                            .on_click(move |checked, _, app| {
+                                let c = *checked;
+                                let _ = h_enabled.update(app, |v, cx| {
+                                    v.skill_form_enabled = c;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(Label::new("启用").text_xs().text_color(text_c()).id("skill-form-enabled-label"))
+            });
+        let form = super::ui_style::modal_card("skill-form-modal")
+            .w(px(640.))
+            .max_h(px(760.))
+            .child(header)
+            .child(body)
+            .child(super::ui_style::modal_footer(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_end()
+                    .when(!self.skill_status.is_empty(), |r| {
+                        r.child(
+                            Label::new(self.skill_status.clone())
+                                .text_xs()
+                                .text_color(error_c())
+                                .id("skill-form-status"),
+                        )
+                    })
+                    .child(
+                        secondary_btn("skill-form-cancel")
+                            .label("取消")
+                            .on_click(move |_, _, app| {
+                                let _ = h_cancel.update(app, |v, cx| v.close_skill_form(cx));
+                            }),
+                    )
+                    .child(
+                        primary_btn("skill-form-save")
+                            .label("保存")
+                            .on_click(move |_, _, app| {
+                                let _ = h_save.update(app, |v, cx| v.save_skill_form(cx));
+                            }),
+                    ),
+            ));
+        Some(super::ui_style::modal_overlay("skill-form-overlay", form).into_any_element())
+    }
+
     fn render_ai_form_modal(&self, this: &gpui_kit::Entity<Self>, _cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         if !self.ai_form_open {
             return None;
@@ -3618,7 +4311,11 @@ impl SettingsView {
                             .child(
                                 v_flex().gap_1()
                                     .child(Label::new("备份文件路径（.stbackup）").text_xs().text_color(muted_c()).id("settings-backup-import-path-label"))
-                                    .child(Input::new(&self.backup_import_path).id("settings-backup-import-path").w_full()),
+                                    .child(h_flex().gap_2().items_center()
+                                        .child(Input::new(&self.backup_import_path).id("settings-backup-import-path").flex_1())
+                                        .child(secondary_btn("settings-backup-import-pick").xsmall().label("选择文件").on_click(cx.listener(|v, _, _, cx| {
+                                            v.open_path_picker("import", false, &["stbackup"], "选择备份文件 (.stbackup)", cx);
+                                        })))),
                             )
                             .child(
                                 v_flex().gap_1()
@@ -3678,11 +4375,120 @@ impl SettingsView {
             );
         }
 
+        if let Some((del_id, del_name, del_builtin)) = self.skill_delete_confirm.clone() {
+            let _ = del_id;
+            let h_ok = this.clone();
+            let h_cancel = this.clone();
+            let h_close = this.clone();
+            let msg = if del_builtin {
+                format!("确定删除技能「{}」吗？内置技能删除后可用「恢复默认」找回。", del_name)
+            } else {
+                format!("确定删除技能「{}」吗？", del_name)
+            };
+            modals.push(
+                super::ui_style::modal_overlay(
+                    "skill-delete-overlay",
+                    super::ui_style::modal_card("skill-delete-modal").w(px(440.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("删除技能").id("skill-delete-title"),
+                            super::ui_style::modal_close_btn("skill-delete-x").on_click(move |_, _, app| {
+                                let _ = h_close.update(app, |v, cx| { v.skill_delete_confirm = None; cx.notify(); });
+                            }),
+                        ))
+                        .child(div().px(px(24.)).py(px(18.))
+                            .child(Label::new(msg).text_sm().text_color(text_c()).id("skill-delete-msg")))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).justify_end()
+                                .child(secondary_btn("skill-delete-cancel").label("取消").on_click(move |_, _, app| {
+                                    let _ = h_cancel.update(app, |v, cx| { v.skill_delete_confirm = None; cx.notify(); });
+                                }))
+                                .child(danger_btn("skill-delete-ok").label("删除").on_click(move |_, _, app| {
+                                    let _ = h_ok.update(app, |v, cx| v.confirm_delete_skill(cx));
+                                })),
+                        )),
+                ).into_any_element(),
+            );
+        }
+
+        if self.skill_reset_confirm {
+            let h_ok = this.clone();
+            let h_cancel = this.clone();
+            let h_close = this.clone();
+            modals.push(
+                super::ui_style::modal_overlay(
+                    "skill-reset-overlay",
+                    super::ui_style::modal_card("skill-reset-modal").w(px(460.))
+                        .child(super::ui_style::modal_header(
+                            super::ui_style::modal_title("恢复默认技能").id("skill-reset-title"),
+                            super::ui_style::modal_close_btn("skill-reset-x").on_click(move |_, _, app| {
+                                let _ = h_close.update(app, |v, cx| { v.skill_reset_confirm = false; cx.notify(); });
+                            }),
+                        ))
+                        .child(div().px(px(24.)).py(px(18.)).flex().flex_col().gap_2()
+                            .child(Label::new("恢复全部内置技能的默认文案？你自己写的技能不受影响。")
+                                .text_sm().text_color(text_c()).id("skill-reset-msg"))
+                            .child(Label::new("内置技能的停用状态也会被清除；用户自建技能保持不变。")
+                                .text_xs().text_color(muted_c()).id("skill-reset-hint")))
+                        .child(super::ui_style::modal_footer(
+                            h_flex().gap(px(8.)).justify_end()
+                                .child(secondary_btn("skill-reset-cancel").label("取消").on_click(move |_, _, app| {
+                                    let _ = h_cancel.update(app, |v, cx| { v.skill_reset_confirm = false; cx.notify(); });
+                                }))
+                                .child(primary_btn("skill-reset-ok").label("确认恢复").on_click(move |_, _, app| {
+                                    let _ = h_ok.update(app, |v, cx| v.confirm_reset_builtin_skills(cx));
+                                })),
+                        )),
+                ).into_any_element(),
+            );
+        }
+
+        if let Some(skill_modal) = self.render_skill_form_modal(this, cx) {
+            modals.push(skill_modal);
+        }
+
         if let Some(ai_modal) = self.render_ai_form_modal(this, cx) {
             modals.push(ai_modal);
         }
-        let _ = cx;
+        if let Some(m) = render_file_picker(&self.picker, cx) {
+            modals.push(m);
+        }
         modals
+    }
+}
+
+impl SettingsView {
+    fn open_path_picker(&mut self, target: &'static str, directories: bool, filters: &[&str], title: &'static str, cx: &mut Context<Self>) {
+        let existing = match target {
+            "import" => self.backup_import_path.read(cx).value().to_string(),
+            "auto" => self.auto_backup_path.read(cx).value().to_string(),
+            _ => String::new(),
+        };
+        self.picker_target = Some(target.to_string());
+        self.picker.open(title, directories, filters, &existing);
+        cx.notify();
+    }
+}
+
+impl FilePickerHost for SettingsView {
+    fn picker_mut(&mut self) -> &mut FilePickerState {
+        &mut self.picker
+    }
+
+    fn apply_file_picked(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let p = path.to_string_lossy().to_string();
+        match self.picker_target.take().as_deref() {
+            Some("import") => {
+                self.set_input(&self.backup_import_path, &p, cx);
+                self.backup_export_status = format!("已选择备份文件: {}", p);
+                self.status = self.backup_export_status.clone();
+            }
+            Some("auto") => {
+                self.set_input(&self.auto_backup_path, &p, cx);
+                self.save_auto_backup_with_path(p, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 }
 
@@ -3725,5 +4531,25 @@ mod settings_tests {
         assert_eq!(format_tokens(1_048_576), "1.0M");
         assert_eq!(format_tokens(131_072), "128K");
         assert_eq!(format_tokens(512), "512");
+    }
+
+    #[test]
+    fn skill_helpers_match_original_list_semantics() {
+        assert_eq!(
+            skill_split_list("部署配置, maven，产物 , "),
+            vec!["部署配置".to_string(), "maven".to_string(), "产物".to_string()]
+        );
+        assert!(skill_split_list("  ").is_empty());
+        assert_eq!(skill_join_list(&json!("[\"a\",\"b\"]")), "a, b");
+        assert_eq!(skill_join_list(&json!(["x", "y"])), "x, y");
+        assert_eq!(skill_join_list(&json!("")), "");
+        assert_eq!(skill_join_list(&Value::Null), "");
+    }
+
+    #[test]
+    fn skill_summary_truncates_and_falls_back_to_prompt() {
+        assert_eq!(skill_summary("描述", "提示词", 10), "描述");
+        assert_eq!(skill_summary("", "a\nb  c", 10), "a b c");
+        assert_eq!(skill_summary("", "abcdefghijkl", 5), "abcde…");
     }
 }

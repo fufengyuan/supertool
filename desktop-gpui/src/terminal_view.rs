@@ -2,6 +2,7 @@
 
 use gpui_kit::component::button::Button;
 use super::bridge::CoreBridge;
+use super::file_picker::FilePickerState;
 use super::sftp_helper::SftpEntry;
 use super::shell::CloseActiveTerminal;
 use super::terminal_search::SearchMatch;
@@ -243,6 +244,9 @@ pub struct TerminalView {
     demo_mode: bool,
     demo_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DemoStep>>,
     needs_focus: bool,
+    pub(super) picker: FilePickerState,
+    pub(super) picker_for_dir: bool,
+    pub(super) pending_inputs: std::cell::RefCell<Vec<(gpui_kit::Entity<InputState>, String)>>,
 }
 
 impl TerminalView {
@@ -304,6 +308,9 @@ impl TerminalView {
                 || std::env::var("SUPERTOOL_LITE_M6_DEMO").is_ok(),
             demo_rx: None,
             needs_focus: true,
+            picker: FilePickerState::new("term-fp"),
+            picker_for_dir: false,
+            pending_inputs: std::cell::RefCell::new(Vec::new()),
         };
         view.connect(cx);
         // 尺寸变更任务：canvas prepaint 发送新行列，下一帧统一应用，避免 prepaint 重入
@@ -606,6 +613,14 @@ impl Render for TerminalView {
         init(&mut self.search_input, "搜索回滚内容…", cx);
         init(&mut self.snippet_input, "自定义命令片段", cx);
         init(&mut self.rename_input, "终端标签名称", cx);
+        if !self.pending_inputs.borrow().is_empty() {
+            let pairs = std::mem::take(&mut *self.pending_inputs.borrow_mut());
+            cx.defer_in(window, move |_v, win, app| {
+                for (e, val) in pairs {
+                    e.update(app, |s, cx| s.set_value(val.clone(), win, cx));
+                }
+            });
+        }
         if self.needs_focus {
             self.needs_focus = false;
             cx.defer_in(window, |this, window, cx| {
@@ -643,7 +658,7 @@ impl Render for TerminalView {
         let size_tx = self.size_tx.clone();
         let _view_handle = cx.entity().clone();
 
-        div()
+        let root = div()
             .size_full()
             .flex()
             .flex_col()
@@ -875,7 +890,12 @@ impl Render for TerminalView {
                         )
                         .size_full(),
                     ),
-            )
+            );
+        let mut root = root;
+        if let Some(modal) = super::file_picker::render_file_picker(&self.picker, cx) {
+            root = root.child(modal);
+        }
+        root
     }
 }
 

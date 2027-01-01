@@ -147,64 +147,238 @@ pub(crate) fn quote_ident(name: &str, db_type: &str) -> String {
     }
 }
 
-/// Group SHOW INDEX rows into { name, unique, columns } objects
-/// MySQL SHOW INDEX returns: Key_name, Column_name, Non_unique, Seq_in_index
+fn index_name_of(row: &serde_json::Value) -> String {
+    row.get("Key_name")
+        .or_else(|| row.get("index_name"))
+        .or_else(|| row.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn index_unique_of(row: &serde_json::Value) -> bool {
+    if let Some(v) = row.get("Non_unique") {
+        return v.as_i64().map(|n| n == 0).unwrap_or(false);
+    }
+    for key in ["is_unique", "isUnique", "unique"] {
+        if let Some(v) = row.get(key) {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+            if let Some(n) = v.as_i64() {
+                return n != 0;
+            }
+        }
+    }
+    false
+}
+
+fn columns_from_index_row(row: &serde_json::Value) -> String {
+    for key in ["columns", "column_names"] {
+        if let Some(v) = row.get(key) {
+            if let Some(arr) = v.as_array() {
+                let cols: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                return cols.join(",");
+            }
+            if let Some(s) = v.as_str() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Group index metadata from MySQL SHOW INDEX / PG pg_index / SQLite PRAGMA index_list
+/// into `{ name, unique, columns }` objects.
 pub(crate) fn group_indexes(
     indexes: &[serde_json::Value],
 ) -> std::collections::HashMap<String, serde_json::Value> {
     let mut map: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     for idx in indexes {
-        let name = idx
-            .get("Key_name")
-            .or_else(|| idx.get("index_name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        map.entry(name).or_default().push(idx.clone());
+        let name = index_name_of(idx);
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_lowercase();
+        if !map.contains_key(&key) {
+            order.push(key.clone());
+        }
+        map.entry(key).or_default().push(idx.clone());
     }
 
     let mut result = std::collections::HashMap::new();
-    for (name, rows) in map {
-        let key = name.to_lowercase();
+    for key in order {
+        let rows = map.remove(&key).unwrap_or_default();
         if rows.is_empty() {
             continue;
         }
         let first = &rows[0];
-        let non_unique = first
-            .get("Non_unique")
-            .or_else(|| first.get("is_unique"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
-        let is_unique = non_unique == 0;
-        // Collect columns sorted by Seq_in_index
+        let name = index_name_of(first);
+        let is_unique = index_unique_of(first);
+        // MySQL returns one row per column with Seq_in_index; PG/SQLite return one
+        // row per index with a columns array (or comma string).
         let mut col_rows: Vec<(i64, String)> = rows
             .iter()
             .filter_map(|r| {
-                let seq = r.get("Seq_in_index").and_then(|v| v.as_i64()).unwrap_or(1);
                 let col = r
                     .get("Column_name")
-                    .or_else(|| r.get("column_names"))
+                    .or_else(|| r.get("column_name"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Some((seq, col))
+                    .map(str::to_string);
+                col.map(|c| {
+                    (
+                        r.get("Seq_in_index").and_then(|v| v.as_i64()).unwrap_or(1),
+                        c,
+                    )
+                })
             })
             .collect();
-        col_rows.sort_by_key(|(seq, _)| *seq);
-        let columns: Vec<String> = col_rows.into_iter().map(|(_, c)| c).collect();
-        let col_str = columns.join(",");
+        let col_str = if !col_rows.is_empty() {
+            col_rows.sort_by_key(|(seq, _)| *seq);
+            col_rows
+                .into_iter()
+                .map(|(_, c)| c)
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            columns_from_index_row(first)
+        };
+        let is_primary = first
+            .get("is_primary")
+            .or_else(|| first.get("isPrimary"))
+            .map(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_i64().map(|n| n != 0))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
 
         result.insert(
             key,
             serde_json::json!({
                 "name": name,
                 "unique": is_unique,
-                "columns": col_str
+                "columns": col_str,
+                "primary": is_primary
             }),
         );
     }
     result
+}
+
+fn split_index_columns(cols: &str) -> Vec<String> {
+    cols.split(',')
+        .map(|s| s.trim().trim_matches('`').trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn create_index_sql(
+    name: &str,
+    table: &str,
+    cols: &str,
+    unique: bool,
+    db_type: &str,
+) -> String {
+    let col_list = split_index_columns(cols)
+        .iter()
+        .map(|c| quote_ident(c, db_type))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE {}INDEX {} ON {} ({});",
+        if unique { "UNIQUE " } else { "" },
+        quote_ident(name, db_type),
+        quote_ident(table, db_type),
+        col_list
+    )
+}
+
+pub(crate) fn drop_index_sql(name: &str, table: &str, db_type: &str) -> String {
+    match db_type {
+        "mysql" => format!(
+            "DROP INDEX {} ON {};",
+            quote_ident(name, "mysql"),
+            quote_ident(table, "mysql")
+        ),
+        _ => format!("DROP INDEX IF EXISTS {};", quote_ident(name, db_type)),
+    }
+}
+
+/// SQLite 不支持 ALTER COLUMN；用「重命名旧表 → 按源结构建新表 → 拷贝共有列 → 删旧表 →
+/// 重建源索引」在单事务内完成表重建，使类型/NULL/默认值差异真实落到目标库。
+pub(crate) fn sqlite_rebuild_table_sql(
+    table: &str,
+    src_cols: &[serde_json::Value],
+    src_indexes: &[serde_json::Value],
+    tgt_cols: &[serde_json::Value],
+) -> String {
+    let safe: String = table
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let tmp = format!("__lite_sync_old_{}", safe);
+    let create = generate_create_table_sql_with_type(table, src_cols, "sqlite");
+    let tgt_lower: std::collections::HashSet<String> = tgt_cols
+        .iter()
+        .filter_map(|c| {
+            c.get("COLUMN_NAME")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_lowercase())
+        })
+        .collect();
+    let copy_cols: Vec<String> = src_cols
+        .iter()
+        .filter_map(|c| c.get("COLUMN_NAME").and_then(|v| v.as_str()))
+        .filter(|n| tgt_lower.contains(&n.to_lowercase()))
+        .map(|n| quote_ident(n, "sqlite"))
+        .collect();
+
+    let mut parts: Vec<String> = vec![
+        format!("DROP TABLE IF EXISTS {};", quote_ident(&tmp, "sqlite")),
+        format!(
+            "ALTER TABLE {} RENAME TO {};",
+            quote_ident(table, "sqlite"),
+            quote_ident(&tmp, "sqlite")
+        ),
+        format!("{};", create.trim_end_matches(';').trim_end_matches('\n')),
+    ];
+    if !copy_cols.is_empty() {
+        let list = copy_cols.join(", ");
+        parts.push(format!(
+            "INSERT INTO {} ({}) SELECT {} FROM {};",
+            quote_ident(table, "sqlite"),
+            list,
+            list,
+            quote_ident(&tmp, "sqlite")
+        ));
+    }
+    parts.push(format!("DROP TABLE {};", quote_ident(&tmp, "sqlite")));
+    let grouped = group_indexes(src_indexes);
+    let mut idx_list: Vec<(String, serde_json::Value)> = grouped.into_iter().collect();
+    idx_list.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, idx) in idx_list {
+        let name = idx.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() || name.to_lowercase().starts_with("sqlite_autoindex_") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("PRIMARY") {
+            continue;
+        }
+        let cols = idx.get("columns").and_then(|v| v.as_str()).unwrap_or("");
+        if cols.is_empty() {
+            continue;
+        }
+        let unique = idx.get("unique").and_then(|v| v.as_bool()).unwrap_or(false);
+        parts.push(create_index_sql(name, table, cols, unique, "sqlite"));
+    }
+    parts.join("\n")
 }
 
 /// Extract primary key column names from information_schema columns (COLUMN_KEY = 'PRI')
@@ -251,10 +425,11 @@ pub(crate) fn generate_create_table_sql_with_type(
             .get("COLUMN_NAME")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        let col_type = col
+        let raw_type = col
             .get("COLUMN_TYPE")
             .and_then(|v| v.as_str())
             .unwrap_or("TEXT");
+        let col_type = if raw_type.trim().is_empty() { "TEXT" } else { raw_type };
         let nullable = col
             .get("IS_NULLABLE")
             .and_then(|v| v.as_str())
@@ -333,10 +508,11 @@ pub(crate) fn build_col_def_from_info(col: &serde_json::Value, db_type: &str) ->
         .get("COLUMN_NAME")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
-    let col_type = col
+    let raw_type = col
         .get("COLUMN_TYPE")
         .and_then(|v| v.as_str())
         .unwrap_or("TEXT");
+    let col_type = if raw_type.trim().is_empty() { "TEXT" } else { raw_type };
     let nullable = col
         .get("IS_NULLABLE")
         .and_then(|v| v.as_str())
@@ -1531,7 +1707,32 @@ pub async fn db_compare_structures(
                         .and_then(|r| r.as_array())
                         .cloned()
                         .unwrap_or_default();
-                    generate_create_table_sql(t, &cols)
+                    let mut sql = generate_create_table_sql_with_type(t, &cols, &db_type);
+                    let idxs = v
+                        .get("indexes")
+                        .and_then(|r| r.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let grouped = group_indexes(&idxs);
+                    let mut list: Vec<(String, serde_json::Value)> = grouped.into_iter().collect();
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, idx) in list {
+                        let name = idx.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name.is_empty()
+                            || name.eq_ignore_ascii_case("PRIMARY")
+                            || name.to_lowercase().starts_with("sqlite_autoindex_")
+                        {
+                            continue;
+                        }
+                        let cols_str = idx.get("columns").and_then(|v| v.as_str()).unwrap_or("");
+                        if cols_str.is_empty() {
+                            continue;
+                        }
+                        let unique = idx.get("unique").and_then(|v| v.as_bool()).unwrap_or(false);
+                        sql.push_str("\n");
+                        sql.push_str(&create_index_sql(name, t, cols_str, unique, &db_type));
+                    }
+                    sql
                 }
                 Err(_) => format!("-- Failed to get structure for table '{}'", t),
             };
@@ -1592,6 +1793,17 @@ pub async fn db_compare_structures(
             .cloned()
             .unwrap_or_default();
 
+        let src_idxs = src_resp
+            .and_then(|v| v.get("indexes"))
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let tgt_idxs = tgt_resp
+            .and_then(|v| v.get("indexes"))
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+
         // Build column maps: lowercase name -> (actual name, column info) — case-insensitive matching
         let src_map: std::collections::HashMap<String, (String, serde_json::Value)> = src_cols
             .iter()
@@ -1638,6 +1850,8 @@ pub async fn db_compare_structures(
         }
 
         // Columns in both — compare attributes (case-insensitive)
+        let sqlite_rebuild_sql = sqlite_rebuild_table_sql(tgt_table, &src_cols, &src_idxs, &tgt_cols);
+        let mut sqlite_rebuild_used = false;
         for (key, (name, src_col)) in &src_map {
             if let Some((_, tgt_col)) = tgt_map.get(key) {
                 let src_type = src_col
@@ -1693,85 +1907,96 @@ pub async fn db_compare_structures(
                 }
 
                 if !changes.is_empty() {
-                    let col_def = build_col_def_from_info(src_col, &db_type);
+                    let sql = if db_type == "sqlite" {
+                        if !sqlite_rebuild_used {
+                            sqlite_rebuild_used = true;
+                            sqlite_rebuild_sql.clone()
+                        } else {
+                            format!(
+                                "-- Column '{}' 的修改已包含在表 {} 的重建语句中",
+                                name, tgt_table
+                            )
+                        }
+                    } else {
+                        let col_def = build_col_def_from_info(src_col, &db_type);
+                        format!(
+                            "ALTER TABLE {} MODIFY COLUMN {};",
+                            quote_ident(tgt_table, &db_type),
+                            col_def
+                        )
+                    };
                     diffs.push(serde_json::json!({
                         "tableName": tgt_table,
                         "diffType": "column_modified",
                         "columnName": name,
                         "sourceValue": src_col,
                         "targetValue": tgt_col,
-                        "sql": format!("ALTER TABLE {} MODIFY COLUMN {};", quote_ident(tgt_table, &db_type), col_def)
+                        "sql": sql
                     }));
                 }
             }
         }
 
         // === Compare indexes (case-insensitive, skip PRIMARY) ===
-        let src_idxs = src_resp
-            .and_then(|v| v.get("indexes"))
-            .and_then(|r| r.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let tgt_idxs = tgt_resp
-            .and_then(|v| v.get("indexes"))
-            .and_then(|r| r.as_array())
-            .cloned()
-            .unwrap_or_default();
-
         // Group index rows by index name → { name, unique, columns[] }
         let src_idx_map = group_indexes(&src_idxs);
         let tgt_idx_map = group_indexes(&tgt_idxs);
 
-        for (idx_key, src_idx) in &src_idx_map {
-            let idx_name = src_idx["name"].as_str().unwrap_or("");
-            if idx_name.to_uppercase() == "PRIMARY" {
-                continue;
-            }
-            if let Some(tgt_idx) = tgt_idx_map.get(idx_key) {
-                // Index exists in both — compare columns and uniqueness
-                let src_cols_str = src_idx["columns"].as_str().unwrap_or("");
-                let tgt_cols_str = tgt_idx["columns"].as_str().unwrap_or("");
-                let src_unique = src_idx["unique"].as_bool().unwrap_or(false);
-                let tgt_unique = tgt_idx["unique"].as_bool().unwrap_or(false);
-                if src_cols_str != tgt_cols_str || src_unique != tgt_unique {
+        if !(db_type == "sqlite" && sqlite_rebuild_used) {
+            for (idx_key, src_idx) in &src_idx_map {
+                let idx_name = src_idx["name"].as_str().unwrap_or("");
+                if idx_name.to_uppercase() == "PRIMARY"
+                    || idx_name.to_lowercase().starts_with("sqlite_autoindex_")
+                {
+                    continue;
+                }
+                if let Some(tgt_idx) = tgt_idx_map.get(idx_key) {
+                    // Index exists in both — compare columns and uniqueness
+                    let src_cols_str = src_idx["columns"].as_str().unwrap_or("");
+                    let tgt_cols_str = tgt_idx["columns"].as_str().unwrap_or("");
+                    let src_unique = src_idx["unique"].as_bool().unwrap_or(false);
+                    let tgt_unique = tgt_idx["unique"].as_bool().unwrap_or(false);
+                    if src_cols_str != tgt_cols_str || src_unique != tgt_unique {
+                        diffs.push(serde_json::json!({
+                            "tableName": tgt_table,
+                            "diffType": "index_modified",
+                            "sourceValue": src_idx,
+                            "targetValue": tgt_idx,
+                            "sql": format!(
+                                "{} {}",
+                                drop_index_sql(idx_name, tgt_table, &db_type),
+                                create_index_sql(idx_name, tgt_table, src_cols_str, src_unique, &db_type)
+                            )
+                        }));
+                    }
+                } else {
+                    // Index only in source → need to create
+                    let src_cols_str = src_idx["columns"].as_str().unwrap_or("");
+                    let unique = src_idx["unique"].as_bool().unwrap_or(false);
                     diffs.push(serde_json::json!({
                         "tableName": tgt_table,
-                        "diffType": "index_modified",
+                        "diffType": "index_added",
                         "sourceValue": src_idx,
-                        "targetValue": tgt_idx,
-                        "sql": format!("DROP INDEX IF EXISTS {} ON {}; CREATE INDEX {} ON {} ({});",
-                            quote_ident(idx_name, &db_type), quote_ident(tgt_table, &db_type), quote_ident(idx_name, &db_type), quote_ident(tgt_table, &db_type), src_cols_str)
+                        "sql": create_index_sql(idx_name, tgt_table, src_cols_str, unique, &db_type)
                     }));
                 }
-            } else {
-                // Index only in source → need to create
-                let src_cols_str = src_idx["columns"].as_str().unwrap_or("");
-                let unique_str = if src_idx["unique"].as_bool().unwrap_or(false) {
-                    "UNIQUE "
-                } else {
-                    ""
-                };
-                diffs.push(serde_json::json!({
-                    "tableName": tgt_table,
-                    "diffType": "index_added",
-                    "sourceValue": src_idx,
-                    "sql": format!("CREATE {}INDEX {} ON {} ({});", unique_str, quote_ident(idx_name, &db_type), quote_ident(tgt_table, &db_type), src_cols_str)
-                }));
             }
-        }
 
-        for (idx_key, tgt_idx) in &tgt_idx_map {
-            let idx_name = tgt_idx["name"].as_str().unwrap_or("");
-            if idx_name.to_uppercase() == "PRIMARY" {
-                continue;
-            }
-            if !src_idx_map.contains_key(idx_key) {
-                diffs.push(serde_json::json!({
-                    "tableName": tgt_table,
-                    "diffType": "index_removed",
-                    "targetValue": tgt_idx,
-                    "sql": format!("DROP INDEX IF EXISTS {} ON {};", quote_ident(idx_name, &db_type), quote_ident(tgt_table, &db_type))
-                }));
+            for (idx_key, tgt_idx) in &tgt_idx_map {
+                let idx_name = tgt_idx["name"].as_str().unwrap_or("");
+                if idx_name.to_uppercase() == "PRIMARY"
+                    || idx_name.to_lowercase().starts_with("sqlite_autoindex_")
+                {
+                    continue;
+                }
+                if !src_idx_map.contains_key(idx_key) {
+                    diffs.push(serde_json::json!({
+                        "tableName": tgt_table,
+                        "diffType": "index_removed",
+                        "targetValue": tgt_idx,
+                        "sql": format!("-- Index '{}' only exists in target (manual intervention required)", idx_name)
+                    }));
+                }
             }
         }
 
@@ -1879,6 +2104,102 @@ pub async fn db_execute_structure_sync(
     Ok(serde_json::json!({ "success": true, "executed": executed, "errors": errors }))
 }
 
+/// Pure row-diff helper shared by db_compare_data and Lite data sync UI.
+/// Builds maps keyed by primary key values and reports insert/update/delete diffs.
+pub fn diff_rows_by_pk(
+    src_rows: &[serde_json::Value],
+    tgt_rows: &[serde_json::Value],
+    primary_keys: &[String],
+) -> serde_json::Value {
+    let mut src_map: std::collections::HashMap<String, &serde_json::Value> =
+        std::collections::HashMap::new();
+    let mut tgt_map: std::collections::HashMap<String, &serde_json::Value> =
+        std::collections::HashMap::new();
+
+    for row in src_rows {
+        src_map.insert(row_key(row, primary_keys), row);
+    }
+    for row in tgt_rows {
+        tgt_map.insert(row_key(row, primary_keys), row);
+    }
+
+    let mut diffs: Vec<serde_json::Value> = vec![];
+    let mut total_inserts = 0;
+    let mut total_updates = 0;
+    let mut total_deletes = 0;
+
+    for (key, src_row) in &src_map {
+        if !tgt_map.contains_key(key) {
+            let pk = extract_pk(src_row, primary_keys);
+            diffs.push(serde_json::json!({
+                "diffType": "insert",
+                "primaryKey": pk,
+                "sourceRow": src_row
+            }));
+            total_inserts += 1;
+        } else {
+            let tgt_row = tgt_map[key];
+            if rows_differ(src_row, tgt_row, primary_keys) {
+                let pk = extract_pk(src_row, primary_keys);
+                diffs.push(serde_json::json!({
+                    "diffType": "update",
+                    "primaryKey": pk,
+                    "sourceRow": src_row,
+                    "targetRow": tgt_row
+                }));
+                total_updates += 1;
+            }
+        }
+    }
+
+    for (key, tgt_row) in &tgt_map {
+        if !src_map.contains_key(key) {
+            let pk = extract_pk(tgt_row, primary_keys);
+            diffs.push(serde_json::json!({
+                "diffType": "delete",
+                "primaryKey": pk,
+                "targetRow": tgt_row
+            }));
+            total_deletes += 1;
+        }
+    }
+
+    serde_json::json!({
+        "success": true,
+        "diffs": diffs,
+        "totalInserts": total_inserts,
+        "totalUpdates": total_updates,
+        "totalDeletes": total_deletes
+    })
+}
+
+/// Rename row keys according to field mapping (source column -> target column).
+/// Empty target name means skip the column; unmapped columns keep their name.
+pub fn apply_field_mapping(
+    row: &serde_json::Value,
+    mapping: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let Some(obj) = row.as_object() else {
+        return row.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        let mapped = mapping.get(k).and_then(|m| m.as_str()).map(str::to_string).or_else(|| {
+            mapping
+                .iter()
+                .find(|(mk, _)| mk.eq_ignore_ascii_case(k))
+                .and_then(|(_, mv)| mv.as_str())
+                .map(str::to_string)
+        });
+        let target = mapped.unwrap_or_else(|| k.clone());
+        if target.trim().is_empty() {
+            continue;
+        }
+        out.insert(target, v.clone());
+    }
+    serde_json::Value::Object(out)
+}
+
 pub async fn db_compare_data(
     source_id: String,
     target_id: String,
@@ -1931,71 +2252,7 @@ pub async fn db_compare_data(
         Err(e) => return Err(format!("Target query failed: {}", e)),
     };
 
-    // Build maps keyed by primary key values
-    let mut src_map: std::collections::HashMap<String, &serde_json::Value> =
-        std::collections::HashMap::new();
-    let mut tgt_map: std::collections::HashMap<String, &serde_json::Value> =
-        std::collections::HashMap::new();
-
-    for row in &src_rows {
-        let key = row_key(row, &primary_keys);
-        src_map.insert(key, row);
-    }
-    for row in &tgt_rows {
-        let key = row_key(row, &primary_keys);
-        tgt_map.insert(key, row);
-    }
-
-    let mut diffs: Vec<serde_json::Value> = vec![];
-    let mut total_inserts = 0;
-    let mut total_updates = 0;
-    let mut total_deletes = 0;
-
-    // Find inserts and updates
-    for (key, src_row) in &src_map {
-        if !tgt_map.contains_key(key) {
-            let pk = extract_pk(src_row, &primary_keys);
-            diffs.push(serde_json::json!({
-                "diffType": "insert",
-                "primaryKey": pk,
-                "sourceRow": src_row
-            }));
-            total_inserts += 1;
-        } else {
-            let tgt_row = tgt_map[key];
-            if rows_differ(src_row, tgt_row, &primary_keys) {
-                let pk = extract_pk(src_row, &primary_keys);
-                diffs.push(serde_json::json!({
-                    "diffType": "update",
-                    "primaryKey": pk,
-                    "sourceRow": src_row,
-                    "targetRow": tgt_row
-                }));
-                total_updates += 1;
-            }
-        }
-    }
-
-    // Find deletes
-    for (key, tgt_row) in &tgt_map {
-        if !src_map.contains_key(key) {
-            let pk = extract_pk(tgt_row, &primary_keys);
-            diffs.push(serde_json::json!({
-                "diffType": "delete",
-                "primaryKey": pk,
-                "targetRow": tgt_row
-            }));
-            total_deletes += 1;
-        }
-    }
-
-    Ok(serde_json::json!({
-        "success": true,
-        "diffs": diffs,
-        "totalInserts": total_inserts,
-        "totalUpdates": total_updates,
-        "totalDeletes": total_deletes
-    }))
+    Ok(diff_rows_by_pk(&src_rows, &tgt_rows, &primary_keys))
 }
 
 pub async fn db_execute_data_sync(params: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2031,6 +2288,14 @@ pub async fn db_execute_data_sync(params: serde_json::Value) -> Result<serde_jso
         .get("useTransaction")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let clear_target = params
+        .get("clearTarget")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let field_mapping: Option<serde_json::Map<String, serde_json::Value>> = params
+        .get("fieldMapping")
+        .and_then(|v| v.as_object())
+        .cloned();
 
     let conn = {
         let pool = CONNECTION_POOL.lock().await;
@@ -2044,14 +2309,40 @@ pub async fn db_execute_data_sync(params: serde_json::Value) -> Result<serde_jso
 
     // 先收集语句（保留 diffType 用于计数），再由各数据库类型在同一连接上执行事务（B3 修复）
     let mut statements: Vec<(String, String)> = vec![];
+    if clear_target && !table_name.is_empty() {
+        let db_type = match &conn {
+            DbConnection::MySql(_) => "mysql",
+            DbConnection::Postgres(_) => "postgresql",
+            DbConnection::Sqlite(_) => "sqlite",
+            _ => "mysql",
+        };
+        statements.push((
+            "clear".to_string(),
+            format!("DELETE FROM {};", quote_ident(table_name, db_type)),
+        ));
+    }
     for diff in &diffs {
         let diff_type = diff.get("diffType").and_then(|v| v.as_str()).unwrap_or("");
-        let source_row = diff.get("sourceRow");
-        let pk = diff.get("primaryKey");
+        let source_row = diff.get("sourceRow").cloned();
+        let pk = diff.get("primaryKey").cloned();
+        let mapped_source = source_row.map(|row| {
+            if let Some(mapping) = &field_mapping {
+                apply_field_mapping(&row, mapping)
+            } else {
+                row
+            }
+        });
+        let mapped_pk = pk.map(|pk_val| {
+            if let Some(mapping) = &field_mapping {
+                apply_field_mapping(&pk_val, mapping)
+            } else {
+                pk_val
+            }
+        });
         let sql = match diff_type {
-            "insert" => source_row.map(|row| generate_insert_sql(table_name, row, &conn)),
-            "update" => source_row.map(|row| generate_update_sql(table_name, row, &primary_keys, &conn)),
-            "delete" => pk.map(|pk_val| generate_delete_sql(table_name, pk_val, &primary_keys, &conn)),
+            "insert" => mapped_source.as_ref().map(|row| generate_insert_sql(table_name, row, &conn)),
+            "update" => mapped_source.as_ref().map(|row| generate_update_sql(table_name, row, &primary_keys, &conn)),
+            "delete" => mapped_pk.as_ref().map(|pk_val| generate_delete_sql(table_name, pk_val, &primary_keys, &conn)),
             _ => None,
         };
         match sql {
@@ -2147,6 +2438,7 @@ pub async fn db_execute_data_sync(params: serde_json::Value) -> Result<serde_jso
         "inserted": inserted,
         "updated": updated,
         "deleted": deleted,
+        "cleared": clear_target,
         "errors": errors
     }))
 }
@@ -2338,6 +2630,318 @@ pub async fn db_backup_restore(id: String, file: String) -> Result<serde_json::V
 pub async fn db_backup_delete(file: String) -> Result<serde_json::Value, String> {
     std::fs::remove_file(&file).map_err(|e| format!("Failed to delete: {}", e))?;
     Ok(serde_json::json!({ "success": true }))
+}
+
+fn sqlite_backup_literal(v: &rusqlite::types::Value) -> String {
+    match v {
+        rusqlite::types::Value::Null => "NULL".to_string(),
+        rusqlite::types::Value::Integer(n) => n.to_string(),
+        rusqlite::types::Value::Real(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "NULL".to_string()
+            }
+        }
+        rusqlite::types::Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        rusqlite::types::Value::Blob(b) => {
+            let hex: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+            format!("X'{}'", hex)
+        }
+    }
+}
+
+/// 校验一个 .nb3 备份文件是否可读（gzip 解压 + JSON 解析 + files 非空）。
+pub fn db_backup_verify_file(file: &str) -> Result<serde_json::Value, String> {
+    let bytes = std::fs::read(file).map_err(|e| format!("读取备份文件失败: {}", e))?;
+    if bytes.is_empty() {
+        return Err("备份文件为空（0 字节）".to_string());
+    }
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+    let mut json_str = String::new();
+    decoder
+        .read_to_string(&mut json_str)
+        .map_err(|e| format!("解压备份文件失败（非有效 .nb3 gzip）: {}", e))?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&json_str).map_err(|e| format!("解析备份 JSON 失败: {}", e))?;
+    let files = payload
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "备份文件缺少 files 对象".to_string())?;
+    if files.is_empty() {
+        return Err("备份文件不含任何 SQL 对象".to_string());
+    }
+    let non_empty = files
+        .values()
+        .filter(|v| v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+        .count();
+    if non_empty == 0 {
+        return Err("备份文件所有 SQL 内容为空".to_string());
+    }
+    let metadata = payload.get("metadata").cloned().unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({
+        "success": true,
+        "verified": true,
+        "file": file,
+        "name": std::path::Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or(file),
+        "size": bytes.len(),
+        "files": files.len(),
+        "nonEmptyFiles": non_empty,
+        "metadata": metadata
+    }))
+}
+
+/// 将选中的 SQLite 表/视图导出为真实 .nb3（gzip JSON，兼容 db_backup_restore）并落盘，
+/// 写完后重新解压解析校验可读性。返回备份元数据（含 file/size/verified）。
+pub async fn db_backup_create_file(
+    id: String,
+    db_name: String,
+    objects: Vec<serde_json::Value>,
+    out_dir: String,
+) -> Result<serde_json::Value, String> {
+    let conn = {
+        let pool = CONNECTION_POOL.lock().await;
+        pool.get(&id).cloned().ok_or_else(|| "Connection not found".to_string())?
+    };
+    let cfg = match &conn {
+        DbConnection::Sqlite(cfg) => cfg.clone(),
+        _ => {
+            return Err(
+                "Lite 的 .nb3 文件备份当前仅支持 SQLite；MySQL/PostgreSQL 备份请使用原版 SuperTool"
+                    .to_string(),
+            )
+        }
+    };
+    let db_path = cfg
+        .path
+        .clone()
+        .ok_or_else(|| "SQLite 数据库路径缺失".to_string())?;
+    let objects_for_blocking = objects.clone();
+    let (files, table_count, row_count) = tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| format!("打开 SQLite 数据库失败: {}", e))?;
+        let mut files = serde_json::Map::new();
+        let mut table_count = 0u64;
+        let mut row_count = 0u64;
+        for obj in &objects_for_blocking {
+            let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("table");
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let include_data = obj
+                .get("includeData")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(kind == "table");
+            if name.is_empty() {
+                continue;
+            }
+            let sql_type = if kind == "view" { "view" } else { "table" };
+            let ddl: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                    rusqlite::params![sql_type, name],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .map_err(|e| format!("读取 {} '{}' 的建表语句失败: {}", sql_type, name, e))?;
+            let Some(ddl) = ddl.filter(|s| !s.trim().is_empty()) else {
+                return Err(format!("{} '{}' 在 SQLite 库中不存在或缺少 DDL", sql_type, name));
+            };
+            let mut sql = String::new();
+            if kind == "view" {
+                sql.push_str(&format!("DROP VIEW IF EXISTS \"{}\";\n", name.replace('"', "\"\"")));
+                sql.push_str(ddl.trim());
+                if !sql.trim_end().ends_with(';') {
+                    sql.push(';');
+                }
+                files.insert(format!("view__{}.sql", name), serde_json::Value::String(sql));
+                continue;
+            }
+            table_count += 1;
+            sql.push_str(&format!("DROP TABLE IF EXISTS \"{}\";\n", name.replace('"', "\"\"")));
+            sql.push_str(ddl.trim());
+            if !sql.trim_end().ends_with(';') {
+                sql.push(';');
+            }
+            if include_data {
+                let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+                let mut stmt = conn
+                    .prepare(&format!("SELECT * FROM {}", quoted))
+                    .map_err(|e| format!("读取表 '{}' 数据失败: {}", name, e))?;
+                let col_names: Vec<String> = stmt
+                    .column_names()
+                    .iter()
+                    .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+                    .collect();
+                let col_count = col_names.len();
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|e| format!("查询表 '{}' 数据失败: {}", name, e))?;
+                let mut insert_prefix = format!(
+                    "INSERT INTO {} ({}) VALUES (",
+                    quoted,
+                    col_names.join(", ")
+                );
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    let mut vals = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        let v = row
+                            .get::<_, rusqlite::types::Value>(i)
+                            .map_err(|e| e.to_string())?;
+                        vals.push(sqlite_backup_literal(&v));
+                    }
+                    sql.push('\n');
+                    sql.push_str(&insert_prefix);
+                    sql.push_str(&vals.join(", "));
+                    sql.push_str(");");
+                    insert_prefix.clear();
+                    insert_prefix.push_str("INSERT INTO ");
+                    insert_prefix.push_str(&quoted);
+                    insert_prefix.push_str(" (");
+                    insert_prefix.push_str(&col_names.join(", "));
+                    insert_prefix.push_str(") VALUES (");
+                    row_count += 1;
+                }
+            }
+            sql.push('\n');
+            files.insert(format!("table__{}.sql", name), serde_json::Value::String(sql));
+        }
+        if files.is_empty() {
+            return Err("未选择任何要备份的对象".to_string());
+        }
+        Ok::<_, String>((files, table_count, row_count))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let backup_time = chrono::Utc::now().to_rfc3339();
+    let database_label = if db_name.trim().is_empty() {
+        cfg.path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("main")
+            .to_string()
+    } else {
+        db_name.clone()
+    };
+    let payload = serde_json::json!({
+        "files": files,
+        "metadata": {
+            "connectionId": cfg.id,
+            "connectionName": cfg.name,
+            "connectionType": "sqlite",
+            "databaseName": database_label,
+            "backupTime": backup_time,
+            "objects": objects,
+            "format": "super-tool-nb3",
+            "tables": table_count,
+            "rows": row_count
+        }
+    });
+    let json_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    );
+    use std::io::Write;
+    encoder
+        .write_all(&json_bytes)
+        .map_err(|e| format!("压缩备份失败: {}", e))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("写入备份失败: {}", e))?;
+
+    let dir = std::path::Path::new(&out_dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建备份目录失败: {}", e))?;
+    let sanitize = |s: &str| -> String {
+        let out: String = s
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let trimmed = out.trim_matches('_').to_string();
+        if trimmed.is_empty() { "db".to_string() } else { trimmed.chars().take(28).collect() }
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    let file_name = format!(
+        "{}_{}_{}.nb3",
+        sanitize(&cfg.name),
+        sanitize(&database_label),
+        stamp
+    );
+    let file_path = dir.join(&file_name);
+    std::fs::write(&file_path, &compressed)
+        .map_err(|e| format!("写入备份文件失败: {}", e))?;
+    let file_str = file_path.to_string_lossy().to_string();
+    let verify = db_backup_verify_file(&file_str)?;
+    Ok(serde_json::json!({
+        "success": true,
+        "verified": true,
+        "file": file_str,
+        "name": file_name,
+        "size": compressed.len(),
+        "backupTime": backup_time,
+        "objects": objects,
+        "connectionId": cfg.id,
+        "connectionName": cfg.name,
+        "connectionType": "sqlite",
+        "databaseName": database_label,
+        "verifiedDetail": verify
+    }))
+}
+
+/// 列出备份目录中的 .nb3 文件，并逐个校验可读性。
+pub async fn db_backup_list_dir(
+    out_dir: String,
+    connection_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let dir = std::path::Path::new(&out_dir);
+    if !dir.exists() {
+        return Ok(serde_json::json!({ "success": true, "backups": [] }));
+    }
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("nb3"))
+        .collect();
+    entries.sort();
+    let mut backups: Vec<serde_json::Value> = vec![];
+    for path in entries {
+        let file_str = path.to_string_lossy().to_string();
+        let Ok(verify) = db_backup_verify_file(&file_str) else {
+            continue;
+        };
+        let meta = verify.get("metadata").cloned().unwrap_or(serde_json::Value::Null);
+        let row_conn_id = meta
+            .get("connectionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(filter) = &connection_id
+            && !filter.is_empty()
+            && row_conn_id != *filter
+        {
+            continue;
+        }
+        backups.push(serde_json::json!({
+            "file": file_str,
+            "name": verify["name"],
+            "size": verify["size"],
+            "backupTime": meta.get("backupTime").cloned().unwrap_or(serde_json::Value::Null),
+            "objects": meta.get("objects").cloned().unwrap_or(serde_json::json!([])),
+            "connectionId": row_conn_id,
+            "connectionName": meta.get("connectionName").cloned().unwrap_or(serde_json::Value::Null),
+            "connectionType": meta.get("connectionType").cloned().unwrap_or(serde_json::Value::Null),
+            "databaseName": meta.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+            "verified": true,
+            "files": verify["files"],
+            "tables": meta.get("tables").cloned().unwrap_or(serde_json::Value::Null),
+            "rows": meta.get("rows").cloned().unwrap_or(serde_json::Value::Null)
+        }));
+    }
+    backups.reverse();
+    Ok(serde_json::json!({ "success": true, "backups": backups }))
 }
 
 // Redis operations
@@ -3694,5 +4298,291 @@ mod tests {
         ];
         let m = group_indexes(&idxs);
         assert_eq!(m["uniq_email"]["unique"].as_bool().unwrap(), true);
+    }
+}
+
+#[cfg(test)]
+mod sqlite_sync_tests {
+    use super::*;
+    use serde_json::json;
+    use crate::db_pool::DbConnectionConfig;
+
+    fn test_cfg(id: &str, name: &str, path: &str) -> DbConnectionConfig {
+        DbConnectionConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            db_type: "sqlite".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: None,
+            db_name: None,
+            db_index: None,
+            path: Some(path.to_string()),
+        }
+    }
+
+    #[test]
+    fn group_indexes_handles_sqlite_and_pg_shapes() {
+        let sqlite = vec![
+            json!({"name": "idx_name_age", "columns": ["name", "age"], "isUnique": true, "isPrimary": false}),
+            json!({"name": "idx_plain", "columns": ["id"], "isUnique": false, "isPrimary": false}),
+        ];
+        let m = group_indexes(&sqlite);
+        assert_eq!(m["idx_name_age"]["columns"].as_str().unwrap(), "name,age");
+        assert!(m["idx_name_age"]["unique"].as_bool().unwrap());
+        assert!(!m["idx_plain"]["unique"].as_bool().unwrap());
+
+        let pg = vec![
+            json!({"index_name": "uidx_email", "is_unique": true, "is_primary": false, "columns": ["email"]}),
+        ];
+        let m = group_indexes(&pg);
+        assert!(m["uidx_email"]["unique"].as_bool().unwrap());
+        assert_eq!(m["uidx_email"]["columns"].as_str().unwrap(), "email");
+    }
+
+    #[test]
+    fn sqlite_rebuild_sql_contains_copy_and_indexes() {
+        let cols = vec![
+            json!({"COLUMN_NAME": "id", "COLUMN_TYPE": "INTEGER", "IS_NULLABLE": "NO", "COLUMN_KEY": "PRI", "ORDINAL_POSITION": 1}),
+            json!({"COLUMN_NAME": "name", "COLUMN_TYPE": "TEXT", "IS_NULLABLE": "NO", "COLUMN_KEY": "", "ORDINAL_POSITION": 2}),
+        ];
+        let tgt_cols = vec![
+            json!({"COLUMN_NAME": "id", "COLUMN_TYPE": "INTEGER", "IS_NULLABLE": "NO", "COLUMN_KEY": "PRI", "ORDINAL_POSITION": 1}),
+            json!({"COLUMN_NAME": "name", "COLUMN_TYPE": "INTEGER", "IS_NULLABLE": "YES", "COLUMN_KEY": "", "ORDINAL_POSITION": 2}),
+            json!({"COLUMN_NAME": "old_col", "COLUMN_TYPE": "TEXT", "IS_NULLABLE": "YES", "COLUMN_KEY": "", "ORDINAL_POSITION": 3}),
+        ];
+        let idxs = vec![json!({"name": "idx_name", "columns": ["name"], "isUnique": true})];
+        let sql = sqlite_rebuild_table_sql("users", &cols, &idxs, &tgt_cols);
+        assert!(sql.contains("ALTER TABLE \"users\" RENAME TO \"__lite_sync_old_users\""));
+        assert!(sql.contains("CREATE TABLE \"users\""));
+        assert!(sql.contains("INSERT INTO \"users\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM \"__lite_sync_old_users\""));
+        assert!(sql.contains("DROP TABLE \"__lite_sync_old_users\""));
+        assert!(sql.contains("CREATE UNIQUE INDEX \"idx_name\" ON \"users\" (\"name\")"));
+        assert!(!sql.contains("old_col"));
+    }
+
+    #[test]
+    fn diff_rows_and_field_mapping_helpers() {
+        let src = vec![
+            json!({"id": 1, "name": "Alpha"}),
+            json!({"id": 2, "name": "Beta"}),
+        ];
+        let tgt = vec![
+            json!({"id": 1, "name": "Old"}),
+            json!({"id": 3, "name": "Extra"}),
+        ];
+        let d = diff_rows_by_pk(&src, &tgt, &vec!["id".to_string()]);
+        assert_eq!(d["totalInserts"], 1);
+        assert_eq!(d["totalUpdates"], 1);
+        assert_eq!(d["totalDeletes"], 1);
+
+        let mapping = json!({"src_id": "id", "src_name": "title", "drop_me": ""});
+        let row = json!({"src_id": 7, "src_name": "Seven", "drop_me": "x", "keep": true});
+        let mapped = apply_field_mapping(&row, mapping.as_object().unwrap());
+        assert_eq!(mapped["id"], 7);
+        assert_eq!(mapped["title"], "Seven");
+        assert_eq!(mapped["keep"], true);
+        assert!(mapped.get("drop_me").is_none());
+        assert!(mapped.get("src_id").is_none());
+    }
+
+    #[test]
+    fn sqlite_structure_data_backup_real_roundtrip() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let src_path = dir.path().join("src.db");
+            let tgt_path = dir.path().join("tgt.db");
+            let src_str = src_path.to_string_lossy().to_string();
+            let tgt_str = tgt_path.to_string_lossy().to_string();
+            {
+                let c = rusqlite::Connection::open(&src_path).unwrap();
+                c.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);
+                     CREATE INDEX idx_users_name ON users(name);
+                     INSERT INTO users (id, name, age) VALUES (1, 'Alice', 30), (2, 'Bob', 25);
+                     CREATE TABLE extra_items (id INTEGER PRIMARY KEY, note TEXT);
+                     INSERT INTO extra_items (id, note) VALUES (1, 'hello');",
+                )
+                .unwrap();
+            }
+            {
+                let c = rusqlite::Connection::open(&tgt_path).unwrap();
+                c.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age TEXT);
+                     INSERT INTO users (id, name, age) VALUES (1, 'Old', 'x');",
+                )
+                .unwrap();
+            }
+            let uid = uuid::Uuid::new_v4().simple().to_string();
+            let src_id = format!("test-src-{}", uid);
+            let tgt_id = format!("test-tgt-{}", uid);
+            db_connect(test_cfg(&src_id, "src", &src_str)).await.unwrap();
+            db_connect(test_cfg(&tgt_id, "tgt", &tgt_str)).await.unwrap();
+
+            let cmp = db_compare_structures(
+                src_id.clone(),
+                String::new(),
+                tgt_id.clone(),
+                String::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let diffs = cmp["diffs"].as_array().unwrap().clone();
+            assert!(diffs.iter().any(|d| d["diffType"] == "table_only_in_source" && d["tableName"] == "extra_items"));
+            assert!(diffs.iter().any(|d| d["diffType"] == "column_modified" && d["tableName"] == "users"));
+            assert!(diffs.iter().any(|d| d["diffType"] == "column_added" || d["diffType"] == "column_modified"));
+            assert!(diffs.iter().any(|d| d["tableName"] == "users" && d["sql"].as_str().unwrap_or("").contains("CREATE INDEX \"idx_users_name\"")));
+
+            let sqls: Vec<String> = diffs
+                .iter()
+                .filter_map(|d| d["sql"].as_str().map(|s| s.to_string()))
+                .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("--"))
+                .collect();
+            let exec = db_execute_structure_sync(tgt_id.clone(), sqls, String::new())
+                .await
+                .unwrap();
+            assert_eq!(exec["success"], true, "exec={}", exec);
+            assert!(exec["executed"].as_u64().unwrap() >= 2);
+
+            // 查目标库结构：列类型、NOT NULL、索引、仅源表都已同步
+            let c = rusqlite::Connection::open(&tgt_path).unwrap();
+            let age_type: String = c
+                .query_row(
+                    "SELECT type FROM pragma_table_info('users') WHERE name='age'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(age_type, "INTEGER");
+            let name_notnull: i64 = c
+                .query_row(
+                    "SELECT \"notnull\" FROM pragma_table_info('users') WHERE name='name'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(name_notnull, 1);
+            let idx_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_users_name'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_count, 1);
+            let extra_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='extra_items'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(extra_count, 1);
+            // 已同步的数据仍保留
+            let name: String = c
+                .query_row("SELECT name FROM users WHERE id=1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(name, "Old");
+
+            // ===== data sync with clear target + field mapping =====
+            let ddir = tempfile::tempdir().unwrap();
+            let ds_path = ddir.path().join("ds.db");
+            let dt_path = ddir.path().join("dt.db");
+            let ds_str = ds_path.to_string_lossy().to_string();
+            let dt_str = dt_path.to_string_lossy().to_string();
+            {
+                let c = rusqlite::Connection::open(&ds_path).unwrap();
+                c.execute_batch(
+                    "CREATE TABLE items (src_id INTEGER PRIMARY KEY, src_name TEXT);
+                     INSERT INTO items (src_id, src_name) VALUES (1, 'Alpha'), (2, 'Beta');",
+                )
+                .unwrap();
+            }
+            {
+                let c = rusqlite::Connection::open(&dt_path).unwrap();
+                c.execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT);
+                     INSERT INTO items (id, title) VALUES (99, 'Stale');",
+                )
+                .unwrap();
+            }
+            let ds_id = format!("test-ds-{}", uid);
+            let dt_id = format!("test-dt-{}", uid);
+            db_connect(test_cfg(&ds_id, "ds", &ds_str)).await.unwrap();
+            db_connect(test_cfg(&dt_id, "dt", &dt_str)).await.unwrap();
+            let params = json!({
+                "targetConnectionId": dt_id,
+                "tableName": "items",
+                "targetDbName": "",
+                "primaryKeys": ["id"],
+                "useTransaction": true,
+                "clearTarget": true,
+                "fieldMapping": {"src_id": "id", "src_name": "title"},
+                "diffs": [
+                    {"diffType": "insert", "primaryKey": {"src_id": 1}, "sourceRow": {"src_id": 1, "src_name": "Alpha"}},
+                    {"diffType": "insert", "primaryKey": {"src_id": 2}, "sourceRow": {"src_id": 2, "src_name": "Beta"}}
+                ]
+            });
+            let res = db_execute_data_sync(params).await.unwrap();
+            assert_eq!(res["success"], true, "res={}", res);
+            assert_eq!(res["inserted"], 2);
+            let c = rusqlite::Connection::open(&dt_path).unwrap();
+            let mut stmt = c.prepare("SELECT id, title FROM items ORDER BY id").unwrap();
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(rows, vec![(1, "Alpha".to_string()), (2, "Beta".to_string())]);
+
+            // ===== backup real .nb3 file, verify readable, list, and restore =====
+            let backup_dir = ddir.path().join("backups");
+            let out_str = backup_dir.to_string_lossy().to_string();
+            let objects = vec![json!({"type": "table", "name": "items", "includeData": true})];
+            let backup = db_backup_create_file(dt_id.clone(), String::new(), objects, out_str.clone())
+                .await
+                .unwrap();
+            assert_eq!(backup["success"], true);
+            assert_eq!(backup["verified"], true);
+            let file = backup["file"].as_str().unwrap().to_string();
+            assert!(std::path::Path::new(&file).exists());
+            assert!(backup["size"].as_u64().unwrap() > 20);
+            let verified = db_backup_verify_file(&file).unwrap();
+            assert_eq!(verified["verified"], true);
+            assert!(verified["files"].as_u64().unwrap() >= 1);
+            let listed = db_backup_list_dir(out_str, Some(dt_id.clone())).await.unwrap();
+            assert_eq!(listed["backups"].as_array().unwrap().len(), 1);
+
+            // restore into a blank isolated SQLite database via existing restore helper
+            let restore_path = ddir.path().join("restore.db");
+            {
+                let c = rusqlite::Connection::open(&restore_path).unwrap();
+                c.execute_batch("CREATE TABLE seed (x INTEGER);").unwrap();
+            }
+            let restore_id = format!("test-restore-{}", uid);
+            db_connect(test_cfg(&restore_id, "restore", &restore_path.to_string_lossy())).await.unwrap();
+            let restored = db_backup_restore(restore_id.clone(), file.clone()).await.unwrap();
+            assert_eq!(restored["success"], true, "restored={}", restored);
+            let c = rusqlite::Connection::open(&restore_path).unwrap();
+            let mut stmt = c.prepare("SELECT id, title FROM items ORDER BY id").unwrap();
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(rows, vec![(1, "Alpha".to_string()), (2, "Beta".to_string())]);
+
+            let _ = db_disconnect(src_id).await;
+            let _ = db_disconnect(tgt_id).await;
+            let _ = db_disconnect(ds_id).await;
+            let _ = db_disconnect(restore_id).await;
+        });
     }
 }

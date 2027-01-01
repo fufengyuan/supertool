@@ -535,7 +535,8 @@ impl super::CoreService {
                         diagnostics.extend(parse_count_diagnostics(&exec_result.output));
                         continue;
                     }
-                    let lines = parse_grep_output(&exec_result.output, &spec);
+                    let numbered = preset["logType"].as_str().unwrap_or("file") != "journalctl";
+                    let lines = parse_grep_output(&exec_result.output, &spec, numbered);
                     let match_count = lines
                         .iter()
                         .filter(|l| l["isMatch"].as_bool().unwrap_or(false))
@@ -1454,26 +1455,52 @@ fn build_context_command(log_type: &str, log_path: &str, start: usize, end: usiz
     }
 }
 
-fn parse_grep_output(output: &str, spec: &LogKeywordSpec) -> Vec<Value> {
+fn strip_ansi_basic(s: &str) -> String {
+    s.replace("\x1b[0m", "")
+        .replace("\x1b[31m", "")
+        .replace("\x1b[32m", "")
+}
+
+fn parse_grep_output(output: &str, spec: &LogKeywordSpec, numbered: bool) -> Vec<Value> {
     // 按 lineNum 去重：grep -C 上下文行在多匹配邻近时会重叠，且 docker 多容器/多文件
     // 场景同一物理行可能被多个 grep 重复匹配。同一 lineNum 只保留一条，
     // 匹配行(isMatch=true)优先于上下文行。
     let mut seen: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
+    if !numbered {
+        // journalctl --grep 输出本身不带行号（如 `Jan 01 12:34:56 host app: msg`），
+        // 不能再按冒号硬拆行号，否则 HH:MM:SS 里的 "34" 会被误当行号。
+        // 这里按输出顺序合成 1-based 行号，保留完整原始内容。
+        let mut seq = 0usize;
+        for raw in output.lines() {
+            let line = strip_ansi_basic(raw);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "--" || trimmed.starts_with("-- ") {
+                continue;
+            }
+            seq += 1;
+            let line_num = seq.to_string();
+            let is_match = spec.is_match(&line) || spec.pattern.is_empty();
+            if !is_match {
+                continue;
+            }
+            seen.insert(
+                line_num.clone(),
+                json!({"content": line, "isMatch": true, "lineNum": line_num}),
+            );
+            order.push(line_num);
+        }
+        return order.into_iter().filter_map(|k| seen.remove(&k)).collect();
+    }
+
     for line in output.lines() {
         if line.trim().is_empty() || line == "--" {
             continue;
         }
-        let match_line = regex_match(line, r"^(?:[^:]*:)?(\d+):(.*)$");
-        let context_line = regex_match(line, r"^(?:[^:]*:)?(\d+)-(.*)$");
-        let parsed = match_line.or(context_line);
+        let parsed = parse_numbered_line(line);
         if let Some((line_num, content)) = parsed {
-            // Strip ANSI color codes
-            let content = content
-                .replace("\x1b[0m", "")
-                .replace("\x1b[31m", "")
-                .replace("\x1b[32m", "");
+            let content = strip_ansi_basic(&content);
             let is_match = spec.is_match(&content);
             if let Some(existing) = seen.get(&line_num) {
                 // 已存在：仅当新行是匹配行、旧行不是时才替换（匹配行优先）
@@ -1499,50 +1526,69 @@ fn parse_grep_output(output: &str, spec: &LogKeywordSpec) -> Vec<Value> {
     order.into_iter().filter_map(|k| seen.remove(&k)).collect()
 }
 
-fn regex_match(line: &str, pattern: &str) -> Option<(String, String)> {
-    // Match line: "lineNum:content" or "filename:lineNum:content"
-    if pattern.contains(r"^(\d+):(.*)$")
-        || pattern.contains(r"^(?:[^:]*:)?(\d+):(.*)$")
-    {
-        // Try "lineNum:content" (no filename)
-        if let Some(pos) = line.find(':') {
-            let num_part = &line[..pos];
-            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
-                return Some((num_part.to_string(), line[pos + 1..].to_string()));
-            }
-        }
-        // Fallback: "filename:lineNum:content" — split at most 3 parts
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() == 3 && parts[1].chars().all(|c| c.is_ascii_digit()) {
-            return Some((parts[1].to_string(), parts[2].to_string()));
+/// 避免把 `2026-01-01 12` / `Jan 01 12` 这类日志时间戳前缀误认成 grep 的文件名前缀。
+fn looks_like_timestamp_prefix(prefix: &str) -> bool {
+    let t = prefix.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() >= 2 {
+        let last = parts[parts.len() - 1];
+        // 含空白且末尾 token 是 2 位小时（`Jan 01 12`、`2026-01-01 12`、
+        // `app.log-2-2026-01-01 12`）均视为时间戳前缀，避免把 HH:MM:SS 拆成行号。
+        if last.len() == 2 && last.chars().all(|c| c.is_ascii_digit()) {
+            return true;
         }
     }
-
-    // Context line: "lineNum-content" or "filename:lineNum-content"
-    if pattern.contains(r"^(\d+)-(.*)$")
-        || pattern.contains(r"^(?:[^:]*:)?(\d+)-(.*)$")
-    {
-        // 策略1: 带文件名前缀 "filename:lineNum-content"
-        // 用 rfind(':') 找最后一个 ':'，然后检查后面的 "digits-content" 格式
-        if let Some(colon_pos) = line.rfind(':') {
-            let after_colon = &line[colon_pos + 1..];
-            if let Some(dash_pos) = after_colon.find('-') {
-                let line_num = &after_colon[..dash_pos];
-                if !line_num.is_empty() && line_num.chars().all(|c| c.is_ascii_digit()) {
-                    let content = &line[colon_pos + 1 + dash_pos + 1..];
-                    return Some((line_num.to_string(), content.to_string()));
-                }
-            }
-        }
-        // 策略2: 直接 "lineNum-content"（无文件名前缀）
-        if let Some(pos) = line.find('-') {
-            let num_part = &line[..pos];
-            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
-                return Some((num_part.to_string(), line[pos + 1..].to_string()));
-            }
-        }
+    // `12:34` 形式的时间前缀
+    let b = t.as_bytes();
+    if b.len() == 5 && b[2] == b':' && b[0..2].iter().all(|c| c.is_ascii_digit()) && b[3..5].iter().all(|c| c.is_ascii_digit()) {
+        return true;
     }
+    false
+}
 
+/// 解析数字前缀：`123:content` / `123-content` / `file:123:content` / `file-123-content`。
+/// 从行首向右扫描第一个真实分隔符，绝不回头去 content 里的时间戳/冒号里找分隔符。
+fn parse_numbered_line(line: &str) -> Option<(String, String)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    // 无文件名前缀：行首即数字 + 分隔符（grep -n 单文件输出）
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && (bytes[i] == b':' || bytes[i] == b'-') {
+        return Some((line[..i].to_string(), line[i + 1..].to_string()));
+    }
+    // 带文件名前缀：从左向右找最早的 ':' 或 '-'，后面紧跟 `数字 + ':'/'-'`。
+    // GNU grep 多文件上下文格式是 `FILE-NUM-CONTENT`，匹配行是 `FILE:NUM:CONTENT`。
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let Some(rel) = line[start..].find(|c: char| c == ':' || c == '-') else {
+            break;
+        };
+        let delim = start + rel;
+        if delim == 0 || looks_like_timestamp_prefix(&line[..delim]) {
+            start = delim + 1;
+            continue;
+        }
+        let rest = &line[delim + 1..];
+        let rb = rest.as_bytes();
+        if !rb.is_empty() && rb[0].is_ascii_digit() {
+            let mut j = 0usize;
+            while j < rb.len() && rb[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < rb.len() && (rb[j] == b':' || rb[j] == b'-') {
+                return Some((rest[..j].to_string(), rest[j + 1..].to_string()));
+            }
+        }
+        start = delim + 1;
+    }
     None
 }
 
@@ -1818,7 +1864,7 @@ echo noise
 13-after line 13
 14-after line 14
 ";
-        let lines = parse_grep_output(output, &LogKeywordSpec::parse("keyword", false));
+        let lines = parse_grep_output(output, &LogKeywordSpec::parse("keyword", false), true);
         let nums: Vec<String> = lines
             .iter()
             .map(|l| l["lineNum"].as_str().unwrap_or("").to_string())
@@ -1844,7 +1890,7 @@ echo noise
 --
 5-context only line
 ";
-        let lines = parse_grep_output(output, &LogKeywordSpec::parse("keyword", false));
+        let lines = parse_grep_output(output, &LogKeywordSpec::parse("keyword", false), true);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["lineNum"], "5");
         assert_eq!(lines[0]["isMatch"], true);
@@ -2037,7 +2083,7 @@ echo noise
 12:PrepaidCard 面值不足
 13:无关行
 ";
-        let lines = parse_grep_output(output, &LogKeywordSpec::parse("购卡|PrepaidCard", false));
+        let lines = parse_grep_output(output, &LogKeywordSpec::parse("购卡|PrepaidCard", false), true);
         let l11 = lines.iter().find(|l| l["lineNum"] == "11").unwrap();
         let l12 = lines.iter().find(|l| l["lineNum"] == "12").unwrap();
         assert_eq!(l11["isMatch"], true, "命中任一分支应标记匹配行");
@@ -2046,5 +2092,60 @@ echo noise
         let l13 = lines.iter().find(|l| l["lineNum"] == "13").unwrap();
         assert_eq!(l10["isMatch"], false, "上下文行不应标记匹配");
         assert_eq!(l13["isMatch"], false, "未命中行不应标记匹配");
+    }
+
+    #[test]
+    fn parse_grep_output_handles_context_timestamps_and_multifile_forms() {
+        // 单文件 + 多文件（GNU grep 上下文线为 `file-NUM-content`）含 HH:MM:SS 时间戳，
+        // 不得把时间戳里的冒号/数字当行号。
+        let multi = "\
+app.log:1:2026-01-01 12:34:56 ERROR boom
+app.log-2-2026-01-01 12:34:57 INFO ctx
+app.log-3-12:34:58 WARN ctx2
+app.log:4:2026-01-01 12:34:59 ERROR boom2
+";
+        let lines = parse_grep_output(multi, &LogKeywordSpec::parse("ERROR", false), true);
+        let nums: Vec<String> = lines.iter().map(|l| l["lineNum"].as_str().unwrap().to_string()).collect();
+        assert_eq!(nums, vec!["1", "2", "3", "4"], "行号不应被时间戳污染");
+        assert_eq!(lines[1]["content"], "2026-01-01 12:34:57 INFO ctx");
+        assert_eq!(lines[2]["content"], "12:34:58 WARN ctx2");
+        assert_eq!(lines[1]["isMatch"], false);
+        assert_eq!(lines[3]["isMatch"], true);
+
+        // 单文件上下文行 `NUM-CONTENT` 含 HH:MM:SS
+        let single = "10-12:34:56 - context\n11:12:34:57 ERROR hit\n12-12:34:58 - ctx\n";
+        let lines = parse_grep_output(single, &LogKeywordSpec::parse("ERROR", false), true);
+        let nums: Vec<String> = lines.iter().map(|l| l["lineNum"].as_str().unwrap().to_string()).collect();
+        assert_eq!(nums, vec!["10", "11", "12"]);
+        assert_eq!(lines[0]["content"], "12:34:56 - context");
+        assert_eq!(lines[1]["content"], "12:34:57 ERROR hit");
+        assert!(lines[1]["isMatch"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn parse_grep_output_unnumbered_journalctl_lines_keep_timestamp_content() {
+        // journalctl --grep 输出不带行号；时间戳中的 :34: 不能被误判为行号 34。
+        let output = "\
+-- Logs begin at Mon 2026-01-01 00:00:00 CST. --
+Jan 01 12:34:56 host app[1]: ERROR boom
+2026-01-01T12:34:57+0800 host app[1]: INFO ok
+-- No entries --
+";
+        let lines = parse_grep_output(output, &LogKeywordSpec::parse("ERROR", false), false);
+        assert_eq!(lines.len(), 1, "只有命中的日志行，不含 journalctl 头");
+        assert_eq!(lines[0]["lineNum"], "1");
+        assert_eq!(lines[0]["content"], "Jan 01 12:34:56 host app[1]: ERROR boom");
+        assert!(lines[0]["isMatch"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn parse_grep_output_does_not_misjudge_hh_mm_ss_context_line_with_dash() {
+        // 旧实现 rfind(':') 会把 `12:34:56 -` 的 `:56 -` 当作文件名行号分隔，
+        // 或把时间戳的 34 当行号；现在必须得到正确的 lineNum=7。
+        let output = "7-12:34:56 - WARN context\n8:12:34:57 ERROR hit\n";
+        let lines = parse_grep_output(output, &LogKeywordSpec::parse("ERROR", false), true);
+        assert_eq!(lines[0]["lineNum"], "7");
+        assert_eq!(lines[0]["content"], "12:34:56 - WARN context");
+        assert_eq!(lines[1]["lineNum"], "8");
     }
 }

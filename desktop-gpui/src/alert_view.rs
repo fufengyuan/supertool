@@ -1,7 +1,7 @@
 //! 告警页：对齐 AlertView.vue（指标卡 + 服务探测/资源到期/邮件配置/告警记录 4 页签）。
 
 use super::bridge::CoreBridge;
-use super::ui_style::{card, color, danger_btn, primary_btn, secondary_btn};
+use super::ui_style::{card, color, secondary_btn};
 use super::w5_state::{
     AlertHistoryRow, AlertResourceRow, AlertServiceRow, AlertStats, acknowledge_history,
     compute_alert_stats, filter_alert_history,
@@ -21,12 +21,15 @@ pub enum AlertTab { Services, Resources, Email, History }
 use std::cell::RefCell;
 
 use chrono::{Local, NaiveDate};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Disableable;
 use gpui_kit::{AnyElement, Entity};
 use super::dropdown::{Dropdown, on_select_confirm};
-use super::ui_style::{border_c, card_bg, muted_c, page_bg, primary_c, primary_hex, surface_alt_c, text_c, tinted};
+use super::ui_style::{
+    active_theme, border_c, card_bg, is_light_mode, muted_c as theme_muted_c, page_bg,
+    primary_c, primary_hex, surface_alt_c, text_c, tinted,
+};
 use super::w5_state::{
     ALERT_EMAIL_ENCRYPTIONS, ALERT_HISTORY_LEVELS, ALERT_RESOURCE_CATEGORIES,
     alert_email_required_error, email_encryption_default_port, email_encryption_index,
@@ -47,6 +50,69 @@ const COL_ACTIONS: f32 = 128.;
 const COL_EXPIRE: f32 = 108.;
 const COL_ADVANCE: f32 = 92.;
 const COL_REMAIN: f32 = 84.;
+
+// -------- 浅色主题对比度修复（仅告警页生效） --------
+fn rel_luminance(hex: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((hex >> shift) & 0xff) as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (hi, lo) = {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        if la >= lb { (la, lb) } else { (lb, la) }
+    };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn muted_c() -> gpui_kit::Hsla {
+    if is_light_mode() { color(0x475569) } else { theme_muted_c() }
+}
+
+fn accent_fg_c() -> gpui_kit::Hsla {
+    if !is_light_mode() { return primary_c(); }
+    match active_theme().primary {
+        0x0ea5e9 => color(0x0369a1),
+        0x4f46e5 => color(0x4338ca),
+        0xb45309 => color(0x92400e),
+        0x0f766e => color(0x0f766e),
+        0x65c3c8 => color(0x0f766e),
+        _ => primary_c(),
+    }
+}
+
+fn status_fg(hex: u32) -> gpui_kit::Hsla {
+    if !is_light_mode() { return color(hex); }
+    match hex {
+        0x10b981 => color(0x047857),
+        0xf87171 | 0xdc2626 | 0xef4444 => color(0xb91c1c),
+        0xf59e0b => color(0xb45309),
+        0x5fc8f5 => color(0x0369a1),
+        0xa855f7 => color(0x7e22ce),
+        0x8b99ad => color(0x475569),
+        _ => color(hex),
+    }
+}
+
+fn best_button_fg(bg_hex: u32) -> gpui_kit::Hsla {
+    let white = contrast_ratio(bg_hex, 0xffffff);
+    let dark = contrast_ratio(bg_hex, 0x0b1220);
+    if white >= dark { color(0xffffff) } else { color(0x0b1220) }
+}
+
+fn primary_btn(id: impl Into<ElementId>) -> Button {
+    let bg = active_theme().primary;
+    Button::new(id).primary().text_color(best_button_fg(bg))
+}
+
+fn danger_btn(id: impl Into<ElementId>) -> Button {
+    let btn = Button::new(id).outline().danger();
+    if is_light_mode() { btn.text_color(color(0x991b1b)) } else { btn }
+}
 
 #[derive(Clone, Debug)]
 enum AlertDemoAction {
@@ -104,11 +170,10 @@ pub struct AlertView {
     // 删除居中确认
     confirm_delete: Option<(String, String)>,
 
-    // 邮件配置（仅本地保存 / mock 校验）
+    // 邮件配置（仅本地保存 / 本地校验，不连接 SMTP、不外发）
     email_saving: bool,
     email_feedback: String,
     email_feedback_ok: bool,
-    email_mock_enabled: bool,
     email_host: Entity<InputState>,
     email_port: Entity<InputState>,
     email_user: Entity<InputState>,
@@ -122,6 +187,7 @@ pub struct AlertView {
     pending_inputs: RefCell<Vec<(Entity<InputState>, String)>>,
     demo_action: Option<AlertDemoAction>,
     loaded_once: bool,
+    reload_status: Option<String>,
 }
 
 impl AlertView {
@@ -205,10 +271,9 @@ impl AlertView {
             d_res_category, needs_res_category_sync: false,
             confirm_delete: None,
             email_saving: false, email_feedback: String::new(), email_feedback_ok: false,
-            email_mock_enabled: false,
             email_host, email_port, email_user, email_password, email_from, email_to,
             email_encryption: "ssl".into(), d_email_encryption, needs_email_encryption_sync: false,
-            pending_inputs, demo_action: None, loaded_once: false,
+            pending_inputs, demo_action: None, loaded_once: false, reload_status: None,
         }
     }
 
@@ -333,8 +398,10 @@ impl AlertView {
                             this.email_encryption = enc;
                             this.needs_email_encryption_sync = true;
                         }
-                        this.status = format!("服务 {} · 资源 {} · 告警记录 {}",
-                            this.services.len(), this.resources.len(), this.history.len());
+                        this.status = this.reload_status.take().unwrap_or_else(|| format!(
+                            "服务 {} · 资源 {} · 告警记录 {}",
+                            this.services.len(), this.resources.len(), this.history.len()
+                        ));
                         if let Some(action) = this.demo_action.take() {
                             match action {
                                 AlertDemoAction::EditServiceFirst => {
@@ -358,7 +425,10 @@ impl AlertView {
                             }
                         }
                     }
-                    Err(e) => this.status = format!("读取告警数据失败: {}", e),
+                    Err(e) => {
+                        this.reload_status = None;
+                        this.status = format!("读取告警数据失败: {}", e);
+                    }
                 }
                 cx.notify();
             });
@@ -407,13 +477,13 @@ impl AlertView {
         self.form_category = form_cat;
         self.needs_res_category_sync = true;
         let remark = row.as_ref().map(|r| r.remark.clone()).unwrap_or_default();
-        let expire = row.as_ref()
-            .map(|r| to_date_input_value(&r.expire_at))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                let today = Local::now().date_naive();
-                one_year_later(today).format("%Y-%m-%d").to_string()
-            });
+        let expire = if row.is_some() {
+            // 编辑回显：原值无到期时间时保持为空，不能偷偷补成一年后
+            row.as_ref().map(|r| to_date_input_value(&r.expire_at)).unwrap_or_default()
+        } else {
+            let today = Local::now().date_naive();
+            one_year_later(today).format("%Y-%m-%d").to_string()
+        };
         let advance = row.as_ref().map(|r| r.alert_advance_days).unwrap_or(30).to_string();
         let inputs = [
             (self.f_name.clone(), name), (self.f_category_custom.clone(), custom),
@@ -479,7 +549,8 @@ impl AlertView {
                         Ok(_) => {
                             let edit = is_edit;
                             this.form_open = false;
-                            this.status = if edit { "服务已更新".into() } else { "服务已添加".into() };
+                            this.reload_status = Some(if edit { "服务已更新".into() } else { "服务已添加".into() });
+                            this.status = this.reload_status.clone().unwrap_or_default();
                             this.reload(cx);
                         }
                         Err(e) => {
@@ -557,7 +628,8 @@ impl AlertView {
                         Ok(_) => {
                             let edit = is_edit;
                             this.form_open = false;
-                            this.status = if edit { "资源已更新".into() } else { "资源已添加".into() };
+                            this.reload_status = Some(if edit { "资源已更新".into() } else { "资源已添加".into() });
+                            this.status = this.reload_status.clone().unwrap_or_default();
                             this.reload(cx);
                         }
                         Err(e) => {
@@ -573,6 +645,7 @@ impl AlertView {
 
     pub fn delete_item(&mut self, kind: String, id: String, cx: &mut Context<Self>) {
         self.confirm_delete = None;
+        let ok_msg = if kind == "service" { "服务已删除" } else { "资源已删除" };
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
         bridge.request(cx, move |core| async move {
@@ -585,10 +658,11 @@ impl AlertView {
             Ok(())
         }, move |res, app| {
             handle.update(app, |this, cx| {
-                this.status = match res {
-                    Ok(_) => "已删除".into(),
+                this.reload_status = Some(match res {
+                    Ok(_) => ok_msg.to_string(),
                     Err(e) => format!("删除失败: {}", e),
-                };
+                });
+                this.status = this.reload_status.clone().unwrap_or_default();
                 this.reload(cx);
             });
         });
@@ -611,7 +685,8 @@ impl AlertView {
         }, move |res, app| {
             handle.update(app, |this, cx| {
                 if let Err(e) = res {
-                    this.status = format!("启停更新失败: {}", e);
+                    this.reload_status = Some(format!("启停更新失败: {}", e));
+                    this.status = this.reload_status.clone().unwrap_or_default();
                     this.reload(cx);
                 }
             });
@@ -635,50 +710,39 @@ impl AlertView {
         }, move |res, app| {
             handle.update(app, |this, cx| {
                 if let Err(e) = res {
-                    this.status = format!("启停更新失败: {}", e);
+                    this.reload_status = Some(format!("启停更新失败: {}", e));
+                    this.status = this.reload_status.clone().unwrap_or_default();
                     this.reload(cx);
                 }
             });
         });
     }
 
-    /// 本地模拟检查（绝不发真实探测请求/通知；仅更新隔离库 last_check_at/last_status）。
+    /// 本地模拟检查：Lite 安全模式绝不发起真实 TCP/外部网络探测、不外发通知，
+    /// 也不伪造成功或把未检测服务写成「正常」；仅本地校验已启用服务的配置字段完整性。
     pub fn manual_check_local(&mut self, cx: &mut Context<Self>) {
         if self.checking { return; }
-        self.checking = true;
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let mut updates: Vec<(String, String, i64)> = Vec::new();
-        for s in &mut self.services {
-            if !s.enabled { continue; }
-            s.last_check_at = now.clone();
-            if s.last_status.trim().is_empty() { s.last_status = "1".into(); }
-            let status_num = if s.status_kind() == "ok" { 1 } else { 0 };
-            updates.push((s.id.clone(), s.last_check_at.clone(), status_num));
-        }
-        self.stats = compute_alert_stats(&self.services, &self.resources, &self.history);
-        let count = updates.len();
-        self.status = format!("本地模拟检查完成，{} 项服务已更新（未外发任何探测请求或通知）", count);
+        let enabled: Vec<&AlertServiceRow> = self.services.iter().filter(|s| s.enabled).collect();
+        let enabled_count = enabled.len();
+        let invalid_count = enabled.iter().filter(|s| {
+            validate_alert_service_form(
+                &s.name, &s.host, s.port, s.check_interval, s.timeout_seconds, s.max_retries,
+            ).is_err()
+        }).count();
+        self.status = if enabled_count == 0 {
+            "本地模拟检查完成：当前没有启用的服务；Lite 安全模式不发起真实网络探测，未修改任何服务状态".into()
+        } else if invalid_count > 0 {
+            format!(
+                "本地模拟检查完成：已校验 {} 项启用服务的配置，其中 {} 项字段异常（Lite 安全模式，未发起真实网络探测，不改变服务健康状态与上次检查时间）",
+                enabled_count, invalid_count
+            )
+        } else {
+            format!(
+                "本地模拟检查完成：已校验 {} 项启用服务的配置（Lite 安全模式，未发起真实网络探测，不改变服务健康状态与上次检查时间）",
+                enabled_count
+            )
+        };
         cx.notify();
-        let handle = cx.entity().clone();
-        let bridge = self.bridge.clone();
-        bridge.request(cx, move |core| async move {
-            core.db_write_tx(move |conn| {
-                for (id, at, status) in updates {
-                    conn.execute("UPDATE alert_services SET last_check_at=?2, last_status=?3 WHERE id=?1",
-                        rusqlite::params![id, at, status]).map(|_| ()).map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            })??;
-            Ok(())
-        }, move |res, app| {
-            handle.update(app, |this, cx| {
-                this.checking = false;
-                if let Err(e) = res {
-                    this.status = format!("模拟检查写入失败: {}", e);
-                }
-                cx.notify();
-            });
-        });
     }
 
     pub fn acknowledge(&mut self, id: String, cx: &mut Context<Self>) {
@@ -730,9 +794,9 @@ impl AlertView {
             cx.notify();
             return;
         }
-        self.email_feedback = "本地模拟校验通过：配置字段完整（Lite 安全模式，不连接 SMTP、不发送真实邮件）".into();
+        self.email_feedback = "本地模拟校验通过：必填字段与端口格式完整（Lite 安全模式，仅本地校验，不连接 SMTP、不发送真实邮件）".into();
         self.email_feedback_ok = true;
-        self.status = "邮件配置本地校验通过（未外发任何邮件）".into();
+        self.status = "邮件配置本地校验通过（仅本地校验，未连接 SMTP、未外发任何邮件）".into();
         cx.notify();
     }
 
@@ -879,10 +943,10 @@ impl AlertView {
                     v_flex().gap(px(6.))
                         .child(Label::new("分类").text_xs().text_color(muted_c()).id("alert-form-category-label"))
                         .child(
-                            h_flex().gap_2().items_center()
+                            h_flex().w_full().gap_2().items_center()
                                 .child(self.d_res_category.element("alert-form-category", 300.))
                                 .when(self.form_category == "__custom__", |p| {
-                                    p.child(Input::new(&self.f_category_custom).id("alert-form-category-custom").flex_1())
+                                    p.child(Input::new(&self.f_category_custom).id("alert-form-category-custom").w(px(170.)))
                                 }),
                         ),
                 )
@@ -904,7 +968,7 @@ impl AlertView {
             );
         }
         if !self.form_error.is_empty() {
-            body = body.child(Label::new(self.form_error.clone()).text_xs().text_color(color(0xf87171)).id("alert-form-error"));
+            body = body.child(Label::new(self.form_error.clone()).text_xs().text_color(status_fg(0xf87171)).id("alert-form-error"));
         }
 
         let footer = h_flex()
@@ -1097,7 +1161,7 @@ impl Render for AlertView {
                         card(ElementId::Name(format!("alert-kpi-{}", i).into()))
                             .flex_1().min_w(px(150.)).p_3().flex().flex_col().gap_1()
                             .child(Label::new(lbl).text_xs().text_color(muted_c()))
-                            .child(Label::new(val).text_xl().text_color(color(c)))
+                            .child(Label::new(val).text_xl().text_color(status_fg(c)))
                     })),
             )
             .child(
@@ -1107,11 +1171,15 @@ impl Render for AlertView {
                         (AlertTab::Email, "邮件配置"), (AlertTab::History, "告警记录"),
                     ].into_iter().enumerate().map(|(i, (t, lbl))| {
                         let active = tab == t;
+                        let variant = ButtonCustomVariant::new(cx)
+                            .color(if active { tinted(primary_hex(), 0.6) } else { tinted(0x000000, 0.0) })
+                            .foreground(if active { accent_fg_c() } else { muted_c() })
+                            .hover(tinted(primary_hex(), 0.14))
+                            .hover_foreground(accent_fg_c())
+                            .active(tinted(primary_hex(), 0.22));
                         Button::new(ElementId::Name(format!("alert-tab-{}", i).into()))
-                            .ghost()
+                            .custom(variant)
                             .label(lbl)
-                            .text_color(if active { primary_c() } else { muted_c() })
-                            .when(active, |b| b.bg(tinted(primary_hex(), 0.12)))
                             .on_click(cx.listener(move |v, _, _, cx| { v.tab = t; cx.notify(); }))
                     })),
             );
@@ -1125,9 +1193,10 @@ impl Render for AlertView {
                         .child(primary_btn("alert-add-service").label("＋ 新增服务")
                             .on_click(cx.listener(|v, _, _, cx| v.open_service_form(None, cx))))
                         .child(secondary_btn("alert-manual-check")
-                            .label(if self.checking { "检查中…" } else { "立即检查" })
+                            .label(if self.checking { "检查中…" } else { "立即检查（本地模拟）" })
                             .disabled(self.checking)
-                            .on_click(cx.listener(|v, _, _, cx| v.manual_check_local(cx)))))
+                            .on_click(cx.listener(|v, _, _, cx| v.manual_check_local(cx))))
+                        .child(Label::new("不发起真实网络探测").text_xs().text_color(muted_c()).id("alert-manual-check-note")))
                     .child(Input::new(&self.service_search_input).id("alert-service-search").w(px(220.)));
                 root = root.child(v_flex().id("alert-services-tab").gap_3().child(toolbar));
                 if self.loading && self.services.is_empty() {
@@ -1161,7 +1230,7 @@ impl Render for AlertView {
                             .child(div().w(px(COL_INTERVAL)).child(Label::new(format!("{}s", s.check_interval)).text_xs().text_color(text_c())))
                             .child(div().w(px(COL_TIMEOUT)).child(Label::new(format!("{}s", s.timeout_seconds)).text_xs().text_color(text_c())))
                             .child(div().w(px(COL_RETRY)).child(Label::new(format!("{}次", s.max_retries)).text_xs().text_color(text_c())))
-                            .child(div().w(px(COL_STATUS)).child(Label::new(format!("● {}", s.status_label())).text_xs().text_color(color(s.status_color()))))
+                            .child(div().w(px(COL_STATUS)).child(Label::new(format!("● {}", s.status_label())).text_xs().text_color(status_fg(s.status_color()))))
                             .child(div().w(px(COL_LAST)).child(Label::new(when_text).text_xs().text_color(muted_c())))
                             .child(div().w(px(COL_ENABLED)).child(
                                 Switch::new(ElementId::Name(format!("alert-svc-enable-{}", i).into()))
@@ -1219,15 +1288,15 @@ impl Render for AlertView {
                             let h_toggle = h.clone();
                             let info = resource_expire_info(&r.expire_at, r.alert_advance_days, today);
                             let st_label = resource_status_label(info.status);
-                            let st_color = resource_status_color(info.status);
+                            let st_color = status_fg(resource_status_color(info.status));
                             row_card(ElementId::Name(format!("alert-res-row-{}-{}", cat, i).into())).flex().items_center().gap(px(8.))
                                 .child(div().flex_1().min_w_0().child(Label::new(r.name.clone()).text_sm().text_color(text_c())
                                     .id(ElementId::Name(format!("alert-res-name-{}-{}", cat, i).into()))))
                                 .child(div().flex_1().min_w_0().child(Label::new(if r.remark.trim().is_empty() { "—".into() } else { r.remark.clone() }).text_xs().text_color(muted_c())))
                                 .child(div().w(px(COL_EXPIRE)).child(Label::new(format_alert_date(&r.expire_at)).text_xs().text_color(text_c())))
                                 .child(div().w(px(COL_ADVANCE)).child(Label::new(format!("{}天前", r.alert_advance_days)).text_xs().text_color(text_c())))
-                                .child(div().w(px(COL_REMAIN)).child(Label::new(resource_remaining_label(info)).text_xs().text_color(color(st_color))))
-                                .child(div().w(px(COL_STATUS)).child(Label::new(format!("● {}", st_label)).text_xs().text_color(color(st_color))))
+                                .child(div().w(px(COL_REMAIN)).child(Label::new(resource_remaining_label(info)).text_xs().text_color(st_color)))
+                                .child(div().w(px(COL_STATUS)).child(Label::new(format!("● {}", st_label)).text_xs().text_color(st_color)))
                                 .child(div().w(px(COL_ENABLED)).child(
                                     Switch::new(ElementId::Name(format!("alert-res-enable-{}-{}", cat, i).into()))
                                         .checked(r.enabled)
@@ -1272,7 +1341,7 @@ impl Render for AlertView {
                             .child(self.d_email_encryption.element("alert-email-encryption", 320.)),
                     )
                     .child(h_flex().gap_2().items_center()
-                        .child(secondary_btn("alert-email-test").label("测试连接")
+                        .child(secondary_btn("alert-email-test").label("测试连接（仅本地校验）")
                             .on_click(cx.listener(|v, _, _, cx| v.email_test_local(cx))))
                         .child(primary_btn("alert-email-save")
                             .label(if self.email_saving { "保存中…" } else { "保存配置" })
@@ -1280,27 +1349,14 @@ impl Render for AlertView {
                             .on_click(cx.listener(|v, _, _, cx| v.save_email_config(cx)))))
                     .when(!self.email_feedback.is_empty(), |p| {
                         p.child(Label::new(self.email_feedback.clone()).text_xs()
-                            .text_color(color(if self.email_feedback_ok { 0x10b981 } else { 0xf87171 }))
+                            .text_color(status_fg(if self.email_feedback_ok { 0x10b981 } else { 0xf87171 }))
                             .id("alert-email-feedback"))
                     });
-                let h_mock = h.clone();
                 root = root.child(v_flex().id("alert-email-tab").gap_3()
                     .child(card_el)
-                    .child(card("alert-email-mock-card").flex().items_center().gap_3().w(px(620.))
-                        .child(Switch::new("alert-email-mock").checked(self.email_mock_enabled)
-                            .on_click(move |checked, _, app| {
-                                let c = *checked;
-                                let _ = h_mock.update(app, |v, cx| {
-                                    v.email_mock_enabled = c;
-                                    v.status = if c {
-                                        "本地 mock 通知已开启（仅本地记录，绝不真实外发）".into()
-                                    } else {
-                                        "本地 mock 通知已关闭（始终不真实外发）".into()
-                                    };
-                                    cx.notify();
-                                });
-                            }))
-                        .child(Label::new("本地 mock 通知（仅本地记录，绝不真实外发）").text_sm().text_color(text_c()))));
+                    .child(card("alert-email-boundary-card").flex().items_center().gap_3().w(px(620.))
+                        .child(Label::new("通知外发边界：Lite 仅本地保存配置与校验，绝不发送真实邮件/短信/Webhook/钉钉/飞书；真实通知由原版 SuperTool 承接。")
+                            .text_xs().text_color(muted_c()).id("alert-email-boundary-note"))));
             }
             AlertTab::History => {
                 let visible = filter_alert_history(&self.history, &self.history_level, &self.history_search, self.only_open);
@@ -1309,7 +1365,7 @@ impl Render for AlertView {
                     .child(secondary_btn("alert-history-refresh")
                         .label(if self.loading { "刷新中…" } else { "刷新" })
                         .disabled(self.loading)
-                        .on_click(cx.listener(|v, _, _, cx| { v.status = "已刷新".into(); v.reload(cx); })));
+                        .on_click(cx.listener(|v, _, _, cx| { v.reload_status = Some("已刷新".into()); v.status = "已刷新".into(); v.reload(cx); })));
                 let h_open = h.clone();
                 let tools = h_flex().id("alert-history-tools").gap_3().items_center().flex_wrap()
                     .child(h_flex().gap_2().items_center()
@@ -1338,25 +1394,25 @@ impl Render for AlertView {
                             "service_down" => "✕",
                             _ => "!",
                         };
-                        let tcolor = hist.type_color();
+                        let tcolor = status_fg(hist.type_color());
                         h_flex().id(ElementId::Name(format!("alert-hist-row-{}", i).into()))
                             .items_start().gap(px(10.)).px(px(14.)).py(px(10.))
                             .rounded(px(10.)).bg(card_bg()).border_1().border_color(border_c())
-                            .border_l_4().border_color(color(hist.level_color()))
-                            .child(Label::new(icon).text_sm().text_color(color(tcolor)).w(px(18.)))
+                            .border_l_4().border_color(status_fg(hist.level_color()))
+                            .child(Label::new(icon).text_sm().text_color(tcolor).w(px(18.)))
                             .child(v_flex().flex_1().min_w_0().gap_1()
                                 .child(h_flex().gap_2().items_center()
                                     .child(Label::new(if hist.ref_name.is_empty() { "未知对象".into() } else { hist.ref_name.clone() })
                                         .text_sm().text_color(text_c()))
-                                    .child(Label::new(hist.type_label()).text_xs().text_color(color(tcolor)))
-                                    .child(Label::new(hist.level_label()).text_xs().text_color(color(hist.level_color()))))
+                                    .child(Label::new(hist.type_label()).text_xs().text_color(tcolor))
+                                    .child(Label::new(hist.level_label()).text_xs().text_color(status_fg(hist.level_color()))))
                                 .child(Label::new(hist.message.clone()).text_xs().text_color(muted_c()))
                                 .child(Label::new(format_alert_time(&hist.sent_at, Local::now())).text_xs().text_color(muted_c())))
                             .when(!hist.acknowledged, |p| p.child(
                                 secondary_btn(ElementId::Name(format!("alert-ack-{}", i).into())).xsmall().label("确认")
                                     .on_click(cx.listener(move |v, _, _, cx| v.acknowledge(hid.clone(), cx)))))
                             .when(hist.acknowledged, |p| p.child(
-                                Label::new("已确认").text_xs().text_color(color(0x10b981))))
+                                Label::new("已确认").text_xs().text_color(status_fg(0x10b981))))
                             .into_any_element()
                     }).collect();
                     root = root.child(v_flex().id("alert-history-list").gap_2().children(rows));

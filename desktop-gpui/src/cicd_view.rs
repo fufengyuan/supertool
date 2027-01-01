@@ -2,6 +2,7 @@
 //! 进入即加载隔离库配置/分组/流水线；向导全字段+deploy_modules 真实落库；标准下拉/单选卡片，禁止自造控件。
 
 use super::bridge::CoreBridge;
+use super::file_picker::{render_file_picker, FilePickerHost, FilePickerState};
 use super::cicd_state::{
     ConfigItem, LogLine, PipelineRow, PipelineState, StatusFilter, StepLog, apply_progress_event,
     filter_pipelines, group_configs, parse_step_logs, stage_color, status_color,
@@ -120,6 +121,7 @@ pub struct CiCdView {
     needs_repo_change: bool,
     cached_window: Option<gpui_kit::AnyWindowHandle>,
     pending_inputs: Vec<(gpui_kit::Entity<InputState>, String)>,
+    picker: FilePickerState,
 }
 
 impl CiCdView {
@@ -226,6 +228,7 @@ impl CiCdView {
             needs_repo_change: false,
             cached_window: Some(window.window_handle()),
             pending_inputs: Vec::new(),
+            picker: FilePickerState::new("cicd-fp"),
         };
         for i in 0..12 {
             let a = view.mod_artifacts[i].state.clone();
@@ -253,12 +256,55 @@ impl CiCdView {
         view
     }
 
-    /// 进入 CI/CD 立即加载（幂等），保证侧栏点击与 P4 钩子都有真实数据。
+    /// 刷新 Git 仓库 / 服务器 / 服务器分组引用，避免应用启动后新增的仓库或服务器在向导里不可见。
+    fn refresh_refs(&mut self) {
+        let repos: Vec<RepoOption> = self.bridge.core().get_all_git_repos().ok()
+            .and_then(|r| r.data).unwrap_or_default().into_iter()
+            .map(|r| RepoOption { id: r.id, name: r.name, path: r.path }).collect();
+        let servers: Vec<ServerOption> = self.bridge.core().db_read(|conn| {
+            let mut stmt = conn.prepare("SELECT id, name, host, groupId FROM servers").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| Ok(ServerOption {
+                id: r.get::<_, String>(0)?, name: r.get::<_, String>(1)?,
+                host: r.get::<_, String>(2).unwrap_or_default(),
+                group: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            })).map_err(|e| e.to_string())?;
+            Ok::<Vec<ServerOption>, String>(rows.filter_map(|r| r.ok()).collect())
+        }).ok().and_then(|r| r.ok()).unwrap_or_default();
+        let group_names: std::collections::HashMap<String, String> = self.bridge.core().db_read(|conn| {
+            let mut st = conn.prepare("SELECT id, name, parentId FROM server_groups").map_err(|e| e.to_string())?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default()))).map_err(|e| e.to_string())?;
+            let list: Vec<(String, String, String)> = rows.filter_map(|r| r.ok()).collect();
+            let by_id: std::collections::HashMap<String, (String, String)> = list.iter().map(|(id, name, parent)| (id.clone(), (name.clone(), parent.clone()))).collect();
+            let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            for (id, _, _) in &list {
+                let mut parts = vec![];
+                let mut cur = id.clone();
+                let mut guard = 0;
+                while let Some((name, parent)) = by_id.get(&cur) {
+                    parts.push(name.clone());
+                    if parent.is_empty() || guard > 8 { break; }
+                    cur = parent.clone();
+                    guard += 1;
+                }
+                parts.reverse();
+                out.insert(id.clone(), parts.join(" → "));
+            }
+            Ok::<_, String>(out)
+        }).ok().and_then(|r| r.ok()).unwrap_or_default();
+        self.repos = repos;
+        self.servers = servers;
+        self.server_group_names = group_names;
+        self.needs_dropdown_sync = true;
+    }
+
+    /// 进入 CI/CD 立即刷新仓库/服务器引用并加载配置（配置已加载时也刷新引用）。
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        self.refresh_refs();
         if !self.loaded {
             self.reload(cx);
             self.load_groups(cx);
         }
+        cx.notify();
     }
 
     fn set_in(&self, input: &gpui_kit::Entity<InputState>, value: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -870,25 +916,9 @@ impl CiCdView {
     }
 
     pub fn pick_local_dir(&mut self, cx: &mut Context<Self>) {
-        let h = cx.entity().clone();
-        let wh = self.window;
-        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: false, directories: true, multiple: false,
-            prompt: Some("选择本地代码目录".into()),
-        });
-        cx.spawn(async move |_this, app| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(p) = paths.first().map(|p| p.to_string_lossy().to_string())
-            {
-                let _ = wh.update(app, |_, window, app| {
-                    h.update(app, |v, cx| {
-                        v.wizard.local_path = p.clone();
-                        v.set_in(&v.w_local_path.clone(), &p, window, cx);
-                        v.scan_wizard_project_async(cx);
-                    });
-                });
-            }
-        }).detach();
+        let existing = self.wizard.local_path.clone();
+        self.picker.open("选择本地代码目录", true, &[], &existing);
+        cx.notify();
     }
 
     pub fn wizard_add_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1734,7 +1764,25 @@ impl Render for CiCdView {
                 );
             root_el = root_el.child(modal_overlay("cicd-confirm-overlay", confirm));
         }
+        if let Some(modal) = render_file_picker(&self.picker, cx) {
+            root_el = root_el.child(modal);
+        }
         root_el
+    }
+}
+
+impl FilePickerHost for CiCdView {
+    fn picker_mut(&mut self) -> &mut FilePickerState {
+        &mut self.picker
+    }
+
+    fn apply_file_picked(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let p = path.to_string_lossy().to_string();
+        self.wizard.local_path = p.clone();
+        let input = self.w_local_path.clone();
+        self.set_in_async(&input, &p, cx);
+        self.scan_wizard_project_async(cx);
+        cx.notify();
     }
 }
 
@@ -1748,7 +1796,7 @@ impl CiCdView {
             .rounded(px(10.)).bg(super::ui_style::card_bg()).border_1().border_color(super::ui_style::border_c())
             .children(WIZARD_STEPS.iter().enumerate().map(|(i, title)| {
                 let h = this.clone();
-                let mut node = h_flex().gap_2().items_center().id(ElementId::Name(format!("cicd-wiz-step-{}", i).into()))
+                let mut node = h_flex().gap_2().items_center().id(ElementId::Name(format!("cicd-wiz-stepbar-{}", i).into()))
                     .child(div().w(px(28.)).h(px(28.)).rounded_full().flex().items_center().justify_center()
                         .bg(if i < step { super::ui_style::color(0x5fc8f5) } else { super::ui_style::border_c() })
                         .text_color(if i < step { super::ui_style::color(0xffffff) } else { super::ui_style::text_c() })
@@ -1836,14 +1884,14 @@ impl CiCdView {
                         .into_iter().enumerate().map(|(i, (key, title, desc))| {
                             let active = self.wizard.deploy_mode == key;
                             let h = this.clone(); let k = key.to_string();
-                            v_flex().gap_1().flex_1().p_3().rounded(px(8.)).border_2()
+                            v_flex().id(ElementId::Name(format!("cicd-wiz-mode-card-{}", i).into())).gap_1().flex_1().p_3().rounded(px(8.)).border_2()
                                 .border_color(if active { super::ui_style::color(0x5fc8f5) } else { super::ui_style::border_c() })
                                 .bg(if active { super::ui_style::tinted(0x5fc8f5, 0.10) } else { super::ui_style::card_bg() })
                                 .child(h_flex().gap_2().items_center()
                                     .child(Radio::new(ElementId::Name(format!("cicd-wiz-deploy-mode-{}", i).into())).checked(active)
                                         .on_click(move |_, _, app| { let k = k.clone(); let _ = h.update(app, |v, cx| { v.wizard.deploy_mode = k; cx.notify(); }); }))
-                                    .child(Label::new(title).text_sm().text_color(super::ui_style::text_c())))
-                                .child(Label::new(desc).text_xs().text_color(super::ui_style::muted_c()))
+                                    .child(Label::new(title).id(ElementId::Name(format!("cicd-wiz-mode-title-{}", i).into())).text_sm().text_color(super::ui_style::text_c())))
+                                .child(Label::new(desc).id(ElementId::Name(format!("cicd-wiz-mode-desc-{}", i).into())).text_xs().text_color(super::ui_style::muted_c()))
                         }));
                 let maven_fields = v_flex().gap_2()
                     .child(h_flex().gap_3()
@@ -1854,7 +1902,7 @@ impl CiCdView {
                         .child(v_flex().flex_1().gap_1().child(Label::new("Maven 路径").text_xs().text_color(super::ui_style::muted_c())).child(Input::new(&self.w_maven_home).w_full())));
                 let module_items = self.wizard.modules.iter().enumerate().map(|(mi, m)| {
                     let h = this.clone(); let mname = m.name.clone();
-                    let mut node = v_flex().gap_1().p_2().rounded(px(6.)).bg(super::ui_style::card_bg()).border_1().border_color(super::ui_style::border_c())
+                    let mut node = v_flex().id(ElementId::Name(format!("cicd-wiz-module-{}", mi).into())).gap_1().p_2().rounded(px(6.)).bg(super::ui_style::card_bg()).border_1().border_color(super::ui_style::border_c())
                         .child(h_flex().gap_2().items_center()
                             .child(Checkbox::new(ElementId::Name(format!("cicd-wiz-mod-check-{}", mi).into())).checked(m.checked)
                                 .on_click(cx.listener({ let n = mname.clone(); move |v, _, _, cx| { v.wizard.toggle_module(n.clone()); cx.notify(); } })))
@@ -1942,7 +1990,7 @@ impl CiCdView {
                     if !is_collapsed {
                         for s in own {
                             let h = cx.entity().clone(); let sid = s.id.clone();
-                            node = node.child(h_flex().gap_2().items_center().pl(px(depth as f32 * 12. + 14.)).py_0p5()
+                            node = node.child(h_flex().id(ElementId::Name(format!("cicd-srv-row-{}", s.id).into())).gap_2().items_center().pl(px(depth as f32 * 12. + 14.)).py_0p5()
                                 .child(Checkbox::new(ElementId::Name(format!("cicd-srv-{}", s.id).into()))
                                     .checked(selected.contains(&s.id))
                                     .on_click(move |_, _, app| { let id = sid.clone(); let _ = h.update(app, |v, cx| { v.wizard.toggle_server(id); cx.notify(); }); }))
@@ -1962,7 +2010,7 @@ impl CiCdView {
                     Some(v_flex().gap_0p5().child(Label::new("未分组").text_xs().text_color(super::ui_style::muted_c()))
                         .children(ungrouped.iter().map(|s| {
                             let h = cx.entity().clone(); let sid = s.id.clone();
-                            h_flex().gap_2().items_center().pl_4().py_0p5()
+                            h_flex().id(ElementId::Name(format!("cicd-srv-u-row-{}", s.id).into())).gap_2().items_center().pl_4().py_0p5()
                                 .child(Checkbox::new(ElementId::Name(format!("cicd-srv-u-{}", s.id).into()))
                                     .checked(self.wizard.server_ids.contains(&s.id))
                                     .on_click(move |_, _, app| { let id = sid.clone(); let _ = h.update(app, |v, cx| { v.wizard.toggle_server(id); cx.notify(); }); }))
@@ -2001,10 +2049,10 @@ impl CiCdView {
                 ];
                 let summary_table = v_flex().gap_0p5()
                     .children(rows.into_iter().enumerate().map(|(i, (k, v))| {
-                        h_flex().gap_3().px_2().py_1().rounded(px(4.))
+                        h_flex().id(ElementId::Name(format!("cicd-wiz-summary-row-{}", i).into())).gap_3().px_2().py_1().rounded(px(4.))
                             .bg(if i % 2 == 0 { super::ui_style::card_bg() } else { super::ui_style::page_bg() })
-                            .child(Label::new(k).text_xs().w(px(120.)).text_color(super::ui_style::muted_c()))
-                            .child(Label::new(v).text_xs().text_color(super::ui_style::text_c()))
+                            .child(Label::new(k).id(ElementId::Name(format!("cicd-wiz-summary-key-{}", i).into())).text_xs().w(px(120.)).text_color(super::ui_style::muted_c()))
+                            .child(Label::new(v).id(ElementId::Name(format!("cicd-wiz-summary-val-{}", i).into())).text_xs().text_color(super::ui_style::text_c()))
                     }));
                 let advanced = v_flex().gap_2().p_3().rounded(px(8.)).border_1().border_color(super::ui_style::border_c()).bg(super::ui_style::card_bg())
                     .child(h_flex().justify_between().items_center()
@@ -2019,9 +2067,9 @@ impl CiCdView {
                                     .on_click(cx.listener(|v, _, window, cx| v.wizard_add_env(window, cx)))))
                             .children(self.wizard.environments.iter().enumerate().map(|(ei, e)| {
                                 let h = this.clone();
-                                h_flex().gap_2().items_center().p_2().rounded(px(4.)).bg(super::ui_style::page_bg())
-                                    .child(Label::new(format!("{} · {}", e.name, e.deploy_path)).text_xs().text_color(super::ui_style::text_c()).flex_1())
-                                    .child(Label::new(e.env_vars.clone()).text_xs().text_color(super::ui_style::muted_c()))
+                                h_flex().id(ElementId::Name(format!("cicd-wiz-env-row-{}", ei).into())).gap_2().items_center().p_2().rounded(px(4.)).bg(super::ui_style::page_bg())
+                                    .child(Label::new(format!("{} · {}", e.name, e.deploy_path)).id(ElementId::Name(format!("cicd-wiz-env-name-{}", ei).into())).text_xs().text_color(super::ui_style::text_c()).flex_1())
+                                    .child(Label::new(e.env_vars.clone()).id(ElementId::Name(format!("cicd-wiz-env-vars-{}", ei).into())).text_xs().text_color(super::ui_style::muted_c()))
                                     .child(Button::new(ElementId::Name(format!("cicd-wiz-env-del-{}", ei).into())).ghost().xsmall().label("×")
                                         .on_click(move |_, _, app| { let _ = h.update(app, |v, cx| { v.wizard.remove_environment(ei); cx.notify(); }); }))
                             }))

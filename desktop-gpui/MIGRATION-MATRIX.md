@@ -9,22 +9,22 @@
 | `/servers` | 服务器 ServerManager.vue | ✅ 原生完整 | 高 | `screenshots/align2a-compare-servers.png`, `screenshots/align2b-servers-buttons-dark.png` |
 | `/cicd` | CI/CD CiCdConfig.vue + DeployPanel.vue | ⚠️ 原生部分 | 中高 | `screenshots/w3-compare-cicd.png`, `screenshots/w3-cicd-pipeline-detail.png`, `screenshots/w3-cicd-log-stream.png` |
 | `/database` | 数据库 DBManager.vue | ⚠️ 原生部分 | 高 | `screenshots/align2a-compare-database.png`, `screenshots/align2b-db-sqlite-browse.png` |
-| `/image` | 图像处理 ImageTool.vue | ❌ 承接页 | — | — | 压缩/转格式/尺寸调整依赖图形栈，由原版承接 |
+| `/image` | 图像处理 ImageTool.vue | ❌ 承接页 | — | — | 独立路由承接；DevTools「图像处理」工具已真实实现压缩/格式/尺寸，输出 `*_lite.ext`；二维码图片解析明确边界 |
 | `/login` `/pair` | 登录/配对 | ❌ 承接页 | — | — | 多用户 JWT 与设备配对属原版账号体系，Lite 单机隔离免登录 |
 | `/messages` | 消息 LanChatApp.vue | ❌ 承接页 | — | `screenshots/w8-compare-messages-or-hub.png` |
 | `/alert` | 告警 AlertView.vue | ⚠️ 原生部分 | 中高 | `screenshots/w5-compare-alert.png`, `screenshots/w5-alert-history.png` |
 | `/git` | Git 仓库管理 GitRepoList.vue + GitManager.vue | ⚠️ 原生部分 | 高 | `screenshots/w4-compare-git.png`, `screenshots/w4-git-commit-diff.png` |
 | `/logs` | 日志聚合 LogAggregator.vue | ⚠️ 原生部分 | 中高 | `screenshots/w4-compare-logs.png`, `screenshots/w4-logs-stream.png` |
 | `/audit` | 操作审计 AuditView.vue | ✅ 原生完整 | 高 | `screenshots/w4-audit-detail.png` |
-| `/nginx` | Nginx 管理 NginxManager.vue | ⚠️ 原生部分 | 中高 | `screenshots/w5-compare-nginx.png`, `screenshots/w5-nginx-editor.png` |
+| `/nginx` | Nginx 管理 NginxManager.vue | ⚠️ 原生部分 | 中高 | `screenshots/w5-compare-nginx.png`, `screenshots/w5-nginx-editor.png` | G15：原版 12 个子 tab（Server/Upstream/HTTP/Stream/Cert/模板/基本设置/额外参数/黑白名单/密码文件/静态站点/日志）已补齐并真实落库；空库有「＋ 新增预设」(`nginx-empty-add-preset`) 入口；配置编辑器/预检/core 解析真实，重载仅 mock/dry-run 记录、绝不执行真实 reload；ACME 签发、SSH/SFTP 上传下载仅边界说明，静态站点目录/日志查看限隔离目录（独立验收 `/tmp/qa-G15-nginx-tabs/REPORT.md` PASS） |
 | `/backup` | 数据备份 DataBackup.vue + DbAutoSnapshot.vue | ⚠️ 原生部分 | 中高 | `screenshots/w5-compare-backup.png`, `screenshots/w5-backup-progress-or-history.png` |
-| `/notes` | 笔记 NoteManager.vue | ❌ 承接页 | 高 | `screenshots/w6-compare-notes.png`, `screenshots/w6-notes-editor.png` |
+| `/notes` | 笔记 NoteManager.vue | ✅ 原生完整 | 高 | `screenshots/w6-compare-notes.png`, `screenshots/w6-notes-editor.png` | 原生笔记列表/编辑/分组/删除确认 |
 | `/mfa` | MFA 动态口令 MfaManager.vue | ✅ 原生完整 | 高 | `screenshots/w6-mfa-totp.png` |
 | `/weekly` `/report` | 周报 WeeklyReport.vue + 任务报告 TodoReport.vue | ✅ 原生完整 | 中高 | `screenshots/w6-weekly.png` |
 | `/accounting` | 记账 AccountingBook.vue | ⚠️ 原生部分 | 中高 | `screenshots/w6-compare-accounting.png`, `screenshots/w6-accounting.png` |
-| `/vpn` | VPN 管理 VPNManager.vue | ⚠️ 原生部分 | 中高 | `screenshots/w7-vpn.png` |
+| `/vpn` | VPN 管理 VPNManager.vue | ⚠️ 原生部分 | 中高 | `screenshots/w7-vpn.png` | 已知差异：仓库缺 `lite_vpn_configs` 建表/迁移，当前仅能验空态与 mock 状态刷新；真实 WireGuard 隧道/连接由原版承接 |
 | `/disk-cleaner` | 磁盘清理 DiskCleaner.vue | ⚠️ 原生部分 | 中高 | `screenshots/w7-disk-cleaner.png` |
-| `/devtools` `/tools` | 开发工具 DevTools.vue | ⚠️ 原生部分 | 中高 | `screenshots/w7-devtools-box.png`, `screenshots/w7-devtools-workspace.png` |
+| `/devtools` `/tools` | 开发工具 DevTools.vue | ⚠️ 原生部分 | 高 | `screenshots/w7-devtools-box.png`, `screenshots/w7-devtools-workspace.png` | 门户 9 分类 + 40 工具工作台、统一文件选择器；AES/SM4/DES/3DES/Rabbit/SM2/RSA/QR/条码/图像等真实实现；二维码图片解析、Bcrypt、`wss://` 明确边界 |
 | `/settings` | 设置 SettingsView.vue | ⚠️ 原生部分 | 中高 | `screenshots/align2b-settings-light-theme.png` |
 | `/assistant` | AI 配置助手 | ⚠️ 原生部分 | 中高 | `screenshots/align2b-ai-params.png`, `screenshots/m8-ai-tool-confirmed.png` |
 

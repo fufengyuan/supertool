@@ -7,6 +7,7 @@
 //! - 所有写操作只作用于用户打开/测试的仓库（自测仅使用 /tmp 下临时仓库）。
 
 use super::bridge::CoreBridge;
+use super::file_picker::{render_file_picker, FilePickerHost, FilePickerState};
 use super::dropdown::{Dropdown, on_select_confirm};
 use super::ui_style::{card, color, danger_btn, modal_overlay, primary_btn, secondary_btn, tinted};
 use super::w4_state::{DiffFile, DiffLineKind, RepoRow, filter_repos, parse_unified_diff};
@@ -16,8 +17,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, h_flex, label::Label, scroll::ScrollableElement, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, Context, ElementId, IntoElement,
-    MouseButton, Render, Window, div, px,
+    AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, Context, ElementId, Hsla,
+    IntoElement, MouseButton, Render, Window, div, px,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,54 @@ const YELLOW: u32 = 0xf59e0b;
 const RED: u32 = 0xf87171;
 const PURPLE: u32 = 0xa78bfa;
 const MUTED: u32 = 0x8b99ad;
+
+/// 浅色主题下把高饱和语义色映射为更深、对比更高的同色系；深色主题保持原色。
+fn tone_hex(hex: u32) -> u32 {
+    if !super::ui_style::is_light_mode() {
+        return hex;
+    }
+    match hex {
+        PRIMARY | 0x5fc8f5 => 0x0369a1,
+        GREEN | 0x10b981 => 0x047857,
+        YELLOW | 0xf59e0b => 0xb45309,
+        RED | 0xf87171 => 0xdc2626,
+        PURPLE | 0xa78bfa => 0x6d28d9,
+        MUTED | 0x8b99ad => 0x475569,
+        0x22c55e => 0x15803d,
+        0x3b82f6 | 0x60a5fa => 0x1d4ed8,
+        0xfacc15 => 0xa16207,
+        _ => hex,
+    }
+}
+
+fn tone(hex: u32) -> Hsla {
+    color(tone_hex(hex))
+}
+
+/// 行悬停/列表 hover：深色主题用白色 6% 提亮，浅色主题用黑色 5% 压暗（避免浅色下白叠白无反馈）。
+fn hover_bg() -> Hsla {
+    if super::ui_style::is_light_mode() {
+        tinted(0x000000, 0.05)
+    } else {
+        tinted(0xffffff, 0.06)
+    }
+}
+
+/// 把 core `validate_repo_path` 的英文错误转换成如实的中文状态提示。
+fn localize_repo_path_error(err: &str) -> String {
+    let e = err.trim();
+    if e.contains("does not exist") {
+        "路径不存在".to_string()
+    } else if e.contains("not a directory") {
+        "路径不是文件夹".to_string()
+    } else if e.contains("Not a git repository") {
+        "不是 Git 仓库".to_string()
+    } else if e.is_empty() {
+        "无效的 Git 仓库路径".to_string()
+    } else {
+        e.to_string()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogViewMode {
@@ -326,11 +375,11 @@ fn is_double_click(ev: &ClickEvent) -> bool {
 
 fn group_meta(group: &str) -> (&'static str, &'static str, u32) {
     match group {
-        "modified" => ("已修改", "M", YELLOW),
-        "added" => ("已添加", "A", GREEN),
-        "deleted" => ("已删除", "D", RED),
-        "conflicted" => ("冲突", "C", PURPLE),
-        _ => ("未跟踪", "U", MUTED),
+        "modified" => ("已修改", "M", tone_hex(YELLOW)),
+        "added" => ("已添加", "A", tone_hex(GREEN)),
+        "deleted" => ("已删除", "D", tone_hex(RED)),
+        "conflicted" => ("冲突", "C", tone_hex(PURPLE)),
+        _ => ("未跟踪", "U", tone_hex(MUTED)),
     }
 }
 
@@ -342,13 +391,14 @@ fn parse_refs(raw: &[String]) -> Vec<String> {
 }
 
 fn ref_color(r: &str) -> u32 {
-    if r.contains("HEAD") {
+    let raw = if r.contains("HEAD") {
         0x22c55e
     } else if r.contains("origin") {
         PURPLE
     } else {
         0x3b82f6
-    }
+    };
+    tone_hex(raw)
 }
 
 fn parse_git_branches(value: &Value, remotes: &[RemoteInfo], current: &str) -> Vec<BranchInfo> {
@@ -559,6 +609,125 @@ fn parse_numstat(diff: &str) -> CompareResult {
     CompareResult { changed_files: files, insertions, deletions }
 }
 
+// ==================== 双栏分文件 Diff（原版 SplitDiffViewer 语义） ====================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitKind {
+    Context,
+    Add,
+    Del,
+    Placeholder,
+    Whitespace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitCell {
+    num: Option<usize>,
+    text: String,
+    kind: SplitKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SplitRow {
+    Hunk(String),
+    Pair { left: SplitCell, right: SplitCell },
+}
+
+/// 把按文件解析后的 unified diff 转成左右对齐的 split 行：
+/// 删除行在左（旧版本），新增行在右（新版本）；同一 hunk 内删除/新增块按顺序成对对齐，
+/// 仅缩进变化的行对标记为 Whitespace（淡色），缺失一侧用 Placeholder 占位。
+fn split_rows(file: &DiffFile) -> Vec<SplitRow> {
+    let mut rows: Vec<SplitRow> = Vec::new();
+    let mut dels: Vec<SplitCell> = Vec::new();
+    let mut adds: Vec<SplitCell> = Vec::new();
+
+    fn flush(dels: &mut Vec<SplitCell>, adds: &mut Vec<SplitCell>, rows: &mut Vec<SplitRow>) {
+        if dels.is_empty() && adds.is_empty() {
+            return;
+        }
+        let n = dels.len().max(adds.len());
+        for i in 0..n {
+            let mut left = match dels.get(i) {
+                Some(d) => d.clone(),
+                None => SplitCell { num: None, text: String::new(), kind: SplitKind::Placeholder },
+            };
+            let mut right = match adds.get(i) {
+                Some(a) => a.clone(),
+                None => SplitCell { num: None, text: String::new(), kind: SplitKind::Placeholder },
+            };
+            if left.kind == SplitKind::Del
+                && right.kind == SplitKind::Add
+                && left.text.trim() == right.text.trim()
+            {
+                left.kind = SplitKind::Whitespace;
+                right.kind = SplitKind::Whitespace;
+            }
+            rows.push(SplitRow::Pair { left, right });
+        }
+        dels.clear();
+        adds.clear();
+    }
+
+    for line in &file.lines {
+        match line.kind {
+            DiffLineKind::Hunk => {
+                flush(&mut dels, &mut adds, &mut rows);
+                rows.push(SplitRow::Hunk(line.text.clone()));
+            }
+            DiffLineKind::Del => dels.push(SplitCell {
+                num: line.old_no,
+                text: line.text.clone(),
+                kind: SplitKind::Del,
+            }),
+            DiffLineKind::Add => adds.push(SplitCell {
+                num: line.new_no,
+                text: line.text.clone(),
+                kind: SplitKind::Add,
+            }),
+            DiffLineKind::Context => {
+                flush(&mut dels, &mut adds, &mut rows);
+                rows.push(SplitRow::Pair {
+                    left: SplitCell { num: line.old_no, text: line.text.clone(), kind: SplitKind::Context },
+                    right: SplitCell { num: line.new_no, text: line.text.clone(), kind: SplitKind::Context },
+                });
+            }
+        }
+    }
+    flush(&mut dels, &mut adds, &mut rows);
+    rows
+}
+
+fn split_cell_style(kind: SplitKind) -> (Hsla, Hsla, &'static str) {
+    match kind {
+        SplitKind::Context => (
+            super::ui_style::diff_context_c(),
+            super::ui_style::fg_c(),
+            " ",
+        ),
+        SplitKind::Add => {
+            let (b, f) = super::ui_style::diff_add_c();
+            (b, f, "+")
+        }
+        SplitKind::Del => {
+            let (b, f) = super::ui_style::diff_del_c();
+            (b, f, "-")
+        }
+        SplitKind::Placeholder => (
+            super::ui_style::surface_alt_c(),
+            super::ui_style::code_muted_c(),
+            "",
+        ),
+        SplitKind::Whitespace => {
+            let bg = if super::ui_style::is_light_mode() {
+                color(0xeef2f7)
+            } else {
+                tinted(0xffffff, 0.05)
+            };
+            (bg, super::ui_style::code_muted_c(), " ")
+        }
+    }
+}
+
 pub struct GitView {
     bridge: CoreBridge,
     window: AnyWindowHandle,
@@ -583,6 +752,8 @@ pub struct GitView {
     form_remote: gpui_kit::Entity<InputState>,
     form_branch: gpui_kit::Entity<InputState>,
     form_validation: Option<(bool, String)>,
+    form_validating: bool,
+    form_validate_seq: u64,
     form_saving: bool,
     confirm_delete_repo: Option<RepoRow>,
     // ===== 仓库详情 =====
@@ -701,6 +872,15 @@ pub struct GitView {
     // 提交操作确认/比较
     confirm_cherry: Option<String>,
     confirm_revert: Option<String>,
+    confirm_checkout: Option<(String, bool)>,
+    confirm_file_action: Option<(String, String)>,
+    confirm_stash_action: Option<(String, String)>,
+    // 重置到提交
+    show_reset_dialog: bool,
+    reset_target_input: gpui_kit::Entity<InputState>,
+    d_reset_mode: Dropdown,
+    reset_mode: String,
+    resetting: bool,
     show_cherry_multi: bool,
     cherry_multi_no_commit: bool,
     show_compare_commits: bool,
@@ -719,6 +899,7 @@ pub struct GitView {
     needs_dropdown_sync: bool,
     pending_inputs: Vec<(gpui_kit::Entity<InputState>, String)>,
     pending_textareas: Vec<(gpui_kit::Entity<TextareaState>, String)>,
+    picker: FilePickerState,
 }
 
 impl GitView {
@@ -731,6 +912,7 @@ impl GitView {
         let form_path = cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/your/repo"));
         let form_remote = cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/user/repo.git"));
         let form_branch = cx.new(|cx| InputState::new(window, cx).placeholder("main"));
+        let reset_target_input = cx.new(|cx| InputState::new(window, cx).placeholder("HEAD~1, abc1234, etc."));
         let commit_message_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("输入提交信息...")
         });
@@ -778,8 +960,8 @@ impl GitView {
         .detach();
         cx.subscribe(&form_path, |this, _i, ev, cx| {
             if let InputEvent::Change = ev {
-                this.form_validation = None;
-                cx.notify();
+                let path = this.form_path.read(cx).value().to_string();
+                this.schedule_form_validation(path, cx);
             }
         })
         .detach();
@@ -791,6 +973,7 @@ impl GitView {
             &branch_rename_new_input, &tag_name_input,
             &push_branch_input, &pull_branch_input, &compare_commits_from_input,
             &compare_commits_to_input, &get_file_commit_input, &get_file_path_input,
+            &reset_target_input,
         ] {
             cx.subscribe(inp, |_this, _i, _ev: &InputEvent, cx| cx.notify()).detach();
         }
@@ -819,6 +1002,8 @@ impl GitView {
             form_remote,
             form_branch,
             form_validation: None,
+            form_validating: false,
+            form_validate_seq: 0,
             form_saving: false,
             confirm_delete_repo: None,
             active_repo: None,
@@ -922,6 +1107,14 @@ impl GitView {
             blame_dialog: None,
             confirm_cherry: None,
             confirm_revert: None,
+            confirm_checkout: None,
+            confirm_file_action: None,
+            confirm_stash_action: None,
+            show_reset_dialog: false,
+            reset_target_input,
+            d_reset_mode: Dropdown::new(Vec::new(), None, window, cx),
+            reset_mode: "hard".into(),
+            resetting: false,
             show_cherry_multi: false,
             cherry_multi_no_commit: false,
             show_compare_commits: false,
@@ -938,6 +1131,7 @@ impl GitView {
             needs_dropdown_sync: true,
             pending_inputs: Vec::new(),
             pending_textareas: Vec::new(),
+            picker: FilePickerState::new("git-fp"),
         };
         view.sync_dropdowns(window, cx);
         view.reload(cx);
@@ -1002,8 +1196,13 @@ impl GitView {
             }
         });
 
-        // 比较分支
-        let local_names = local_branch_names(&self.branches);
+        // 比较分支 / 变基下拉：原版把当前分支置为 disabled，这里按可选值过滤掉当前分支
+        let local_all = local_branch_names(&self.branches);
+        let local_names: Vec<String> = local_all
+            .iter()
+            .filter(|n| n.as_str() != self.current_branch.as_str())
+            .cloned()
+            .collect();
         let compare_sel = local_names.iter().position(|n| n == &self.compare_branch_target);
         self.d_compare_branch = Dropdown::new(local_names.clone(), compare_sel, window, cx);
         on_select_confirm(&self.d_compare_branch.state, cx, |v, sel, cx| {
@@ -1068,6 +1267,32 @@ impl GitView {
                 cx.notify();
             }
         });
+
+        // 重置模式（对齐原版 GitFormDialogs 的 Soft / Mixed / Hard 选项）
+        let reset_opts = vec![
+            "Soft — 保留变更到暂存区".to_string(),
+            "Mixed — 保留变更到工作区 (默认)".to_string(),
+            "Hard — 丢弃所有变更".to_string(),
+        ];
+        let reset_sel = match self.reset_mode.as_str() {
+            "soft" => 0,
+            "mixed" => 1,
+            _ => 2,
+        };
+        self.d_reset_mode = Dropdown::new(reset_opts, Some(reset_sel), window, cx);
+        on_select_confirm(&self.d_reset_mode.state, cx, |v, sel, cx| {
+            if let Some(label) = sel {
+                v.reset_mode = if label.starts_with("Soft") {
+                    "soft"
+                } else if label.starts_with("Mixed") {
+                    "mixed"
+                } else {
+                    "hard"
+                }
+                .to_string();
+                cx.notify();
+            }
+        });
     }
 
     fn active_path(&self) -> Option<String> {
@@ -1122,9 +1347,91 @@ impl GitView {
         );
     }
 
+    /// 输入路径时防抖校验（对齐原版 GitRepoList 的 500ms 延迟校验 + validationStatus 状态条）。
+    fn schedule_form_validation(&mut self, path: String, cx: &mut Context<Self>) {
+        self.form_validate_seq = self.form_validate_seq.wrapping_add(1);
+        let seq = self.form_validate_seq;
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            self.form_validating = false;
+            self.form_validation = None;
+            cx.notify();
+            return;
+        }
+        self.form_validating = true;
+        self.form_validation = None;
+        cx.notify();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        bridge.tokio_handle().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            let _ = tx.send(());
+        });
+        cx.spawn(async move |_this, app| {
+            if rx.await.is_err() {
+                return;
+            }
+            let _ = handle.update(app, move |v, cx| {
+                if v.form_validate_seq != seq || !v.form_open {
+                    return;
+                }
+                let path_c = trimmed.clone();
+                let handle2 = cx.entity().clone();
+                let bridge2 = v.bridge.clone();
+                bridge2.request(
+                    cx,
+                    move |_core| async move {
+                        supertool_core::logic::git::validate_repo_path(path_c)
+                    },
+                    move |res, app| {
+                        let _ = handle2.update(app, move |this, cx| {
+                            if this.form_validate_seq != seq {
+                                return;
+                            }
+                            this.form_validating = false;
+                            match res {
+                                Ok(v) => {
+                                    if v.get("valid").and_then(Value::as_bool).unwrap_or(false) {
+                                        let editing = !this.form_id.is_empty();
+                                        let name_now = this.form_name.read(cx).value().trim().to_string();
+                                        if !editing && name_now.is_empty() {
+                                            let p = this.form_path.read(cx).value().to_string();
+                                            let auto = extract_name_from_path(&p);
+                                            let name_input = this.form_name.clone();
+                                            queue_input(&mut this.pending_inputs, &name_input, &auto);
+                                        }
+                                        this.form_validation = Some((true, "✓ 有效的 Git 仓库".into()));
+                                    } else {
+                                        let err = v
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("无效的 Git 仓库路径");
+                                        this.form_validation =
+                                            Some((false, format!("✗ {}", localize_repo_path_error(err))));
+                                    }
+                                }
+                                Err(e) => {
+                                    this.form_validation = Some((
+                                        false,
+                                        format!("✗ 校验失败: {}", localize_repo_path_error(&e)),
+                                    ));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
     fn open_add(&mut self, cx: &mut Context<Self>) {
         self.form_id.clear();
         self.form_open = true;
+        self.form_validate_seq = self.form_validate_seq.wrapping_add(1);
+        self.form_validating = false;
         self.form_validation = None;
         queue_input(&mut self.pending_inputs, &self.form_name, "");
         queue_input(&mut self.pending_inputs, &self.form_path, "");
@@ -1136,6 +1443,8 @@ impl GitView {
     fn open_edit(&mut self, row: RepoRow, cx: &mut Context<Self>) {
         self.form_id = row.id.clone();
         self.form_open = true;
+        self.form_validate_seq = self.form_validate_seq.wrapping_add(1);
+        self.form_validating = false;
         self.form_validation = None;
         queue_input(&mut self.pending_inputs, &self.form_name, &row.name);
         queue_input(&mut self.pending_inputs, &self.form_path, &row.path);
@@ -1166,40 +1475,16 @@ impl GitView {
     fn close_form(&mut self, cx: &mut Context<Self>) {
         self.form_open = false;
         self.form_id.clear();
+        self.form_validate_seq = self.form_validate_seq.wrapping_add(1);
+        self.form_validating = false;
         self.form_validation = None;
         cx.notify();
     }
 
     fn pick_directory(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择 Git 仓库本地路径".into()),
-        });
-        let h = cx.entity().clone();
-        let wh = self.window;
-        cx.spawn(async move |_this, app| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.first().map(|p| p.to_string_lossy().to_string()) {
-                    let _ = wh.update(app, |_, window, app| {
-                        h.update(app, |v, cx| {
-                            queue_input(&mut v.pending_inputs, &v.form_path, &p);
-                            v.form_validation = None;
-                            let editing = !v.form_id.is_empty();
-                            let name = v.form_name.read(cx).value().to_string();
-                            if !editing && name.trim().is_empty() {
-                                let auto = extract_name_from_path(&p);
-                                queue_input(&mut v.pending_inputs, &v.form_name, &auto);
-                            }
-                            let _ = window;
-                            cx.notify();
-                        });
-                    });
-                }
-            }
-        })
-        .detach();
+        let existing = self.form_path.read(cx).value().to_string();
+        self.picker.open("选择 Git 仓库本地路径", true, &[], &existing);
+        cx.notify();
     }
 
     fn save_form(&mut self, cx: &mut Context<Self>) {
@@ -1233,7 +1518,7 @@ impl GitView {
                     let v = supertool_core::logic::git::validate_repo_path(path.clone()).map_err(|e| e)?;
                     if !v.get("valid").and_then(Value::as_bool).unwrap_or(false) {
                         let err = v.get("error").and_then(Value::as_str).unwrap_or("无效的 Git 仓库路径");
-                        return Err(format!("✗ {}", err));
+                        return Err(format!("✗ {}", localize_repo_path_error(err)));
                     }
                 }
                 let remote_opt = if remote.is_empty() { None } else { Some(remote.as_str()) };
@@ -1252,11 +1537,14 @@ impl GitView {
                         Ok(_) => {
                             this.form_open = false;
                             this.form_id.clear();
+                            this.form_validate_seq = this.form_validate_seq.wrapping_add(1);
+                            this.form_validating = false;
                             this.form_validation = None;
                             this.set_status(if editing { "仓库信息已更新" } else { "仓库已添加" }, cx);
                             this.reload(cx);
                         }
                         Err(e) => {
+                            this.form_validating = false;
                             this.form_validation = Some((false, e.clone()));
                             this.set_status(format!("保存失败: {}", e), cx);
                         }
@@ -1913,10 +2201,10 @@ impl GitView {
             "history" => self.load_file_history(file, cx),
             "blame" => self.load_file_blame(file, cx),
             "compareBranch" => self.open_compare_branches(None, cx),
-            "discard" => self.file_write_action("discard", file, cx),
-            "add" => self.file_write_action("add", file, cx),
-            "reset" => self.file_write_action("reset", file, cx),
-            "gitignore" => self.file_write_action("gitignore", file, cx),
+            "discard" | "add" | "reset" | "gitignore" => {
+                self.confirm_file_action = Some((action.to_string(), file));
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -2290,6 +2578,7 @@ impl GitView {
     fn stash_action(&mut self, action: &str, cx: &mut Context<Self>) {
         let Some(path) = self.active_path() else { return };
         let reference = self.selected_stash.clone();
+        self.confirm_stash_action = None;
         let action = action.to_string();
         let action_cb = action.clone();
         let handle = cx.entity().clone();
@@ -2880,6 +3169,11 @@ impl GitView {
     fn submodule_action(&mut self, action: &str, cx: &mut Context<Self>) {
         let Some(path) = self.active_path() else { return };
         let action = action.to_string();
+        if action == "refresh" {
+            self.sm_loading = false;
+            self.load_submodules(cx);
+            return;
+        }
         if action.starts_with("update:") || action.starts_with("init:") {
             // 单模块操作走初始化全部（保持与 core 能力一致）
         }
@@ -2918,11 +3212,21 @@ impl GitView {
         let Some(commit) = self.log_ctx.clone() else { return };
         self.log_ctx = None;
         match action {
+            "view-detail" => {
+                self.select_commit(commit.clone(), cx);
+            }
+            "copy-hash" => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(commit.hash.clone()));
+                self.set_status(format!("已复制提交哈希 {}", short_hash(&commit.hash)), cx);
+            }
             "cherry-pick" => {
                 self.confirm_cherry = Some(commit.hash);
             }
             "revert" => {
                 self.confirm_revert = Some(commit.hash);
+            }
+            "reset" => {
+                self.open_reset_dialog(Some(commit.hash), cx);
             }
             "create-tag" => self.open_create_tag(Some(commit.hash), cx),
             "compare-commits" | "compare-with" => {
@@ -3032,6 +3336,57 @@ impl GitView {
         );
     }
 
+    fn open_reset_dialog(&mut self, target: Option<String>, cx: &mut Context<Self>) {
+        self.show_git_menu = false;
+        self.log_ctx = None;
+        self.show_reset_dialog = true;
+        self.reset_mode = "hard".into();
+        queue_input(
+            &mut self.pending_inputs,
+            &self.reset_target_input,
+            target.as_deref().unwrap_or(""),
+        );
+        self.needs_dropdown_sync = true;
+        cx.notify();
+    }
+
+    fn do_reset_to_commit(&mut self, cx: &mut Context<Self>) {
+        if self.resetting {
+            return;
+        }
+        let target = self.reset_target_input.read(cx).value().trim().to_string();
+        if target.is_empty() {
+            self.set_status("请输入要重置到的提交", cx);
+            return;
+        }
+        let Some(path) = self.active_path() else { return };
+        let mode = self.reset_mode.clone();
+        self.resetting = true;
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |_core| async move {
+                supertool_core::logic::git::git_reset_to_commit(&path, &target, &mode).await?;
+                Ok(())
+            },
+            move |res, app| {
+                handle.update(app, |this, cx| {
+                    this.resetting = false;
+                    match res {
+                        Ok(_) => {
+                            this.show_reset_dialog = false;
+                            this.set_status("重置成功", cx);
+                            this.refresh_repo(cx);
+                        }
+                        Err(e) => this.set_status(format!("重置失败: {}", e), cx),
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
     fn open_compare_commits(&mut self, from: Option<String>, to: Option<String>, cx: &mut Context<Self>) {
         self.show_compare_commits = true;
         self.compare_commits_diff = None;
@@ -3109,11 +3464,79 @@ impl GitView {
         handle: &gpui_kit::Entity<GitView>,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
+        if files.is_empty() {
+            return out;
+        }
+        // ===== 顶部文件汇总（原版 SplitDiffViewer file-list-header） =====
+        let all_keys: Vec<String> = files.iter().map(|f| format!("{}:{}", prefix, f.path)).collect();
+        let keys_collapse = all_keys.clone();
+        let h_collapse = handle.clone();
+        let keys_expand = all_keys.clone();
+        let h_expand = handle.clone();
+        let border = super::ui_style::border_c();
+        out.push(
+            h_flex()
+                .id(ElementId::Name(format!("git-diff-summary-{}", prefix).into()))
+                .h(px(22.))
+                .px(px(6.))
+                .gap_2()
+                .items_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border)
+                .bg(super::ui_style::card_bg())
+                .child(div().text_xs().text_color(super::ui_style::text_c()).child("变更文件"))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c())
+                        .child(format!("{} 个文件", files.len())),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("git-diff-collapse-all-{}", prefix).into()))
+                        .ghost()
+                        .xsmall()
+                        .label("全部折叠")
+                        .on_click(move |_, _, app| {
+                            let ks = keys_collapse.clone();
+                            let _ = h_collapse.update(app, move |v, cx| {
+                                for k in &ks {
+                                    v.collapsed_diff_files.insert(k.clone());
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("git-diff-expand-all-{}", prefix).into()))
+                        .ghost()
+                        .xsmall()
+                        .label("全部展开")
+                        .on_click(move |_, _, app| {
+                            let ks = keys_expand.clone();
+                            let _ = h_expand.update(app, move |v, cx| {
+                                for k in &ks {
+                                    v.collapsed_diff_files.remove(k);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .into_any_element(),
+        );
         for (fi, file) in files.iter().enumerate() {
             let key = format!("{}:{}", prefix, file.path);
             let collapsed = self.collapsed_diff_files.contains(&key);
             let key_click = key.clone();
             let h = handle.clone();
+            let (status_letter, status_hex) = if file.removed == 0 && file.added > 0 {
+                ("A", GREEN)
+            } else if file.added == 0 && file.removed > 0 {
+                ("D", RED)
+            } else {
+                ("M", YELLOW)
+            };
             let head = h_flex()
                 .id(ElementId::Name(format!("git-diff-file-{}-{}", prefix, fi).into()))
                 .gap_1()
@@ -3122,8 +3545,26 @@ impl GitView {
                 .py(px(3.))
                 .bg(super::ui_style::page_bg())
                 .border_b_1()
-                .border_color(super::ui_style::border_c())
-                .child(div().text_xs().text_color(super::ui_style::muted_c()).child(if collapsed { "▸" } else { "▾" }))
+                .border_color(border)
+                .child(
+                    div()
+                        .w(px(15.))
+                        .h(px(15.))
+                        .rounded(px(2.))
+                        .bg(tinted(tone_hex(status_hex), 0.18))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(tone(status_hex))
+                        .child(status_letter),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c())
+                        .child(if collapsed { "▸" } else { "▾" }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -3131,12 +3572,13 @@ impl GitView {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
+                        .font_family("monospace")
                         .text_xs()
                         .text_color(super::ui_style::text_c())
                         .child(file.path.clone()),
                 )
-                .child(div().text_xs().text_color(color(GREEN)).child(format!("+{}", file.added)))
-                .child(div().text_xs().text_color(color(RED)).child(format!("-{}", file.removed)))
+                .child(div().text_xs().text_color(tone(GREEN)).child(format!("+{}", file.added)))
+                .child(div().text_xs().text_color(tone(RED)).child(format!("-{}", file.removed)))
                 .on_click(move |_, _, app| {
                     let _ = h.update(app, |v, cx| v.toggle_diff_collapsed(key_click.clone(), cx));
                 });
@@ -3144,7 +3586,7 @@ impl GitView {
                 .id(ElementId::Name(format!("git-diff-section-{}-{}", prefix, fi).into()))
                 .gap_0()
                 .border_1()
-                .border_color(super::ui_style::border_c())
+                .border_color(border)
                 .rounded(px(4.))
                 .overflow_hidden()
                 .child(head);
@@ -3152,48 +3594,149 @@ impl GitView {
                 let mut body = v_flex()
                     .id(ElementId::Name(format!("git-diff-body-{}-{}", prefix, fi).into()))
                     .gap_0()
-                    .overflow_x_scrollbar();
-                for (li, l) in file.lines.iter().enumerate() {
-                    let (bg, fg, sign) = match l.kind {
-                        DiffLineKind::Add => {
-                            let (b, f) = super::ui_style::diff_add_c();
-                            (b, f, "+")
-                        }
-                        DiffLineKind::Del => {
-                            let (b, f) = super::ui_style::diff_del_c();
-                            (b, f, "-")
-                        }
-                        DiffLineKind::Hunk => {
-                            let (b, f) = super::ui_style::diff_hunk_c();
-                            (b, f, "")
-                        }
-                        DiffLineKind::Context => {
-                            (super::ui_style::diff_context_c(), super::ui_style::fg_c(), " ")
-                        }
-                    };
-                    let old_no = l.old_no.map(|n| n.to_string()).unwrap_or_default();
-                    let new_no = l.new_no.map(|n| n.to_string()).unwrap_or_default();
-                    body = body.child(
-                        h_flex()
-                            .id(ElementId::Name(format!("git-diff-line-{}-{}-{}", prefix, fi, li).into()))
-                            .gap_1()
-                            .items_start()
-                            .px(px(4.))
-                            .bg(bg)
-                            .child(div().w(px(26.)).text_xs().text_color(super::ui_style::code_muted_c()).child(format!("{:>4}", old_no)))
-                            .child(div().w(px(26.)).text_xs().text_color(super::ui_style::code_muted_c()).child(format!("{:>4}", new_no)))
-                            .child(div().w(px(12.)).text_xs().text_color(fg).child(sign))
-                            .child(
+                    .overflow_hidden();
+                // 双栏表头：左旧右新
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .bg(super::ui_style::surface_alt_c())
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .gap_1()
+                                .items_center()
+                                .child(div().text_xs().text_color(super::ui_style::text_c()).child("旧版本"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_xs()
+                                        .text_color(super::ui_style::muted_c())
+                                        .child(file.path.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .border_l_1()
+                                .border_color(border)
+                                .px(px(6.))
+                                .py(px(2.))
+                                .gap_1()
+                                .items_center()
+                                .child(div().text_xs().text_color(super::ui_style::text_c()).child("新版本"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_xs()
+                                        .text_color(super::ui_style::muted_c())
+                                        .child(file.path.clone()),
+                                ),
+                        ),
+                );
+                let rows = split_rows(file);
+                for (li, row) in rows.iter().enumerate() {
+                    match row {
+                        SplitRow::Hunk(text) => {
+                            let (bg, fg) = super::ui_style::diff_hunk_c();
+                            body = body.child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(120.))
-                                    .whitespace_nowrap()
+                                    .id(ElementId::Name(format!("git-diff-line-{}-{}-{}", prefix, fi, li).into()))
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .bg(bg)
                                     .font_family("monospace")
                                     .text_xs()
                                     .text_color(fg)
-                                    .child(l.text.clone()),
-                            ),
-                    );
+                                    .child(text.clone()),
+                            );
+                        }
+                        SplitRow::Pair { left, right } => {
+                            let (lbg, lfg, lsign) = split_cell_style(left.kind);
+                            let (rbg, rfg, rsign) = split_cell_style(right.kind);
+                            let left_el = h_flex()
+                                .id(ElementId::Name(format!("git-diff-old-{}-{}-{}", prefix, fi, li).into()))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(18.))
+                                .gap_1()
+                                .px(px(4.))
+                                .bg(lbg)
+                                .child(
+                                    div()
+                                        .w(px(26.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(super::ui_style::code_muted_c())
+                                        .child(left.num.map(|n| format!("{:>4}", n)).unwrap_or_default()),
+                                )
+                                .child(div().w(px(10.)).flex_shrink_0().text_xs().text_color(lfg).child(lsign))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_family("monospace")
+                                        .text_xs()
+                                        .text_color(lfg)
+                                        .child(left.text.clone()),
+                                );
+                            let right_el = h_flex()
+                                .id(ElementId::Name(format!("git-diff-new-{}-{}-{}", prefix, fi, li).into()))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(18.))
+                                .border_l_1()
+                                .border_color(border)
+                                .gap_1()
+                                .px(px(4.))
+                                .bg(rbg)
+                                .child(
+                                    div()
+                                        .w(px(26.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(super::ui_style::code_muted_c())
+                                        .child(right.num.map(|n| format!("{:>4}", n)).unwrap_or_default()),
+                                )
+                                .child(div().w(px(10.)).flex_shrink_0().text_xs().text_color(rfg).child(rsign))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_family("monospace")
+                                        .text_xs()
+                                        .text_color(rfg)
+                                        .child(right.text.clone()),
+                                );
+                            body = body.child(
+                                h_flex()
+                                    .id(ElementId::Name(format!("git-diff-line-{}-{}-{}", prefix, fi, li).into()))
+                                    .w_full()
+                                    .items_start()
+                                    .child(left_el)
+                                    .child(right_el),
+                            );
+                        }
+                    }
                 }
                 node = node.child(body);
             }
@@ -3257,7 +3800,7 @@ impl GitView {
                     .border_1()
                     .border_color(super::ui_style::border_c())
                     .bg(super::ui_style::card_bg())
-                    .hover(|s| s.border_color(color(PRIMARY)))
+                    .hover(|s| s.border_color(tone(PRIMARY)))
                     .on_click(move |_, _, app| {
                         let _ = h_branch.update(app, |v, cx| {
                             v.show_branches_popup = true;
@@ -3268,16 +3811,16 @@ impl GitView {
                         });
                     })
                     .child(super::icons::tabler_icon("git", 12.).text_color(super::ui_style::muted_c()))
-                    .child(div().text_xs().text_color(color(PRIMARY)).child(branch))
+                    .child(div().text_xs().text_color(tone(PRIMARY)).child(branch))
                     .child(div().text_xs().text_color(super::ui_style::muted_c()).child("▾")),
             );
         if self.status_data.ahead > 0 || self.status_data.behind > 0 {
             let mut ab = h_flex().gap_1();
             if self.status_data.ahead > 0 {
-                ab = ab.child(div().text_xs().text_color(color(GREEN)).child(format!("↑{}", self.status_data.ahead)));
+                ab = ab.child(div().text_xs().text_color(tone(GREEN)).child(format!("↑{}", self.status_data.ahead)));
             }
             if self.status_data.behind > 0 {
-                ab = ab.child(div().text_xs().text_color(color(0x60a5fa)).child(format!("↓{}", self.status_data.behind)));
+                ab = ab.child(div().text_xs().text_color(tone(0x60a5fa)).child(format!("↓{}", self.status_data.behind)));
             }
             center = center.child(ab);
         }
@@ -3299,53 +3842,6 @@ impl GitView {
                         });
                     }),
             );
-        if self.show_stash_menu {
-            let h1 = handle.clone();
-            let h2 = handle.clone();
-            let h3 = handle.clone();
-            stash_wrap = stash_wrap.child(
-                v_flex()
-                    .id("git-stash-menu")
-                    .absolute()
-                    .top(px(24.))
-                    .right(px(0.))
-                    .w(px(180.))
-                    .p_1()
-                    .gap_0p5()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(super::ui_style::border_c())
-                    .bg(super::ui_style::card_bg())
-                    .child(
-                        div().id("git-stash-save-item").px(px(10.)).py(px(5.)).rounded(px(3.)).text_xs()
-                            .text_color(super::ui_style::text_c())
-                            .hover(|s| s.bg(tinted(0xffffff, 0.06)))
-                            .child("＋ 保存暂存...")
-                            .on_click(move |_, _, app| {
-                                let _ = h1.update(app, |v, cx| v.open_stash_save(false, cx));
-                            }),
-                    )
-                    .child(div().h(px(1.)).bg(super::ui_style::border_c()).my(px(2.)))
-                    .child(
-                        div().id("git-stash-save-all-item").px(px(10.)).py(px(5.)).rounded(px(3.)).text_xs()
-                            .text_color(super::ui_style::text_c())
-                            .hover(|s| s.bg(tinted(0xffffff, 0.06)))
-                            .child("暂存全部(含未跟踪)")
-                            .on_click(move |_, _, app| {
-                                let _ = h2.update(app, |v, cx| v.open_stash_save(true, cx));
-                            }),
-                    )
-                    .child(
-                        div().id("git-stash-show-item").px(px(10.)).py(px(5.)).rounded(px(3.)).text_xs()
-                            .text_color(super::ui_style::text_c())
-                            .hover(|s| s.bg(tinted(0xffffff, 0.06)))
-                            .child("显示暂存列表")
-                            .on_click(move |_, _, app| {
-                                let _ = h3.update(app, |v, cx| v.open_stash_dialog(cx));
-                            }),
-                    ),
-            );
-        }
         right = right.child(stash_wrap);
 
         let h_git_btn = handle.clone();
@@ -3363,72 +3859,6 @@ impl GitView {
                         });
                     }),
             );
-        if self.show_git_menu {
-            let mut menu = v_flex()
-                .id("git-menu")
-                .absolute()
-                .top(px(24.))
-                .right(px(0.))
-                .w(px(190.))
-                .p_1()
-                .gap_0p5()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(super::ui_style::border_c())
-                .bg(super::ui_style::card_bg());
-            let items: [(&str, &str, &str); 12] = [
-                ("rebase", "变基...", "git-action-rebase"),
-                ("compare", "比较分支...", "git-action-compare"),
-                ("tags", "标签...", "git-action-tags"),
-                ("submodules", "子模块...", "git-action-submodules"),
-                ("", "", ""),
-                ("push", "推送...", "git-action-push"),
-                ("pull", "拉取...", "git-action-pull"),
-                ("fetch", "获取", "git-action-fetch"),
-                ("push-tags", "推送标签", "git-action-push-tags"),
-                ("", "", ""),
-                ("undo", "撤销上次提交", "git-action-undo"),
-                ("amend", "修改上次提交...", "git-action-amend"),
-            ];
-            for (act, label, id) in items {
-                if act.is_empty() {
-                    menu = menu.child(div().h(px(1.)).bg(super::ui_style::border_c()).my(px(2.)));
-                    continue;
-                }
-                let acc = act.to_string();
-                let h = handle.clone();
-                menu = menu.child(
-                    div()
-                        .id(id)
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(3.))
-                        .text_xs()
-                        .text_color(super::ui_style::text_c())
-                        .hover(|s| s.bg(tinted(0xffffff, 0.06)))
-                        .child(label)
-                        .on_click(move |_, _, app| {
-                            let _ = h.update(app, |v, cx| {
-                                v.show_git_menu = false;
-                                match acc.as_str() {
-                                    "rebase" => v.open_rebase_dialog(cx),
-                                    "compare" => v.open_compare_branches(None, cx),
-                                    "tags" => v.open_tags_dialog(cx),
-                                    "submodules" => v.open_submodules_dialog(cx),
-                                    "push" => v.open_push_dialog(cx),
-                                    "pull" => v.open_pull_dialog(cx),
-                                    "fetch" => v.do_fetch(cx),
-                                    "push-tags" => v.do_push_tags(cx),
-                                    "undo" => v.do_undo_last_commit(cx),
-                                    "amend" => v.open_amend_dialog(cx),
-                                    _ => {}
-                                }
-                            });
-                        }),
-                );
-            }
-            git_wrap = git_wrap.child(menu);
-        }
         right = right.child(git_wrap);
 
         let h_pull = handle.clone();
@@ -3474,6 +3904,174 @@ impl GitView {
         top.child(right).into_any_element()
     }
 
+    fn render_topbar_menus(&self, handle: &gpui_kit::Entity<GitView>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        if !self.show_stash_menu && !self.show_git_menu {
+            return out;
+        }
+        // 点击空白处关闭下拉菜单（对齐原版 document click 关闭）
+        let h_bg1 = handle.clone();
+        let h_bg2 = handle.clone();
+        out.push(
+            div()
+                .id("git-topbar-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, app| {
+                    let _ = h_bg1.update(app, |v, cx| {
+                        v.show_stash_menu = false;
+                        v.show_git_menu = false;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, move |_, _, app| {
+                    let _ = h_bg2.update(app, |v, cx| {
+                        v.show_stash_menu = false;
+                        v.show_git_menu = false;
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+        );
+        let border = super::ui_style::border_c();
+        if self.show_stash_menu {
+            let h1 = handle.clone();
+            let h2 = handle.clone();
+            let h3 = handle.clone();
+            out.push(
+                v_flex()
+                    .id("git-stash-menu")
+                    .occlude()
+                    .absolute()
+                    .top(px(26.))
+                    .right(px(205.))
+                    .w(px(180.))
+                    .p_1()
+                    .gap_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(super::ui_style::card_bg())
+                    .child(
+                        div()
+                            .id("git-stash-save-item")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(3.))
+                            .text_xs()
+                            .text_color(super::ui_style::text_c())
+                            .hover(|s| s.bg(hover_bg()))
+                            .child("＋ 保存暂存...")
+                            .on_click(move |_, _, app| {
+                                let _ = h1.update(app, |v, cx| v.open_stash_save(false, cx));
+                            }),
+                    )
+                    .child(div().h(px(1.)).bg(border).my(px(2.)))
+                    .child(
+                        div()
+                            .id("git-stash-save-all-item")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(3.))
+                            .text_xs()
+                            .text_color(super::ui_style::text_c())
+                            .hover(|s| s.bg(hover_bg()))
+                            .child("暂存全部(含未跟踪)")
+                            .on_click(move |_, _, app| {
+                                let _ = h2.update(app, |v, cx| v.open_stash_save(true, cx));
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("git-stash-show-item")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(3.))
+                            .text_xs()
+                            .text_color(super::ui_style::text_c())
+                            .hover(|s| s.bg(hover_bg()))
+                            .child("显示暂存列表")
+                            .on_click(move |_, _, app| {
+                                let _ = h3.update(app, |v, cx| v.open_stash_dialog(cx));
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if self.show_git_menu {
+            let mut menu = v_flex()
+                .id("git-menu")
+                .occlude()
+                .absolute()
+                .top(px(26.))
+                .right(px(175.))
+                .w(px(190.))
+                .p_1()
+                .gap_0p5()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border)
+                .bg(super::ui_style::card_bg());
+            let items: [(&str, &str, &str); 13] = [
+                ("rebase", "变基...", "git-action-rebase"),
+                ("compare", "比较分支...", "git-action-compare"),
+                ("tags", "标签...", "git-action-tags"),
+                ("submodules", "子模块...", "git-action-submodules"),
+                ("", "", ""),
+                ("push", "推送...", "git-action-push"),
+                ("pull", "拉取...", "git-action-pull"),
+                ("fetch", "获取", "git-action-fetch"),
+                ("push-tags", "推送标签", "git-action-push-tags"),
+                ("", "", ""),
+                ("undo", "撤销上次提交", "git-action-undo"),
+                ("reset", "重置到提交...", "git-action-reset"),
+                ("amend", "修改上次提交...", "git-action-amend"),
+            ];
+            for (act, label, id) in items {
+                if act.is_empty() {
+                    menu = menu.child(div().h(px(1.)).bg(border).my(px(2.)));
+                    continue;
+                }
+                let acc = act.to_string();
+                let h = handle.clone();
+                menu = menu.child(
+                    div()
+                        .id(id)
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(3.))
+                        .text_xs()
+                        .text_color(super::ui_style::text_c())
+                        .hover(|s| s.bg(hover_bg()))
+                        .child(label)
+                        .on_click(move |_, _, app| {
+                            let _ = h.update(app, |v, cx| {
+                                v.show_git_menu = false;
+                                match acc.as_str() {
+                                    "rebase" => v.open_rebase_dialog(cx),
+                                    "compare" => v.open_compare_branches(None, cx),
+                                    "tags" => v.open_tags_dialog(cx),
+                                    "submodules" => v.open_submodules_dialog(cx),
+                                    "push" => v.open_push_dialog(cx),
+                                    "pull" => v.open_pull_dialog(cx),
+                                    "fetch" => v.do_fetch(cx),
+                                    "push-tags" => v.do_push_tags(cx),
+                                    "undo" => v.do_undo_last_commit(cx),
+                                    "reset" => v.open_reset_dialog(None, cx),
+                                    "amend" => v.open_amend_dialog(cx),
+                                    _ => {}
+                                }
+                            });
+                        }),
+                );
+            }
+            out.push(menu.into_any_element());
+        }
+        out
+    }
+
     fn render_commit_panel(&self, handle: &gpui_kit::Entity<GitView>, cx: &App) -> AnyElement {
         let total = self.status_data.total();
         let commit_msg = self.commit_message_input.read(cx).value().to_string();
@@ -3513,8 +4111,8 @@ impl GitView {
                                     .id("git-total-changes")
                                     .px(px(5.))
                                     .rounded(px(99.))
-                                    .bg(color(PRIMARY))
-                                    .text_color(color(0x0b1220))
+                                    .bg(tone(PRIMARY))
+                                    .text_color(super::ui_style::primary_content_c())
                                     .text_xs()
                                     .child(total.to_string()),
                             )
@@ -3546,7 +4144,7 @@ impl GitView {
                 .child(
                     h_flex().gap_1().items_center()
                         .child(div().text_xs().text_color(super::ui_style::text_c()).child("变更"))
-                        .when(total > 0, |q| q.child(div().text_xs().text_color(color(PRIMARY)).child(total.to_string()))),
+                        .when(total > 0, |q| q.child(div().text_xs().text_color(tone(PRIMARY)).child(total.to_string()))),
                 )
                 .child(
                     Button::new("git-select-all")
@@ -3584,7 +4182,7 @@ impl GitView {
                 .border_b_1()
                 .border_color(tinted(0x8b99ad, 0.12))
                 .cursor_pointer()
-                .hover(|s| s.bg(tinted(0xffffff, 0.04)))
+                .hover(|s| s.bg(hover_bg()))
                 .on_click(move |_, _, app| {
                     let _ = h_grp.update(app, |v, cx| v.toggle_group(&gname, cx));
                 })
@@ -3617,7 +4215,7 @@ impl GitView {
                     let h_ctx = handle.clone();
                     let f_ctx = f.clone();
                     let ty = group.to_string();
-                    let bg = if selected || previewing { tinted(PRIMARY, 0.10) } else { super::ui_style::card_bg() };
+                    let bg = if selected || previewing { tinted(tone_hex(PRIMARY), 0.10) } else { super::ui_style::card_bg() };
                     let row = h_flex()
                         .id(ElementId::Name(format!("git-file-{}-{}", group, i).into()))
                         .h(px(24.))
@@ -3626,7 +4224,7 @@ impl GitView {
                         .gap_1p5()
                         .items_center()
                         .bg(bg)
-                        .hover(|s| s.bg(tinted(PRIMARY, 0.08)))
+                        .hover(|s| s.bg(tinted(tone_hex(PRIMARY), 0.08)))
                         .on_mouse_down(MouseButton::Right, move |_, _, app| {
                             let file = f_ctx.clone();
                             let ftype = ty.clone();
@@ -3689,7 +4287,7 @@ impl GitView {
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .child(div().text_xl().text_color(color(GREEN)).child("✓"))
+                    .child(div().text_xl().text_color(tone(GREEN)).child("✓"))
                     .child(div().text_xs().text_color(super::ui_style::muted_c()).child("没有文件变更")),
             );
         }
@@ -3845,7 +4443,7 @@ impl GitView {
                 .bg(tinted(0x8b99ad, 0.08))
                 .child(
                     h_flex().gap_1().items_center()
-                        .child(super::icons::tabler_icon("git", 12.).text_color(color(PRIMARY)))
+                        .child(super::icons::tabler_icon("git", 12.).text_color(tone(PRIMARY)))
                         .child(div().text_xs().text_color(super::ui_style::text_c()).child("分支")),
                 )
                 .child(
@@ -3900,21 +4498,21 @@ impl GitView {
                 let is_current = b.is_current;
                 let selected = self.selected_branch_filter.as_deref() == Some(b.name.as_str());
                 let bg = if is_current {
-                    tinted(PRIMARY, 0.08)
+                    tinted(tone_hex(PRIMARY), 0.08)
                 } else if selected {
-                    tinted(PRIMARY, 0.12)
+                    tinted(tone_hex(PRIMARY), 0.12)
                 } else {
                     super::ui_style::card_bg()
                 };
                 let mut badges = h_flex().gap_0p5();
                 if b.ahead > 0 {
                     badges = badges.child(
-                        div().px(px(3.)).rounded(px(3.)).bg(tinted(0x22c55e, 0.16)).text_color(color(0x22c55e)).text_xs().child(format!("↑{}", b.ahead)),
+                        div().px(px(3.)).rounded(px(3.)).bg(tinted(tone_hex(0x22c55e), 0.16)).text_color(tone(0x22c55e)).text_xs().child(format!("↑{}", b.ahead)),
                     );
                 }
                 if b.behind > 0 {
                     badges = badges.child(
-                        div().px(px(3.)).rounded(px(3.)).bg(tinted(YELLOW, 0.16)).text_color(color(YELLOW)).text_xs().child(format!("↓{}", b.behind)),
+                        div().px(px(3.)).rounded(px(3.)).bg(tinted(tone_hex(YELLOW), 0.16)).text_color(tone(YELLOW)).text_xs().child(format!("↓{}", b.behind)),
                     );
                 }
                 let mut row = h_flex()
@@ -3949,7 +4547,7 @@ impl GitView {
                             cx.notify();
                         });
                     })
-                    .child(super::icons::tabler_icon("git", 12.).text_color(if is_current { color(PRIMARY) } else { super::ui_style::muted_c() }))
+                    .child(super::icons::tabler_icon("git", 12.).text_color(if is_current { tone(PRIMARY) } else { super::ui_style::muted_c() }))
                     .child(
                         div()
                             .flex_1()
@@ -3963,7 +4561,7 @@ impl GitView {
                     )
                     .child(badges);
                 if is_current {
-                    row = row.child(div().text_xs().text_color(color(0xfacc15)).child("★"));
+                    row = row.child(div().text_xs().text_color(tone(YELLOW)).child("★"));
                 }
                 content = content.child(row);
             }
@@ -3996,7 +4594,7 @@ impl GitView {
                     let h_ctx = handle.clone();
                     let ctx_name = b.name.clone();
                     let selected = self.selected_branch_filter.as_deref() == Some(b.name.as_str());
-                    let bg = if selected { tinted(PRIMARY, 0.12) } else { super::ui_style::card_bg() };
+                    let bg = if selected { tinted(tone_hex(PRIMARY), 0.12) } else { super::ui_style::card_bg() };
                     content = content.child(
                         h_flex()
                             .id(ElementId::Name(format!("git-remote-branch-{}", i).into()))
@@ -4110,7 +4708,7 @@ impl GitView {
                     div()
                         .font_family("monospace")
                         .text_xs()
-                        .text_color(color(PRIMARY))
+                        .text_color(tone(PRIMARY))
                         .child(commit.short()),
                 )
                 .child(
@@ -4277,7 +4875,7 @@ impl GitView {
                         .child(div().text_xs().text_color(super::ui_style::muted_c()).child("◷"))
                         .child(div().text_xs().text_color(super::ui_style::text_c()).child("日志"))
                         .when_some(self.selected_branch_filter.clone(), |q, b| {
-                            q.child(div().text_xs().text_color(color(PRIMARY)).child(format!("· {}", b)))
+                            q.child(div().text_xs().text_color(tone(PRIMARY)).child(format!("· {}", b)))
                         }),
                 )
                 .child(
@@ -4343,7 +4941,7 @@ impl GitView {
                                 .bg(super::ui_style::card_bg())
                                 .child(
                                     Button::new("git-log-view-table").ghost().xsmall().icon(Icon::new(IconName::LayoutDashboard)).tooltip("表格视图")
-                                        .when(table_active, |b| b.bg(tinted(PRIMARY, 0.18)).text_color(color(PRIMARY)))
+                                        .when(table_active, |b| b.bg(tinted(tone_hex(PRIMARY), 0.18)).text_color(tone(PRIMARY)))
                                         .on_click(move |_, _, app| {
                                             let _ = h_mode_table.update(app, |v, cx| {
                                                 v.log_view_mode = LogViewMode::Table;
@@ -4353,7 +4951,7 @@ impl GitView {
                                 )
                                 .child(
                                     Button::new("git-log-view-graph").ghost().xsmall().icon(Icon::new(IconName::Network)).tooltip("图形视图")
-                                        .when(graph_active, |b| b.bg(tinted(PRIMARY, 0.18)).text_color(color(PRIMARY)))
+                                        .when(graph_active, |b| b.bg(tinted(tone_hex(PRIMARY), 0.18)).text_color(tone(PRIMARY)))
                                         .on_click(move |_, _, app| {
                                             let _ = h_mode_graph.update(app, |v, cx| {
                                                 v.log_view_mode = LogViewMode::Graph;
@@ -4363,7 +4961,7 @@ impl GitView {
                                 )
                                 .child(
                                     Button::new("git-log-view-console").ghost().xsmall().icon(Icon::new(IconName::SquareTerminal)).tooltip("命令控制台")
-                                        .when(console_active, |b| b.bg(tinted(PRIMARY, 0.18)).text_color(color(PRIMARY)))
+                                        .when(console_active, |b| b.bg(tinted(tone_hex(PRIMARY), 0.18)).text_color(tone(PRIMARY)))
                                         .on_click(move |_, _, app| {
                                             let _ = h_mode_console.update(app, |v, cx| {
                                                 v.log_view_mode = LogViewMode::Console;
@@ -4377,7 +4975,7 @@ impl GitView {
                         .child(Input::new(&self.log_date_to_input).w(px(100.)))
                         .child(
                             Button::new("git-author-filter-btn").ghost().xsmall().icon(Icon::new(IconName::User)).tooltip("作者")
-                                .when(author_active, |b| b.bg(tinted(PRIMARY, 0.18)).text_color(color(PRIMARY)))
+                                .when(author_active, |b| b.bg(tinted(tone_hex(PRIMARY), 0.18)).text_color(tone(PRIMARY)))
                                 .on_click(move |_, _, app| {
                                     let _ = h_author_btn.update(app, |v, cx| {
                                         v.show_author_filter = !v.show_author_filter;
@@ -4424,7 +5022,7 @@ impl GitView {
                         .px(px(4.))
                         .py(px(2.))
                         .rounded(px(3.))
-                        .hover(|s| s.bg(tinted(0xffffff, 0.06)))
+                        .hover(|s| s.bg(hover_bg()))
                         .on_click(move |_, _, app| {
                             let _ = h.update(app, |v, cx| v.toggle_author(aname.clone(), cx));
                         })
@@ -4475,7 +5073,7 @@ impl GitView {
                     let c_ctx = c.clone();
                     let checked = self.selected_log_commits.contains(&c.hash);
                     let selected = self.selected_commit.as_ref().map(|s| s.hash.as_str()) == Some(c.hash.as_str());
-                    let bg = if selected || checked { tinted(PRIMARY, 0.10) } else { super::ui_style::page_bg() };
+                    let bg = if selected || checked { tinted(tone_hex(PRIMARY), 0.10) } else { super::ui_style::page_bg() };
                     let refs = parse_refs(&c.refs);
                     let mut refs_wrap = h_flex().w(px(120.)).gap_1().flex_wrap();
                     for r in refs {
@@ -4502,7 +5100,7 @@ impl GitView {
                         .gap_1()
                         .items_center()
                         .bg(bg)
-                        .hover(|s| s.bg(tinted(PRIMARY, 0.08)))
+                        .hover(|s| s.bg(tinted(tone_hex(PRIMARY), 0.08)))
                         .on_click(move |_, _, app| {
                             let _ = h_click.update(app, |v, cx| v.select_commit(c_sel.clone(), cx));
                         })
@@ -4530,10 +5128,10 @@ impl GitView {
                                 div()
                                     .px(px(4.))
                                     .rounded(px(2.))
-                                    .bg(tinted(PRIMARY, 0.12))
+                                    .bg(tinted(tone_hex(PRIMARY), 0.12))
                                     .font_family("monospace")
                                     .text_xs()
-                                    .text_color(color(PRIMARY))
+                                    .text_color(tone(PRIMARY))
                                     .child(short_hash(&c.hash)),
                             ),
                         )
@@ -4556,10 +5154,10 @@ impl GitView {
                                         .px(px(5.))
                                         .h(px(18.))
                                         .rounded(px(99.))
-                                        .bg(tinted(PRIMARY, 0.12))
+                                        .bg(tinted(tone_hex(PRIMARY), 0.12))
                                         .font_family("monospace")
                                         .text_xs()
-                                        .text_color(color(PRIMARY))
+                                        .text_color(tone(PRIMARY))
                                         .child(fc.to_string()),
                                 )
                             }),
@@ -4608,11 +5206,13 @@ impl GitView {
                     .overflow_y_scrollbar()
                     .m(px(4.))
                     .rounded(px(4.))
-                    .bg(color(0x1a1a2e))
+                    .bg(super::ui_style::surface_alt_c())
+                    .border_1()
+                    .border_color(super::ui_style::border_c())
                     .p(px(4.))
                     .gap_0();
                 if filtered.is_empty() && !self.repo_loading {
-                    graph = graph.child(div().p_4().text_xs().text_color(color(0x9ca3af)).child("没有提交记录"));
+                    graph = graph.child(div().p_4().text_xs().text_color(super::ui_style::code_muted_c()).child("没有提交记录"));
                 }
                 for (i, c) in filtered.iter().enumerate() {
                     let seed: usize = c.hash.bytes().take(4).map(|b| b as usize).sum::<usize>() % palette.len();
@@ -4635,7 +5235,7 @@ impl GitView {
                             .gap_2()
                             .items_center()
                             .px(px(4.))
-                            .when(selected, |q| q.bg(tinted(PRIMARY, 0.16)))
+                            .when(selected, |q| q.bg(tinted(tone_hex(PRIMARY), 0.16)))
                             .on_click(move |_, _, app| {
                                 let _ = h_click.update(app, |v, cx| v.select_commit(c_sel.clone(), cx));
                             })
@@ -4645,16 +5245,16 @@ impl GitView {
                                     .child(div().absolute().left(px(14.)).w(px(10.)).h(px(10.)).rounded_full().bg(color(dot_color))),
                             )
                             .child(
-                                div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.25)).font_family("monospace")
-                                    .text_xs().text_color(color(PRIMARY)).child(short_hash(&c.hash)),
+                                div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.25)).font_family("monospace")
+                                    .text_xs().text_color(tone(PRIMARY)).child(short_hash(&c.hash)),
                             )
                             .child(refs_wrap)
                             .child(
                                 div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
-                                    .text_xs().text_color(color(0xe6edf3)).child(c.message.clone()),
+                                    .text_xs().text_color(super::ui_style::code_fg_c()).child(c.message.clone()),
                             )
-                            .child(div().text_xs().text_color(color(0x8b949e)).child(c.author.clone()))
-                            .child(div().text_xs().text_color(color(0x8b949e)).child(format_relative_date(&c.date))),
+                            .child(div().text_xs().text_color(super::ui_style::code_muted_c()).child(c.author.clone()))
+                            .child(div().text_xs().text_color(super::ui_style::code_muted_c()).child(format_relative_date(&c.date))),
                     );
                 }
                 main = main.child(graph);
@@ -4669,27 +5269,29 @@ impl GitView {
                     .overflow_hidden()
                     .m(px(2.))
                     .rounded(px(4.))
-                    .bg(color(0x0d1117));
+                    .border_1()
+                    .border_color(super::ui_style::border_c())
+                    .bg(super::ui_style::surface_alt_c());
                 let mut out = v_flex().id("git-console-output").flex_1().min_h(px(0.)).overflow_y_scrollbar().p(px(8.)).gap_2();
                 if self.console_history.is_empty() {
                     out = out
-                        .child(div().text_xs().text_color(color(0x8b949e)).child("命令控制台 — 输入任意 git 命令"))
-                        .child(div().text_xs().text_color(color(0x8b949e)).child("例如: status, log --oneline -10, branch -vv"));
+                        .child(div().text_xs().text_color(super::ui_style::code_muted_c()).child("命令控制台 — 输入任意 git 命令"))
+                        .child(div().text_xs().text_color(super::ui_style::code_muted_c()).child("例如: status, log --oneline -10, branch -vv"));
                 }
                 for entry in &self.console_history {
                     out = out.child(
-                        v_flex().gap_1().pb_2().border_b_1().border_color(tinted(0xffffff, 0.06))
+                        v_flex().gap_1().pb_2().border_b_1().border_color(super::ui_style::border_c())
                             .child(
                                 h_flex().gap_1().items_center()
-                                    .child(div().text_xs().text_color(color(0x22c55e)).child("λ"))
-                                    .child(div().text_xs().text_color(if entry.is_error { color(0xf85149) } else { color(0xe6edf3) }).child(entry.command.clone())),
+                                    .child(div().text_xs().text_color(if super::ui_style::is_light_mode() { color(0x15803d) } else { tone(0x22c55e) }).child("λ"))
+                                    .child(div().text_xs().text_color(if entry.is_error { if super::ui_style::is_light_mode() { color(0x991b1b) } else { color(0xf85149) } } else { super::ui_style::code_fg_c() }).child(entry.command.clone())),
                             )
                             .when(!entry.output.is_empty(), |q| {
                                 q.child(
-                                    v_flex().gap_0().ml(px(12.)).p(px(6.)).rounded(px(4.)).bg(tinted(0xffffff, 0.05))
+                                    v_flex().gap_0().ml(px(12.)).p(px(6.)).rounded(px(4.)).border_1().border_color(super::ui_style::border_c()).bg(if super::ui_style::is_light_mode() { color(0xf1f5f9) } else { tinted(0xffffff, 0.05) })
                                         .children(entry.output.lines().map(|line| {
                                             div().font_family("monospace").text_xs()
-                                                .text_color(if entry.is_error { color(0xf85149) } else { color(0xc9d1d9) })
+                                                .text_color(if entry.is_error { if super::ui_style::is_light_mode() { color(0x991b1b) } else { color(0xf85149) } } else { super::ui_style::code_fg_c() })
                                                 .child(line.to_string())
                                         })),
                                 )
@@ -4705,9 +5307,9 @@ impl GitView {
                         .items_center()
                         .flex_shrink_0()
                         .border_t_1()
-                        .border_color(tinted(0xffffff, 0.10))
-                        .bg(tinted(0xffffff, 0.05))
-                        .child(div().text_xs().text_color(color(0x22c55e)).child("λ git"))
+                        .border_color(super::ui_style::border_c())
+                        .bg(if super::ui_style::is_light_mode() { color(0xf8fafc) } else { tinted(0xffffff, 0.05) })
+                        .child(div().text_xs().text_color(if super::ui_style::is_light_mode() { color(0x15803d) } else { tone(0x22c55e) }).child("λ git"))
                         .child(Input::new(&self.console_input).flex_1()),
                 );
                 main = main.child(cons);
@@ -4746,6 +5348,9 @@ impl GitView {
             .overflow_hidden()
             .child(top)
             .child(body);
+        for m in self.render_topbar_menus(handle) {
+            root = root.child(m);
+        }
         if !self.status.is_empty() {
             root = root.child(
                 div()
@@ -4881,7 +5486,7 @@ impl GitView {
                                 v_flex().min_w(px(0.)).flex_1().gap_0p5()
                                     .child(div().text_xs().text_color(super::ui_style::text_c()).child(r.name.clone()))
                                     .child(
-                                        div().font_family("monospace").text_xs().text_color(tinted(0x8b99ad, 0.9))
+                                        div().font_family("monospace").text_xs().text_color(super::ui_style::muted_c())
                                             .overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.path.clone()),
                                     ),
                             )
@@ -4959,7 +5564,7 @@ impl GitView {
                     .items_center()
                     .gap_4()
                     .cursor_pointer()
-                    .hover(|s| s.border_color(tinted(PRIMARY, 0.45)).bg(tinted(PRIMARY, 0.04)))
+                    .hover(|s| s.border_color(tinted(tone_hex(PRIMARY), 0.45)).bg(tinted(tone_hex(PRIMARY), 0.04)))
                     .on_click(move |ev, _, app| {
                         if is_double_click(ev) {
                             let repo = open_dbl.clone();
@@ -4980,8 +5585,8 @@ impl GitView {
                         h_flex().gap_1().items_center()
                             .child(super::icons::tabler_icon("git", 12.).text_color(super::ui_style::muted_c()))
                             .child(
-                                div().px(px(6.)).py(px(1.)).rounded(px(3.)).bg(tinted(PRIMARY, 0.12))
-                                    .text_xs().text_color(color(PRIMARY)).child(r.branch.clone()),
+                                div().px(px(6.)).py(px(1.)).rounded(px(3.)).bg(tinted(tone_hex(PRIMARY), 0.12))
+                                    .text_xs().text_color(tone(PRIMARY)).child(r.branch.clone()),
                             ),
                     );
                 }
@@ -4995,7 +5600,7 @@ impl GitView {
                 card_el = card_el
                     .child(
                         h_flex().flex_1().min_w(px(0.)).gap_3().items_center()
-                            .child(super::icons::tabler_icon("git", 18.).text_color(color(PRIMARY)))
+                            .child(super::icons::tabler_icon("git", 18.).text_color(tone(PRIMARY)))
                             .child(
                                 v_flex().flex_1().min_w(px(0.)).gap_1()
                                     .child(
@@ -5098,7 +5703,7 @@ impl GitView {
                     .child(
                         h_flex().gap_1().items_center()
                             .child(div().text_xs().text_color(super::ui_style::text_c()).child("本地路径"))
-                            .child(div().text_xs().text_color(color(RED)).child("*")),
+                            .child(div().text_xs().text_color(tone(RED)).child("*")),
                     )
                     .child(
                         h_flex().gap_2().items_center()
@@ -5110,10 +5715,34 @@ impl GitView {
                                     }),
                             ),
                     );
-                if let Some((ok, msg)) = &self.form_validation {
-                    let (fg, bg) = if *ok { (color(GREEN), tinted(GREEN, 0.12)) } else { (color(RED), tinted(RED, 0.12)) };
+                if self.form_validating {
                     path_field = path_field.child(
-                        div().px(px(8.)).py(px(4.)).rounded(px(4.)).bg(bg).text_xs().text_color(fg).child(msg.clone()),
+                        div()
+                            .id("git-form-path-status")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .bg(tinted(tone_hex(YELLOW), 0.12))
+                            .text_xs()
+                            .text_color(tone(YELLOW))
+                            .child("检查中..."),
+                    );
+                } else if let Some((ok, msg)) = &self.form_validation {
+                    let (fg, bg) = if *ok {
+                        (tone(GREEN), tinted(tone_hex(GREEN), 0.12))
+                    } else {
+                        (tone(RED), tinted(tone_hex(RED), 0.12))
+                    };
+                    path_field = path_field.child(
+                        div()
+                            .id("git-form-path-status")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .bg(bg)
+                            .text_xs()
+                            .text_color(fg)
+                            .child(msg.clone()),
                     );
                 }
                 path_field = path_field.child(
@@ -5206,7 +5835,7 @@ impl GitView {
                         .border_b_1().border_color(super::ui_style::border_c())
                         .child(
                             h_flex().gap_1().items_center()
-                                .child(super::icons::tabler_icon("git", 12.).text_color(color(PRIMARY)))
+                                .child(super::icons::tabler_icon("git", 12.).text_color(tone(PRIMARY)))
                                 .child(div().text_base().text_color(super::ui_style::text_c()).child("分支"))
                                 .child(div().text_xs().text_color(super::ui_style::muted_c()).child(self.current_branch.clone())),
                         )
@@ -5265,7 +5894,7 @@ impl GitView {
                 let mut row = h_flex()
                     .id(ElementId::Name(format!("git-popup-branch-{}", bid).into()))
                     .mx(px(8.)).px(px(8.)).py(px(5.)).rounded(px(6.)).gap_2().items_center()
-                    .when(current, |q| q.bg(tinted(PRIMARY, 0.10)))
+                    .when(current, |q| q.bg(tinted(tone_hex(PRIMARY), 0.10)))
                     .hover(|s| s.bg(super::ui_style::page_bg()))
                     .on_click(move |_, _, app| {
                         if !current {
@@ -5273,13 +5902,13 @@ impl GitView {
                             let _ = h_row.update(app, move |v, cx| v.checkout_branch(b.clone(), cx));
                         }
                     })
-                    .child(super::icons::tabler_icon("git", 12.).text_color(if current { color(PRIMARY) } else { super::ui_style::muted_c() }))
+                    .child(super::icons::tabler_icon("git", 12.).text_color(if current { tone(PRIMARY) } else { super::ui_style::muted_c() }))
                     .child(
                         div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                             .text_sm().text_color(super::ui_style::text_c()).child(b.name.clone()),
                     );
                 if current {
-                    row = row.child(div().px(px(5.)).rounded(px(3.)).bg(color(PRIMARY)).text_color(color(0x0b1220)).text_xs().child("当前"));
+                    row = row.child(div().px(px(5.)).rounded(px(3.)).bg(tone(PRIMARY)).text_color(super::ui_style::primary_content_c()).text_xs().child("当前"));
                 } else {
                     row = row
                         .child(Button::new(ElementId::Name(format!("git-popup-co-{}", bid).into())).ghost().xsmall().label("签出")
@@ -5408,7 +6037,7 @@ impl GitView {
                     h_flex()
                         .id(ElementId::Name(format!("git-merge-item-{}", i).into()))
                         .px(px(8.)).py(px(5.)).rounded(px(6.)).gap_2().items_center()
-                        .when(is_sel, |x| x.bg(tinted(PRIMARY, 0.12)))
+                        .when(is_sel, |x| x.bg(tinted(tone_hex(PRIMARY), 0.12)))
                         .hover(|s| s.bg(super::ui_style::page_bg()))
                         .on_click(move |_, _, app| {
                             let b = bname.clone();
@@ -5418,7 +6047,7 @@ impl GitView {
                         .child(div().flex_1().text_sm().text_color(super::ui_style::text_c()).child(b.name.clone()))
                         .child(
                             div().w(px(12.)).h(px(12.)).rounded_full()
-                                .border_2().border_color(if is_sel { color(PRIMARY) } else { super::ui_style::muted_c() }),
+                                .border_2().border_color(if is_sel { tone(PRIMARY) } else { super::ui_style::muted_c() }),
                         ),
                 );
             }
@@ -5481,7 +6110,7 @@ impl GitView {
             let dialog = card("git-delete-branch-modal").w(px(420.)).flex().flex_col().gap_3()
                 .child(div().text_lg().text_color(super::ui_style::text_c()).child(if is_remote { "删除远程分支" } else { "删除分支" }))
                 .child(div().text_sm().text_color(super::ui_style::text_c()).child(format!("确定删除分支 {} ?", name)))
-                .when(is_remote, |q| q.child(div().text_xs().text_color(color(RED)).child("此操作不可撤销！")))
+                .when(is_remote, |q| q.child(div().text_xs().text_color(tone(RED)).child("此操作不可撤销！")))
                 .child(
                     h_flex().justify_end().gap_2()
                         .child(danger_btn("git-delete-branch-yes").label("删除")
@@ -5507,7 +6136,7 @@ impl GitView {
                 .child(
                     h_flex().gap_2().items_center()
                         .child(div().min_w(px(80.)).text_xs().text_color(super::ui_style::muted_c()).child("当前分支"))
-                        .child(div().font_family("monospace").text_sm().text_color(color(PRIMARY)).child(self.current_branch.clone())),
+                        .child(div().font_family("monospace").text_sm().text_color(tone(PRIMARY)).child(self.current_branch.clone())),
                 )
                 .child(
                     v_flex().gap_1()
@@ -5525,12 +6154,12 @@ impl GitView {
                         .child(
                             h_flex().gap_2().items_center()
                                 .child(div().min_w(px(80.)).text_sm().text_color(super::ui_style::muted_c()).child("新增行数:"))
-                                .child(div().text_sm().text_color(color(GREEN)).child(r.insertions.to_string())),
+                                .child(div().text_sm().text_color(tone(GREEN)).child(r.insertions.to_string())),
                         )
                         .child(
                             h_flex().gap_2().items_center()
                                 .child(div().min_w(px(80.)).text_sm().text_color(super::ui_style::muted_c()).child("删除行数:"))
-                                .child(div().text_sm().text_color(color(RED)).child(r.deletions.to_string())),
+                                .child(div().text_sm().text_color(tone(RED)).child(r.deletions.to_string())),
                         ),
                 );
             }
@@ -5567,13 +6196,44 @@ impl GitView {
                 .rounded(px(4.))
                 .text_xs()
                 .text_color(text_c)
-                .hover(|s| s.bg(tinted(0xffffff, 0.06)))
+                .hover(|s| s.bg(hover_bg()))
                 .child(label.to_string())
         };
+        // 点击空白处关闭右键菜单（对齐原版 document click 关闭）
+        if self.file_ctx.is_some() || self.branch_ctx.is_some() || self.log_ctx.is_some() {
+            let h_bg1 = handle.clone();
+            let h_bg2 = handle.clone();
+            out.push(
+                div()
+                    .id("git-ctx-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, app| {
+                        let _ = h_bg1.update(app, |v, cx| {
+                            v.file_ctx = None;
+                            v.branch_ctx = None;
+                            v.log_ctx = None;
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, app| {
+                        let _ = h_bg2.update(app, |v, cx| {
+                            v.file_ctx = None;
+                            v.branch_ctx = None;
+                            v.log_ctx = None;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+            );
+        }
         // ===== 文件右键菜单 =====
         if let Some(ctx) = self.file_ctx.clone() {
             let mut menu = div()
                 .id("git-file-ctx")
+                .occlude()
                 .absolute()
                 .left(px(330.))
                 .top(px(90.))
@@ -5629,6 +6289,7 @@ impl GitView {
         if let Some((name, is_remote)) = self.branch_ctx.clone() {
             let mut menu = div()
                 .id("git-branch-ctx")
+                .occlude()
                 .absolute()
                 .left(px(530.))
                 .top(px(90.))
@@ -5658,14 +6319,17 @@ impl GitView {
                     let n = name.clone();
                     menu = menu.child(
                         item(format!("git-branch-ctx-{}", act), label)
-                            .when(act == "delete", |q| q.text_color(color(RED)))
+                            .when(act == "delete", |q| q.text_color(tone(RED)))
                             .on_click(move |_, _, app| {
                                 let a = a.clone();
                                 let n = n.clone();
                                 let _ = h.update(app, move |v, cx| {
                                     v.branch_ctx = None;
                                     match a.as_str() {
-                                        "checkout" => v.checkout_branch(n.clone(), cx),
+                                        "checkout" => {
+                                            v.confirm_checkout = Some((n.clone(), false));
+                                            cx.notify();
+                                        }
                                         "new-branch" => v.open_create_branch(Some(n.clone()), cx),
                                         "merge" => v.open_merge_dialog(Some(n.clone()), cx),
                                         "compare" => v.open_compare_branches(Some(n.clone()), cx),
@@ -5693,13 +6357,14 @@ impl GitView {
                         let _ = h1.update(app, move |v, cx| {
                             v.branch_ctx = None;
                             v.show_branches_popup = false;
-                            v.checkout_remote_branch(n.clone(), cx);
+                            v.confirm_checkout = Some((n.clone(), true));
+                            cx.notify();
                         });
                     }))
                     .child(div().h(px(1.)).bg(border).my(px(2.)))
                     .child(
                         item("git-branch-ctx-rdel".into(), "删除远程分支")
-                            .text_color(color(RED))
+                            .text_color(tone(RED))
                             .on_click(move |_, _, app| {
                                 let n = n2.clone();
                                 let _ = h2.update(app, move |v, cx| {
@@ -5716,6 +6381,7 @@ impl GitView {
         if let Some(c) = self.log_ctx.clone() {
             let mut menu = div()
                 .id("git-log-ctx")
+                .occlude()
                 .absolute()
                 .left(px(740.))
                 .top(px(110.))
@@ -5728,15 +6394,20 @@ impl GitView {
                 .border_1()
                 .border_color(border)
                 .bg(menu_bg);
-            let actions: [(&str, &str); 8] = [
+            let actions: [(&str, &str); 13] = [
+                ("view-detail", "查看详情"),
+                ("copy-hash", "复制 hash"),
+                ("", ""),
                 ("cherry-pick", "拣选提交"),
                 ("revert", "回退提交"),
+                ("reset", "重置到该提交..."),
+                ("", ""),
                 ("create-tag", "创建标签..."),
                 ("compare-commits", "与其他提交比较..."),
                 ("get-file", "获取该版本文件..."),
+                ("", ""),
                 ("cherry-pick-multi", "批量拣选提交..."),
                 ("compare-with", "与指定提交比较..."),
-                ("", ""),
             ];
             for (act, label) in actions {
                 if act.is_empty() {
@@ -5762,7 +6433,7 @@ impl GitView {
                 .child(
                     h_flex().gap_1().items_center().text_sm().text_color(super::ui_style::text_c())
                         .child("将提交")
-                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.12)).font_family("monospace").text_xs().text_color(color(PRIMARY)).child(short_hash(&hash)))
+                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.12)).font_family("monospace").text_xs().text_color(tone(PRIMARY)).child(short_hash(&hash)))
                         .child("应用到当前分支？"),
                 )
                 .child(
@@ -5785,7 +6456,7 @@ impl GitView {
                 .child(
                     h_flex().gap_1().items_center().text_sm().text_color(super::ui_style::text_c())
                         .child("创建一个新的提交来撤销")
-                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.12)).font_family("monospace").text_xs().text_color(color(PRIMARY)).child(short_hash(&hash)))
+                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.12)).font_family("monospace").text_xs().text_color(tone(PRIMARY)).child(short_hash(&hash)))
                         .child("的变更？"),
                 )
                 .child(
@@ -5798,6 +6469,108 @@ impl GitView {
                         })),
                 );
             out.push(modal_overlay("git-revert-overlay", dialog).into_any_element());
+        }
+        // ===== 文件右键写操作确认 =====
+        if let Some((action, file)) = self.confirm_file_action.clone() {
+            let h_no = handle.clone();
+            let h_yes = handle.clone();
+            let (title, body, ok_label, danger) = match action.as_str() {
+                "discard" => (
+                    "撤销文件更改",
+                    format!("确定丢弃 {} 的未提交更改？此操作不可撤销。", file),
+                    "撤销更改",
+                    true,
+                ),
+                "reset" => (
+                    "从版本控制移除",
+                    format!("确定将 {} 从暂存区移除？(git reset HEAD -- {})", file, file),
+                    "移除",
+                    false,
+                ),
+                "add" => (
+                    "添加到版本控制",
+                    format!("确定将 {} 添加到暂存区？", file),
+                    "添加",
+                    false,
+                ),
+                _ => (
+                    "添加到 .gitignore",
+                    format!("确定将 {} 添加到 .gitignore？", file),
+                    "添加",
+                    false,
+                ),
+            };
+            let act_cb = action.clone();
+            let file_cb = file.clone();
+            let cancel_btn = secondary_btn("git-file-confirm-cancel").label("取消").on_click(move |_, _, app| {
+                let _ = h_no.update(app, |v, cx| {
+                    v.confirm_file_action = None;
+                    cx.notify();
+                });
+            });
+            let ok_act = act_cb.clone();
+            let ok_file = file_cb.clone();
+            let ok_btn = if danger {
+                danger_btn("git-file-confirm-ok").label(ok_label).on_click(move |_, _, app| {
+                    let a = ok_act.clone();
+                    let f = ok_file.clone();
+                    let _ = h_yes.update(app, move |v, cx| {
+                        v.confirm_file_action = None;
+                        v.file_write_action(a.as_str(), f.clone(), cx);
+                    });
+                })
+            } else {
+                primary_btn("git-file-confirm-ok").label(ok_label).on_click(move |_, _, app| {
+                    let a = ok_act.clone();
+                    let f = ok_file.clone();
+                    let _ = h_yes.update(app, move |v, cx| {
+                        v.confirm_file_action = None;
+                        v.file_write_action(a.as_str(), f.clone(), cx);
+                    });
+                })
+            };
+            let dialog = card("git-file-confirm-modal").w(px(448.)).flex().flex_col().gap_3()
+                .child(div().text_lg().text_color(text_c).child(title))
+                .child(div().text_sm().text_color(text_c).child(body))
+                .child(h_flex().justify_end().gap_2().child(cancel_btn).child(ok_btn));
+            out.push(modal_overlay("git-file-confirm-overlay", dialog).into_any_element());
+        }
+        // ===== 分支签出确认 =====
+        if let Some((name, is_remote)) = self.confirm_checkout.clone() {
+            let h_no = handle.clone();
+            let h_yes = handle.clone();
+            let title = if is_remote { "检出远程分支" } else { "签出分支" };
+            let body = if is_remote {
+                format!("确定将远程分支 {} 检出为本地分支？", name)
+            } else {
+                format!("确定切换到分支 {}？未提交的本地更改可能阻止或带入切换。", name)
+            };
+            let ok_label = if is_remote { "检出" } else { "签出" };
+            let n_cb = name.clone();
+            let dialog = card("git-checkout-confirm-modal").w(px(448.)).flex().flex_col().gap_3()
+                .child(div().text_lg().text_color(text_c).child(title))
+                .child(div().text_sm().text_color(text_c).child(body))
+                .child(
+                    h_flex().justify_end().gap_2()
+                        .child(secondary_btn("git-checkout-confirm-cancel").label("取消").on_click(move |_, _, app| {
+                            let _ = h_no.update(app, |v, cx| {
+                                v.confirm_checkout = None;
+                                cx.notify();
+                            });
+                        }))
+                        .child(primary_btn("git-checkout-confirm-ok").label(ok_label).on_click(move |_, _, app| {
+                            let n = n_cb.clone();
+                            let _ = h_yes.update(app, move |v, cx| {
+                                v.confirm_checkout = None;
+                                if is_remote {
+                                    v.checkout_remote_branch(n.clone(), cx);
+                                } else {
+                                    v.checkout_branch(n.clone(), cx);
+                                }
+                            });
+                        })),
+                );
+            out.push(modal_overlay("git-checkout-confirm-overlay", dialog).into_any_element());
         }
         out
     }
@@ -5875,13 +6648,13 @@ impl GitView {
                     h_flex()
                         .id(ElementId::Name(format!("git-stash-row-{}", i).into()))
                         .gap_2().items_center().px(px(8.)).py(px(6.)).rounded(px(6.))
-                        .when(sel, |q| q.bg(tinted(PRIMARY, 0.10)))
+                        .when(sel, |q| q.bg(tinted(tone_hex(PRIMARY), 0.10)))
                         .hover(|s| s.bg(super::ui_style::page_bg()))
                         .on_click(move |_, _, app| {
                             let r = reference.clone();
                             let _ = h_row.update(app, move |v, cx| v.select_stash(r.clone(), cx));
                         })
-                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.12)).font_family("monospace").text_xs().text_color(color(PRIMARY)).child(s.reference.clone()))
+                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.12)).font_family("monospace").text_xs().text_color(tone(PRIMARY)).child(s.reference.clone()))
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().text_color(text_c).child(s.message.clone()))
                         .child(Button::new(ElementId::Name(format!("git-stash-apply-{}", i).into())).ghost().xsmall().label("应用")
                             .on_click(move |_, _, app| {
@@ -5891,12 +6664,20 @@ impl GitView {
                         .child(Button::new(ElementId::Name(format!("git-stash-pop-{}", i).into())).ghost().xsmall().label("弹出")
                             .on_click(move |_, _, app| {
                                 let r = r2.clone();
-                                let _ = h_pop.update(app, move |v, cx| { v.selected_stash = Some(r.clone()); v.stash_action("pop", cx); });
+                                let _ = h_pop.update(app, move |v, cx| {
+                                    v.selected_stash = Some(r.clone());
+                                    v.confirm_stash_action = Some(("pop".to_string(), r.clone()));
+                                    cx.notify();
+                                });
                             }))
                         .child(Button::new(ElementId::Name(format!("git-stash-drop-{}", i).into())).ghost().xsmall().label("删除")
                             .on_click(move |_, _, app| {
                                 let r = r3.clone();
-                                let _ = h_drop.update(app, move |v, cx| { v.selected_stash = Some(r.clone()); v.stash_action("drop", cx); });
+                                let _ = h_drop.update(app, move |v, cx| {
+                                    v.selected_stash = Some(r.clone());
+                                    v.confirm_stash_action = Some(("drop".to_string(), r.clone()));
+                                    cx.notify();
+                                });
                             })),
                 );
             }
@@ -6043,7 +6824,7 @@ impl GitView {
                 for c in &self.push_unpushed {
                     list = list.child(
                         h_flex().px(px(14.)).py(px(4.)).gap_2().items_center()
-                            .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.12)).font_family("monospace").text_xs().text_color(color(PRIMARY)).child(short_hash(&c.hash)))
+                            .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.12)).font_family("monospace").text_xs().text_color(tone(PRIMARY)).child(short_hash(&c.hash)))
                             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().text_color(muted_c).child(c.message.clone())),
                     );
                 }
@@ -6166,6 +6947,69 @@ impl GitView {
                 );
             out.push(modal_overlay("git-amend-overlay", dialog).into_any_element());
         }
+        // ===== 重置到提交 =====
+        if self.show_reset_dialog {
+            let h_close = handle.clone();
+            let h_cancel = handle.clone();
+            let h_ok = handle.clone();
+            let can = !self.reset_target_input.read(cx).value().trim().is_empty() && !self.resetting;
+            let mut dialog = card("git-reset-modal")
+                .w(px(400.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_lg().text_color(text_c).child("重置到提交"))
+                        .child(Button::new("git-reset-close").ghost().xsmall().label("×")
+                            .on_click(move |_, _, app| {
+                                let _ = h_close.update(app, |v, cx| {
+                                    v.show_reset_dialog = false;
+                                    cx.notify();
+                                });
+                            })),
+                )
+                .child(
+                    v_flex().gap_1()
+                        .child(div().text_xs().text_color(muted_c).child("提交 Hash / 引用"))
+                        .child(Input::new(&self.reset_target_input).w_full()),
+                )
+                .child(
+                    v_flex().gap_1()
+                        .child(div().text_xs().text_color(muted_c).child("重置模式"))
+                        .child(self.d_reset_mode.element("git-reset-mode", 352.)),
+                );
+            if self.reset_mode == "hard" {
+                dialog = dialog.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(tinted(tone_hex(RED), 0.35))
+                        .bg(tinted(tone_hex(RED), 0.10))
+                        .text_xs()
+                        .text_color(tone(RED))
+                        .child("⚠ Hard Reset 将丢弃所有未提交的变更，此操作不可撤销！"),
+                );
+            }
+            dialog = dialog.child(
+                h_flex().justify_end().gap_2()
+                    .child(secondary_btn("git-reset-cancel").label("取消").on_click(move |_, _, app| {
+                        let _ = h_cancel.update(app, |v, cx| {
+                            v.show_reset_dialog = false;
+                            cx.notify();
+                        });
+                    }))
+                    .child(primary_btn("git-reset-ok").label(if self.resetting { "重置…" } else { "Reset" }).disabled(!can)
+                        .on_click(move |_, _, app| {
+                            let _ = h_ok.update(app, |v, cx| v.do_reset_to_commit(cx));
+                        })),
+            );
+            out.push(modal_overlay("git-reset-overlay", dialog).into_any_element());
+        }
         // ===== 子模块 =====
         if self.show_submodules_dialog {
             let h_close = handle.clone();
@@ -6227,7 +7071,7 @@ impl GitView {
                 let msg = self.commits.iter().find(|c| &c.hash == h).map(|c| c.message.clone()).unwrap_or_default();
                 list = list.child(
                     h_flex().gap_2().items_center().px(px(8.)).py(px(4.))
-                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.12)).font_family("monospace").text_xs().text_color(color(PRIMARY)).child(short_hash(h)))
+                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.12)).font_family("monospace").text_xs().text_color(tone(PRIMARY)).child(short_hash(h)))
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().text_color(muted_c).child(msg)),
                 );
             }
@@ -6278,12 +7122,34 @@ impl GitView {
                             .on_click(move |_, _, app| { let _ = h_ok.update(app, |v, cx| v.do_compare_commits(cx)); })),
                 );
             if let Some(diff) = &self.compare_commits_diff {
-                let mut pre = v_flex().id("git-compare-commits-diff").max_h(px(260.)).overflow_y_scrollbar().p(px(8.)).gap_0()
-                    .border_t_1().border_color(border).bg(super::ui_style::surface_alt_c());
-                for line in diff.lines().take(400) {
-                    pre = pre.child(div().font_family("monospace").text_xs().text_color(super::ui_style::code_fg_c()).child(line.to_string()));
+                let files = parse_unified_diff(diff);
+                let mut wrap = v_flex()
+                    .id("git-compare-commits-diff")
+                    .max_h(px(300.))
+                    .overflow_y_scrollbar()
+                    .p(px(6.))
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .bg(super::ui_style::page_bg());
+                if files.is_empty() {
+                    wrap = wrap.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(muted_c)
+                            .child(if diff.trim().is_empty() || diff == "(无差异)" {
+                                "(无差异)"
+                            } else {
+                                "(该差异为二进制或无可解析差异)"
+                            }),
+                    );
+                } else {
+                    for e in self.render_diff_sections(&files, "cc", handle) {
+                        wrap = wrap.child(e);
+                    }
                 }
-                dialog = dialog.child(pre);
+                dialog = dialog.child(wrap);
             }
             dialog = dialog.child(
                 h_flex().justify_end().gap_2()
@@ -6348,7 +7214,7 @@ impl GitView {
             for (i, r) in rows.iter().enumerate() {
                 list = list.child(
                     h_flex().id(ElementId::Name(format!("git-file-history-row-{}", i).into())).gap_2().items_center().px(px(8.)).py(px(6.)).rounded(px(6.))
-                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(PRIMARY, 0.12)).font_family("monospace").text_xs().text_color(color(PRIMARY)).child(short_hash(&r.hash)))
+                        .child(div().px(px(4.)).rounded(px(2.)).bg(tinted(tone_hex(PRIMARY), 0.12)).font_family("monospace").text_xs().text_color(tone(PRIMARY)).child(short_hash(&r.hash)))
                         .child(div().text_xs().text_color(muted_c).child(format_relative_date(&r.date)))
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().text_color(text_c).child(r.message.clone())),
                 );
@@ -6381,9 +7247,78 @@ impl GitView {
                 .child(body);
             out.push(modal_overlay("git-blame-overlay", dialog).into_any_element());
         }
+        // ===== Stash 弹出/删除确认 =====
+        if let Some((action, reference)) = self.confirm_stash_action.clone() {
+            let h_no = handle.clone();
+            let h_yes = handle.clone();
+            let is_drop = action == "drop";
+            let title = if is_drop { "删除暂存" } else { "弹出暂存" };
+            let body = if is_drop {
+                format!("确定删除暂存 {}？此操作不可撤销。", reference)
+            } else {
+                format!("确定弹出暂存 {}？将应用变更并从暂存栈移除。", reference)
+            };
+            let ok_label = if is_drop { "删除" } else { "弹出" };
+            let act_cb = action.clone();
+            let ref_cb = reference.clone();
+            let cancel_btn = secondary_btn("git-stash-confirm-cancel").label("取消").on_click(move |_, _, app| {
+                let _ = h_no.update(app, |v, cx| {
+                    v.confirm_stash_action = None;
+                    cx.notify();
+                });
+            });
+            let ok_btn = if is_drop {
+                danger_btn("git-stash-confirm-ok").label(ok_label).on_click(move |_, _, app| {
+                    let a = act_cb.clone();
+                    let r = ref_cb.clone();
+                    let _ = h_yes.update(app, move |v, cx| {
+                        v.confirm_stash_action = None;
+                        v.selected_stash = Some(r.clone());
+                        v.stash_action(a.as_str(), cx);
+                    });
+                })
+            } else {
+                primary_btn("git-stash-confirm-ok").label(ok_label).on_click(move |_, _, app| {
+                    let a = act_cb.clone();
+                    let r = ref_cb.clone();
+                    let _ = h_yes.update(app, move |v, cx| {
+                        v.confirm_stash_action = None;
+                        v.selected_stash = Some(r.clone());
+                        v.stash_action(a.as_str(), cx);
+                    });
+                })
+            };
+            let dialog = card("git-stash-confirm-modal").w(px(448.)).flex().flex_col().gap_3()
+                .child(div().text_lg().text_color(text_c).child(title))
+                .child(div().text_sm().text_color(text_c).child(body))
+                .child(h_flex().justify_end().gap_2().child(cancel_btn).child(ok_btn));
+            out.push(modal_overlay("git-stash-confirm-overlay", dialog).into_any_element());
+        }
         out
     }
 
+}
+
+impl FilePickerHost for GitView {
+    fn picker_mut(&mut self) -> &mut FilePickerState {
+        &mut self.picker
+    }
+
+    fn apply_file_picked(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let p = path.to_string_lossy().to_string();
+        let path_input = self.form_path.clone();
+        queue_input(&mut self.pending_inputs, &path_input, &p);
+        self.form_validation = None;
+        let editing = !self.form_id.is_empty();
+        let name = self.form_name.read(cx).value().to_string();
+        if !editing && name.trim().is_empty() {
+            let auto = extract_name_from_path(&p);
+            let name_input = self.form_name.clone();
+            queue_input(&mut self.pending_inputs, &name_input, &auto);
+        }
+        self.schedule_form_validation(p, cx);
+        cx.notify();
+    }
 }
 
 impl Render for GitView {
@@ -6409,11 +7344,16 @@ impl Render for GitView {
             self.sync_dropdowns(window, cx);
         }
         let handle = cx.entity().clone();
-        if self.active_repo.is_some() {
+        let content: AnyElement = if self.active_repo.is_some() {
             self.render_manager(&handle, cx).into_any_element()
         } else {
             self.render_list(&handle, cx).into_any_element()
+        };
+        let mut root = div().relative().size_full().child(content);
+        if let Some(modal) = render_file_picker(&self.picker, cx) {
+            root = root.child(modal);
         }
+        root
     }
 }
 
@@ -6488,5 +7428,69 @@ mod git_view_tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].added, 1);
         assert_eq!(files[0].removed, 1);
+    }
+
+    #[test]
+    fn split_diff_rows_pair_old_new_with_colors_and_placeholders() {
+        let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n ctx\n-old\n+new\n-  indented\n+    indented\n+only-new\n ctx2\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        let rows = split_rows(&files[0]);
+        assert!(matches!(&rows[0], SplitRow::Hunk(h) if h.starts_with("@@")));
+        match &rows[1] {
+            SplitRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitKind::Context);
+                assert_eq!(right.kind, SplitKind::Context);
+                assert_eq!(left.num, Some(1));
+                assert_eq!(right.num, Some(1));
+            }
+            _ => panic!("expected context pair"),
+        }
+        match &rows[2] {
+            SplitRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitKind::Del);
+                assert_eq!(right.kind, SplitKind::Add);
+                assert_eq!(left.text, "old");
+                assert_eq!(right.text, "new");
+                assert_eq!(left.num, Some(2));
+                assert_eq!(right.num, Some(2));
+            }
+            _ => panic!("expected del/add pair"),
+        }
+        match &rows[3] {
+            SplitRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitKind::Whitespace);
+                assert_eq!(right.kind, SplitKind::Whitespace);
+            }
+            _ => panic!("expected whitespace pair"),
+        }
+        match &rows[4] {
+            SplitRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitKind::Placeholder);
+                assert_eq!(left.num, None);
+                assert_eq!(right.kind, SplitKind::Add);
+                assert_eq!(right.text, "only-new");
+            }
+            _ => panic!("expected placeholder/add pair"),
+        }
+        match &rows[5] {
+            SplitRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitKind::Context);
+                assert_eq!(left.text, "ctx2");
+                assert_eq!(right.text, "ctx2");
+            }
+            _ => panic!("expected trailing context pair"),
+        }
+    }
+
+    #[test]
+    fn repo_path_validation_errors_are_localized() {
+        assert_eq!(localize_repo_path_error("Path does not exist"), "路径不存在");
+        assert_eq!(localize_repo_path_error("Path is not a directory"), "路径不是文件夹");
+        assert_eq!(
+            localize_repo_path_error("Not a git repository (git rev-parse failed)"),
+            "不是 Git 仓库"
+        );
+        assert_eq!(localize_repo_path_error(""), "无效的 Git 仓库路径");
     }
 }

@@ -9,8 +9,8 @@ use std::ops::Range;
 use super::bridge::CoreBridge;
 use super::dropdown::{Dropdown, on_select_confirm};
 use super::ui_style::{
-    active_theme, border_c, card_bg, color, error_c, modal_overlay, muted_c, page_bg,
-    primary_btn, primary_c, primary_content_c, text_c, tinted,
+    active_theme, border_c, card_bg, color, error_c, is_light_mode, modal_overlay, muted_c, page_bg,
+    primary_c, text_c, tinted,
 };
 use chrono::{DateTime, Datelike, FixedOffset, Local};
 use gpui_kit::base::StyledExt as _;
@@ -109,6 +109,7 @@ pub fn note_preview(content: &str) -> String {
     if content.is_empty() {
         return "空笔记".into();
     }
+    let content = content.replace("<u>", "").replace("</u>", "");
     let cleaned: String = content
         .chars()
         .map(|c| match c {
@@ -357,6 +358,7 @@ fn toggle_ordered_prefix(line: &str, number: usize) -> String {
 fn strip_inline_markdown(input: &str) -> String {
     let mut s = input.to_string();
     s = s.replace("**", "").replace("__", "").replace("~~", "").replace('`', "");
+    s = s.replace("<u>", "").replace("</u>", "");
     // 链接 [text](url) -> text
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -384,6 +386,7 @@ fn strip_inline_markdown(input: &str) -> String {
                 if consumed > 0 {
                     let mut rest = chars.clone();
                     let mut url_len = 0usize;
+                    let mut url_text = String::new();
                     let mut saw = false;
                     if rest.next() == Some('(') {
                         saw = true;
@@ -393,13 +396,19 @@ fn strip_inline_markdown(input: &str) -> String {
                             if uc == ')' {
                                 break;
                             }
+                            url_text.push(uc);
                         }
                     }
                     if saw {
                         for _ in 0..url_len {
                             chars.next();
                         }
-                        out.push_str(&label);
+                        // 空标签链接 [](url)：预览回退显示 URL 文本，避免插入链接后富文本区完全不可见
+                        if label.is_empty() {
+                            out.push_str(&url_text);
+                        } else {
+                            out.push_str(&label);
+                        }
                         continue;
                     }
                 }
@@ -413,7 +422,23 @@ fn strip_inline_markdown(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    // 去除单星号/下划线斜体标记与 <u> 下划线标签，避免富文本预览直接显示 * / _ / <u> 字面量
+    let chars: Vec<char> = out.chars().collect();
+    let mut cleaned = String::with_capacity(out.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '*' {
+            continue;
+        }
+        if c == '_' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
+            if !(prev_alnum && next_alnum) {
+                continue;
+            }
+        }
+        cleaned.push(c);
+    }
+    cleaned
 }
 
 pub fn parse_md_blocks(md: &str) -> Vec<MdBlock> {
@@ -472,6 +497,77 @@ pub fn parse_md_blocks(md: &str) -> Vec<MdBlock> {
 /* ─────────────────────────── UI 辅助 ─────────────────────────── */
 
 const STAR_YELLOW: u32 = 0xfbbf24;
+
+fn rel_luminance(hex: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((hex >> shift) & 0xff) as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (hi, lo) = {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        if la >= lb { (la, lb) } else { (lb, la) }
+    };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn primary_uses_dark_fg() -> bool {
+    let bg = active_theme().primary;
+    contrast_ratio(bg, 0x0b1220) > contrast_ratio(bg, active_theme().primary_content)
+}
+
+/// 主色上的高对比前景：浅色主题（如 aurora #0ea5e9）上白字对比不足时改用深色字。
+fn on_primary_fg() -> Hsla {
+    if primary_uses_dark_fg() {
+        color(0x0b1220)
+    } else {
+        color(active_theme().primary_content)
+    }
+}
+
+fn primary_btn(id: impl Into<ElementId>) -> Button {
+    Button::new(id).primary().text_color(on_primary_fg())
+}
+
+fn danger_btn(id: impl Into<ElementId>) -> Button {
+    let b = Button::new(id).danger();
+    if is_light_mode() { b.text_color(color(0xb91c1c)) } else { b }
+}
+
+/// 语义弱化前景：浅色主题提升低透明度文字/图标对比度，避免白底发灰。
+fn soft_fg(alpha: f32) -> Hsla {
+    if is_light_mode() {
+        if alpha <= 0.55 { color(0x5b6b80) }
+        else if alpha <= 0.7 { color(0x475569) }
+        else { tinted(active_theme().base_content, alpha.max(0.75)) }
+    } else {
+        tinted(active_theme().base_content, alpha)
+    }
+}
+
+fn accent_fg_c() -> Hsla {
+    if !is_light_mode() { return primary_c(); }
+    match active_theme().primary {
+        0x0ea5e9 => color(0x0369a1),
+        0x4f46e5 => color(0x4338ca),
+        0xb45309 => color(0x92400e),
+        0x0f766e => color(0x0f766e),
+        0x65c3c8 => color(0x0f766e),
+        _ => primary_c(),
+    }
+}
+
+fn star_c() -> Hsla {
+    if is_light_mode() { color(0xb45309) } else { color(STAR_YELLOW) }
+}
+
+fn error_fg() -> Hsla {
+    if is_light_mode() { color(0xb91c1c) } else { error_c() }
+}
 
 const ICON_PENCIL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4"/><path d="M13.5 6.5l4 4"/></svg>"##;
 const ICON_TRASH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l16 0"/><path d="M10 11l0 6"/><path d="M14 11l0 6"/><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12"/><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3"/></svg>"##;
@@ -538,15 +634,19 @@ fn tab_shell(id: impl Into<ElementId>, active: bool) -> gpui_kit::Stateful<gpui_
 
 fn tab_fg(active: bool) -> Hsla {
     if active {
-        primary_content_c()
+        on_primary_fg()
     } else {
-        tinted(active_theme().base_content, 0.72)
+        soft_fg(0.72)
     }
 }
 
 fn tab_count_pill(count: usize, active: bool) -> gpui_kit::Div {
     let bg = if active {
-        tinted(active_theme().primary_content, 0.22)
+        if primary_uses_dark_fg() {
+            tinted(0xffffff, 0.35)
+        } else {
+            tinted(0x000000, 0.22)
+        }
     } else {
         tinted(active_theme().base_content, 0.12)
     };
@@ -625,6 +725,7 @@ pub struct NotesView {
 
     error: String,
     loaded: bool,
+    loading: bool,
 }
 
 impl NotesView {
@@ -736,6 +837,7 @@ impl NotesView {
             last_content: String::new(),
             error: String::new(),
             loaded: false,
+            loading: false,
         }
     }
 
@@ -756,7 +858,9 @@ impl NotesView {
     /* ───────────── 加载 ───────────── */
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.loaded = true;
+        self.loading = true;
+        self.loaded = false;
+        cx.notify();
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
         bridge.request(
@@ -805,6 +909,8 @@ impl NotesView {
                             this.error = format!("读取笔记失败: {}", e);
                         }
                     }
+                    this.loading = false;
+                    this.loaded = true;
                     cx.notify();
                 });
             },
@@ -1462,6 +1568,7 @@ impl Render for NotesView {
 
         let notes_all = self.notes.clone();
         let groups = self.groups.clone();
+        let loading_now = (self.loading || !self.loaded) && notes_all.is_empty() && self.error.is_empty();
         let visible = filtered_sorted_notes(&notes_all, &self.group_filter, &self.query);
         let ungrouped_count = notes_all.iter().filter(|n| n.group_id.is_empty()).count();
         let selected = self.selected_note();
@@ -1524,7 +1631,7 @@ impl Render for NotesView {
                                     .prefix(
                                         Icon::new(IconName::Search)
                                             .size(px(13.))
-                                            .text_color(tinted(base_content_hex, 0.4)),
+                                            .text_color(soft_fg(0.4)),
                                     )
                                     .cleanable(true),
                             )
@@ -1542,6 +1649,7 @@ impl Render for NotesView {
             .id("notes-group-bar")
             .flex_shrink_0()
             .w_full()
+            .flex_wrap()
             .items_center()
             .gap(px(6.))
             .px(px(16.))
@@ -1618,7 +1726,7 @@ impl Render for NotesView {
                     )
                     .child(
                         Button::new("notes-group-rename-cancel")
-                            .ghost()
+                            .secondary()
                             .xsmall()
                             .label("取消")
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -1712,7 +1820,7 @@ impl Render for NotesView {
                 )
                 .child(
                     Button::new("notes-group-create-cancel")
-                        .ghost()
+                        .secondary()
                         .xsmall()
                         .label("取消")
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -1748,16 +1856,25 @@ impl Render for NotesView {
             .gap(px(6.));
 
         if visible.is_empty() {
-            let empty_text = if !self.query.is_empty() {
+            let empty_text = if loading_now {
+                "加载中…"
+            } else if !self.error.is_empty() && notes_all.is_empty() {
+                "加载失败，请重试"
+            } else if !self.query.is_empty() {
                 "没有匹配的笔记"
             } else if notes_all.is_empty() {
                 "点击「新建笔记」开始记录"
             } else {
                 "该分组下暂无笔记"
             };
+            let empty_color = if !self.error.is_empty() && notes_all.is_empty() && !loading_now {
+                error_fg()
+            } else {
+                soft_fg(0.5)
+            };
             list = list.child(
                 v_flex()
-                    .id("notes-empty")
+                    .id(if loading_now { "notes-loading" } else { "notes-empty" })
                     .items_center()
                     .justify_center()
                     .w_full()
@@ -1766,12 +1883,13 @@ impl Render for NotesView {
                     .child(
                         Icon::new(IconName::File)
                             .size(px(36.))
-                            .text_color(tinted(base_content_hex, 0.3)),
+                            .text_color(soft_fg(0.35)),
                     )
                     .child(
                         Label::new(empty_text)
                             .text_size(px(12.))
-                            .text_color(tinted(base_content_hex, 0.4)),
+                            .text_color(empty_color)
+                            .id(if loading_now { "notes-loading-text" } else { "notes-empty-text" }),
                     ),
             );
         } else {
@@ -1828,7 +1946,7 @@ impl Render for NotesView {
                                         p.child(
                                             Icon::new(IconName::Star)
                                                 .size(px(11.))
-                                                .text_color(color(STAR_YELLOW)),
+                                                .text_color(star_c()),
                                         )
                                     })
                                     .child(
@@ -1842,7 +1960,7 @@ impl Render for NotesView {
                                     .child(
                                         Label::new(date)
                                             .text_size(px(10.))
-                                            .text_color(tinted(base_content_hex, 0.4))
+                                            .text_color(soft_fg(0.4))
                                             .id(ElementId::Name(format!("notes-date-{}", i).into())),
                                     ),
                             )
@@ -1857,7 +1975,7 @@ impl Render for NotesView {
                                         );
                                     }))
                                     .child(
-                                        svg_icon(ICON_TRASH, 11., tinted(base_content_hex, 0.3)),
+                                        svg_icon(ICON_TRASH, 11., soft_fg(0.4)),
                                     ),
                             ),
                     )
@@ -1869,7 +1987,7 @@ impl Render for NotesView {
                             .child(
                                 Label::new(preview)
                                     .text_size(px(11.))
-                                    .text_color(tinted(base_content_hex, 0.5))
+                                    .text_color(soft_fg(0.5))
                                     .id(ElementId::Name(format!("notes-preview-{}", i).into())),
                             ),
                     );
@@ -2061,7 +2179,7 @@ impl Render for NotesView {
 
             // 源码 / 富文本切换
             let toggle_fg = if self.show_raw_md {
-                primary_c()
+                accent_fg_c()
             } else {
                 text_c()
             };
@@ -2090,7 +2208,7 @@ impl Render for NotesView {
                     .child(
                         Icon::new(IconName::Star)
                             .size(px(13.))
-                            .text_color(if pinned { color(STAR_YELLOW) } else { text_c() }),
+                            .text_color(if pinned { star_c() } else { text_c() }),
                     ),
             );
 
@@ -2227,7 +2345,7 @@ impl Render for NotesView {
                     rich = rich.child(
                         Label::new("开始记录...")
                             .text_size(px(14.))
-                            .text_color(tinted(base_content_hex, 0.35))
+                            .text_color(soft_fg(0.4))
                             .id("notes-rich-placeholder"),
                     );
                 } else {
@@ -2298,7 +2416,7 @@ impl Render for NotesView {
                                 .child(
                                     Label::new(t)
                                         .text_size(px(14.))
-                                        .text_color(tinted(base_content_hex, 0.65)),
+                                        .text_color(soft_fg(0.65)),
                                 )
                                 .into_any_element(),
                             MdBlock::Code(lines) => v_flex()
@@ -2359,11 +2477,11 @@ impl Render for NotesView {
                             .child(
                                 Icon::new(IconName::File)
                                     .size(px(28.))
-                                    .text_color(tinted(base_content_hex, 0.4)),
+                                    .text_color(soft_fg(0.4)),
                             ),
                     )
                     .child(
-                        Label::new("选择左侧笔记开始编辑，或点击「新建笔记」")
+                        Label::new(if loading_now { "正在加载笔记…" } else { "选择左侧笔记开始编辑，或点击「新建笔记」" })
                             .text_size(px(14.))
                             .text_color(muted_c())
                             .id("notes-editor-hint"),
@@ -2407,7 +2525,7 @@ impl Render for NotesView {
                         .child(
                             Icon::new(IconName::TriangleAlert)
                                 .size(px(15.))
-                                .text_color(error_c()),
+                                .text_color(error_fg()),
                         )
                         .child(
                             Label::new(title)
@@ -2420,7 +2538,7 @@ impl Render for NotesView {
                 .child(
                     Label::new(message)
                         .text_size(px(14.))
-                        .text_color(tinted(base_content_hex, 0.65))
+                        .text_color(soft_fg(0.65))
                         .id("notes-delete-message"),
                 )
                 .child(
@@ -2430,7 +2548,7 @@ impl Render for NotesView {
                         .mt(px(8.))
                         .child(
                             Button::new("notes-delete-cancel")
-                                .ghost()
+                                .secondary()
                                 .label("取消")
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.delete_target = None;
@@ -2438,8 +2556,7 @@ impl Render for NotesView {
                                 })),
                         )
                         .child(
-                            Button::new("notes-delete-confirm-btn")
-                                .danger()
+                            danger_btn("notes-delete-confirm-btn")
                                 .label("删除")
                                 .on_click(cx.listener(|v, _, _, cx| v.execute_delete(cx))),
                         ),
@@ -2453,6 +2570,25 @@ impl Render for NotesView {
             .overflow_hidden()
             .bg(page_bg())
             .child(header)
+            .when(!self.error.is_empty(), |p| {
+                p.child(
+                    h_flex()
+                        .id("notes-error-banner")
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(16.))
+                        .py(px(6.))
+                        .bg(tinted(active_theme().error, 0.10))
+                        .border_b_1()
+                        .border_color(tinted(active_theme().error, 0.25))
+                        .child(
+                            Label::new(self.error.clone())
+                                .text_size(px(12.))
+                                .text_color(error_fg())
+                                .id("notes-error"),
+                        ),
+                )
+            })
             .child(group_bar)
             .child(
                 h_flex()
@@ -2463,15 +2599,7 @@ impl Render for NotesView {
                     .items_stretch()
                     .child(aside)
                     .child(main),
-            )
-            .when(!self.error.is_empty(), |p| {
-                p.child(
-                    Label::new(self.error.clone())
-                        .text_size(px(11.))
-                        .text_color(error_c())
-                        .id("notes-error"),
-                )
-            });
+            );
 
         let mut root = div()
             .id("notes-page")
@@ -2508,6 +2636,7 @@ mod tests {
     fn preview_and_date_match_note_manager() {
         assert_eq!(note_preview(""), "空笔记");
         assert_eq!(note_preview("# 标题\n- **加粗** 内容"), "标题 加粗 内容");
+        assert_eq!(note_preview("<u>下划线</u> 文本"), "下划线 文本");
         let long = "a".repeat(80);
         let p = note_preview(&long);
         assert_eq!(p.chars().count(), 65);
@@ -2584,6 +2713,26 @@ mod tests {
         assert!(blocks.iter().any(|b| matches!(b, MdBlock::Quote(t) if t == "quote")));
         assert!(blocks.iter().any(|b| matches!(b, MdBlock::Code(lines) if lines == &vec!["code line".to_string()])));
         assert!(blocks.iter().any(|b| matches!(b, MdBlock::Text(t) if t.contains("bold link"))));
+    }
+
+    #[test]
+    fn inline_markdown_strips_italic_underline_and_keeps_snake_case() {
+        assert_eq!(
+            strip_inline_markdown("*italic* and **bold** and <u>under</u>"),
+            "italic and bold and under"
+        );
+        assert_eq!(
+            strip_inline_markdown("_em_ snake_case ~~strike~~ `code`"),
+            "em snake_case strike code"
+        );
+        assert_eq!(
+            strip_inline_markdown("[label](https://x.test)"),
+            "label"
+        );
+        assert_eq!(
+            strip_inline_markdown("before [](https://a.test) after"),
+            "before https://a.test after"
+        );
     }
 
     #[tokio::test]

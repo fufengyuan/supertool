@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN="$ROOT/../target/release/desktop-gpui"
 ICON_SRC="$ROOT/../tauri/icons/128x128@2x.png"
 STAGE="/tmp/supertool-lite-deb"
-OUT="$ROOT/dist/SuperTool-Lite-0.11.11-linux-amd64.deb"
+OUT="$ROOT/dist/SuperTool-Lite-0.11.12-linux-amd64.deb"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/usr/share/icons/hicolor/256x256/apps"
@@ -25,7 +25,7 @@ EOF
 
 cat > "$STAGE/DEBIAN/control" <<'EOF'
 Package: supertool-lite
-Version: 0.11.11
+Version: 0.11.12
 Section: utils
 Priority: optional
 Architecture: amd64

@@ -300,6 +300,297 @@ fn has_top_level_limit(sql: &str) -> bool {
     false
 }
 
+/// 结构差异 diffType → 操作分类（对齐原版 StructureSync.vue）。
+pub fn diff_action(diff_type: &str) -> &'static str {
+    match diff_type {
+        "table_only_in_source" => "create",
+        "column_added" | "index_added" | "column_modified" | "index_modified"
+        | "primary_key_changed" => "modify",
+        "table_only_in_target" | "column_removed" | "index_removed" => "drop",
+        _ => "noop",
+    }
+}
+
+/// SQL 是否可执行（后端对删除类差异只写注释，防误删）。
+pub fn diff_sql_executable(sql: &str) -> bool {
+    let s = sql.trim();
+    !s.is_empty() && !s.starts_with("--") && !s.starts_with("//")
+}
+
+/// 差异值紧凑展示（对象/字段/索引摘要）。
+pub fn compact_diff_value(value: &Value, table_level: bool, table: &str) -> String {
+    let raw = match value {
+        Value::Null => "—".to_string(),
+        Value::String(s) => s.clone(),
+        Value::Object(obj) => {
+            let col_name = obj
+                .get("name")
+                .or_else(|| obj.get("COLUMN_NAME"))
+                .or_else(|| obj.get("indexName"))
+                .or_else(|| obj.get("KEY_NAME"))
+                .and_then(Value::as_str);
+            let col_type = obj
+                .get("type")
+                .or_else(|| obj.get("COLUMN_TYPE"))
+                .and_then(Value::as_str);
+            let nullable = obj
+                .get("nullable")
+                .and_then(Value::as_bool)
+                .or_else(|| obj.get("IS_NULLABLE").and_then(Value::as_str).map(|s| s == "YES"));
+            let default_val = obj
+                .get("default")
+                .or_else(|| obj.get("COLUMN_DEFAULT"))
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+            let comment = obj
+                .get("comment")
+                .or_else(|| obj.get("COLUMN_COMMENT"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let mut parts: Vec<String> = vec![];
+            if let Some(n) = col_name {
+                parts.push(n.to_string());
+            }
+            if let Some(t) = col_type {
+                parts.push(t.to_string());
+            }
+            if let Some(false) = nullable {
+                parts.push("NOT NULL".to_string());
+            }
+            if let Some(d) = default_val {
+                parts.push(format!("DEFAULT {}", d));
+            }
+            if let Some(c) = comment {
+                parts.push(format!("COMMENT '{}'", c));
+            }
+            if parts.is_empty() {
+                let json = value.to_string();
+                if json.chars().count() > 80 {
+                    format!("{}…", json.chars().take(80).collect::<String>())
+                } else {
+                    json
+                }
+            } else {
+                parts.join(" ")
+            }
+        }
+        other => other.to_string(),
+    };
+    if table_level || raw == "—" {
+        raw
+    } else {
+        format!("{} · {}", table, raw)
+    }
+}
+
+/// 结构对比的 DDL 比较预览（按差异项列出注释 + SQL）。
+pub fn structure_ddl_preview(diffs: &[Value]) -> String {
+    let mut lines: Vec<String> = vec![];
+    for d in diffs {
+        let sql = d.get("sql").and_then(Value::as_str).unwrap_or("");
+        let table = d.get("tableName").and_then(Value::as_str).unwrap_or("");
+        let diff_type = d.get("diffType").and_then(Value::as_str).unwrap_or("");
+        if !diff_sql_executable(sql) {
+            continue;
+        }
+        let label = match diff_action(diff_type) {
+            "create" => "创建",
+            "modify" => "修改",
+            "drop" => "删除",
+            _ => "无操作",
+        };
+        lines.push(format!("-- {}: {}", table, label));
+        lines.push(format!("--   源: {}", compact_diff_value(d.get("sourceValue").unwrap_or(&Value::Null), diff_type.starts_with("table_"), table)));
+        lines.push(format!("--   目标: {}", compact_diff_value(d.get("targetValue").unwrap_or(&Value::Null), diff_type.starts_with("table_"), table)));
+        lines.push(sql.trim().to_string());
+        lines.push(String::new());
+    }
+    if lines.is_empty() {
+        "-- 无差异".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// 结构同步部署脚本（与选中的可执行 SQL 同源）。
+pub fn structure_deploy_script(sqls: &[String]) -> String {
+    if sqls.is_empty() {
+        return "-- 没有需要执行的语句".to_string();
+    }
+    let mut parts: Vec<String> = vec![];
+    for s in sqls {
+        parts.push(s.trim().to_string());
+        parts.push(String::new());
+    }
+    parts.join("\n")
+}
+
+/// 默认字段映射：源列与目标列同名（大小写不敏感）时映射到目标列名，否则不映射。
+pub fn default_field_mapping(source_cols: &[String], target_cols: &[String]) -> Vec<(String, String)> {
+    source_cols
+        .iter()
+        .map(|sc| {
+            let target = target_cols
+                .iter()
+                .find(|tc| tc.eq_ignore_ascii_case(sc))
+                .cloned()
+                .unwrap_or_default();
+            (sc.clone(), target)
+        })
+        .collect()
+}
+
+fn preview_sql_value(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => if *b { "1".into() } else { "0".into() },
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        other => format!("'{}'", other.to_string().replace('\'', "''")),
+    }
+}
+
+fn format_diff_cell(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::String(s) => s.clone(),
+        Value::Object(_) | Value::Array(_) => v.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 数据同步差异行主键展示。
+pub fn data_diff_key_label(diff: &Value) -> String {
+    if let Some(pk) = diff.get("primaryKey").and_then(Value::as_object) {
+        let parts: Vec<String> = pk
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, format_diff_cell(v)))
+            .collect();
+        if parts.is_empty() {
+            "—".into()
+        } else {
+            parts.join(" / ")
+        }
+    } else {
+        "—".into()
+    }
+}
+
+/// 数据差异摘要（新增/更新/删除）。
+pub fn data_diff_summary(diff: &Value) -> String {
+    let diff_type = diff.get("diffType").and_then(Value::as_str).unwrap_or("");
+    if diff_type == "update" {
+        let src = diff.get("sourceRow").and_then(Value::as_object);
+        let tgt = diff.get("targetRow").and_then(Value::as_object);
+        let (Some(src), Some(tgt)) = (src, tgt) else {
+            return "—".into();
+        };
+        let mut keys: Vec<String> = src.keys().cloned().collect();
+        for k in tgt.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        let mut changed: Vec<String> = vec![];
+        for k in keys {
+            let a = src.get(&k).unwrap_or(&Value::Null);
+            let b = tgt.get(&k).unwrap_or(&Value::Null);
+            if format_diff_cell(a) != format_diff_cell(b) {
+                changed.push(format!(
+                    "{}: {} → {}",
+                    k,
+                    format_diff_cell(b),
+                    format_diff_cell(a)
+                ));
+            }
+        }
+        if changed.is_empty() {
+            "所有列值相同".into()
+        } else {
+            changed.join("; ")
+        }
+    } else {
+        let row = if diff_type == "delete" {
+            diff.get("targetRow")
+        } else {
+            diff.get("sourceRow")
+        };
+        if let Some(obj) = row.and_then(Value::as_object) {
+            let mut parts: Vec<String> = vec![];
+            for (i, (k, v)) in obj.iter().enumerate() {
+                if i >= 4 {
+                    parts.push("…".into());
+                    break;
+                }
+                parts.push(format!("{}={}", k, format_diff_cell(v)));
+            }
+            parts.join(", ")
+        } else {
+            "—".into()
+        }
+    }
+}
+
+/// 数据同步部署脚本单条语句预览（与 core 执行语义对齐：新增/更新/删除）。
+pub fn data_diff_preview_sql(diff: &Value) -> String {
+    let table = diff.get("tableName").and_then(Value::as_str).unwrap_or("");
+    let diff_type = diff.get("diffType").and_then(Value::as_str).unwrap_or("");
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    match diff_type {
+        "insert" => {
+            let Some(obj) = diff.get("sourceRow").and_then(Value::as_object) else {
+                return "-- 缺失源行".into();
+            };
+            let cols: Vec<String> = obj.keys().map(|k| quote(k)).collect();
+            let vals: Vec<String> = obj.values().map(preview_sql_value).collect();
+            format!(
+                "INSERT INTO {} ({}) VALUES ({});",
+                quote(table),
+                cols.join(", "),
+                vals.join(", ")
+            )
+        }
+        "update" => {
+            let Some(obj) = diff.get("sourceRow").and_then(Value::as_object) else {
+                return "-- 缺失源行".into();
+            };
+            let Some(pk_obj) = diff.get("primaryKey").and_then(Value::as_object) else {
+                return "-- 缺失主键".into();
+            };
+            let set: Vec<String> = obj
+                .iter()
+                .filter(|(k, _)| !pk_obj.contains_key(*k))
+                .map(|(k, v)| format!("{} = {}", quote(k), preview_sql_value(v)))
+                .collect();
+            let wh: Vec<String> = pk_obj
+                .iter()
+                .map(|(k, v)| format!("{} = {}", quote(k), preview_sql_value(v)))
+                .collect();
+            if set.is_empty() {
+                "-- 无更新列".into()
+            } else {
+                format!(
+                    "UPDATE {} SET {} WHERE {};",
+                    quote(table),
+                    set.join(", "),
+                    wh.join(" AND ")
+                )
+            }
+        }
+        "delete" => {
+            let Some(pk_obj) = diff.get("primaryKey").and_then(Value::as_object) else {
+                return "-- 缺失主键".into();
+            };
+            let wh: Vec<String> = pk_obj
+                .iter()
+                .map(|(k, v)| format!("{} = {}", quote(k), preview_sql_value(v)))
+                .collect();
+            format!("DELETE FROM {} WHERE {};", quote(table), wh.join(" AND "))
+        }
+        _ => "-- 未知操作".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +643,87 @@ mod tests {
         assert!(empty.columns.is_empty());
         assert!(empty.rows.is_empty());
         assert!(QueryResult::from_json(&json!({"success": false, "error": "SQL 语法错误"})).is_err());
+    }
+
+    #[test]
+    fn structure_diff_helpers_classify_preview_and_script() {
+        assert_eq!(diff_action("table_only_in_source"), "create");
+        assert_eq!(diff_action("column_added"), "modify");
+        assert_eq!(diff_action("column_modified"), "modify");
+        assert_eq!(diff_action("index_removed"), "drop");
+        assert_eq!(diff_action("unknown"), "noop");
+        assert!(diff_sql_executable("ALTER TABLE t ADD COLUMN c INT;"));
+        assert!(!diff_sql_executable("-- only exists in target"));
+        assert!(!diff_sql_executable("   "));
+
+        let diffs = vec![
+            json!({
+                "tableName": "users",
+                "diffType": "column_added",
+                "sourceValue": {"COLUMN_NAME": "email", "COLUMN_TYPE": "TEXT", "IS_NULLABLE": "YES"},
+                "sql": "ALTER TABLE \"users\" ADD COLUMN \"email\" TEXT;"
+            }),
+            json!({
+                "tableName": "old",
+                "diffType": "table_only_in_target",
+                "targetValue": "表 old 仅存在于目标数据库",
+                "sql": "-- Table 'old' only exists in target"
+            }),
+        ];
+        let preview = structure_ddl_preview(&diffs);
+        assert!(preview.contains("ALTER TABLE \"users\" ADD COLUMN \"email\" TEXT;"));
+        assert!(preview.contains("users · email TEXT"));
+        assert!(!preview.contains("only exists in target"));
+
+        let script = structure_deploy_script(&["CREATE TABLE a (id INTEGER);".to_string()]);
+        assert!(script.contains("CREATE TABLE a (id INTEGER);"));
+        assert_eq!(structure_deploy_script(&[]), "-- 没有需要执行的语句");
+
+        let map = default_field_mapping(
+            &["src_id".to_string(), "NAME".to_string(), "extra".to_string()],
+            &["id".to_string(), "name".to_string()],
+        );
+        assert_eq!(map, vec![("src_id".to_string(), "".to_string()), ("NAME".to_string(), "name".to_string()), ("extra".to_string(), "".to_string())]);
+    }
+
+    #[test]
+    fn data_diff_helpers_format_key_summary_and_preview() {
+        let ins = json!({
+            "tableName": "items", "diffType": "insert",
+            "primaryKey": {"id": 1},
+            "sourceRow": {"id": 1, "title": "Alpha"}
+        });
+        assert_eq!(data_diff_key_label(&ins), "id=1");
+        assert_eq!(data_diff_summary(&ins), "id=1, title=Alpha");
+        assert_eq!(
+            data_diff_preview_sql(&ins),
+            "INSERT INTO \"items\" (\"id\", \"title\") VALUES (1, 'Alpha');"
+        );
+        let upd = json!({
+            "tableName": "items", "diffType": "update",
+            "primaryKey": {"id": 1},
+            "sourceRow": {"id": 1, "title": "New"},
+            "targetRow": {"id": 1, "title": "Old"}
+        });
+        assert_eq!(data_diff_summary(&upd), "title: Old → New");
+        assert_eq!(
+            data_diff_preview_sql(&upd),
+            "UPDATE \"items\" SET \"title\" = 'New' WHERE \"id\" = 1;"
+        );
+        let del = json!({
+            "tableName": "items", "diffType": "delete",
+            "primaryKey": {"id": 3},
+            "targetRow": {"id": 3, "title": "Old"}
+        });
+        assert_eq!(data_diff_key_label(&del), "id=3");
+        assert_eq!(data_diff_preview_sql(&del), "DELETE FROM \"items\" WHERE \"id\" = 3;");
+        // SQL 值中的单引号转义
+        let quote_row = json!({
+            "tableName": "t", "diffType": "insert",
+            "primaryKey": {"id": 2},
+            "sourceRow": {"id": 2, "name": "O'Brien"}
+        });
+        assert!(data_diff_preview_sql(&quote_row).contains("'O''Brien'"));
     }
 
     #[test]

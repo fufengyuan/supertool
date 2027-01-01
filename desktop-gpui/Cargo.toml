@@ -15,6 +15,9 @@ uuid = { workspace = true }
 supertool-core = { path = "../core" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+anyhow = "1"
+lsp-types = "=0.97.0"
+ropey = "=2.0.0-beta.1"
 dirs = "6"
 serde = { workspace = true }
 schemars = "1"
@@ -26,6 +29,14 @@ hmac = "0.12"
 md5 = "0.7"
 regex = "1"
 unicode-width = "0.2"
+aes = "0.8"
+serde_yaml = { workspace = true }
+reqwest = { workspace = true }
+qrcodegen = "1.8"
+num-bigint = "0.4"
+num-traits = "0.2"
+tiny-keccak = { version = "2", features = ["keccak"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=1.1.0", features = ["test-support", "tree-sitter-sql"] }

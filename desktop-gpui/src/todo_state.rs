@@ -408,12 +408,52 @@ pub fn todos_to_csv(items: &[TodoItem]) -> String {
     out
 }
 
+/// 对齐原版 `exportTodosAsMarkdown`：每行 `- [x] 文本`，非 medium 优先级追加 `` `priority` ``。
 pub fn todos_to_markdown(items: &[TodoItem]) -> String {
-    let mut out = String::from("# 任务清单\n\n");
-    for t in items {
-        out.push_str(&format!("- [{}] {}（优先级 {}）\n", if t.completed { "x" } else { " " }, t.text, t.priority));
+    items
+        .iter()
+        .map(|t| {
+            let mut line = format!("- [{}] {}", if t.completed { "x" } else { " " }, t.text);
+            if !t.priority.is_empty() && t.priority != "medium" {
+                line.push_str(&format!("  `{}`", t.priority));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
     }
     out
+}
+
+/// 对齐原版 `exportTodosAsWord`：生成 Word 可打开的 HTML 文档（表格：任务/状态/优先级）。
+pub fn todos_to_word_html(items: &[TodoItem]) -> String {
+    let rows: String = items
+        .iter()
+        .map(|t| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(&t.text),
+                if t.completed { "已完成" } else { "进行中" },
+                escape_html(if t.priority.is_empty() { "medium" } else { &t.priority })
+            )
+        })
+        .collect();
+    format!(
+        "<html xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:w=\"urn:schemas-microsoft-com:office:word\"><head><meta charset=\"utf-8\"><title>任务列表</title></head><body><h1>任务列表</h1><table border=\"1\" cellspacing=\"0\" cellpadding=\"4\"><tr><th>任务</th><th>状态</th><th>优先级</th></tr>{}</table></body></html>",
+        rows
+    )
 }
 
 /// 今日到期或已过期（仅按 YYYY-MM-DD 前 10 位比较，不依赖时区细节）。
@@ -635,18 +675,82 @@ mod tests {
 }
 
 
+/// 从 `get_all_todos` 原始 JSON 提取真实存在的 `markdownDescription`（保持 TodoItem 结构不扩张）。
+pub fn parse_markdown_descriptions(value: &Value) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(arr) = value.as_array() {
+        for v in arr {
+            let id = str_field(v, "id");
+            let md = str_field(v, "markdownDescription");
+            if !id.is_empty() && !md.is_empty() {
+                out.insert(id, md);
+            }
+        }
+    }
+    out
+}
+
 pub fn todos_to_json(items: &[TodoItem]) -> String {
+    todos_to_json_with_markdown(items, &std::collections::HashMap::new())
+}
+
+pub fn todos_to_json_with_markdown(
+    items: &[TodoItem],
+    markdowns: &std::collections::HashMap<String, String>,
+) -> String {
     let arr: Vec<Value> = items
         .iter()
         .map(|t| {
+            let md = markdowns.get(&t.id).filter(|s| !s.is_empty());
             json!({
                 "id": t.id, "text": t.text, "completed": t.completed,
                 "priority": t.priority, "dueDate": t.due_date, "tag": t.tag,
-                "description": t.description,
+                "createdAt": t.created_at, "description": t.description,
+                "markdownDescription": md,
+                "orderNum": t.order_num,
+                "repeatType": if t.repeat_type.is_empty() { Value::Null } else { Value::String(t.repeat_type.clone()) },
+                "repeatInterval": t.repeat_interval,
+                "repeatEndDate": if t.repeat_end_date.is_empty() { Value::Null } else { Value::String(t.repeat_end_date.clone()) },
+                "projectId": if t.project_id.is_empty() { Value::Null } else { Value::String(t.project_id.clone()) },
             })
         })
         .collect();
     serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into())
+}
+
+/// 批量多选纯逻辑：切换/清空选择、筛选可批量完成/删除的 id。
+pub fn toggle_selected(selected: &mut std::collections::HashSet<String>, id: &str) {
+    if !selected.remove(id) {
+        selected.insert(id.to_string());
+    }
+}
+
+pub fn prune_selection(items: &[TodoItem], selected: &mut std::collections::HashSet<String>) {
+    selected.retain(|id| items.iter().any(|t| &t.id == id));
+}
+
+/// 原版 `batchComplete` 只更新选中且尚未完成的任务。
+pub fn batch_complete_ids(
+    items: &[TodoItem],
+    selected: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    items
+        .iter()
+        .filter(|t| !t.completed && selected.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+/// 原版 `batchDelete` 删除全部选中任务（包含已完成的）。
+pub fn batch_delete_ids(
+    items: &[TodoItem],
+    selected: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    items
+        .iter()
+        .filter(|t| selected.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect()
 }
 
 pub fn valid_due_date(raw: &str) -> Result<String, String> {
@@ -818,5 +922,83 @@ mod phase4_tests {
         assert!(move_todo_by(&items, "a", -1).is_none());
         assert!(move_todo_by(&items, "c", 1).is_none());
         assert_eq!(reorder_todos(&items, "missing", "a", false).len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod g12_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use serde_json::json;
+
+    fn mk(id: &str, completed: bool, priority: &str, text: &str) -> TodoItem {
+        TodoItem {
+            id: id.into(), text: text.into(), completed, priority: priority.into(),
+            due_date: "2026-12-30".into(), tag: "ops".into(), created_at: "2026-12-28".into(),
+            description: "desc".into(), order_num: 0,
+            repeat_type: String::new(), repeat_interval: 1, repeat_end_date: String::new(),
+            project_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn parse_keeps_markdown_description() {
+        let value = json!([
+            {"id": "m1", "text": "md", "markdownDescription": "# 标题\n正文"},
+            {"id": "m2", "text": "none", "markdownDescription": null}
+        ]);
+        let items = parse_todos(&value).unwrap();
+        assert_eq!(items.len(), 2);
+        let map = parse_markdown_descriptions(&value);
+        assert_eq!(map.get("m1").map(String::as_str), Some("# 标题\n正文"));
+        assert!(!map.contains_key("m2"));
+    }
+
+    #[test]
+    fn selection_toggle_prune_and_batch_partition() {
+        let mut sel = HashSet::new();
+        toggle_selected(&mut sel, "a");
+        toggle_selected(&mut sel, "b");
+        assert!(sel.contains("a") && sel.contains("b"));
+        toggle_selected(&mut sel, "a");
+        assert!(!sel.contains("a"));
+        let items = vec![
+            mk("a", false, "high", "A"),
+            mk("b", true, "medium", "B"),
+            mk("c", false, "low", "C"),
+        ];
+        let mut all = HashSet::new();
+        all.insert("a".into()); all.insert("b".into()); all.insert("c".into());
+        assert_eq!(batch_complete_ids(&items, &all), vec!["a", "c"], "已完成不重复计入");
+        assert_eq!(batch_delete_ids(&items, &all), vec!["a", "b", "c"], "删除包含已完成");
+        all.insert("missing".into());
+        prune_selection(&items, &mut all);
+        assert!(!all.contains("missing"));
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn export_json_markdown_word_content_matches_items() {
+        let items = vec![
+            mk("a", false, "high", "写 <周报> & 部署"),
+            mk("b", true, "medium", "跑测试"),
+        ];
+        let mut md_map = std::collections::HashMap::new();
+        md_map.insert("a".to_string(), "## 细节".to_string());
+        let js: Value = serde_json::from_str(&todos_to_json_with_markdown(&items, &md_map)).unwrap();
+        let arr = js.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["markdownDescription"], "## 细节");
+        assert_eq!(arr[1]["markdownDescription"], Value::Null);
+        assert_eq!(arr[0]["projectId"], Value::Null);
+        assert_eq!(arr[0]["repeatInterval"], 1);
+
+        let md = todos_to_markdown(&items);
+        assert_eq!(md, "- [ ] 写 <周报> & 部署  `high`\n- [x] 跑测试");
+
+        let html = todos_to_word_html(&items);
+        assert!(html.contains("<td>写 &lt;周报&gt; &amp; 部署</td><td>进行中</td><td>high</td>"));
+        assert!(html.contains("<td>跑测试</td><td>已完成</td><td>medium</td>"));
+        assert!(html.contains("<h1>任务列表</h1>"));
     }
 }

@@ -602,7 +602,9 @@ impl super::CoreService {
     }
 
     pub async fn check_budget_alerts(&self) -> Result<Value, String> {
-        let now = chrono::Utc::now();
+        // 账目日期与页面周期均按本地时区（chrono::Local）录入，月度预算必须同口径，
+        // 否则在跨月/跨年时刻（如本地已进入 1 月而 UTC 仍是 12 月）会误把上月支出计入本月预警。
+        let now = chrono::Local::now();
         let month_start = format!("{}-{:02}-01", now.year(), now.month());
         let next_month = if now.month() == 12 {
             format!("{}-01-01", now.year() + 1)

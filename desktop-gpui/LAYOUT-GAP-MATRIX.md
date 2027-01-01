@@ -50,7 +50,7 @@
 
 | 区块 | 原版骨架 | Lite 现状 | 差距 / 近似点 |
 |---|---|---|---|
-| 顶部工具条 | Navicat 风格图标在上文字在下的 `ng-toolbar`（查询/结构同步/数据同步/备份；Redis/ES 按类型切换） | 已整改（§19）：`db-ng-toolbar` 图标在上文字在下，按连接类型切换动作，右侧连接状态点/名称/类型 | 已整改；结构同步/数据同步/备份等原版跨页能力仅做显式交接提示（见 §19 近似项） |
+| 顶部工具条 | Navicat 风格图标在上文字在下的 `ng-toolbar`（查询/结构同步/数据同步/备份；Redis/ES 按类型切换） | 已整改（§19）：`db-ng-toolbar` 图标在上文字在下，按连接类型切换动作，右侧连接状态点/名称/类型 | 已整改；G14 已补齐表结构独立 Tab/结构同步/数据同步/DB `.nb3` 备份（真实 SQLite 落库/校验/回放），Redis/ES 管理器仍只做承接边界（见 §19） |
 | 主体分栏 | **左侧连接/库表树**（`ConnectionTree.vue`，约 288px）+ **右侧工作区**：上方多标签 SQL 编辑器（`SqlEditor.vue`），下方数据网格（`DataGrid.vue`）+ 底部分页条 | 已整改（§19）：`db-main-split` 左树默认 288px（分隔条拖拽 220–500px，指针锚点反算无残留），右侧 Navicat 风格页签 + SQL 编辑器 + DataGrid + 底部固定分页；页面根 overflow_hidden 不再纵向堆叠 | 已整改；左树/DataGrid 简化项见 §19 近似项 |
 | 表区操作 | 左树选中表后右侧标签页展示数据/结构/索引；筛选栏 `FilterBar.vue`；批量操作/导入导出 | 表 chips 行「结构/查询」按钮 + 结构面板 | **近似** |
 | SQL 编辑器 | 多标签页 + 执行/格式化/收藏/历史；默认只读与解锁 | 多标签页 + 格式化/执行选中 SQL/执行查询 + 写解锁 + 历史/收藏 | **同构（骨架）**：缺编辑器工具条图标形态与左树联动 |
@@ -94,9 +94,9 @@
 
 | 页面 | 原版文件 | 原版骨架要点 | Lite 骨架差距 |
 |---|---|---|---|
-| Git 仓库 | `src/views/git/GitRepoList.vue` + `GitManager.vue` | 仓库列表（PageHeader、扫描本地目录面板、搜索、仓库卡片、新增/编辑/删除确认居中 Modal）+ 管理页 28px 顶栏 / 320px 变更树（分组折叠 + 全选 + 提交区）/ 220px 分支树 / 右 flex 日志表 + 280px 提交详情或文件 Diff（文件折叠树、增删行红绿配色与行号） | 已按原版骨架对齐：新增/编辑/删除、扫描、本地分支/提交/标签/推送/拉取/强制推送/变基/修改/比较/历史/Blame 等均为真实 core 写操作（已用 `/tmp/F09-git-repos` 临时仓库实测落库/提交/删除）；已知近似：分支/日志/文件右键菜单、Graph/Console 视图、提交详情与部分高级弹窗（历史/比较/Blame）为简化实现；1280px 宽下同时打开 280px 详情时日志表列被压缩截断（原版在该宽度下亦受 min-width 约束） |
-| 日志聚合 | `src/views/logs/LogAggregator.vue` + `server/GroupedServerSelector.vue` | 220px 左「查询预设」分组树 + 顶部模式分段（预设列表/流式查询/日志搜索）+ 居中 680px 预设 Modal + 流式/搜索工具栏与结果列表 | 已按原版骨架整改（§17，待 QA 独立核验）；已知近似：原版「离线查看」远程日志下载弹窗未原生实现、全屏为隐侧栏铺满内容区、结果列表未做虚拟滚动 |
-| 操作审计 | `src/views/audit/AuditView.vue` | 筛选行 + 表格 + 详情展开 + 分页 | 近似 |
+| Git 仓库 | `src/views/git/GitRepoList.vue` + `GitManager.vue` | 仓库列表（PageHeader、扫描本地目录面板、搜索、仓库卡片、新增/编辑/删除确认居中 Modal）+ 管理页 28px 顶栏 / 320px 变更树（分组折叠 + 全选 + 提交区）/ 220px 分支树 / 右 flex 日志表 + 280px 提交详情或文件 Diff（文件折叠树、增删行红绿配色与行号） | 已按原版骨架对齐：新增/编辑/删除、扫描、本地分支/提交/标签/推送/拉取/强制推送/变基/修改/比较/历史/Blame 等均为真实 core 写操作；G09 已补齐：添加仓库实时路径校验状态条（checking/✓/✗ 三态，本地化错误）、Graph/Console 视图、分支/文件/日志右键菜单与写操作确认弹窗、提交详情高级弹窗（历史/比较/Blame）与双栏分文件树 Diff、根级下拉/菜单遮挡修复；仍保留：首次进入功能引导弹窗未复刻、远端 push/pull 未做真实网络验证；1280px 宽下同时打开 280px 详情时日志表列被压缩截断（原版在该宽度下亦受 min-width 约束） |
+| 日志聚合 | `src/views/logs/LogAggregator.vue` + `server/GroupedServerSelector.vue` | 220px 左「查询预设」分组树 + 顶部模式分段（预设列表/流式查询/日志搜索）+ 居中 680px 预设 Modal + 流式/搜索工具栏与结果列表 | 已按原版骨架整改（§17）；G07 已补齐：离线查看（实时/历史下载到隔离 HOME 缓存、多节点查看器、搜索/跳行/复制全部）、虚拟滚动（流式与查看器仅渲染可见行）、`parse_grep_output` 上下文/时间戳误判修复；仍保留：全屏为隐侧栏铺满内容区（未接 OS 窗口全屏）、行图标常驻显示 |
+| 操作审计 | `src/views/audit/AuditView.vue` | 筛选行 + 表格 + 详情展开 + 分页 | 已按原版骨架（§24 审计）；G06 修日期区间闭区间筛选、底部状态栏/导出反馈裁切、浅色对比度、导出毫秒文件名/脱敏/筛选计数（独立验收报告待补） |
 | 笔记 | `src/views/notes/NoteManager.vue` | 左 288px 笔记分组/列表 + 右 Markdown 编辑/预览双栏 | 已按原版骨架整改（§22，待 QA 独立核验）；已知近似：富文本为渲染预览（点击切源码编辑）、分组移动用标准 Select 下拉、删除确认遮罩限内容区 |
 
 ## 3. 二级视图 / 表单 / 弹窗 / 抽屉清单（点击功能按钮触发）
@@ -112,7 +112,7 @@
 | CI/CD | `新建配置` / 编辑配置 | `CicdConfigWizard.vue` 分步全屏向导 | 步骤条 + 仓库选择 + `scanProject` 扫描 + 模块树 + 单体/多模块 + 高级设置（多环境/部署保障/工具路径）+ 底部按钮 | 简化内联表单 | **缺口**：分步向导未实现（前序明确承接） |
 | CI/CD | 新建分组 | `CiCdConfig.vue` `addGroup()` 输入框弹窗 | 单行名称输入 + 确认/取消 | Lite 内联分组管理 | **近似** |
 | 备份 | 导出/导入/恢复 | `DataBackup.vue` `Modal` 确认弹窗 | 模式单选 + 路径/文件选择 + 风险提示 + 右对齐按钮 | `backup_view` 居中 Modal（模式 Radio 单选 + 路径/文件选择 + 风险提示 + 右对齐按钮），导出/导入/恢复真实作用于隔离数据目录与 `/tmp` | 已整改（§25） |
-| Nginx | 站点编辑 | `NginxManager.vue` 预设选择 + 多行等宽编辑 + `nginx -t` 预检 + 重载确认 | 左预设列表 + 右编辑器 + 底部主按钮 | `nginx_view` 编辑器 | **近似** |
+| Nginx | 站点编辑 / 12 子 tab | `NginxManager.vue` 预设选择 + 12 子页（Server/Upstream/HTTP/Stream/Cert/模板/基本设置/额外参数/黑白名单/密码文件/静态站点/日志）+ 多行等宽编辑 + `nginx -t` 预检 + 重载确认 | G15：12 子 tab 与通用表单 CRUD（真实落库）、隔离目录 Www 选择器、本地隔离日志 tail、生成配置/预检/编辑器保留 | G15 已补齐 12 子 tab；边界：重载仅 mock/dry-run、ACME/上传下载/SSH 仅边界提示 | **已补齐（边界保留）** |
 | 磁盘清理 | 强确认删除 | `DiskCleaner.vue` 确认弹窗 | 文件清单 + 风险提示 + 确认/取消 | `disk-confirm` 卡片 + 全量清单 + 非 `/tmp` 二次确认 | **近似（安全增强）** |
 
 ## 4. 本阶段优先重排顺序（按用户价值与差距大小）
@@ -316,12 +316,12 @@
 - 与验收员相同失败用例的隔离实机自测（`/tmp/f02-fix-verify`：复制 DB/ssh key、隔离 HOME/XDG/数据目录、独立 sshd `127.0.0.1:22223`、Xephyr `:108`，xdotool 真实点击）：`最近N天=7` + 关键字 `ERROR` + 按天统计搜索得到 2026-12-30/2026-12-29 两天（`05-summary.png`）；**首次**点击 2026-12-30 行「查这天」→ 下拉变「指定日期」、日期框回填 `2026-12-30`、状态「1 个匹配 / 2 行」并展示结果，无日期校验错误（`06-drill-first-click.png`）；再次统计后**首次**点击 2026-12-29 行「查这天」→ `2026-12-29`、状态「2 个匹配 / 2 行」（`14-drill-second-click.png`），进程无 panic。
 
 
-**仍未原生实现 / 已知近似（如实保留）**：
-1. 原版「离线查看」（远程日志下载到本地缓存、多节点文件选择/全屏查看/复制搜索的独立弹窗）本轮未在 Lite 原生实现；该子功能不在本轮派单清单，仍由原版承接。
-2. 全屏按钮当前为隐藏侧栏 + 内容区铺满，未切换操作系统窗口全屏（GPUI 壳层未接窗口全屏 API）。
-3. 结果列表直接渲染匹配行（与 Lite 既有页面一致），未做虚拟滚动；超大结果依赖 core 返回上限/截断提示。
+**G07 已落地 / 仍保留（如实更新）**：
+1. （G07 已落地）原版「离线查看」：Lite 已实现离线查看入口/选择弹窗（实时日志下载 / 历史日志选择，经隔离 SSH 真实下载到隔离 HOME `.supertool/logs`，不写生产目录）、多节点查看器（会话切换/搜索高亮/匹配计数/跳行/复制全部与源文件逐字节一致）；验收 `/tmp/qa-G07-logs/REPORT.md` PASS。
+2. 全屏按钮仍为隐藏侧栏 + 内容区铺满，未切换操作系统窗口全屏（GPUI 壳层未接窗口全屏 API）。
+3. （G07 已落地）流式结果列表与离线查看器均接入 `VirtualList` 视口渲染（1200/2400 行仅渲染可见区，含 resize 重算）；超大结果仍依赖 core 返回上限/截断提示。
 4. 预设行 `✎`/`×` 常驻显示，与原版 hover 显隐不同（与 §15 已批准放行的配置叶按钮属同一 GPUI 限制）。
-5. 实机搜索样例使用含 `HH:MM:SS` 时间戳的临时日志时，`core::logic::log_presets::parse_grep_output` 对上下文行存在既有解析误判（把时间戳冒号当行号分隔，原版共用同一 core）；Lite 忠实渲染 core 返回值，本轮按护栏未改 `core`。
+5. （G07 已修复）`core::logic::log_presets::parse_grep_output` 对 `HH:MM:SS` 上下文行/时间戳前缀误判与 journalctl 无行号解析已修复并加单测（core `log_presets` 33 passed）。
 
 ## 24. 操作审计 `/audit`（F11 dev 整改）：对齐 `AuditView.vue`
 
@@ -342,10 +342,12 @@
 | 单测 / 构建 | `cargo test -p desktop-gpui --offline` 全绿 + debug 构建；不打包 / 不改版本 | 新增 `audit_view_tests` 3 条（中文标签→core 值映射、分页边界与空列表单页、来源 / 结果展示标签）；`cargo test -p desktop-gpui --offline`：**160 passed / 0 failed / 3 ignored**；`cargo build -p desktop-gpui --offline` 成功，debug 二进制 `target/debug/desktop-gpui`（第 3 轮集成兼容重建：mtime `2026-12-31 02:24:25`，size `1457821384`，sha256 `96a45fa97194c6e5ea346d974648cfc328be91d510e266830e82f056e893efe9`；QA 第 1 轮 PASS 二进制为 `00:35:31 / 1457821552 / 47f2f16c…780d8b`，本轮仅回退 shell hook 相邻分支与调整矩阵，不影响页面实现）；生产库 `~/.supertool/supertool.db` 未触碰（`684032 / 1798387157`）；未 commit/push、未改 Cargo version、未打包 / 安装 deb |
 
 **已知近似（如实保留）**：
-1. 时间筛选为两个 `Input` 文本框（占位「起始日期 / 截止日期」，按 `createdAt` 字符串前缀比较，格式 YYYY-MM-DD），未接原生 OS 日期选择器（与 Lite 既有表单控件一致）。
+1. （G06 已修）时间筛选为两个 `Input` 文本框（占位「起始日期 / 截止日期」，格式 YYYY-MM-DD），已从字符串前缀改为闭区间 `date_in_range` 过滤（起止日期均包含、起>止无结果），未接原生 OS 日期选择器（与 Lite 既有表单控件一致）。
 2. 表格增加列头与显式「结果 / 发起方 / 来源 / 耗时 / 操作」列以便紧凑扫读；原版为两行列表卡片（状态 / 时间 / 徽标行 + 命令行），字段与配色保持一致。
 3. 发起方徽标按原版直接展示 `actorType` 原值（cli/gui/ai/user）；筛选下拉已全部中文（非手敲英文枚举）。
 4. 导出 CSV 与底部分页按派单补齐；导出为当前筛选全量（非仅当前页），导出路径在状态栏提示。
+
+**G06 补测更新**：日期区间筛选/底部状态栏与导出反馈裁切/浅色对比度/导出毫秒文件名与脱敏已修复，研发自测 198 passed，实机证据见 `desktop-gpui/qa-notes/G06-audit.md`；独立验收报告 `/tmp/qa-G06-audit/REPORT.md` 缺失，待补验（见 FULL-CLICK-AUDIT §10.1）。
 
 ## 20. 服务器 `/servers`（F05 dev 整改）：对齐原版 `ServerManager.vue` + `ServerItem.vue` + `ServerForm.vue`
 
@@ -386,13 +388,13 @@
 | Demo 钩子干净进程直达 | 页面 / 新增 / 编辑 / 删除确认 hook 新进程直接到达 | `SUPERTOOL_LITE_M4_DEMO=todos` / `ALIGN_DEMO=todos` / `P4_DEMO=todo-dark` 直达页；`ALIGN2_DEMO=todo-form`、`P4_DEMO=todo-add-form` 直达空白新增 Modal；`P4_DEMO=edit-task-form`（兼容 `todo-edit-form`）直达编辑回填 Modal；`P4_DEMO=todo-delete-confirm` 直达删除确认。均 clean 进程启动无 panic，截图 `/tmp/f03-verify/shots/hook-todo-form.png`、`hook-edit-task-form.png`、`hook-todo-add-form.png`、`hook-todo-delete-confirm.png`；`M4` 首屏已去掉旧自动展开子任务干扰 |
 | 隔离实测环境 | 隔离 HOME/XDG/数据目录，不碰生产库 | `/tmp/f03-verify/`（`HOME=/tmp/f03-verify/home`、`SUPERTOOL_LITE_DATA_DIR=/tmp/f03-verify/lite-data`、Xephyr `:108`、xdotool 真实点击）；生产库 `~/.supertool/supertool.db` 仍 `684032 / 1798387157`；未 commit/push、未改 Cargo version、未打包/安装 deb |
 
-**已知近似 / 本轮未含的原版扩展（如实保留）**：
-1. 原版 TodoItem 展开详情/Markdown/评论/协作、拖拽排序、键盘导航、批量选择与导出菜单未在本轮派单范围内重做；保留既有子任务展开面板，其余以派单要求为准。
+**已知近似 / 本轮未含的原版扩展（如实保留；G12 更新）**：
+1. （G12 已落地）TodoItem 展开详情（描述/详细描述 Markdown/标签/截止/优先级/项目/重复/子任务/编辑详情）、批量多选与「完成 (N)/删除 (N)」批量条+居中删除确认、导出菜单（JSON/Markdown/Word 真实文件）、键盘导航（↑↓/Enter/Space/Del/1-3 + 提示条）均已实现，验收 `/tmp/qa-G12-todo/REPORT.md` PASS；仍未做：core 无评论/协作字段表（未伪造评论模块）、拖拽排序仅 `todo_state::reorder_todos` 纯函数/单测未见 UI 接入。
 2. 行内 `☰/✎/×` 图标按钮常驻（原版编辑/删除 hover 才显示），GPUI 0.3 无行级 hover 显隐状态；与 §15 已批准放行的配置叶按钮属同一限制。
 3. 编辑弹窗复用新增 Modal 字段集合（含重复下拉，编辑时按 PATCH 不改已有循环规则）；原版编辑为 TodoItem 内联四列表单，本轮按派单要求统一改居中 Modal。
 4. （0.11.11 已修复）清空项目时 Lite 传 `""` / 原版传 `null`，core `add_todo/update_todo` 均归一化为 NULL；新增单测 `todo_project_id_empty_or_null_stored_as_null`。
 5. 截止日期为 `Input` 文本框（占位 YYYY-MM-DD），未接原生 OS 日期选择器；与 GPUI 现有表单控件一致。
-6. （0.11.11 已补齐）原版主列表底部「清空已完成」入口：有已完成任务且筛选=全部时显示右侧 ghost 按钮，点击弹 420px 居中确认 Modal（确认清空/取消），确认调用 core `delete_todos_many` 真实删除；批量多选/详情/导出菜单仍未做（见 `REMAINING-GAPS-SWEEP.md`）。
+6. （0.11.11 已补齐）原版主列表底部「清空已完成」入口：有已完成任务且筛选=全部时显示右侧 ghost 按钮，点击弹 420px 居中确认 Modal（确认清空/取消），确认调用 core `delete_todos_many` 真实删除；（G12 已补齐）批量多选/详情/导出菜单/键盘导航见上方第 1 条，仍未做项以第 1 条为准。
 
 ## 21. 设置 `/settings`（F08 dev 整改）：对齐 `SettingsView.vue`
 
@@ -418,7 +420,7 @@
 2. 远程访问配对/二维码/公网隧道与登录二次验证（TOTP）依赖原版运行中的本机 Web 服务与登录会话，Lite 无内嵌 Web 14200/登录体系，按原版「后端不可达」与 TOTP 说明状态如实展示，不伪造在线状态或假按钮。
 3. 加密密钥卡仅提供查看当前密钥/复制/显隐；密钥轮换需写生产数据目录 `.encryption_key`，为遵守隔离安全边界未在 Lite 提供写操作（卡片注明由原版执行）。
 4. 语言下拉持久化偏好（`zh-CN`/`en-US` 落 JSON+settings 表），原生 Lite 界面文案仍以中文为主，未全套 i18n 翻译。
-5. AI 模型 Tab 未重做 `AssistantSkillsSettings` 技能管理（原版同页附属技能编辑）；提供商/模型/当前模型/测试/原有提示词参数已原生实现。
+5. （G13 已落地）AI 模型 Tab 末尾新增「助手技能」卡（对齐 `AssistantSkillsSettings.vue`）：真实列表/新增/编辑/删除确认/恢复默认确认/启停走独立 `assistant_set_skill_enabled`（不清 `builtinVersion`）/空态恢复，验收 `/tmp/qa-G13-settings-ai-skills/REPORT.md` PASS；提供商/模型/当前模型/测试/原有提示词参数保持。
 6. 数据与维护 Tab 将原分散独立页的高频能力收进同页卡片；完整备份任务/历史/恢复等更全功能仍保留在既有独立「数据备份」「磁盘清理」「操作审计」菜单页，不丢原有入口。
 7. （0.11.11 修复）初始状态栏模板遗留文案「只读展示，点击按钮前不会修改任何数据」已改为「就绪」；操作后仍显示真实结果。
 
@@ -439,12 +441,12 @@
 | 集成冒烟启动（守卫） | 独立 `SUPERTOOL_LITE_DATA_DIR` + `SUPERTOOL_LITE_P4_DEMO=""` 启动需输出 `CoreService 就绪` 并在 30s 内干净退出（EXIT=0），不得超时 | 根因：`main.rs` 原无条件进入 GPUI 窗口事件循环常驻，集成冒烟 `EXIT=124`。修复 `integration_smoke_mode()` 仅在 `P4_DEMO=""` 且数据目录名为 `integrate-smoke-*` 时，完成 CoreService 初始化并打印 `CoreService 就绪` 后干净 `return`（正常启动 / QA 隔离环境 / 所有 demo 钩子均不命中；新增单测覆盖 5 组正反例）；实测完全同守卫命令（`SUPERTOOL_LITE_DATA_DIR=/tmp/integrate-smoke-F04-database SUPERTOOL_LITE_P4_DEMO=`，`timeout 30`）**EXIT=0**（0.085s，输出 `CoreService 就绪` + `集成冒烟自检通过，干净退出`）；随后隔离 `:104` 复跑 `P4_DEMO=db-form` 仍正常打开 520px 新增连接 Modal（截图 `/tmp/lite-F04-database/shots/06-r2-hook-p4-db-form.png`） |
 | 单测 / 构建 / 隔离环境 | `cargo test -p desktop-gpui --offline` 全绿 + `cargo build` debug；隔离 HOME/XDG/SUPERTOOL_LITE_DATA_DIR，独立 Xephyr `:104`，不碰生产库 | `cargo test -p desktop-gpui --offline`：**127 passed / 0 failed / 3 ignored**（db_conn_state 扩类型/默认端口/测试不要求名称/redis dbIndex 断言；db_state 增 requiresApproval/dbIndex 解析断言；db_sql 增引号标识符/尾部字符串包装断言；main 增集成冒烟环境判定正反例）；`cargo build -p desktop-gpui --offline` 成功；debug 二进制 `target/debug/desktop-gpui`（mtime `2026-12-30 20:11:37`，size `1407335200`，sha256 `b8387237354a3adbec16521e92603834e9aacbc00f8ed1aa2d9ef567a6184459`）；最终自测隔离环境 `/tmp/lite-F04-database`（`HOME`/`XDG_*` 独立、`SUPERTOOL_LITE_DATA_DIR=/tmp/lite-F04-database/data`、Xephyr `:104`），临时 SQLite 库 `/tmp/lite-F04-database/{test.db,new.db}`；未改 Cargo version / 未打包安装 deb；生产库 `~/.supertool/supertool.db` 未触碰（`684032 / 1798387157`）；未 commit/push |
 
-**已知近似 / 本轮未原生实现（如实保留）**：
-1. 工具条的「结构同步 / 数据同步 / 备份」及 Redis「管理器/控制台/消息队列」、ES「ES 管理器」保留原版动作入口，但 Lite 不原生实现跨页能力，点击在状态栏明确提示由原版 SuperTool 承接（不做 mock 假功能）。
-2. 左侧树为连接 →（SQLite 路径）→ 表 的简化树；原版 MySQL/PostgreSQL 多数据库/schema/视图、Redis 键树、ES 索引列表、右键菜单/拖拽/多选与表结构独立 Tab 未原生实现。
+**已知近似 / 本轮未原生实现（如实保留；G14 更新）**：
+1. （G14 已落地）工具条「结构同步 / 数据同步 / 备份」已原生实现（SQLite 结构同步 5 步真实改目标库、数据同步字段映射+清空目标逐行一致、DB 备份真实 `.nb3` 落盘/校验/可回放，验收 `/tmp/qa-G14-db-sync-tree/REPORT.md` PASS）；Redis「管理器/控制台/消息队列」、ES「ES 管理器」仍仅明确提示「由原版 SuperTool 承接」（不做 mock），非 SQLite 备份明确提示仅支持 SQLite。
+2. （G14 已落地）左侧树已扩展为连接→库/schema→表/视图→表→列(类型/PK/NOT NULL)/索引，并新增表结构独立 Tab（字段/索引/建表 SQL/刷新）；仍保留：MySQL/PostgreSQL 多库/schema/视图树更完整交互、Redis 键树/ES 索引管理（边界承接）、右键菜单/拖拽/多选未原生实现。
 3. 连接 Modal 居中于数据库页内容区（与 §17/§18 同 GPUI 模态模式，遮罩覆盖内容区，不含左侧全局侧栏），非原版 `fixed inset-0` 全窗口居中。
 4. `db-form` 干净进程钩子在首帧前直接打开 Modal 时，输入框尚未经过 `ensure_conn_inputs` 回填队列，主机/端口显示占位符（点击 `+` 的正常路径会预填 `127.0.0.1:3306`）。
-5. DataGrid 保留 Lite 服务端分页（50/100/200/500）与当前单元格渲染；原版列头排序/列筛选/行内编辑/新增行/批量删除/导入导出与独立表数据 Tab、SQL 历史/收藏在此页仅保留 Lite 既有历史/收藏面板能力。
+5. DataGrid 保留 Lite 服务端分页（50/100/200/500）与当前单元格渲染；原版列头排序/列筛选/行内编辑/新增行/批量删除/导入导出与完整版 SQL 历史/收藏仍未原生实现（G14 未扩展该部分，仅保留 Lite 既有历史/收藏面板能力）。
 6. SQL 编辑器未做原版 highlight.js 分层语法高亮叠加（采用 tree-sitter-sql `Editor`），未提供原版全屏/清空历史入口。
 7. 密码眼睛复用 gpui-component `Input::mask_toggle()`（真实掩码/明文切换）；`requiresApproval` 按原版只落 `settings.db_connections` JSON，不新增 `db_connections` 表列。
 8. （0.11.11 修复）`load_connections` 载入前调用 `CoreBridge::sync_settings_db_connections`：原版独有/导入库里只存在于 `settings.db_connections` 的连接会以加密密码幂等补进 `db_connections` 表（已存在不覆盖），连接/编辑/测试均可按表主键工作；新增隔离库单测断言补行、加密可解与幂等。
@@ -611,10 +613,10 @@
 | 单测 / 构建 / 隔离环境 | `cargo test -p desktop-gpui --offline` 全绿 + `cargo build -p desktop-gpui --offline` debug；隔离 HOME/XDG/`SUPERTOOL_LITE_DATA_DIR`、独立 Xephyr `:1013`、不碰生产库 | 最终 `cargo test -p desktop-gpui --offline`：**164 passed / 0 failed / 3 ignored**（含 `project_state` 4 条、`project_crud_tests` 1 条）；`cargo build -p desktop-gpui --offline` 成功，debug 二进制 `target/debug/desktop-gpui`（size `1465685088`，mtime `2026-12-31 01:07:37`，sha256 `195323b8eff9b23af21299129fa50f4a112e1d38dda43b04d4d06f23e3d2284d`）；隔离实测 `/tmp/lite-F13-projects/`（独立 home/xdg/data、Xephyr `:1013`、无端口监听），临时 git 仓库 `/tmp/lite-F13-projects/{repo1,repo2}`；生产库 `~/.supertool/supertool.db` 仍 `684032 / 1798387157` 未触碰；未 commit/push、未改 Cargo version、未打包/安装 deb |
 
 **已知近似 / 本轮未原生实现（如实保留）**：
-1. 原版 `ColorPicker.vue` 使用系统原生 `<input type="color">`（任意色值）；Lite 用「当前色块 + `#RRGGBB` 文本 + 8 套可点预设色板」实现真实可切色（非 mock），不支持任意自定义十六进制输入。
+1. （G10 已落地）原版 `ColorPicker.vue` 任意色值：Lite 支持当前色块 + `#RRGGBB` 任意输入（实时预览、非法格式红框校验）+ 8 套可点预设色板，真实落库/回显，验收 `/tmp/qa-G10-project/REPORT.md` PASS；未接系统原生 `<input type="color">` 弹窗（文本+色块等价实现）。
 2. 列表卡片操作区使用文字按钮 `归档/删除/编辑/详情 →`（原版为图标按钮 + 整卡点击）；保留整卡点击进入详情，另增显式「详情 →」入口便于可发现性与自动化；按钮均真实调用 core / 打开弹窗。
 3. 项目列表底部额外显示 `项目 N 个 · 核心接口直连` 状态行（Lite 既有状态反馈，原版无该行）。
-4. Git 提交展开 diff 使用按 `+/-/@@` 着色的统一 diff 文本行（非原版 `SplitDiffViewer` 双栏分文件树）；core `files` 为空时按 `diff --git` 行数回退统计；展开行为为真实 `git_commit_diff` 返回内容。
+4. （G10 已落地）Git 提交/文件 Diff 已改为原版 `SplitDiffViewer` 风格：按文件分组折叠 + 旧/新双栏行对齐 + 行号 + 红删绿增 + 缺失侧占位/仅缩进变化标记，真实 `git_commit_diff` 返回内容渲染并单测；验收 `/tmp/qa-G10-project/REPORT.md` PASS。
 5. 分类/归档筛选、表单分类、仓库与分支均使用 gpui-component 标准 `Select` 下拉（Fluent2/IBM Carbon 风格），未自绘原版选项内小图标；仓库下拉仅列出「Git 仓库管理」已保存仓库（当前项目已有但未登记仓库路径时保留为「当前仓库 — path」兜底项）。
 6. （0.11.11 已修复）详情头部与列表完成率改为与原版一致插值 f64（`25%`、`33.33333333333333%`），不再按 1 位裁剪。
 7. 任务/已完成优先级徽标文案统一中文 `低/中/高`；颜色按原版语义（进行中：低绿/中黄/高红；已完成：低蓝/中黄/高红）。
@@ -629,19 +631,19 @@
 |---|---|---|
 | 页头与 4 页签 | `PageHeader` eyebrow `监控` / title `告警` / subtitle `服务探测 / 告警记录 / 规则与通知通道`；`tabs-bordered` 4 页签：服务探测 / 资源到期 / 邮件配置 / 告警记录 | `alert-header` 同构；`alert-tabs` 4 个真实页签按钮（`alert-tab-0..3`），当前页主色高亮；实际点击切换有效（截图 `02-service-modal.png`、`08-history.png`、`12-email.png`） |
 | 概览指标卡 | 服务总数 / 正常 / 异常 / 到期资源 / 未确认告警（真实统计随数据刷新） | `alert-kpis` 5 张等宽卡片（`alert-kpi-0..4`），数值由 `compute_alert_stats` 实时计算。实测：新增服务后服务总数 1，本地模拟检查后正常 1；新增资源后到期资源 1；确认 1 条历史后未确认告警 3→2（截图 `03-service-saved.png`、`08-history.png`、`11-history-acked.png`） |
-| 服务探测（规则）列表 CRUD/启停 | 表格列：名称 / 目标 / 间隔 / 超时 / 重试阈值 / 状态 / 上次检查 / 操作；搜索、空态、无匹配态；新增/编辑/删除 | `alert-svc-table` 同列同序：名称、目标 `host:port`、`60s`、`5s`、`3次`、状态（● 未检测/正常/异常）、上次检查、`启用` Switch（`alert-svc-enable-i`）、编辑/删除。工具栏 `＋ 新增服务` + `立即检查` + 搜索；含加载/空态/无匹配态。实机点击新增填 `F14 API Probe / 127.0.0.1` 保存，隔离库落库 `('F14 API Probe','127.0.0.1',80,60,5,3,1)`（`02-service-modal.png`、`03-service-saved.png`）；点 Switch 启停实测库 `enabled 1→0→1`；点「立即检查」本地模拟更新并落库 `last_status=1, last_check_at=2026-12-31 03:27:58`；编辑钩子实测回填 `F14 Edit Probe / 10.0.0.5 / 443 / 45 / 7 / 4`（`17-service-edit-prefill.png`）；删除居中确认后隔离库 `alert_services` 为空 |
+| 服务探测（规则）列表 CRUD/启停 | 表格列：名称 / 目标 / 间隔 / 超时 / 重试阈值 / 状态 / 上次检查 / 操作；搜索、空态、无匹配态；新增/编辑/删除 | `alert-svc-table` 同列同序：名称、目标 `host:port`、`60s`、`5s`、`3次`、状态（● 未检测/正常/异常）、上次检查、`启用` Switch（`alert-svc-enable-i`）、编辑/删除。工具栏 `＋ 新增服务` + `立即检查（本地模拟）` + 搜索；含加载/空态/无匹配态。实机点击新增填 `F14 API Probe / 127.0.0.1` 保存，隔离库落库 `('F14 API Probe','127.0.0.1',80,60,5,3,1)`（`02-service-modal.png`、`03-service-saved.png`）；点 Switch 启停实测库 `enabled 1→0→1`；G03 修正后点「立即检查（本地模拟）」仅本地校验启用服务的配置字段，`last_status/last_check_at` 不被改写且未发起真实网络探测（常驻「不发起真实网络探测」）；编辑钩子实测回填 `F14 Edit Probe / 10.0.0.5 / 443 / 45 / 7 / 4`（`17-service-edit-prefill.png`）；删除居中确认后隔离库 `alert_services` 为空 |
 | 资源到期列表 CRUD/启停 | 按分类分组展示「分类 (N)」；列：名称 / 备注 / 到期时间 / 提前告警 / 剩余天数 / 状态 / 操作；新增/编辑/删除 | `alert-res-groups` 按分类分组（未分类/域名/证书等），列同原版并新增 `启用` Switch；剩余天数与状态由 `resource_expire_info` 真实计算（已过期 / 即将到期 / 正常 / 未知）。实机新增 `F14 Main Domain`，分类用标准下拉选 `域名`（弹层选项 `请选择分类/域名/服务器/证书/许可证/SSL/其他/自定义`，`06-resource-dropdown.png`），保存后落库 `category=域名, expire_at=2027-12-31T00:00:00+08:00, alert_advance_days=30, enabled=1`（`05-resource-modal.png`、`07-resource-saved.png`） |
 | 新增/编辑居中弹窗 + 标准下拉 | 居中 Modal（遮罩 + 标题 + 字段 + 右对齐取消/保存）；禁内联横条、禁手敲英文枚举、禁 chips 替下拉 | `LiteShell` 根层全窗口 0.5 遮罩 `.occlude()` + 520px `alert-form-card`（头/体/脚固定，主体可滚动）；`alert-form-*` 输入与 Switch 启用，保存校验必填（名称/主机/端口/间隔/超时/重试/资源名/日期/提前天数）并内联报错 `alert-form-error`。资源分类、历史级别、邮件加密均为 gpui-component 标准 `Select` 下拉（`dropdown.rs`），非 chips / 非手敲英文；删除确认同样全窗口 400px 居中 `alert-del-modal`（`16-delete-confirm.png`） |
 | 告警历史级别筛选与状态流转 | 告警发送记录列表（类型图标/对象/类型 badge/消息/时间）+ 级别筛选 + 状态流转 | `alert-history-tools`：级别标准下拉 `alert-history-level`（全部级别/严重/警告/信息）、`仅未确认` Switch、搜索框、计数「显示 N / 共 M 条」；行显示类型图标、对象、类型中文 badge（服务异常/到期告警/已恢复）、级别中文（严重/警告/信息）、消息、相对时间与 `确认`/`已确认`。实测 3 条历史，选 `严重` 过滤为 1/3 条（`09-history-level-popup.png`、`10-history-level-critical.png`），点击确认落库 `lite_alert_ack(id='h_f14_1')`，UI 显示 `已确认`、未确认 KPI 3→2（`11-history-acked.png`） |
-| 邮件配置（绝不真实外发） | SMTP 服务器/端口/用户名/密码/发送/接收/加密方式下拉；测试连接与保存配置；保存与测试同一套必填校验 | `alert-email-card` 完整字段 + 密码 `masked(true).mask_toggle()` + 加密方式标准下拉（SSL/TLS 465 / STARTTLS 587 / 不加密 25，切换自动改默认端口）；`测试连接` 仅做本地必填+端口校验并明确提示不连接 SMTP/不发邮件；`保存配置` 调 core `save_email_config_core` 写入隔离库并加密密码。实测加载种子配置并保存：隔离库 `smtp.example.test / 465 / bot / ssl / alert@example.test → ops@example.test`，密码落库为 56 字符密文（`12-email.png`、`13-email-tested.png`、`14-email-saved.png`）；下方「本地 mock 通知」开关仅本地状态并提示绝不外发 |
+| 邮件配置（绝不真实外发） | SMTP 服务器/端口/用户名/密码/发送/接收/加密方式下拉；测试连接与保存配置；保存与测试同一套必填校验 | `alert-email-card` 完整字段 + 密码 `masked(true).mask_toggle()` + 加密方式标准下拉（SSL/TLS 465 / STARTTLS 587 / 不加密 25，切换自动改默认端口）；`测试连接（仅本地校验）` 仅做本地必填+端口校验并明确提示不连接 SMTP/不发真实邮件；`保存配置` 调 core `save_email_config_core` 写入隔离库并加密密码。实测加载种子配置并保存：隔离库 `smtp.example.test / 465 / bot / ssl / alert@example.test → ops@example.test`，密码落库为 56 字符密文（`12-email.png`、`13-email-tested.png`、`14-email-saved.png`）；G03 移除原「本地 mock 通知」假开关，改为静态边界说明卡片（通知外发由原版承接） |
 | 隔离 / 安全 / 落库 | 隔离 `SUPERTOOL_LITE_DATA_DIR`，不碰生产库，不真实外发通知 | 全程 `HOME=/tmp/lite-F14-alert/home`、独立 `XDG_*`、`SUPERTOOL_LITE_DATA_DIR=/tmp/lite-F14-alert/data`、独立 Xephyr `:1014`；无网络监听/无 SMTP/无探测请求。查库验证明细：服务/资源/历史/`lite_alert_ack`/`alert_email_config` 均真实落盘；生产库 `~/.supertool/supertool.db` 保持 `684032 / 1798387157` 未触碰；未 commit/push、未改 Cargo version、未打包/安装 deb |
 | Demo 钩子 / 正常导航 | 干净新进程直达页面/页签/弹窗；普通侧栏进入需自动加载 | `shell.rs`：`open_nav(NavId::Alert)` 自动 `reload`；新增/兼容钩子 `alert`/`w5-alert`、`alert-history`/`w5-alert-history`、`alert-resources`、`alert-email`、`alert-service-form`/`alert-add-service`/`alert-form`、`alert-resource-form`/`alert-add-resource`、`alert-service-edit`、`alert-service-delete`、`alert-resource-edit`、`alert-resource-delete`；clean 进程实测钩子均起窗无 panic：`alert` / `alert-service-form` / `alert-resource-form` / `alert-history` / `alert-resources` / `alert-email` / `alert-service-edit` / `alert-service-delete`（截图 `01`/`02`/`05`/`08`/`12`/`15`/`16`/`17`） |
 | 单测 / 构建 / 隔离环境 | `cargo test -p desktop-gpui --offline` 全绿 + `cargo build -p desktop-gpui --offline` debug；隔离 HOME/XDG/DATA、独立 Xephyr `:1014` | 新增 `w5_state` 2 条纯逻辑测试（资源到期/分组/枚举/表单校验/历史级别/相对时间）+ `alert_view::alert_crud_tests` 1 条隔离库集成测试（服务全字段增改启停、资源增改、历史+确认落库、邮件配置、删除）。最终 `cargo test -p desktop-gpui --offline`：**170 passed / 0 failed / 3 ignored**（1.59s）；`cargo build -p desktop-gpui --offline` 成功，debug 二进制 `target/debug/desktop-gpui`（size `1469282280`，mtime `2026-12-31 03:27:29 +0800`，sha256 `fbe499e67659afaa167d1e771a2cbe4766a1c625690c9b97cd918bbd37cefb54`）；截图目录 `/tmp/lite-F14-alert/shots/01-alert.png` ~ `17-service-edit-prefill.png` |
 
 **已知近似 / 本轮未原生实现（如实保留）**：
 1. 服务/资源列表用 GPUI flex 行模拟原版 HTML table（列顺序与字段一致）；行操作使用可读文字按钮「编辑 / 删除」而非纯图标按钮。
-2. 「立即检查」按安全红线为本地模拟：仅更新隔离库 `last_check_at / last_status`，不发起真实 TCP 探测、不发送通知、不自动生成告警历史（原版触发真实探测并由通知模块写历史）。
-3. 邮件「测试连接」仅本地必填/端口校验并明确提示不连接 SMTP；「本地 mock 通知」开关为纯本地 UI 状态，不落库、不冒充真实通知功能。
+2. （G03 修正）「立即检查（本地模拟）」按安全红线仅本地校验启用服务的配置字段，**不更新 `last_check_at/last_status`**、不发起真实 TCP/Nginx upstream 探测、不发送通知、不写 `alert_history`；页面常驻「不发起真实网络探测」，真实探测由原版承接。
+3. （G03 修正）邮件「测试连接（仅本地校验）」仅本地必填/端口校验并明确不连接 SMTP/不发真实邮件；原「本地 mock 通知」假开关已移除并替换为静态边界说明卡片（通知外发由原版承接，不落库、不冒充）。
 4. 告警确认状态存于本地新增表 `lite_alert_ack`（core `alert_history` 表无 `acknowledged` 列，避免改 core 契约）；仅支持未确认 → 已确认单向流转，未做撤销确认。
 5. 历史时间解析把 SQLite `datetime('now')` 无时区字符串按本地时间解析（与既有 Lite 展示口径一致），跨时区相对时间可能与原版 JS 有偏差。
 6. 资源分类分组按分类名 Unicode 字典序排序（BTreeMap），未复刻原版 `localeCompare` 的本地化排序差异。

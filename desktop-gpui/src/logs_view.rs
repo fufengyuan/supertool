@@ -12,11 +12,15 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Sizable, h_flex, label::Label, scroll::ScrollableElement, v_flex};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{Sizable, VirtualListScrollHandle, h_flex, label::Label, scroll::ScrollableElement, v_flex, v_virtual_list};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Context, ElementId, IntoElement, Render, Window, div, px};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Context, ElementId, IntoElement, Pixels, Render, ScrollStrategy, Size, Window, div, px, relative, size};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 // ======================= 原版字段与下拉选项 =======================
@@ -377,6 +381,163 @@ pub fn styled_segments(line: &str, keyword: &str) -> Vec<StyledSeg> {
     out
 }
 
+/// 浅色主题下的语义色映射：原版硬编码亮色在 aurora 白底对比不足，映射为高对比深色；
+/// 深色主题保持原亮色。仅用于日志页渲染，不改共享 ui_style。
+pub fn theme_tone_for(light: bool, hex: u32) -> u32 {
+    if !light { return hex; }
+    match hex {
+        0xdce3ec => 0x1e293b,
+        0xf87171 | 0xef4444 | 0xdc2626 => 0xdc2626,
+        0xf59e0b | 0xfbbf24 | 0xd97706 => 0xb45309,
+        0x5fc8f5 | 0x38bdf8 | 0x60a5fa | 0x0ea5e9 => 0x0369a1,
+        0x22c55e | 0x4ade80 | 0x34d399 | 0x10b981 => 0x047857,
+        0x8b99ad | 0x6b7280 => 0x475569,
+        0xfde047 => 0x92400e,
+        0xf472b6 => 0xbe185d,
+        0xa78bfa => 0x6d28d9,
+        0xffffff => 0x64748b,
+        _ => hex,
+    }
+}
+
+pub fn theme_tone(hex: u32) -> u32 {
+    theme_tone_for(super::ui_style::is_light_mode(), hex)
+}
+
+fn tone_c(hex: u32) -> gpui_kit::Hsla {
+    color(theme_tone(hex))
+}
+
+// ======================= 离线查看（多节点日志缓存 + 虚拟滚动） =======================
+
+pub const LOG_ROW_HEIGHT: f32 = 22.0;
+pub const OFFLINE_ROW_HEIGHT: f32 = 20.0;
+
+fn fixed_row_sizes(count: usize, row_h: f32) -> Rc<Vec<Size<Pixels>>> {
+    Rc::new((0..count).map(|_| size(px(0.), px(row_h))).collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfflineStatus { Pending, Downloading, Done, Failed }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLogFile {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modify_time: String,
+    pub is_gz: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct OfflineSession {
+    pub server_id: String,
+    pub server_name: String,
+    pub file_name: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub status: OfflineStatus,
+    pub bytes: u64,
+    pub error: String,
+    pub lines: Rc<Vec<String>>,
+    pub loaded: bool,
+    pub search_matches: Vec<usize>,
+    pub current_match: usize,
+}
+
+/// 离线日志缓存目录：`$HOME/.supertool/logs`（与 core `read_log_cache_file_core` 的
+/// `read_log_cache_file_core` 基线目录一致；隔离测试时 HOME 隔离即自动隔离缓存）。
+pub fn offline_cache_dir_from_home(home: &str) -> PathBuf {
+    PathBuf::from(home).join(".supertool").join("logs")
+}
+
+fn resolve_offline_cache_dir() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "无法解析 HOME 目录".to_string())?;
+    if home.trim().is_empty() { return Err("无法解析 HOME 目录".to_string()); }
+    let dir = offline_cache_dir_from_home(&home);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建离线日志缓存目录失败 {}: {}", dir.display(), e))?;
+    Ok(dir)
+}
+
+/// 清理缓存文件名组件：禁止路径分隔符与控制字符，避免 `../` 逃逸出缓存目录。
+pub fn sanitize_cache_part(raw: &str) -> String {
+    let cleaned: String = raw.chars().map(|c| match c {
+        '/' | '\\' | '\0' | ':' => '_',
+        c if c.is_control() => '_',
+        _ => c,
+    }).collect();
+    let t = cleaned.trim();
+    if t.is_empty() || t == "." || t == ".." { "log".to_string() } else { t.to_string() }
+}
+
+pub fn build_offline_local_path(home: &str, server_name: &str, timestamp: &str, file_name: &str, index: usize) -> PathBuf {
+    let dir = offline_cache_dir_from_home(home);
+    let server = sanitize_cache_part(server_name);
+    let file = sanitize_cache_part(file_name);
+    let ts = sanitize_cache_part(timestamp);
+    dir.join(format!("{}_{}_{}_{}", server, ts, index, file))
+}
+
+/// 远端路径的基名（与原版 `logPath.split('/').pop() || 'log.txt'` 对齐）。
+pub fn offline_file_basename(path: &str) -> String {
+    let base = path.trim().split('/').next_back().unwrap_or("").trim();
+    if base.is_empty() { "log.txt".to_string() } else { base.to_string() }
+}
+
+/// 远端路径父目录（原版 getParentDir：末尾 `/` 不重复剥，根目录回退 `/`）。
+pub fn offline_parent_dir(path: &str) -> String {
+    let t = path.trim();
+    if t.is_empty() { return "/".to_string(); }
+    match t.rfind('/') {
+        Some(idx) if idx > 0 => t[..idx].to_string(),
+        _ => "/".to_string(),
+    }
+}
+
+pub fn parse_remote_log_files(value: &Value, current_dir: &str) -> Result<Vec<RemoteLogFile>, String> {
+    let arr = value.get("files").and_then(Value::as_array)
+        .ok_or_else(|| "sftp_list_dir 返回值缺少 files 数组".to_string())?;
+    let base = current_dir.trim_end_matches('/');
+    let mut out: Vec<RemoteLogFile> = arr.iter().filter_map(|v| {
+        let name = v.get("name").and_then(Value::as_str)?.to_string();
+        if name.is_empty() || name == "." || name == ".." { return None; }
+        let is_dir = v.get("type").and_then(Value::as_str).map(|t| t == "directory").unwrap_or(false);
+        let path = if base.is_empty() || base == "/" { format!("/{}", name) } else { format!("{}/{}", base, name) };
+        let is_gz = name.to_lowercase().ends_with(".gz");
+        Some(RemoteLogFile {
+            name,
+            path,
+            is_dir,
+            size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
+            modify_time: v.get("modifyTime").and_then(Value::as_str).unwrap_or("").to_string(),
+            is_gz,
+        })
+    }).collect();
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
+pub fn format_remote_time(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() { return "-".to_string(); }
+    chrono::DateTime::parse_from_rfc3339(t)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|_| t.chars().take(19).collect::<String>().replace('T', " "))
+}
+
+pub fn parse_line_jump(raw: &str, total: usize) -> Option<usize> {
+    let n = raw.trim().parse::<usize>().ok()?;
+    if total > 0 && (1..=total).contains(&n) { Some(n - 1) } else { None }
+}
+
+pub fn offline_matches(lines: &[String], keyword: &str) -> Vec<usize> {
+    let kw = keyword.trim().to_lowercase();
+    if kw.is_empty() { return Vec::new(); }
+    lines.iter().enumerate().filter(|(_, l)| l.to_lowercase().contains(&kw)).map(|(i, _)| i).collect()
+}
+
 pub struct LogsView {
     bridge: CoreBridge,
     window: AnyWindowHandle,
@@ -417,6 +578,8 @@ pub struct LogsView {
     stream_servers_remaining: HashSet<String>,
     stream_id: String,
     streaming: bool,
+    stream_error: Option<String>,
+    search_partial_failed: bool,
     status: String,
     status_after_reload: Option<String>,
     fullscreen: bool,
@@ -433,6 +596,42 @@ pub struct LogsView {
     pending_demo: Option<String>,
     pending_inputs: Vec<(gpui_kit::Entity<InputState>, String)>,
     pending_textareas: Vec<(gpui_kit::Entity<TextareaState>, String)>,
+    // 虚拟滚动（主结果列表）
+    main_scroll: VirtualListScrollHandle,
+    main_item_sizes: Rc<Vec<Size<Pixels>>>,
+    main_list_count: usize,
+    main_rendered_range: Option<Range<usize>>,
+    // 离线查看
+    offline_entry_open: bool,
+    offline_viewer_open: bool,
+    offline_gen: u64,
+    offline_sessions: Vec<OfflineSession>,
+    offline_active: usize,
+    offline_pending: usize,
+    offline_first_shown: bool,
+    offline_error: Option<String>,
+    offline_status: String,
+    offline_keyword: String,
+    offline_search_input: gpui_kit::Entity<InputState>,
+    offline_jump_input: gpui_kit::Entity<InputState>,
+    offline_copying: bool,
+    offline_scroll: VirtualListScrollHandle,
+    offline_item_sizes: Rc<Vec<Size<Pixels>>>,
+    offline_list_count: usize,
+    offline_rendered_range: Option<Range<usize>>,
+    offline_jump_line: Option<usize>,
+    // 历史日志文件选择器
+    picker_open: bool,
+    picker_gen: u64,
+    picker_server_id: String,
+    picker_server_name: String,
+    picker_current_path: String,
+    picker_path_input: gpui_kit::Entity<InputState>,
+    picker_stack: Vec<String>,
+    picker_entries: Vec<RemoteLogFile>,
+    picker_selected: Vec<RemoteLogFile>,
+    picker_loading: bool,
+    picker_error: Option<String>,
 }
 
 impl LogsView {
@@ -468,6 +667,24 @@ impl LogsView {
         let d_level = Dropdown::new(Vec::new(), None, window, cx);
         let d_type = Dropdown::new(Vec::new(), None, window, cx);
         let d_server_filter = Dropdown::new(Vec::new(), None, window, cx);
+        let offline_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索关键字（高亮匹配，可上下跳转）..."));
+        cx.subscribe(&offline_search_input, |this, _i, ev, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.offline_search(cx);
+            }
+        }).detach();
+        let offline_jump_input = cx.new(|cx| InputState::new(window, cx).placeholder("行号"));
+        cx.subscribe(&offline_jump_input, |this, _i, ev, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.offline_jump(cx);
+            }
+        }).detach();
+        let picker_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入路径后回车"));
+        cx.subscribe(&picker_path_input, |this, _i, ev, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.picker_go_to_input(cx);
+            }
+        }).detach();
         let mut view = Self {
             bridge, window: window.window_handle(),
             presets: Vec::new(), presets_loading: true, selected_preset_id: None,
@@ -484,11 +701,24 @@ impl LogsView {
             level_filter: LogLevel::All, form_log_type: "file".into(), needs_dropdown_sync: true,
             lines: Vec::new(), active_servers: HashSet::new(), stream_servers_remaining: HashSet::new(),
             stream_id: String::new(), streaming: false,
+            stream_error: None, search_partial_failed: false,
             status: "就绪 · 日志流与搜索走 core 真实接口".into(), status_after_reload: None,
             fullscreen: false, preset_form_open: false, editing_preset_id: None,
             f_name, f_group, f_path, f_keywords, f_max_lines,
             f_server_ids: Vec::new(), expanded_server_groups: HashSet::new(),
             confirm_delete: None, pending_demo: None, pending_inputs: Vec::new(), pending_textareas: Vec::new(),
+            main_scroll: VirtualListScrollHandle::new(),
+            main_item_sizes: fixed_row_sizes(0, LOG_ROW_HEIGHT), main_list_count: 0, main_rendered_range: None,
+            offline_entry_open: false, offline_viewer_open: false, offline_gen: 0,
+            offline_sessions: Vec::new(), offline_active: 0, offline_pending: 0, offline_first_shown: false,
+            offline_error: None, offline_status: String::new(), offline_keyword: String::new(),
+            offline_search_input, offline_jump_input, offline_copying: false,
+            offline_scroll: VirtualListScrollHandle::new(),
+            offline_item_sizes: fixed_row_sizes(0, OFFLINE_ROW_HEIGHT), offline_list_count: 0,
+            offline_rendered_range: None, offline_jump_line: None,
+            picker_open: false, picker_gen: 0, picker_server_id: String::new(), picker_server_name: String::new(),
+            picker_current_path: String::new(), picker_path_input, picker_stack: Vec::new(),
+            picker_entries: Vec::new(), picker_selected: Vec::new(), picker_loading: false, picker_error: None,
         };
         let sci = view.search_context_input.clone();
         view.queue_input(&sci, "10");
@@ -712,6 +942,8 @@ impl LogsView {
             self.current_match_index = 0;
         }
         self.active_servers.clear();
+        self.stream_error = None;
+        self.search_partial_failed = false;
         self.stream_servers_remaining = preset.server_ids.iter().cloned().collect();
         let stream_id = format!("stream_{}", chrono::Utc::now().timestamp_millis());
         self.stream_id = stream_id.clone();
@@ -771,6 +1003,9 @@ impl LogsView {
             "logs:line" => {
                 let content = payload.get("line").and_then(Value::as_str).unwrap_or("");
                 if content.is_empty() { return; }
+                let max_off = self.main_scroll.max_offset().y;
+                let off = self.main_scroll.offset().y;
+                let follow = max_off <= px(0.) || (-off) >= (max_off - px(8.));
                 let server_id = payload.get("serverId").and_then(Value::as_str).unwrap_or("").to_string();
                 let server_name = payload.get("serverName").and_then(Value::as_str).unwrap_or(&server_id).to_string();
                 self.active_servers.insert(server_id.clone());
@@ -783,12 +1018,17 @@ impl LogsView {
                     let overflow = self.lines.len() - max;
                     self.lines.drain(0..overflow);
                 }
+                if follow { self.main_scroll.scroll_to_bottom(); }
                 cx.notify();
             }
             "logs:error" => {
                 let server_id = payload.get("serverId").and_then(Value::as_str).unwrap_or("").to_string();
+                let server_name = payload.get("serverName").and_then(Value::as_str).map(str::to_string)
+                    .or_else(|| self.servers.iter().find(|s| s.id == server_id).map(|s| s.name.clone()))
+                    .unwrap_or_else(|| server_id.clone());
                 let err = payload.get("error").and_then(Value::as_str).unwrap_or("未知错误").to_string();
-                self.status = format!("日志流错误: {}", err);
+                self.stream_error = Some(format!("{}: {}", server_name, err));
+                self.status = format!("日志流错误 ({}): {}", server_name, err);
                 self.active_servers.remove(&server_id);
                 self.stream_servers_remaining.remove(&server_id);
                 if self.stream_servers_remaining.is_empty() && self.streaming {
@@ -804,7 +1044,10 @@ impl LogsView {
                 if self.stream_servers_remaining.is_empty() && self.streaming {
                     self.streaming = false;
                     self.stream_id.clear();
-                    self.status = "日志流已结束".into();
+                    self.status = match &self.stream_error {
+                        Some(err) => format!("日志流失败: {}", err),
+                        None => "日志流已结束".into(),
+                    };
                 }
                 cx.notify();
             }
@@ -822,6 +1065,8 @@ impl LogsView {
         self.summary_total = 0;
         self.current_match_index = 0;
         self.server_filter = None;
+        self.stream_error = None;
+        self.search_partial_failed = false;
         self.needs_dropdown_sync = true;
         self.mode = mode;
         if mode == QueryMode::Stream {
@@ -894,6 +1139,7 @@ impl LogsView {
         self.is_searching = true;
         self.has_searched = true;
         self.search_failed = false;
+        self.search_partial_failed = false;
         self.lines.clear();
         self.summary_rows.clear();
         self.summary_total = 0;
@@ -941,16 +1187,19 @@ impl LogsView {
                             } else {
                                 this.status = format!("搜索完成（{}）：{} 个匹配，{} 行结果", scope_label, total, this.lines.len());
                             }
-                            let failed = v.get("failedCount").and_then(Value::as_u64).unwrap_or(0);
+                            let failed = v.get("failedCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            this.search_partial_failed = failed > 0;
                             if failed > 0 {
                                 if let Some(hint) = v.get("hint").and_then(Value::as_str) {
                                     this.status = format!("{}（{}）", this.status, hint);
                                 }
                             }
+                            this.main_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                     }
                     Err(e) => {
                         this.search_failed = true;
+                        this.search_partial_failed = false;
                         this.lines.clear();
                         this.summary_rows.clear();
                         this.status = format!("搜索失败: {}", e);
@@ -971,23 +1220,570 @@ impl LogsView {
     }
 
     pub fn prev_match(&mut self, cx: &mut Context<Self>) {
-        if self.current_match_index > 0 { self.current_match_index -= 1; cx.notify(); }
+        if self.current_match_index > 0 {
+            self.current_match_index -= 1;
+            self.scroll_to_current_match(cx);
+        }
     }
 
     pub fn next_match(&mut self, cx: &mut Context<Self>, len: usize) {
-        if self.current_match_index + 1 < len { self.current_match_index += 1; cx.notify(); }
+        let _ = len;
+        if self.current_match_index + 1 < len {
+            self.current_match_index += 1;
+            self.scroll_to_current_match(cx);
+        }
+    }
+
+    fn scroll_to_current_match(&mut self, cx: &mut Context<Self>) {
+        let lines = self.display_lines();
+        let matches = match_indices(&lines);
+        if let Some(&row) = matches.get(self.current_match_index.min(matches.len().saturating_sub(1))) {
+            self.main_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+        cx.notify();
     }
 
     pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
         self.lines.clear();
         self.has_searched = false;
         self.search_failed = false;
+        self.search_partial_failed = false;
+        self.stream_error = None;
         self.summary_rows.clear();
         self.summary_total = 0;
         self.current_match_index = 0;
         self.server_filter = None;
+        self.main_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.needs_dropdown_sync = true;
         self.status = "已清空当前日志缓冲（未触碰任何系统/日志文件）".into();
+        cx.notify();
+    }
+
+    // ======================= 离线查看（多节点下载到隔离缓存 + 虚拟滚动查看） =======================
+
+    fn set_offline_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.offline_entry_open = false;
+        self.picker_open = false;
+        self.offline_viewer_open = true;
+        self.offline_error = Some(msg.clone());
+        self.offline_status = format!("离线查看失败: {}", msg);
+        cx.notify();
+    }
+
+    pub fn open_offline_entry(&mut self, cx: &mut Context<Self>) {
+        let Some(preset) = self.selected_preset() else {
+            self.status = "离线查看失败: 请先选择一个预设".into();
+            cx.notify();
+            return;
+        };
+        if preset.log_type != "file" {
+            self.status = "离线查看失败: 仅文件 (tail) 类型预设支持离线查看".into();
+            cx.notify();
+            return;
+        }
+        if preset.server_ids.is_empty() {
+            self.status = "离线查看失败: 预设未配置服务器".into();
+            cx.notify();
+            return;
+        }
+        if preset.log_path.split('\n').map(str::trim).all(|p| p.is_empty()) {
+            self.status = "离线查看失败: 日志路径为空".into();
+            cx.notify();
+            return;
+        }
+        self.offline_entry_open = true;
+        self.offline_error = None;
+        cx.notify();
+    }
+
+    pub fn close_offline_entry(&mut self, cx: &mut Context<Self>) {
+        self.offline_entry_open = false;
+        cx.notify();
+    }
+
+    pub fn start_offline_realtime(&mut self, cx: &mut Context<Self>) {
+        self.offline_entry_open = false;
+        let Some(preset) = self.selected_preset() else {
+            self.set_offline_error("请先选择一个预设".into(), cx);
+            return;
+        };
+        let Some(path) = preset.log_path.split('\n').map(str::trim).find(|p| !p.is_empty()).map(str::to_string) else {
+            self.set_offline_error("预设日志路径为空".into(), cx);
+            return;
+        };
+        let name = offline_file_basename(&path);
+        let file = RemoteLogFile {
+            name, path, is_dir: false, size: 0, modify_time: String::new(), is_gz: false,
+        };
+        self.begin_offline_download(vec![file], false, cx);
+    }
+
+    pub fn start_offline_history(&mut self, cx: &mut Context<Self>) {
+        self.offline_entry_open = false;
+        let Some(preset) = self.selected_preset() else {
+            self.set_offline_error("请先选择一个预设".into(), cx);
+            return;
+        };
+        let Some(first_sid) = preset.server_ids.first().cloned() else {
+            self.set_offline_error("预设未配置服务器".into(), cx);
+            return;
+        };
+        let server_name = self.servers.iter().find(|s| s.id == first_sid).map(|s| s.name.clone()).unwrap_or_else(|| first_sid.clone());
+        let first_path = preset.log_path.split('\n').map(str::trim).find(|p| !p.is_empty()).unwrap_or("");
+        let initial = offline_parent_dir(first_path);
+        self.picker_open = true;
+        self.picker_gen = self.picker_gen.wrapping_add(1);
+        self.picker_server_id = first_sid;
+        self.picker_server_name = server_name;
+        self.picker_current_path = initial.clone();
+        self.picker_stack.clear();
+        self.picker_entries.clear();
+        self.picker_selected.clear();
+        self.picker_error = None;
+        let inp = self.picker_path_input.clone();
+        self.queue_input(&inp, &initial);
+        self.picker_load_dir(initial, cx);
+        cx.notify();
+    }
+
+    fn picker_load_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        let sid = self.picker_server_id.clone();
+        if sid.is_empty() {
+            self.picker_loading = false;
+            self.picker_error = Some("未选择服务器".into());
+            cx.notify();
+            return;
+        }
+        self.picker_gen = self.picker_gen.wrapping_add(1);
+        let generation = self.picker_gen;
+        self.picker_loading = true;
+        self.picker_error = None;
+        self.picker_entries.clear();
+        cx.notify();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        let req_path = path.clone();
+        bridge.request(cx, move |core| async move {
+            core.sftp_list_dir(&sid, &req_path).await
+        }, move |res, app| {
+            handle.update(app, |this, cx| {
+                if this.picker_gen != generation || !this.picker_open { return; }
+                this.picker_loading = false;
+                match res.and_then(|v| parse_remote_log_files(&v, &path)) {
+                    Ok(entries) => {
+                        this.picker_current_path = path.clone();
+                        this.picker_entries = entries;
+                        this.picker_error = None;
+                        let inp = this.picker_path_input.clone();
+                        this.queue_input(&inp, &path);
+                    }
+                    Err(e) => {
+                        this.picker_error = Some(format!("读取目录失败: {}", e));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub fn picker_enter_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        let cur = self.picker_current_path.clone();
+        self.picker_stack.push(cur);
+        self.picker_load_dir(path, cx);
+    }
+
+    pub fn picker_go_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.picker_stack.pop() {
+            self.picker_load_dir(prev, cx);
+        }
+    }
+
+    pub fn picker_go_to_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.input_value(&self.picker_path_input, cx).trim().to_string();
+        if raw.is_empty() || raw == self.picker_current_path { return; }
+        let cur = self.picker_current_path.clone();
+        self.picker_stack.push(cur);
+        self.picker_load_dir(raw, cx);
+    }
+
+    pub fn picker_goto(&mut self, cx: &mut Context<Self>) {
+        self.picker_go_to_input(cx);
+    }
+
+    pub fn picker_toggle_select(&mut self, entry: RemoteLogFile, cx: &mut Context<Self>) {
+        if entry.is_dir { return; }
+        if let Some(pos) = self.picker_selected.iter().position(|f| f.path == entry.path) {
+            self.picker_selected.remove(pos);
+        } else {
+            self.picker_selected.push(entry);
+        }
+        cx.notify();
+    }
+
+    pub fn picker_cancel(&mut self, cx: &mut Context<Self>) {
+        self.picker_gen = self.picker_gen.wrapping_add(1);
+        self.picker_open = false;
+        self.picker_entries.clear();
+        self.picker_selected.clear();
+        self.picker_error = None;
+        self.picker_loading = false;
+        cx.notify();
+    }
+
+    pub fn picker_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.picker_selected.is_empty() {
+            self.picker_error = Some("请至少选择一个文件".into());
+            cx.notify();
+            return;
+        }
+        let selected = self.picker_selected.clone();
+        self.picker_gen = self.picker_gen.wrapping_add(1);
+        self.picker_open = false;
+        self.picker_entries.clear();
+        self.picker_selected.clear();
+        self.picker_error = None;
+        self.picker_loading = false;
+        self.begin_offline_download(selected, true, cx);
+    }
+
+    fn begin_offline_download(&mut self, mut files: Vec<RemoteLogFile>, historical: bool, cx: &mut Context<Self>) {
+        let Some(preset) = self.selected_preset() else {
+            self.set_offline_error("请先选择一个预设".into(), cx);
+            return;
+        };
+        if files.is_empty() {
+            self.set_offline_error("未选择日志文件".into(), cx);
+            return;
+        }
+        let home = match std::env::var("HOME") {
+            Ok(h) if !h.trim().is_empty() => h,
+            _ => { self.set_offline_error("无法解析 HOME 目录".into(), cx); return; }
+        };
+        if let Err(e) = resolve_offline_cache_dir() {
+            self.set_offline_error(e, cx);
+            return;
+        }
+        let servers: Vec<(String, String)> = preset.server_ids.iter().filter_map(|sid| {
+            self.servers.iter().find(|s| &s.id == sid).map(|s| (s.id.clone(), s.name.clone()))
+        }).collect();
+        if servers.is_empty() {
+            self.set_offline_error("预设中没有可用的服务器节点".into(), cx);
+            return;
+        }
+        let expand_files: Vec<RemoteLogFile> = if historical { files } else { vec![files.remove(0)] };
+        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut sessions: Vec<OfflineSession> = Vec::new();
+        let mut idx = 0usize;
+        for file in &expand_files {
+            for (sid, sname) in &servers {
+                let local = build_offline_local_path(&home, sname, &timestamp, &file.name, idx);
+                sessions.push(OfflineSession {
+                    server_id: sid.clone(),
+                    server_name: sname.clone(),
+                    file_name: file.name.clone(),
+                    remote_path: file.path.clone(),
+                    local_path: local.to_string_lossy().to_string(),
+                    status: OfflineStatus::Downloading,
+                    bytes: 0,
+                    error: String::new(),
+                    lines: Rc::new(Vec::new()),
+                    loaded: false,
+                    search_matches: Vec::new(),
+                    current_match: 0,
+                });
+                idx += 1;
+            }
+        }
+        self.offline_gen = self.offline_gen.wrapping_add(1);
+        let generation = self.offline_gen;
+        self.offline_viewer_open = true;
+        self.offline_entry_open = false;
+        self.picker_open = false;
+        self.offline_sessions = sessions;
+        self.offline_active = 0;
+        self.offline_pending = self.offline_sessions.len();
+        self.offline_first_shown = false;
+        self.offline_error = None;
+        self.offline_status = format!("正在并行下载 {} 个日志文件…", self.offline_sessions.len());
+        self.offline_keyword.clear();
+        self.offline_copying = false;
+        self.offline_jump_line = None;
+        self.offline_list_count = 0;
+        self.offline_rendered_range = None;
+        self.offline_scroll = VirtualListScrollHandle::new();
+        let si = self.offline_search_input.clone();
+        self.queue_input(&si, "");
+        let ji = self.offline_jump_input.clone();
+        self.queue_input(&ji, "");
+        let to_spawn = self.offline_sessions.clone();
+        for (i, s) in to_spawn.into_iter().enumerate() {
+            let server_id = s.server_id.clone();
+            let remote_path = s.remote_path.clone();
+            let local_path = s.local_path.clone();
+            let is_gz = historical && s.file_name.to_lowercase().ends_with(".gz");
+            let handle = cx.entity().clone();
+            let bridge = self.bridge.clone();
+            bridge.request(cx, move |core| async move {
+                let dl = core.sftp_download_to_local(&server_id, &remote_path, &local_path).await
+                    .map_err(|e| format!("下载失败: {}", e))?;
+                let bytes = dl.get("data").and_then(|d| d.get("bytesDownloaded")).and_then(Value::as_u64).unwrap_or(0);
+                let mut final_path = local_path.clone();
+                if is_gz {
+                    let gz_path = local_path.clone();
+                    let v = tokio::task::spawn_blocking(move || supertool_core::commands_cicd::gunzip_local_file_core(gz_path)).await
+                        .map_err(|e| format!("解压失败: {}", e))?
+                        .map_err(|e| format!("解压失败: {}", e))?;
+                    final_path = v.get("data").and_then(|d| d.get("decompressedPath")).and_then(Value::as_str)
+                        .map(str::to_string).ok_or_else(|| "解压失败: 返回缺少 decompressedPath".to_string())?;
+                }
+                let content = supertool_core::commands_logs::read_log_cache_file_core(final_path.clone()).await
+                    .map_err(|e| format!("读取失败: {}", e))?;
+                let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+                Ok::<Value, String>(json!({"bytes": bytes, "localPath": final_path, "lines": lines}))
+            }, move |res, app| {
+                handle.update(app, |this, cx| {
+                    if this.offline_gen != generation || !this.offline_viewer_open { return; }
+                    if i >= this.offline_sessions.len() { return; }
+                    match res {
+                        Ok(v) => {
+                            let lines: Vec<String> = v.get("lines").and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default();
+                            {
+                                let s = &mut this.offline_sessions[i];
+                                s.status = OfflineStatus::Done;
+                                s.bytes = v.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                                s.local_path = v.get("localPath").and_then(Value::as_str).unwrap_or(&s.local_path).to_string();
+                                s.lines = Rc::new(lines);
+                                s.loaded = true;
+                                s.error.clear();
+                            }
+                            if !this.offline_keyword.is_empty() {
+                                let matches = offline_matches(this.offline_sessions[i].lines.as_slice(), &this.offline_keyword);
+                                this.offline_sessions[i].search_matches = matches;
+                                this.offline_sessions[i].current_match = 0;
+                            }
+                            if !this.offline_first_shown {
+                                this.offline_first_shown = true;
+                                this.offline_active = i;
+                                this.offline_scroll = VirtualListScrollHandle::new();
+                                this.offline_list_count = 0;
+                                this.offline_jump_line = None;
+                            }
+                        }
+                        Err(e) => {
+                            let s = &mut this.offline_sessions[i];
+                            s.status = OfflineStatus::Failed;
+                            s.error = e;
+                        }
+                    }
+                    this.offline_pending = this.offline_sessions.iter()
+                        .filter(|s| matches!(s.status, OfflineStatus::Pending | OfflineStatus::Downloading))
+                        .count();
+                    let done_count = this.offline_sessions.iter().filter(|s| s.status == OfflineStatus::Done).count();
+                    if this.offline_pending == 0 {
+                        if done_count > 0 {
+                            let failed = this.offline_sessions.len() - done_count;
+                            this.offline_status = if failed > 0 {
+                                format!("已加载 {} 个文件，{} 个文件下载失败", done_count, failed)
+                            } else {
+                                format!("已加载 {} 个文件", done_count)
+                            };
+                        } else {
+                            let errs: Vec<String> = this.offline_sessions.iter()
+                                .filter(|s| !s.error.is_empty())
+                                .map(|s| format!("{} · {}: {}", s.server_name, s.file_name, s.error))
+                                .collect();
+                            let msg = if errs.is_empty() { "所有节点下载失败".to_string() } else { format!("所有节点下载失败\n{}", errs.join("\n")) };
+                            this.offline_error = Some(msg);
+                            this.offline_status = "所有节点下载失败".into();
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn switch_offline_session(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.offline_sessions.len() || idx == self.offline_active { return; }
+        self.offline_active = idx;
+        self.offline_jump_line = None;
+        self.offline_list_count = 0;
+        self.offline_rendered_range = None;
+        self.offline_scroll = VirtualListScrollHandle::new();
+        if let Some(s) = self.offline_sessions.get(idx) {
+            self.offline_status = format!("已切换节点：{} · {}", s.server_name, s.file_name);
+        }
+        cx.notify();
+    }
+
+    pub fn offline_search(&mut self, cx: &mut Context<Self>) {
+        let kw = self.input_value(&self.offline_search_input, cx).trim().to_string();
+        let active_loaded = self.offline_sessions.get(self.offline_active).map(|s| s.loaded).unwrap_or(false);
+        if kw.is_empty() {
+            self.offline_keyword.clear();
+            self.offline_jump_line = None;
+            for s in &mut self.offline_sessions {
+                s.search_matches.clear();
+                s.current_match = 0;
+            }
+            self.offline_status = "已清除搜索高亮".into();
+            cx.notify();
+            return;
+        }
+        if !active_loaded {
+            let msg = self.offline_sessions.get(self.offline_active).map(|s| s.error.clone()).unwrap_or_default();
+            self.offline_status = if msg.is_empty() {
+                "当前节点尚未下载完成，无法搜索".into()
+            } else {
+                format!("当前节点下载失败: {}", msg)
+            };
+            cx.notify();
+            return;
+        }
+        self.offline_keyword = kw;
+        for s in &mut self.offline_sessions {
+            if s.loaded {
+                s.search_matches = offline_matches(s.lines.as_slice(), &self.offline_keyword);
+                s.current_match = 0;
+            } else {
+                s.search_matches.clear();
+                s.current_match = 0;
+            }
+        }
+        let active_matches = self.offline_sessions.get(self.offline_active).map(|s| s.search_matches.clone()).unwrap_or_default();
+        if active_matches.is_empty() {
+            self.offline_jump_line = None;
+            self.offline_status = "当前节点未找到匹配".into();
+        } else {
+            let line = active_matches[0];
+            self.offline_jump_line = Some(line);
+            self.offline_scroll.scroll_to_item(line, ScrollStrategy::Center);
+            self.offline_status = format!("找到 {} 个匹配", active_matches.len());
+        }
+        cx.notify();
+    }
+
+    pub fn offline_prev_match(&mut self, cx: &mut Context<Self>) {
+        let active = self.offline_active;
+        let (line, idx, total) = {
+            let Some(s) = self.offline_sessions.get_mut(active) else { return; };
+            if s.search_matches.is_empty() { return; }
+            let total = s.search_matches.len();
+            let idx = (s.current_match + total - 1) % total;
+            s.current_match = idx;
+            (s.search_matches[idx], idx, total)
+        };
+        self.offline_jump_line = Some(line);
+        self.offline_scroll.scroll_to_item(line, ScrollStrategy::Center);
+        self.offline_status = format!("匹配 {}/{} · 第 {} 行", idx + 1, total, line + 1);
+        cx.notify();
+    }
+
+    pub fn offline_next_match(&mut self, cx: &mut Context<Self>) {
+        let active = self.offline_active;
+        let (line, idx, total) = {
+            let Some(s) = self.offline_sessions.get_mut(active) else { return; };
+            if s.search_matches.is_empty() { return; }
+            let total = s.search_matches.len();
+            let idx = (s.current_match + 1) % total;
+            s.current_match = idx;
+            (s.search_matches[idx], idx, total)
+        };
+        self.offline_jump_line = Some(line);
+        self.offline_scroll.scroll_to_item(line, ScrollStrategy::Center);
+        self.offline_status = format!("匹配 {}/{} · 第 {} 行", idx + 1, total, line + 1);
+        cx.notify();
+    }
+
+    pub fn offline_jump(&mut self, cx: &mut Context<Self>) {
+        let total = self.offline_sessions.get(self.offline_active).map(|s| s.lines.len()).unwrap_or(0);
+        if total == 0 {
+            self.offline_status = "当前节点没有日志可跳转".into();
+            cx.notify();
+            return;
+        }
+        let raw = self.input_value(&self.offline_jump_input, cx);
+        match parse_line_jump(&raw, total) {
+            Some(idx) => {
+                self.offline_jump_line = Some(idx);
+                self.offline_scroll.scroll_to_item(idx, ScrollStrategy::Center);
+                self.offline_status = format!("已跳转到第 {} 行", idx + 1);
+            }
+            None => {
+                self.offline_jump_line = None;
+                self.offline_status = format!("行号无效：请输入 1-{} 之间的整数", total);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn copy_offline_all(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.offline_sessions.get(self.offline_active).cloned() else {
+            self.offline_status = "复制失败: 尚未选择日志".into();
+            cx.notify();
+            return;
+        };
+        if !s.loaded || s.local_path.is_empty() {
+            self.offline_status = if !s.error.is_empty() {
+                format!("复制失败: {}", s.error)
+            } else {
+                "复制失败: 日志尚未下载完成".into()
+            };
+            cx.notify();
+            return;
+        }
+        if self.offline_copying { return; }
+        self.offline_copying = true;
+        self.offline_status = "正在复制完整日志…".into();
+        cx.notify();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        let path = s.local_path.clone();
+        let generation = self.offline_gen;
+        bridge.request(cx, move |_core| async move {
+            supertool_core::commands_logs::read_log_cache_file_core(path).await
+        }, move |res, app| {
+            handle.update(app, |this, cx| {
+                if this.offline_gen != generation { return; }
+                this.offline_copying = false;
+                match res {
+                    Ok(content) => {
+                        let bytes = content.len();
+                        let _ = this.window.update(cx, |_, _, app| {
+                            app.write_to_clipboard(gpui_kit::ClipboardItem::new_string(content));
+                        });
+                        this.offline_status = format!("已复制完整日志（{} 字节）", bytes);
+                    }
+                    Err(e) => {
+                        this.offline_status = format!("复制失败: {}", e);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub fn close_offline_viewer(&mut self, cx: &mut Context<Self>) {
+        self.offline_gen = self.offline_gen.wrapping_add(1);
+        self.offline_viewer_open = false;
+        self.offline_sessions.clear();
+        self.offline_pending = 0;
+        self.offline_first_shown = false;
+        self.offline_error = None;
+        self.offline_status.clear();
+        self.offline_keyword.clear();
+        self.offline_copying = false;
+        self.offline_jump_line = None;
+        self.offline_list_count = 0;
+        self.offline_rendered_range = None;
+        self.offline_scroll = VirtualListScrollHandle::new();
+        let si = self.offline_search_input.clone();
+        self.queue_input(&si, "");
+        let ji = self.offline_jump_input.clone();
+        self.queue_input(&ji, "");
         cx.notify();
     }
 
@@ -1188,7 +1984,7 @@ impl Render for LogsView {
             let gname_click = gname.clone();
             let mut node = v_flex().gap_0p5().id(ElementId::Name(format!("logs-preset-group-{}", gi).into()))
                 .child(h_flex().id(ElementId::Name(format!("logs-group-head-{}", gi).into())).gap_1().items_center().px(px(4.)).py(px(3.)).rounded(px(4.))
-                    .child(div().w(px(3.)).h(px(12.)).rounded(px(2.)).bg(color(group_style_color(&gname))))
+                    .child(div().w(px(3.)).h(px(12.)).rounded(px(2.)).bg(tone_c(group_style_color(&gname))))
                     .child(Label::new(if collapsed { "▸" } else { "▾" }).text_xs().text_color(super::ui_style::muted_c()))
                     .child(Label::new(gname.clone()).text_xs().text_color(super::ui_style::text_c()).flex_1())
                     .child(Label::new(items.len().to_string()).text_xs().text_color(super::ui_style::muted_c()))
@@ -1196,7 +1992,7 @@ impl Render for LogsView {
             if !collapsed {
                 for p in items {
                     let selected = selected_id.as_deref() == Some(p.id.as_str());
-                    let bg = if selected { tinted(0x5fc8f5, 0.22) } else { super::ui_style::card_bg() };
+                    let bg = if selected { tinted(super::ui_style::primary_hex(), 0.16) } else { super::ui_style::card_bg() };
                     let p_sel = p.clone();
                     let p_edit = p.clone();
                     let del_id = p.id.clone();
@@ -1207,8 +2003,8 @@ impl Render for LogsView {
                         .child(v_flex().id(ElementId::Name(format!("logs-preset-main-{}", p.id).into())).flex_1().gap_0p5()
                             .on_click(cx.listener(move |v, _, _, cx| v.select_preset(p_sel.clone(), cx)))
                             .child(h_flex().gap_1().items_center()
-                                .when(active_dot, |q| q.child(Label::new("●").text_xs().text_color(color(0x4ade80))))
-                                .child(Label::new(p.name.clone()).text_xs().text_color(if selected { color(0x5fc8f5) } else { super::ui_style::text_c() }))
+                                .when(active_dot, |q| q.child(Label::new("●").text_xs().text_color(tone_c(0x4ade80))))
+                                .child(Label::new(p.name.clone()).text_xs().text_color(if selected { super::ui_style::primary_c() } else { super::ui_style::text_c() }))
                                 .child(div().flex_1())
                                 .child(Label::new(format!("{}节点", p.server_ids.len())).text_xs().text_color(super::ui_style::muted_c()))))
                         .child(Button::new(ElementId::Name(format!("logs-preset-edit-{}", p.id).into())).ghost().xsmall().label("✎")
@@ -1269,12 +2065,14 @@ impl Render for LogsView {
         }
 
         // ---------- 状态条 ----------
+        let main_rendered = self.main_rendered_range.as_ref().map(|r| r.len()).unwrap_or(0);
+        let rendered_suffix = if display_lines.is_empty() { String::new() } else { format!(" · 视口渲染 {} 行", main_rendered) };
         let line_count_text: String = if self.mode == QueryMode::Stream && !selected_keywords.is_empty() {
-            format!("{} 行 / {} 全部", display_lines.len(), self.lines.len())
+            format!("{} 行 / {} 全部{}", display_lines.len(), self.lines.len(), rendered_suffix)
         } else if self.mode == QueryMode::Search && self.has_searched {
-            format!("{} 个匹配 / {} 行", match_count, display_lines.len())
+            format!("{} 个匹配 / {} 行{}", match_count, display_lines.len(), rendered_suffix)
         } else {
-            format!("{} 行", display_lines.len())
+            format!("{} 行{}", display_lines.len(), rendered_suffix)
         };
         let current_pos: usize = if match_count > 0 { self.current_match_index.min(match_count - 1) + 1 } else { 0 };
         let mut status_left = h_flex().gap_1().items_center().flex_wrap()
@@ -1290,10 +2088,10 @@ impl Render for LogsView {
         }
         if !self.active_servers.is_empty() {
             status_left = status_left.child(Label::new(format!("● {} 个节点在线", self.active_servers.len()))
-                .text_xs().text_color(color(0x22c55e)));
+                .text_xs().text_color(tone_c(0x22c55e)));
         }
         if let Some(name) = selected_name.clone() {
-            status_left = status_left.child(Label::new(format!("🔖 {}", name)).text_xs().text_color(color(0x5fc8f5)));
+            status_left = status_left.child(Label::new(format!("🔖 {}", name)).text_xs().text_color(super::ui_style::primary_c()));
         }
         let mut status_right = h_flex().gap_2().items_center()
             .child(Label::new("级别").text_xs().text_color(super::ui_style::muted_c()))
@@ -1311,7 +2109,12 @@ impl Render for LogsView {
         let fullscreen_label: String = if self.fullscreen { "退出全屏".into() } else { "全屏".into() };
         status_right = status_right
             .child(secondary_btn("logs-clear").xsmall().label("清除")
-                .on_click(cx.listener(|v, _, _, cx| v.clear_logs(cx))))
+                .on_click(cx.listener(|v, _, _, cx| v.clear_logs(cx))));
+        if selected_preset.as_ref().map(|p| p.log_type == "file").unwrap_or(false) {
+            status_right = status_right.child(secondary_btn("logs-offline").xsmall().label("离线查看")
+                .on_click(cx.listener(|v, _, _, cx| v.open_offline_entry(cx))));
+        }
+        status_right = status_right
             .child(secondary_btn("logs-fullscreen").xsmall().label(fullscreen_label)
                 .on_click(cx.listener(|v, _, _, cx| { v.fullscreen = !v.fullscreen; cx.notify(); })));
         let status_bar = h_flex().id("logs-status-bar").gap_2().items_center().justify_between().flex_wrap()
@@ -1320,10 +2123,10 @@ impl Render for LogsView {
 
         let keyword_hl = self.search_keyword.clone();
         let search_mode = self.mode == QueryMode::Search;
-        let mut lines_area = div().id("logs-lines").flex_1().min_h(px(200.)).overflow_y_scrollbar()
+        let mut lines_area = v_flex().id("logs-lines").flex_1().min_h(px(200.)).flex().flex_col().overflow_hidden()
             .px(px(8.)).py(px(4.)).bg(super::ui_style::surface_alt_c());
         if !self.summary_rows.is_empty() {
-            let mut summary = v_flex().id("logs-summary").gap_1().px(px(10.)).py(px(6.))
+            let mut summary = v_flex().id("logs-summary").flex_shrink_0().gap_1().px(px(10.)).py(px(6.))
                 .border_b_1().border_color(super::ui_style::border_c())
                 .child(h_flex().gap_2().items_center()
                     .child(Label::new("按天命中统计").text_sm().text_color(super::ui_style::text_c()))
@@ -1342,52 +2145,90 @@ impl Render for LogsView {
             }
             lines_area = lines_area.child(summary);
         }
-        if display_lines.is_empty() && !self.streaming && !self.has_searched {
+
+        let has_stream_error = self.stream_error.is_some();
+        let mut body = div().id("logs-body").relative().flex_1().min_h(px(0.)).w_full().flex().flex_col().overflow_hidden();
+        if let Some(err) = self.stream_error.clone() {
+            body = body.child(v_flex().id("logs-stream-error").flex_shrink_0().gap_1().mx(px(4.)).my(px(4.)).px(px(10.)).py(px(6.))
+                .rounded(px(4.)).border_1().border_color(super::ui_style::error_c())
+                .bg(tinted(theme_tone(0xf87171), 0.08))
+                .child(Label::new(format!("日志流错误：{}", err)).text_xs().text_color(super::ui_style::error_c()).id("logs-stream-error-text")));
+        }
+        let display_empty = display_lines.is_empty();
+        if display_empty && !self.streaming && !self.has_searched && !has_stream_error {
             let (title, sub, icon) = if self.mode == QueryMode::Stream {
                 ("选择左侧预设开始查询日志", "流式模式实时追加输出，自动滚到最新", "▤")
             } else {
                 ("输入关键字后点击搜索", "搜索模式按时间倒序返回匹配行", "⌕")
             };
-            lines_area = lines_area.child(v_flex().id("logs-empty").gap_2().items_center().justify_center().py(px(80.))
-                .child(Label::new(icon).text_size(px(36.)).text_color(super::ui_style::tinted(0xffffff, 0.35)))
+            body = body.child(v_flex().id("logs-empty").flex_1().gap_2().items_center().justify_center().py(px(60.))
+                .child(Label::new(icon).text_size(px(36.)).text_color(super::ui_style::code_muted_c()))
                 .child(Label::new(title).text_sm().text_color(super::ui_style::code_muted_c()))
                 .child(Label::new(sub).text_xs().text_color(super::ui_style::code_muted_c())));
         }
         if self.mode == QueryMode::Search && !self.search_keyword.trim().is_empty()
-            && !self.is_searching && display_lines.is_empty() && self.has_searched && self.summary_rows.is_empty()
+            && !self.is_searching && display_empty && self.has_searched && self.summary_rows.is_empty()
         {
-            let msg = if self.search_failed { "搜索未成功（服务器不可达或执行失败），结果不可用 —— 请查看错误提示" } else { "未找到匹配结果" };
-            let msg_color = if self.search_failed { color(0xf87171) } else { super::ui_style::code_muted_c() };
-            lines_area = lines_area.child(v_flex().id("logs-no-match").gap_2().items_center().justify_center().py(px(80.))
+            let (msg, msg_color) = if self.search_failed {
+                ("搜索未成功（服务器不可达或执行失败），结果不可用 —— 请查看错误提示", super::ui_style::error_c())
+            } else if self.search_partial_failed {
+                ("部分节点检索失败，结果不代表全貌 —— 请查看下方错误提示", tone_c(0xf59e0b))
+            } else {
+                ("未找到匹配结果", super::ui_style::code_muted_c())
+            };
+            body = body.child(v_flex().id("logs-no-match").flex_1().gap_2().items_center().justify_center().py(px(60.))
                 .child(Label::new(msg).text_sm().text_color(msg_color)));
         }
-        if !display_lines.is_empty() {
-            let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
-            for (i, line) in display_lines.iter().enumerate() {
-                let is_current = current_match_row == Some(i);
-                let mut row = h_flex().id(ElementId::Name(format!("logs-line-{}", i).into()))
-                    .gap_2().items_start().px(px(4.)).py(px(2.)).rounded(px(2.))
-                    .when(is_current, |r| r.bg(tinted(0x5fc8f5, 0.20)).border_l_4().border_color(color(0x5fc8f5)))
-                    .when(!is_current && line.is_match, |r| r.bg(tinted(0xf59e0b, 0.10)).border_l_4().border_color(color(0xf59e0b)));
-                if search_mode {
-                    row = row.child(Label::new(line.line_num.clone().unwrap_or_default()).text_xs()
-                        .text_color(super::ui_style::code_muted_c()).w(px(50.))
-                        .id(ElementId::Name(format!("logs-num-{}", i).into())));
-                }
-                row = row.child(Label::new(format!("[{}]", line.server_name)).text_xs()
-                    .text_color(color(server_palette_color(&line.server_id))).min_w(px(80.))
-                    .id(ElementId::Name(format!("logs-srv-{}", i).into())));
-                let segs = styled_segments(&line.content, &keyword_hl);
-                row = row.child(h_flex().id(ElementId::Name(format!("logs-content-{}", i).into()))
-                    .flex_1().flex_wrap().gap_0()
-                    .children(segs.into_iter().enumerate().map(move |(si, seg)| {
-                        Label::new(seg.text).text_xs().text_color(color(seg.color))
-                            .id(ElementId::Name(format!("logs-seg-{}-{}", i, si).into()))
-                    })));
-                rows.push(row.into_any_element());
+        if !display_empty {
+            if self.main_list_count != display_lines.len() {
+                self.main_list_count = display_lines.len();
+                self.main_item_sizes = fixed_row_sizes(display_lines.len(), LOG_ROW_HEIGHT);
             }
-            lines_area = lines_area.children(rows);
+            let item_sizes = self.main_item_sizes.clone();
+            let main_handle = self.main_scroll.clone();
+            let lines_snap: Rc<Vec<LogLine>> = Rc::new(display_lines);
+            let keyword_snap = keyword_hl.clone();
+            let current_row = current_match_row;
+            let vlist = v_virtual_list(cx.entity(), "logs-virtual-list", item_sizes, move |view, range, window, cx| {
+                if view.main_rendered_range.as_ref() != Some(&range) {
+                    view.main_rendered_range = Some(range.clone());
+                    let entity_id = cx.entity().entity_id();
+                    window.on_next_frame(move |_, cx| cx.notify(entity_id));
+                }
+                let mut out: Vec<gpui_kit::AnyElement> = Vec::with_capacity(range.len());
+                for i in range {
+                    let Some(line) = lines_snap.get(i) else { continue; };
+                    let is_current = current_row == Some(i);
+                    let mut row = h_flex().id(ElementId::Name(format!("logs-line-{}", i).into()))
+                        .h(px(LOG_ROW_HEIGHT)).w_full().flex_shrink_0().gap_2().items_center().px(px(4.))
+                        .overflow_hidden().rounded(px(2.))
+                        .when(is_current, |r| r.bg(tinted(super::ui_style::primary_hex(), 0.14)).border_l_4().border_color(super::ui_style::primary_c()))
+                        .when(!is_current && line.is_match, |r| r.bg(tinted(theme_tone(0xf59e0b), 0.10)).border_l_4().border_color(tone_c(0xf59e0b)));
+                    if search_mode {
+                        row = row.child(Label::new(line.line_num.clone().unwrap_or_default()).text_xs()
+                            .text_color(super::ui_style::code_muted_c()).w(px(50.)).whitespace_nowrap()
+                            .id(ElementId::Name(format!("logs-num-{}", i).into())));
+                    }
+                    row = row.child(Label::new(format!("[{}]", line.server_name)).text_xs()
+                        .text_color(tone_c(server_palette_color(&line.server_id))).min_w(px(80.)).max_w(px(160.))
+                        .whitespace_nowrap()
+                        .id(ElementId::Name(format!("logs-srv-{}", i).into())));
+                    let segs = styled_segments(&line.content, &keyword_snap);
+                    row = row.child(h_flex().id(ElementId::Name(format!("logs-content-{}", i).into()))
+                        .flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().gap_0()
+                        .children(segs.into_iter().enumerate().map(move |(si, seg)| {
+                            Label::new(seg.text).text_xs().text_color(tone_c(seg.color)).whitespace_nowrap()
+                                .id(ElementId::Name(format!("logs-seg-{}-{}", i, si).into()))
+                        })));
+                    out.push(row.into_any_element());
+                }
+                out
+            }).track_scroll(&main_handle);
+            body = body.child(div().id("logs-virtual-wrap").relative().flex_1().min_h(px(0.)).w_full().overflow_hidden()
+                .child(vlist)
+                .child(Scrollbar::vertical(&main_handle).viewport_from_layout()));
         }
+        lines_area = lines_area.child(body);
 
         let output = v_flex().id("logs-output").flex_1().min_w(px(0.)).h_full().flex().flex_col().overflow_hidden()
             .border_1().border_color(super::ui_style::border_c()).bg(super::ui_style::card_bg()).rounded(px(8.))
@@ -1395,7 +2236,12 @@ impl Render for LogsView {
             .when_some(search_row, |q, s| q.child(s))
             .child(status_bar)
             .child(lines_area)
-            .child(Label::new(self.status.clone()).text_xs().text_color(super::ui_style::muted_c()).px(px(12.)).py(px(4.)));
+            .child({
+                let status_err = self.status.contains("失败") || self.status.contains("错误");
+                Label::new(self.status.clone()).text_xs()
+                    .text_color(if status_err { super::ui_style::error_c() } else { super::ui_style::muted_c() })
+                    .px(px(12.)).py(px(4.))
+            });
 
         let mut main = h_flex().id("logs-main").flex_1().min_h(px(0.)).gap_3().items_start();
         if self.sidebar_visible && !self.fullscreen { main = main.child(sidebar); }
@@ -1431,7 +2277,7 @@ impl Render for LogsView {
                 }
             }).collect();
             let type_desc = log_type_description(&self.form_log_type).to_string();
-            let dialog = card("logs-preset-form").w(px(680.)).flex().flex_col().gap_3().max_h(px(780.)).overflow_y_scrollbar()
+            let dialog = card("logs-preset-form").w(relative(0.94)).max_w(px(680.)).flex().flex_col().gap_3().max_h(relative(0.94)).overflow_y_scrollbar()
                 .child(h_flex().justify_between().items_center()
                     .child(Label::new(if self.editing_preset_id.is_some() { "编辑预设" } else { "新增预设" })
                         .text_xl().text_color(super::ui_style::text_c()).id("logs-preset-form-title"))
@@ -1476,7 +2322,7 @@ impl Render for LogsView {
             let dialog = super::ui_style::modal_card("logs-delete-confirm").w(px(400.))
                 .child(super::ui_style::modal_header(
                     h_flex().gap(px(8.)).items_center()
-                        .child(Label::new("⚠").text_sm().text_color(color(0xf59e0b)))
+                        .child(Label::new("⚠").text_sm().text_color(tone_c(0xf59e0b)))
                         .child(Label::new("确认删除").text_lg().text_color(super::ui_style::text_c()).id("logs-delete-title")),
                     super::ui_style::modal_close_btn("logs-delete-close")
                         .on_click(cx.listener(|v, _, _, cx| { v.confirm_delete = None; cx.notify(); })),
@@ -1491,6 +2337,314 @@ impl Render for LogsView {
                             .on_click(cx.listener(|v, _, _, cx| v.execute_delete(cx)))),
                 ));
             root = root.child(modal_overlay("logs-delete-overlay", dialog));
+        }
+
+        // ---------- 离线查看入口选择：实时日志 / 历史日志（居中 Modal） ----------
+        if self.offline_entry_open {
+            let preset_name = self.selected_preset().map(|p| p.name).unwrap_or_default();
+            let server_count = self.selected_preset().map(|p| p.server_ids.len()).unwrap_or(0);
+            let entry_btn = |id: &'static str, icon: &'static str, title: &'static str, sub: &'static str| {
+                div().id(id).flex_1().flex().flex_col().items_center().justify_center().gap_1().h(px(100.)).rounded(px(8.))
+                    .border_1().border_color(super::ui_style::primary_c()).bg(tinted(super::ui_style::primary_hex(), 0.06))
+                    .cursor_pointer().hover(|s| s.bg(tinted(super::ui_style::primary_hex(), 0.12)))
+                    .child(Label::new(icon).text_size(px(20.)).text_color(super::ui_style::primary_c()))
+                    .child(Label::new(title).text_sm().text_color(super::ui_style::text_c()))
+                    .child(Label::new(sub).text_xs().text_color(super::ui_style::muted_c()))
+            };
+            let dialog = card("logs-offline-entry").w(px(460.)).flex().flex_col().gap_3()
+                .child(h_flex().justify_between().items_center()
+                    .child(h_flex().gap_2().items_center()
+                        .child(Label::new("▤").text_size(px(18.)).text_color(super::ui_style::primary_c()))
+                        .child(Label::new("离线查看").text_lg().text_color(super::ui_style::text_c()).id("logs-offline-entry-title")))
+                    .child(Button::new("logs-offline-entry-close").ghost().xsmall().label("×").tooltip("关闭")
+                        .on_click(cx.listener(|v, _, _, cx| v.close_offline_entry(cx)))))
+                .child(Label::new("请选择日志类型：").text_sm().text_color(super::ui_style::muted_c()))
+                .child(h_flex().gap_3().items_start()
+                    .child(entry_btn("logs-offline-realtime", "⟳", "实时日志", "按预设路径下载当前文件")
+                        .on_click(cx.listener(|v, _, _, cx| v.start_offline_realtime(cx))))
+                    .child(entry_btn("logs-offline-history", "▤", "历史日志", "浏览服务器选择历史文件")
+                        .on_click(cx.listener(|v, _, _, cx| v.start_offline_history(cx)))))
+                .child(v_flex().gap_0p5().p_2().rounded(px(6.)).bg(super::ui_style::surface_alt_c())
+                    .child(Label::new(format!("预设：{}", preset_name)).text_xs().text_color(super::ui_style::muted_c()))
+                    .child(Label::new(format!("节点数：{}", server_count)).text_xs().text_color(super::ui_style::muted_c())));
+            root = root.child(modal_overlay("logs-offline-entry-overlay", dialog));
+        }
+
+        // ---------- 历史日志文件选择器（SFTP 浏览 + 多选） ----------
+        if self.picker_open {
+            let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
+            for (idx, e) in self.picker_entries.clone().into_iter().enumerate() {
+                if e.is_dir {
+                    let path_for_click = e.path.clone();
+                    rows.push(
+                        h_flex().id(ElementId::Name(format!("logs-picker-dir-{}", idx).into()))
+                            .w_full().gap_2().items_center().px(px(6.)).py(px(5.)).rounded(px(4.)).cursor_pointer()
+                            .hover(|s| s.bg(tinted(super::ui_style::primary_hex(), 0.08)))
+                            .on_click(cx.listener(move |v, _, _, cx| v.picker_enter_dir(path_for_click.clone(), cx)))
+                            .child(Label::new("▸").text_xs().text_color(tone_c(0xf59e0b)))
+                            .child(Label::new(format!("{}/", e.name)).text_xs().text_color(super::ui_style::text_c()).flex_1().whitespace_nowrap())
+                            .child(Label::new("-").text_xs().text_color(super::ui_style::muted_c()).w(px(80.)))
+                            .child(Label::new(format_remote_time(&e.modify_time)).text_xs().text_color(super::ui_style::muted_c()).w(px(150.)))
+                            .into_any_element()
+                    );
+                } else {
+                    let checked = self.picker_selected.iter().any(|f| f.path == e.path);
+                    let entry_for_click = e.clone();
+                    rows.push(
+                        h_flex().id(ElementId::Name(format!("logs-picker-file-{}", idx).into()))
+                            .w_full().gap_2().items_center().px(px(6.)).py(px(5.)).rounded(px(4.)).cursor_pointer()
+                            .when(checked, |r| r.bg(tinted(super::ui_style::primary_hex(), 0.12)))
+                            .hover(|s| s.bg(tinted(super::ui_style::primary_hex(), 0.08)))
+                            .on_click(cx.listener(move |v, _, _, cx| v.picker_toggle_select(entry_for_click.clone(), cx)))
+                            .child(Checkbox::new(ElementId::Name(format!("logs-picker-check-{}", idx).into())).checked(checked))
+                            .child(h_flex().gap_1().items_center().flex_1().min_w(px(0.))
+                                .child(Label::new(e.name.clone()).text_xs().text_color(super::ui_style::text_c()).whitespace_nowrap())
+                                .when(e.is_gz, |q| q.child(Label::new("gz").text_xs().text_color(super::ui_style::primary_c())
+                                    .px(px(4.)).rounded(px(3.)).bg(tinted(super::ui_style::primary_hex(), 0.12)))))
+                            .child(Label::new(super::sftp_helper::format_size(e.size)).text_xs()
+                                .text_color(super::ui_style::muted_c()).w(px(80.)))
+                            .child(Label::new(format_remote_time(&e.modify_time)).text_xs()
+                                .text_color(super::ui_style::muted_c()).w(px(150.)))
+                            .into_any_element()
+                    );
+                }
+            }
+            let picker_content: gpui_kit::AnyElement = if self.picker_loading {
+                v_flex().id("logs-picker-loading").flex_1().items_center().justify_center()
+                    .child(Label::new("加载中...").text_sm().text_color(super::ui_style::muted_c()))
+                    .into_any_element()
+            } else if let Some(err) = self.picker_error.clone() {
+                v_flex().id("logs-picker-error").flex_1().items_center().justify_center().p_4()
+                    .child(Label::new(format!("⚠ {}", err)).text_sm().text_color(super::ui_style::error_c())
+                        .id("logs-picker-error-text"))
+                    .into_any_element()
+            } else if rows.is_empty() {
+                v_flex().id("logs-picker-empty").flex_1().items_center().justify_center()
+                    .child(Label::new("目录为空").text_sm().text_color(super::ui_style::code_muted_c()))
+                    .into_any_element()
+            } else {
+                v_flex().id("logs-picker-rows").flex_1().min_h(px(0.)).flex().flex_col().gap_0p5().p_2()
+                    .children(rows).into_any_element()
+            };
+            let mut footer = v_flex().gap_1().px(px(16.)).py(px(8.)).border_t_1().border_color(super::ui_style::border_c())
+                .bg(super::ui_style::surface_alt_c());
+            if !self.picker_selected.is_empty() {
+                let mut chips = h_flex().gap_1().flex_wrap();
+                for (i, f) in self.picker_selected.clone().into_iter().enumerate() {
+                    let f_click = f.clone();
+                    chips = chips.child(secondary_btn(ElementId::Name(format!("logs-picker-sel-{}", i).into())).xsmall()
+                        .label(format!("{} ×", f.name))
+                        .on_click(cx.listener(move |v, _, _, cx| v.picker_toggle_select(f_click.clone(), cx))));
+                }
+                footer = footer.child(chips);
+            }
+            footer = footer.child(h_flex().justify_between().items_center()
+                .child(Label::new("所选文件将从所有服务器节点下载（.gz 自动解压）").text_xs().text_color(super::ui_style::muted_c()))
+                .child(h_flex().gap_2().items_center()
+                    .child(secondary_btn("logs-picker-cancel").label("取消")
+                        .on_click(cx.listener(|v, _, _, cx| v.picker_cancel(cx))))
+                    .child(primary_btn("logs-picker-confirm").label(format!("下载并查看 ({})", self.picker_selected.len()))
+                        .on_click(cx.listener(|v, _, _, cx| v.picker_confirm(cx))))));
+            let dialog = super::ui_style::modal_card("logs-offline-picker").w(relative(0.95)).max_w(px(1000.)).h(relative(0.90)).max_h(px(620.)).flex().flex_col()
+                .child(h_flex().gap_2().items_center().px(px(16.)).py(px(10.)).border_b_1().border_color(super::ui_style::border_c())
+                    .child(Label::new("▤").text_sm().text_color(super::ui_style::primary_c()))
+                    .child(Label::new("选择历史日志文件").text_sm().text_color(super::ui_style::text_c()).id("logs-picker-title"))
+                    .child(secondary_btn("logs-picker-up").xsmall().label("↑ 上一级")
+                        .on_click(cx.listener(|v, _, _, cx| v.picker_go_up(cx))))
+                    .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.picker_path_input).w_full()))
+                    .child(primary_btn("logs-picker-goto").xsmall().label("前往")
+                        .on_click(cx.listener(|v, _, _, cx| v.picker_goto(cx))))
+                    .child(Button::new("logs-picker-close").ghost().xsmall().label("×").tooltip("关闭")
+                        .on_click(cx.listener(|v, _, _, cx| v.picker_cancel(cx)))))
+                .child(h_flex().justify_between().items_center().px(px(16.)).py(px(5.))
+                    .border_b_1().border_color(super::ui_style::border_c()).bg(super::ui_style::surface_alt_c())
+                    .child(Label::new(format!("当前目录：{}", self.picker_current_path)).text_xs()
+                        .text_color(super::ui_style::code_muted_c()).flex_1().whitespace_nowrap())
+                    .child(Label::new(if self.picker_selected.is_empty() { String::new() } else { format!("已选 {} 个文件", self.picker_selected.len()) })
+                        .text_xs().text_color(super::ui_style::primary_c())))
+                .child(picker_content)
+                .child(footer);
+            root = root.child(modal_overlay("logs-picker-overlay", dialog));
+        }
+
+        // ---------- 离线日志查看器（多节点会话切换 + 虚拟滚动 + 全文复制/搜索/跳行） ----------
+        if self.offline_viewer_open {
+            let active = self.offline_sessions.get(self.offline_active).cloned();
+            let match_count = active.as_ref().map(|s| s.search_matches.len()).unwrap_or(0);
+            let match_pos = active.as_ref().map(|s| if s.search_matches.is_empty() { 0 } else { s.current_match.min(s.search_matches.len() - 1) + 1 }).unwrap_or(0);
+            let title = active.as_ref().map(|s| format!("{} · {}", s.server_name, s.file_name)).unwrap_or_else(|| "离线日志".into());
+            let header = h_flex().id("logs-offline-header").gap_2().items_center().flex_wrap()
+                .px(px(16.)).py(px(10.)).border_b_1().border_color(super::ui_style::border_c()).bg(super::ui_style::card_bg())
+                .child(h_flex().gap_2().items_center().flex_1().min_w(px(160.))
+                    .child(Label::new("▤").text_sm().text_color(super::ui_style::primary_c()))
+                    .child(Label::new(title).text_sm().text_color(super::ui_style::text_c()).whitespace_nowrap()
+                        .overflow_hidden().id("logs-offline-title")))
+                .child(Input::new(&self.offline_search_input).w(px(230.)))
+                .child(primary_btn("logs-offline-search").xsmall().label("搜索")
+                    .on_click(cx.listener(|v, _, _, cx| v.offline_search(cx))))
+                .child(Button::new("logs-offline-prev").ghost().xsmall().label("▲").tooltip("上一个匹配")
+                    .on_click(cx.listener(|v, _, _, cx| v.offline_prev_match(cx))))
+                .child(Label::new(format!("{}/{}", match_pos, match_count)).text_xs()
+                    .text_color(super::ui_style::muted_c()).id("logs-offline-match-pos"))
+                .child(Button::new("logs-offline-next").ghost().xsmall().label("▼").tooltip("下一个匹配")
+                    .on_click(cx.listener(|v, _, _, cx| v.offline_next_match(cx))))
+                .child(Input::new(&self.offline_jump_input).w(px(64.)))
+                .child(secondary_btn("logs-offline-jump").xsmall().label("跳转")
+                    .on_click(cx.listener(|v, _, _, cx| v.offline_jump(cx))))
+                .child(secondary_btn("logs-offline-copy").xsmall()
+                    .label(if self.offline_copying { "复制中..." } else { "复制全部" })
+                    .on_click(cx.listener(|v, _, _, cx| v.copy_offline_all(cx))))
+                .child(secondary_btn("logs-offline-close").xsmall().label("关闭")
+                    .on_click(cx.listener(|v, _, _, cx| v.close_offline_viewer(cx))));
+
+            let mut dialog = super::ui_style::modal_card("logs-offline-viewer").w(relative(0.96)).max_w(px(1180.)).h(relative(0.94)).max_h(px(720.)).flex().flex_col()
+                .child(header);
+            if self.offline_sessions.len() > 1 {
+                let mut tabs = h_flex().id("logs-offline-tabs").gap_1().items_center().flex_wrap()
+                    .px(px(16.)).py(px(6.)).border_b_1().border_color(super::ui_style::border_c())
+                    .bg(super::ui_style::surface_alt_c());
+                for (idx, s) in self.offline_sessions.clone().into_iter().enumerate() {
+                    let mark = match s.status { OfflineStatus::Done => "", OfflineStatus::Failed => " ⚠", _ => " ⏳" };
+                    let cnt = if s.loaded { format!(" ({})", s.lines.len()) } else { String::new() };
+                    let label = format!("{} · {}{}{}", s.server_name, s.file_name, cnt, mark);
+                    tabs = tabs.child(chip_btn(ElementId::Name(format!("logs-offline-tab-{}", idx).into()), label, idx == self.offline_active)
+                        .xsmall().on_click(cx.listener(move |v, _, _, cx| v.switch_offline_session(idx, cx))));
+                }
+                dialog = dialog.child(tabs);
+            }
+            if self.offline_pending > 0 {
+                let done_count = self.offline_sessions.iter().filter(|s| s.status == OfflineStatus::Done).count();
+                dialog = dialog.child(h_flex().id("logs-offline-pending").gap_2().items_center()
+                    .px(px(16.)).py(px(4.)).border_b_1().border_color(super::ui_style::border_c())
+                    .bg(super::ui_style::surface_alt_c())
+                    .child(Label::new(format!("正在下载剩余节点... {}/{} 完成", done_count, self.offline_sessions.len()))
+                        .text_xs().text_color(tone_c(0xf59e0b))));
+            }
+
+            let mut body = div().id("logs-offline-body").relative().flex_1().min_h(px(0.)).w_full().flex().flex_col()
+                .overflow_hidden().bg(super::ui_style::surface_alt_c());
+            if let Some(err) = self.offline_error.clone() {
+                body = body.child(v_flex().id("logs-offline-error").flex_1().gap_2().items_center().justify_center().p_4()
+                    .child(Label::new("⚠").text_size(px(28.)).text_color(super::ui_style::error_c()))
+                    .child(Label::new(err).text_sm().text_color(super::ui_style::error_c()).id("logs-offline-error-text")));
+            } else if let Some(s) = active.clone() {
+                if s.loaded {
+                    if s.lines.is_empty() {
+                        body = body.child(v_flex().id("logs-offline-empty").flex_1().items_center().justify_center()
+                            .child(Label::new("日志为空").text_sm().text_color(super::ui_style::code_muted_c())));
+                    } else {
+                        if self.offline_list_count != s.lines.len() {
+                            self.offline_list_count = s.lines.len();
+                            self.offline_item_sizes = fixed_row_sizes(s.lines.len(), OFFLINE_ROW_HEIGHT);
+                        }
+                        let item_sizes = self.offline_item_sizes.clone();
+                        let handle_clone = self.offline_scroll.clone();
+                        let lines_snap = s.lines.clone();
+                        let kw_snap = self.offline_keyword.clone();
+                        let current_match_line = if s.search_matches.is_empty() { None } else {
+                            s.search_matches.get(s.current_match.min(s.search_matches.len() - 1)).copied()
+                        };
+                        let jump_line = self.offline_jump_line;
+                        let vlist = v_virtual_list(cx.entity(), "logs-offline-virtual-list", item_sizes, move |view, range, window, cx| {
+                            if view.offline_rendered_range.as_ref() != Some(&range) {
+                                view.offline_rendered_range = Some(range.clone());
+                                let entity_id = cx.entity().entity_id();
+                                window.on_next_frame(move |_, cx| cx.notify(entity_id));
+                            }
+                            let mut out: Vec<gpui_kit::AnyElement> = Vec::with_capacity(range.len());
+                            for i in range {
+                                let Some(text) = lines_snap.get(i) else { continue; };
+                                let is_current = current_match_line == Some(i);
+                                let is_jump = jump_line == Some(i);
+                                let mut row = h_flex().id(ElementId::Name(format!("logs-offline-line-{}", i).into()))
+                                    .h(px(OFFLINE_ROW_HEIGHT)).w_full().flex_shrink_0().gap_2().items_center().px(px(4.))
+                                    .overflow_hidden()
+                                    .when(is_current, |r| r.bg(tinted(super::ui_style::primary_hex(), 0.14))
+                                        .border_l_4().border_color(super::ui_style::primary_c()))
+                                    .when(is_jump && !is_current, |r| r.bg(tinted(theme_tone(0xf59e0b), 0.12))
+                                        .border_l_4().border_color(tone_c(0xf59e0b)));
+                                row = row.child(Label::new((i + 1).to_string()).text_xs()
+                                    .text_color(super::ui_style::code_muted_c()).w(px(52.)).whitespace_nowrap());
+                                let segs = styled_segments(text, &kw_snap);
+                                row = row.child(h_flex().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().gap_0()
+                                    .children(segs.into_iter().enumerate().map(move |(si, seg)| {
+                                        Label::new(seg.text).text_xs().text_color(tone_c(seg.color)).whitespace_nowrap()
+                                            .id(ElementId::Name(format!("logs-offline-seg-{}-{}", i, si).into()))
+                                    })));
+                                out.push(row.into_any_element());
+                            }
+                            out
+                        }).track_scroll(&handle_clone);
+                        body = body.child(div().id("logs-offline-virtual-wrap").relative().flex_1().min_h(px(0.))
+                            .w_full().overflow_hidden().child(vlist)
+                            .child(Scrollbar::vertical(&handle_clone).viewport_from_layout()));
+                    }
+                } else if s.status == OfflineStatus::Failed {
+                    body = body.child(v_flex().id("logs-offline-session-error").flex_1().gap_2().items_center().justify_center().p_4()
+                        .child(Label::new(format!("该节点下载失败：{}", s.error)).text_sm()
+                            .text_color(super::ui_style::error_c()).id("logs-offline-session-error-text")));
+                } else {
+                    let mut panel = v_flex().id("logs-offline-loading").flex_1().gap_3().items_center().justify_center().p_4()
+                        .child(Label::new("正在下载日志文件...").text_sm().text_color(super::ui_style::muted_c()));
+                    let mut list = v_flex().id("logs-offline-progress").w_full().max_w(px(640.)).gap_1();
+                    for (i, ss) in self.offline_sessions.iter().enumerate() {
+                        let (st, col) = match ss.status {
+                            OfflineStatus::Done => (format!("完成 ({})", super::sftp_helper::format_size(ss.bytes)), tone_c(0x22c55e)),
+                            OfflineStatus::Failed => (format!("失败: {}", ss.error), super::ui_style::error_c()),
+                            _ => ("下载中…".to_string(), tone_c(0xf59e0b)),
+                        };
+                        list = list.child(h_flex().id(ElementId::Name(format!("logs-offline-progress-row-{}", i).into()))
+                            .gap_2().items_center().px(px(8.)).py(px(4.)).rounded(px(4.))
+                            .bg(super::ui_style::card_bg()).border_1().border_color(super::ui_style::border_c())
+                            .child(Label::new(format!("{} · {}", ss.server_name, ss.file_name)).text_xs()
+                                .text_color(super::ui_style::text_c()).flex_1().whitespace_nowrap())
+                            .child(Label::new(st).text_xs().text_color(col)));
+                    }
+                    panel = panel.child(list);
+                    body = body.child(panel);
+                }
+            } else {
+                body = body.child(v_flex().id("logs-offline-idle").flex_1().items_center().justify_center()
+                    .child(Label::new("暂无离线日志会话").text_sm().text_color(super::ui_style::code_muted_c())));
+            }
+            dialog = dialog.child(body);
+
+            let mut footer_left = v_flex().gap_0p5().flex_1().min_w(px(0.));
+            if let Some(s) = &active {
+                footer_left = footer_left
+                    .child(Label::new(format!("{} · {}", s.server_name, s.file_name)).text_xs()
+                        .text_color(super::ui_style::text_c()).whitespace_nowrap())
+                    .child(Label::new(s.local_path.clone()).text_xs()
+                        .text_color(super::ui_style::code_muted_c()).whitespace_nowrap());
+            }
+            if !self.offline_status.is_empty() {
+                let is_err = self.offline_status.contains("失败") || self.offline_status.contains("无效")
+                    || self.offline_status.contains("错误");
+                footer_left = footer_left.child(Label::new(self.offline_status.clone()).text_xs()
+                    .text_color(if is_err { super::ui_style::error_c() } else { super::ui_style::muted_c() })
+                    .id("logs-offline-status"));
+            }
+            let rendered = self.offline_rendered_range.as_ref().map(|r| r.len()).unwrap_or(0);
+            let footer_info = match &active {
+                Some(s) if s.loaded => {
+                    let mut t = format!("{} 行", s.lines.len());
+                    if !s.search_matches.is_empty() {
+                        t.push_str(&format!(" · {} 个匹配", s.search_matches.len()));
+                    }
+                    if !s.lines.is_empty() {
+                        t.push_str(&format!(" · 视口渲染 {} 行", rendered));
+                    }
+                    t
+                }
+                _ => String::new(),
+            };
+            dialog = dialog.child(h_flex().id("logs-offline-footer").justify_between().items_center().gap_3()
+                .px(px(16.)).py(px(6.)).border_t_1().border_color(super::ui_style::border_c())
+                .bg(super::ui_style::card_bg())
+                .child(footer_left)
+                .child(Label::new(footer_info).text_xs().text_color(super::ui_style::muted_c())
+                    .whitespace_nowrap().id("logs-offline-info")));
+            root = root.child(modal_overlay("logs-offline-overlay", dialog));
         }
         root
     }
@@ -1660,5 +2814,85 @@ mod tests {
         let list = core.get_log_presets().await.unwrap();
         assert!(!list.as_array().unwrap().iter().any(|p| p["id"].as_str() == Some(id.as_str())));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_cache_paths_stay_inside_isolated_home_and_sanitize_traversal() {
+        let home = "/tmp/lite-G07-logs/home";
+        let base = offline_cache_dir_from_home(home);
+        assert_eq!(base, PathBuf::from("/tmp/lite-G07-logs/home/.supertool/logs"));
+        let p = build_offline_local_path(home, "../evil", "20270101-120000", "../../etc/passwd", 0);
+        assert!(p.starts_with(&base), "缓存路径必须位于 HOME/.supertool/logs 内: {}", p.display());
+        assert!(!p.components().any(|c| matches!(c, std::path::Component::ParentDir)), "不应出现 .. 父目录组件: {}", p.display());
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.contains("evil") && name.contains(".._.._etc_passwd"), "分隔符应被清洗: {}", name);
+        assert_eq!(sanitize_cache_part(".."), "log");
+        assert_eq!(sanitize_cache_part("a/b\\c"), "a_b_c");
+        assert_eq!(offline_file_basename("/var/log/app/api.log"), "api.log");
+        assert_eq!(offline_file_basename("~/logs/a.log"), "a.log");
+        assert_eq!(offline_file_basename("/"), "log.txt");
+        assert_eq!(offline_file_basename(""), "log.txt");
+        assert_eq!(offline_parent_dir("/var/log/app/api.log"), "/var/log/app");
+        assert_eq!(offline_parent_dir("api.log"), "/");
+        assert_eq!(offline_parent_dir("/"), "/");
+    }
+
+    #[test]
+    fn offline_remote_entries_sort_gz_and_reject_dot_names() {
+        let v = json!({
+            "success": true,
+            "files": [
+                {"name": "z.log", "type": "file", "size": 120, "modifyTime": "2027-01-01T12:00:00+08:00"},
+                {"name": "dir1", "type": "directory", "size": 0, "modifyTime": "2027-01-01T12:00:00+08:00"},
+                {"name": "a.log.gz", "type": "file", "size": 2048, "modifyTime": ""},
+                {"name": ".", "type": "directory", "size": 0},
+                {"name": "..", "type": "directory", "size": 0}
+            ]
+        });
+        let files = parse_remote_log_files(&v, "/var/log/app").unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["dir1", "a.log.gz", "z.log"]);
+        assert!(files[0].is_dir);
+        assert_eq!(files[0].path, "/var/log/app/dir1");
+        assert!(files[1].is_gz);
+        assert_eq!(files[1].path, "/var/log/app/a.log.gz");
+        assert_eq!(files[2].size, 120);
+        assert!(parse_remote_log_files(&json!({}), "/").is_err());
+        assert_eq!(format_remote_time(""), "-");
+        assert_eq!(format_remote_time("not-a-time"), "not-a-time");
+    }
+
+    #[test]
+    fn offline_search_jump_and_virtual_row_sizes() {
+        let lines: Vec<String> = (1..=1000).map(|i| format!("line {} ERROR item {}", i, i)).collect();
+        let m = offline_matches(&lines, "error");
+        assert_eq!(m.len(), 1000);
+        assert_eq!(m[0], 0);
+        assert_eq!(m[999], 999);
+        assert!(offline_matches(&lines, "").is_empty());
+        assert!(offline_matches(&lines, "NOT-PRESENT").is_empty());
+        assert_eq!(parse_line_jump("1", 1000), Some(0));
+        assert_eq!(parse_line_jump("1000", 1000), Some(999));
+        assert_eq!(parse_line_jump("0", 1000), None);
+        assert_eq!(parse_line_jump("1001", 1000), None);
+        assert_eq!(parse_line_jump("abc", 1000), None);
+        assert_eq!(parse_line_jump("10", 0), None);
+        let sizes = fixed_row_sizes(1000, OFFLINE_ROW_HEIGHT);
+        assert_eq!(sizes.len(), 1000);
+        assert!(sizes.iter().all(|s| s.height == px(OFFLINE_ROW_HEIGHT)), "所有行固定同高，虚拟列表垫高与实际逐行高度一致，不会触底回弹");
+        assert_eq!(LOG_ROW_HEIGHT, 22.0);
+        assert_eq!(OFFLINE_ROW_HEIGHT, 20.0);
+    }
+
+    #[test]
+    fn light_theme_tone_maps_semantic_colors_to_high_contrast() {
+        // 纯规则函数不依赖全局主题态：浅色映射高对比深色，深色保持原亮色。
+        assert_eq!(theme_tone_for(true, 0xdce3ec), 0x1e293b);
+        assert_eq!(theme_tone_for(true, 0xf87171), 0xdc2626);
+        assert_eq!(theme_tone_for(true, 0x5fc8f5), 0x0369a1);
+        assert_eq!(theme_tone_for(true, 0x22c55e), 0x047857);
+        assert_eq!(theme_tone_for(true, 0xfde047), 0x92400e);
+        assert_eq!(theme_tone_for(false, 0xdce3ec), 0xdce3ec);
+        assert_eq!(theme_tone_for(false, 0xf87171), 0xf87171);
     }
 }

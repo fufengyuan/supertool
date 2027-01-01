@@ -28,11 +28,8 @@ const SNIPPETS: [(&str, &str); 6] = [
 impl TerminalView {
     pub fn set_input(&self, input: &Option<gpui_kit::Entity<InputState>>, value: &str, cx: &mut Context<Self>) {
         let Some(input) = input.as_ref() else { return };
-        let input = input.clone();
-        let value = value.to_string();
-        let _ = self.window.update(cx, |_, window, cx| {
-            input.update(cx, |state, cx| state.set_value(value, window, cx));
-        });
+        self.pending_inputs.borrow_mut().push((input.clone(), value.to_string()));
+        cx.notify();
     }
 
     pub fn send_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
@@ -180,8 +177,64 @@ impl TerminalView {
         );
     }
 
+    pub fn pick_sftp_upload(&mut self, cx: &mut Context<Self>) {
+        let existing = self.sftp_upload_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        self.picker_for_dir = false;
+        self.picker.open("选择本地上传文件", false, &[], &existing);
+        cx.notify();
+    }
+
+    pub fn pick_sftp_upload_dir(&mut self, cx: &mut Context<Self>) {
+        let existing = self.sftp_upload_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        self.picker_for_dir = true;
+        self.picker.open("选择要上传的本地目录（自动打包传输并解压）", true, &[], &existing);
+        cx.notify();
+    }
+
+    pub fn sftp_upload_folder(&mut self, local_dir: String, cx: &mut Context<Self>) {
+        let local = local_dir.trim().to_string();
+        if local.is_empty() || !std::path::Path::new(&local).is_dir() {
+            self.sftp_status = format!("上传失败：不是有效目录 {}", local);
+            cx.notify();
+            return;
+        }
+        let folder = std::path::Path::new(&local)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "upload".into());
+        let remote = if self.sftp_dir == "/" {
+            format!("/{}", folder)
+        } else {
+            format!("{}/{}", self.sftp_dir.trim_end_matches('/'), folder)
+        };
+        let remote_msg = remote.clone();
+        self.sftp_status = format!("正在打包并上传目录 {} → {} …", local, remote);
+        cx.notify();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        let lite_sid = self.sftp_lite_id.clone();
+        bridge.request(
+            cx,
+            move |core| async move { core.sftp_upload_dir_as_zip(&lite_sid, &local, &remote).await },
+            move |result, app| {
+                handle.update(app, |this, cx| {
+                    this.sftp_status = match result {
+                        Ok(_) => format!("文件夹上传成功: {} → {}", folder, remote_msg),
+                        Err(e) => format!("文件夹上传失败: {}", e),
+                    };
+                    cx.notify();
+                    this.sftp_list(cx);
+                });
+            },
+        );
+    }
+
     pub fn sftp_upload(&mut self, cx: &mut Context<Self>) {
         let local = self.sftp_upload_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        self.sftp_upload_local(local, cx);
+    }
+
+    pub fn sftp_upload_local(&mut self, local: String, cx: &mut Context<Self>) {
         let local = local.trim().to_string();
         if local.is_empty() {
             return;
@@ -451,7 +504,19 @@ impl TerminalView {
                                         .label("刷新")
                                         .on_click(cx.listener(|view, _, _, cx| view.sftp_list(cx))),
                                 )
-                                .child(Input::new(self.sftp_upload_input.as_ref().expect("init in render")).w(px(280.)))
+                                .child(Input::new(self.sftp_upload_input.as_ref().expect("init in render")).w(px(220.)))
+                                .child(
+                                    Button::new("sftp-pick-upload")
+                                        .xsmall()
+                                        .label("选择文件…")
+                                        .on_click(cx.listener(|view, _, _, cx| view.pick_sftp_upload(cx))),
+                                )
+                                .child(
+                                    Button::new("sftp-pick-dir")
+                                        .xsmall()
+                                        .label("选择目录…")
+                                        .on_click(cx.listener(|view, _, _, cx| view.pick_sftp_upload_dir(cx))),
+                                )
                                 .child(
                                     Button::new("sftp-upload")
                                         .xsmall()
@@ -544,6 +609,25 @@ mod tests {
         for (_, cmd) in SNIPPETS {
             let filled = snippet_bytes(cmd);
             assert!(!filled.contains('\r') && !filled.contains('\n'));
+        }
+    }
+}
+
+
+impl super::file_picker::FilePickerHost for TerminalView {
+    fn picker_mut(&mut self) -> &mut super::file_picker::FilePickerState {
+        &mut self.picker
+    }
+
+    fn apply_file_picked(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let p = path.to_string_lossy().to_string();
+        if self.picker_for_dir {
+            self.picker_for_dir = false;
+            self.set_input(&self.sftp_upload_input, &p, cx);
+            self.sftp_upload_folder(p, cx);
+        } else {
+            self.set_input(&self.sftp_upload_input, &p, cx);
+            self.sftp_upload_local(p, cx);
         }
     }
 }

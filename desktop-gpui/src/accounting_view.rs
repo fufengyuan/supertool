@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::bridge::CoreBridge;
+use super::file_picker::{render_file_picker, FilePickerHost, FilePickerState};
 use super::dropdown::{Dropdown, on_select_confirm};
 use super::ui_style::{card, color, danger_btn, modal_overlay, primary_btn, secondary_btn, tinted};
 use super::w6_state::{
@@ -35,6 +36,22 @@ const SUCCESS: u32 = 0x10b981;
 const DANGER: u32 = 0xf87171;
 const WARNING: u32 = 0xf59e0b;
 const PRIMARY: u32 = 0x5fc8f5;
+
+/// 语义色随主题适配：浅色主题改用高对比的深色前景，避免亮色文字在白底上发灰。
+fn tone(hex: u32) -> gpui_kit::Hsla {
+    if super::ui_style::is_light_mode() {
+        match hex {
+            SUCCESS => super::ui_style::color(0x047857),
+            DANGER => super::ui_style::color(0xdc2626),
+            WARNING => super::ui_style::color(0xb45309),
+            PRIMARY => super::ui_style::color(0x0369a1),
+            super::ui_style::MUTED => super::ui_style::muted_c(),
+            other => super::ui_style::color(other),
+        }
+    } else {
+        color(hex)
+    }
+}
 
 #[derive(Clone)]
 enum FormAttachment {
@@ -145,9 +162,9 @@ fn kpi_card(id: &'static str, label: &str, value: String, col: u32, sub: Option<
         .border_color(super::ui_style::border_c())
         .bg(super::ui_style::card_bg())
         .child(Label::new(label.to_string()).text_xs().text_color(super::ui_style::muted_c()))
-        .child(Label::new(value).text_xl().text_color(color(col)).font_bold());
+        .child(Label::new(value).text_xl().text_color(tone(col)).font_bold());
     if let Some((text, sc)) = sub {
-        c = c.child(Label::new(text).text_xs().text_color(color(sc)));
+        c = c.child(Label::new(text).text_xs().text_color(tone(sc)));
     }
     c.into_any_element()
 }
@@ -250,6 +267,7 @@ pub struct AccountingView {
     needs_dropdown_sync: bool,
     pending_inputs: Vec<(gpui_kit::Entity<InputState>, String)>,
     records_gen: u64,
+    picker: FilePickerState,
 }
 
 impl AccountingView {
@@ -376,6 +394,7 @@ impl AccountingView {
             needs_dropdown_sync: true,
             pending_inputs: Vec::new(),
             records_gen: 0,
+            picker: FilePickerState::new("acc-fp"),
         };
 
         // 筛选输入（防抖由 records_gen 保证最后一次生效）
@@ -840,18 +859,8 @@ impl AccountingView {
     }
 
     pub fn pick_attachments(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("选择凭证附件".into()),
-        });
-        let handle = cx.entity().clone();
-        cx.spawn(async move |_this, app| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = handle.update(app, |v, cx| v.add_attachment_paths(paths, cx));
-            }
-        }).detach();
+        self.picker.open("选择凭证附件", false, &["jpg", "jpeg", "png", "gif", "webp", "pdf"], "");
+        cx.notify();
     }
 
     fn remove_attachment(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -1420,7 +1429,7 @@ impl Render for AccountingView {
                     .child(Label::new("统计周期").text_xs().text_color(super::ui_style::muted_c()))
                     .child(
                         h_flex().gap_1().items_center().flex_wrap()
-                            .child(self.d_period.element("acc-d-period", 104.))
+                            .child(div().w(px(104.)).flex_shrink_0().child(self.d_period.element("acc-d-period", 104.)))
                             .when(self.period == "custom", |p| {
                                 p.child(Input::new(&self.f_custom_start).id("acc-custom-start").w(px(92.)))
                                  .child(Label::new("至").text_xs().text_color(super::ui_style::muted_c()))
@@ -1459,10 +1468,10 @@ impl Render for AccountingView {
             None
         } else {
             Some(
-                card("acc-budget-alerts").flex().flex_col().gap_2().flex_shrink_0().border_color(color(WARNING))
+                card("acc-budget-alerts").flex().flex_col().gap_2().flex_shrink_0().border_color(tone(WARNING))
                     .child(
                         h_flex().justify_between().items_center()
-                            .child(Label::new("⚠ 预算预警").text_xs().text_color(color(WARNING)).font_semibold())
+                            .child(Label::new("⚠ 预算预警").text_xs().text_color(tone(WARNING)).font_semibold())
                             .child(
                                 Button::new("acc-budget-alerts-refresh").ghost().xsmall().label("刷新")
                                     .on_click(cx.listener(|v, _, _, cx| v.reload_budgets(cx))),
@@ -1484,9 +1493,9 @@ impl Render for AccountingView {
                                 .child(div().w(px(78.)).flex_shrink_0().child(Label::new(truncate_name(&alert.category, 8)).text_xs().text_color(super::ui_style::text_c())))
                                 .child(
                                     div().flex_1().h(px(8.)).rounded(px(4.)).bg(tinted(0x8b99ad, 0.18)).overflow_hidden()
-                                        .child(div().h_full().w(relative(pct)).rounded(px(4.)).bg(color(col))),
+                                        .child(div().h_full().w(relative(pct)).rounded(px(4.)).bg(tone(col))),
                                 )
-                                .child(div().w(px(42.)).flex_shrink_0().flex().justify_end().child(Label::new(format!("{}%", alert.percent_round())).text_xs().text_color(color(col)).font_semibold()))
+                                .child(div().w(px(42.)).flex_shrink_0().flex().justify_end().child(Label::new(format!("{}%", alert.percent_round())).text_xs().text_color(tone(col)).font_semibold()))
                                 .child(div().w(px(130.)).flex_shrink_0().flex().justify_end().child(Label::new(format!("¥{} / ¥{}", format_money(alert.spent), format_money(alert.budget))).text_xs().text_color(super::ui_style::muted_c())))
                         })),
                     ).into_any_element(),
@@ -1568,7 +1577,7 @@ impl Render for AccountingView {
                                                 if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
                                             }
                                             if let Ok(path) = pb.build() {
-                                                window.paint_path(path, color(col));
+                                                window.paint_path(path, tone(col));
                                             }
                                         }
                                     }
@@ -1581,7 +1590,7 @@ impl Render for AccountingView {
                                                 origin: point(px(ox + x - 3.0), px(oy + y - 3.0)),
                                                 size: size(px(6.), px(6.)),
                                             };
-                                            window.paint_quad(fill(b, color(col)).corner_radii(px(3.)));
+                                            window.paint_quad(fill(b, tone(col)).corner_radii(px(3.)));
                                         }
                                     }
                                 },
@@ -1612,10 +1621,10 @@ impl Render for AccountingView {
                 );
             let legend = h_flex().justify_center().gap_4().pt_1()
                 .child(h_flex().gap_1().items_center()
-                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(color(SUCCESS)))
+                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(tone(SUCCESS)))
                     .child(Label::new("收入").text_xs().text_color(super::ui_style::muted_c())))
                 .child(h_flex().gap_1().items_center()
-                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(color(DANGER)))
+                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(tone(DANGER)))
                     .child(Label::new("支出").text_xs().text_color(super::ui_style::muted_c())))
                 .child(h_flex().gap_1().items_center()
                     .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(tinted(DANGER, 0.3)))
@@ -1718,7 +1727,7 @@ impl Render for AccountingView {
                     let thumb = if att.is_image() && !att.path.is_empty() {
                         thumb.child(img(PathBuf::from(&att.path)).w(px(22.)).h(px(22.)).object_fit(ObjectFit::Cover))
                     } else {
-                        thumb.child(Label::new("PDF").text_xs().text_color(color(DANGER)))
+                        thumb.child(Label::new("PDF").text_xs().text_color(tone(DANGER)))
                     };
                     att_cell = att_cell.child(thumb);
                 }
@@ -1737,16 +1746,16 @@ impl Render for AccountingView {
                     .on_click(cx.listener(move |v, _, _, cx| v.open_form(Some(edit_row.clone()), cx))));
             if r.can_approve() {
                 actions = actions
-                    .child(Button::new(ElementId::Name(format!("acc-approve-{}", i).into())).ghost().xsmall().label("✓").text_color(color(SUCCESS))
+                    .child(Button::new(ElementId::Name(format!("acc-approve-{}", i).into())).ghost().xsmall().label("✓").text_color(tone(SUCCESS))
                         .on_click(cx.listener(move |v, _, _, cx| v.approve_record(approve_id.clone(), "approved", cx))))
-                    .child(Button::new(ElementId::Name(format!("acc-reject-{}", i).into())).ghost().xsmall().label("✕").text_color(color(DANGER))
+                    .child(Button::new(ElementId::Name(format!("acc-reject-{}", i).into())).ghost().xsmall().label("✕").text_color(tone(DANGER))
                         .on_click(cx.listener(move |v, _, _, cx| v.approve_record(reject_id.clone(), "rejected", cx))));
             }
             if r.can_reimburse() {
-                actions = actions.child(Button::new(ElementId::Name(format!("acc-reimburse-{}", i).into())).ghost().xsmall().label("¥").text_color(color(PRIMARY))
+                actions = actions.child(Button::new(ElementId::Name(format!("acc-reimburse-{}", i).into())).ghost().xsmall().label("¥").text_color(tone(PRIMARY))
                     .on_click(cx.listener(move |v, _, _, cx| v.approve_record(reimburse_id.clone(), "reimbursed", cx))));
             }
-            actions = actions.child(Button::new(ElementId::Name(format!("acc-del-{}", i).into())).ghost().xsmall().label("×").text_color(color(DANGER))
+            actions = actions.child(Button::new(ElementId::Name(format!("acc-del-{}", i).into())).ghost().xsmall().label("×").text_color(tone(DANGER))
                 .on_click(cx.listener(move |v, _, _, cx| v.request_delete_record(&del_row, cx))));
 
             let row_el = h_flex()
@@ -1760,17 +1769,17 @@ impl Render for AccountingView {
                 .child(cell(56., Label::new(if r.voucher_number.is_empty() { "—".to_string() } else { truncate_name(&r.voucher_number, 6) }).text_xs().text_color(super::ui_style::muted_c()).into_any_element()))
                 .child(cell(68., Label::new(format_date(&r.date)).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(82., att_cell.into_any_element()))
-                .child(cell(38., div().px(px(4.)).py(px(1.)).rounded(px(8.)).bg(tinted(type_col, 0.15)).child(Label::new(kind_label(&r.kind)).text_xs().text_color(color(type_col))).into_any_element()))
+                .child(cell(38., div().px(px(4.)).py(px(1.)).rounded(px(8.)).bg(tinted(type_col, 0.15)).child(Label::new(kind_label(&r.kind)).text_xs().text_color(tone(type_col))).into_any_element()))
                 .child(cell(54., Label::new(if r.category.is_empty() { "—".into() } else { truncate_name(&r.category, 4) }).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(58., Label::new(if r.entity.is_empty() { "—".into() } else { truncate_name(&r.entity, 4) }).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(52., Label::new(if r.project.is_empty() { "—".into() } else { truncate_name(&r.project, 4) }).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(56., Label::new(if r.supplier.is_empty() { "—".into() } else { truncate_name(&r.supplier, 4) }).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(62., Label::new(if r.invoice_number.is_empty() { "—".into() } else { truncate_name(&r.invoice_number, 8) }).text_xs().text_color(super::ui_style::muted_c()).into_any_element()))
-                .child(cell(74., Label::new(format!("{}¥{}", if r.kind == "income" { "+" } else { "-" }, format_money(r.amount))).text_xs().text_color(color(type_col)).font_semibold().into_any_element()))
+                .child(cell(74., Label::new(format!("{}¥{}", if r.kind == "income" { "+" } else { "-" }, format_money(r.amount))).text_xs().text_color(tone(type_col)).font_semibold().into_any_element()))
                 .child(cell(42., Label::new(r.tax_display()).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(54., Label::new(if r.payment_method.is_empty() { "—".into() } else { r.payment_method.clone() }).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
                 .child(cell(40., Label::new(if r.approver.is_empty() { "—".into() } else { truncate_name(&r.approver, 3) }).text_xs().text_color(super::ui_style::text_c()).into_any_element()))
-                .child(cell(58., div().px(px(4.)).py(px(1.)).rounded(px(4.)).bg(tinted(st_col, 0.15)).child(Label::new(status_label(&r.status)).text_xs().text_color(color(st_col))).into_any_element()))
+                .child(cell(58., div().px(px(4.)).py(px(1.)).rounded(px(4.)).bg(tinted(st_col, 0.15)).child(Label::new(status_label(&r.status)).text_xs().text_color(tone(st_col))).into_any_element()))
                 .child(cell(44., Label::new(if r.description.is_empty() { "—".into() } else { truncate_name(&r.description, 4) }).text_xs().text_color(super::ui_style::muted_c()).into_any_element()))
                 .child(cell(150., actions.into_any_element()));
             table_inner = table_inner.child(row_el);
@@ -1837,7 +1846,7 @@ impl Render for AccountingView {
                 body = body.child(
                     v_flex().gap_1()
                         .child(Label::new("凭证号").text_sm().text_color(super::ui_style::muted_c()))
-                        .child(div().w_full().p_2().rounded(px(8.)).bg(tinted(PRIMARY, 0.1)).child(Label::new(self.form_voucher_number.clone()).text_sm().text_color(color(PRIMARY)))),
+                        .child(div().w_full().p_2().rounded(px(8.)).bg(tinted(PRIMARY, 0.1)).child(Label::new(self.form_voucher_number.clone()).text_sm().text_color(tone(PRIMARY)))),
                 );
             }
             body = body.child(
@@ -1959,7 +1968,7 @@ impl Render for AccountingView {
                     if is_img && !path.is_empty() {
                         thumb = thumb.child(img(PathBuf::from(&path)).w(px(64.)).h(px(64.)).object_fit(ObjectFit::Cover));
                     } else if ftype == "pdf" {
-                        thumb = thumb.child(Label::new("PDF").text_sm().text_color(color(DANGER)));
+                        thumb = thumb.child(Label::new("PDF").text_sm().text_color(tone(DANGER)));
                     } else {
                         thumb = thumb.child(Label::new("IMG").text_sm().text_color(super::ui_style::muted_c()));
                     }
@@ -1999,7 +2008,7 @@ impl Render for AccountingView {
                 .child(Label::new("凭证附件").text_sm().text_color(super::ui_style::muted_c()))
                 .child(dropzone);
             if !form_error.is_empty() {
-                body = body.child(Label::new(form_error.clone()).text_xs().text_color(color(DANGER)).id("acc-form-error"));
+                body = body.child(Label::new(form_error.clone()).text_xs().text_color(tone(DANGER)).id("acc-form-error"));
             }
 
             let form_header = h_flex().justify_between().items_center().px(px(20.)).py(px(16.)).flex_shrink_0()
@@ -2042,7 +2051,7 @@ impl Render for AccountingView {
                     .into_any_element()
             } else {
                 v_flex().py_8().items_center().gap_2()
-                    .child(Label::new("PDF").text_xl().text_color(color(DANGER)).font_bold())
+                    .child(Label::new("PDF").text_xl().text_color(tone(DANGER)).font_bold())
                     .child(Label::new(format!("{}  ·  {}", item.name, format_file_size(item.size))).text_sm().text_color(super::ui_style::text_c()))
                     .child(Label::new("PDF 凭证已存档（Lite 内置预览仅显示图片，PDF 请用系统查看器打开）").text_xs().text_color(super::ui_style::muted_c()))
                     .child(Label::new(item.path.clone()).text_xs().text_color(super::ui_style::muted_c()))
@@ -2086,9 +2095,9 @@ impl Render for AccountingView {
                 );
             }
             let add_row = h_flex().w_full().gap_2().items_center().pt_3().border_t_1().border_color(super::ui_style::border_c())
-                .child(self.d_cat_type.element("acc-cat-type", 88.))
-                .child(div().flex_1().child(Input::new(&self.f_cat_name).id("acc-cat-name").w_full()))
-                .child(Input::new(&self.f_cat_icon).id("acc-cat-icon").w(px(58.)))
+                .child(div().w(px(88.)).flex_shrink_0().child(self.d_cat_type.element("acc-cat-type", 88.)))
+                .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.f_cat_name).id("acc-cat-name").w_full()))
+                .child(div().w(px(58.)).flex_shrink_0().child(Input::new(&self.f_cat_icon).id("acc-cat-icon").w_full()))
                 .child(primary_btn("acc-cat-add").xsmall().label("添加").on_click(cx.listener(|v, _, _, cx| v.add_category(cx))));
             let cat_header = h_flex().justify_between().items_center().px(px(20.)).py(px(16.)).flex_shrink_0()
                 .border_b_1().border_color(super::ui_style::border_c())
@@ -2117,7 +2126,7 @@ impl Render for AccountingView {
                     let del_tpl = tpl.clone();
                     let type_col = if tpl.kind == "income" { SUCCESS } else { DANGER };
                     let mut meta = h_flex().gap_2().items_center().flex_1().min_w(px(0.))
-                        .child(div().px(px(8.)).py(px(2.)).rounded(px(10.)).bg(tinted(type_col, 0.12)).child(Label::new(kind_label(&tpl.kind)).text_xs().text_color(color(type_col))))
+                        .child(div().px(px(8.)).py(px(2.)).rounded(px(10.)).bg(tinted(type_col, 0.12)).child(Label::new(kind_label(&tpl.kind)).text_xs().text_color(tone(type_col))))
                         .child(Label::new(tpl.name.clone()).text_sm().text_color(super::ui_style::text_c()).font_semibold())
                         .child(Label::new(tpl.category.clone()).text_xs().text_color(super::ui_style::muted_c()))
                         .child(Label::new(format!("¥{}", format_money(tpl.amount))).text_sm().text_color(super::ui_style::text_c()).font_semibold());
@@ -2130,7 +2139,7 @@ impl Render for AccountingView {
                         .child(h_flex().gap_1().items_center()
                             .child(primary_btn(ElementId::Name(format!("acc-tpl-use-{}", i).into())).xsmall().label("使用").on_click(cx.listener(move |v, _, _, cx| v.use_template(use_tpl.clone(), cx))))
                             .child(secondary_btn(ElementId::Name(format!("acc-tpl-edit-{}", i).into())).xsmall().label("编辑").on_click(cx.listener(move |v, _, _, cx| v.edit_template(edit_tpl.clone(), cx))))
-                            .child(Button::new(ElementId::Name(format!("acc-tpl-del-{}", i).into())).ghost().xsmall().label("删除").text_color(color(DANGER))
+                            .child(Button::new(ElementId::Name(format!("acc-tpl-del-{}", i).into())).ghost().xsmall().label("删除").text_color(tone(DANGER))
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     let name = del_tpl.name.clone();
                                     v.confirm = Some(ConfirmKind::DeleteTemplate { id: del_tpl.id.clone(), message: format!("确定删除模板\"{}\"？", name) });
@@ -2160,9 +2169,9 @@ impl Render for AccountingView {
                 .child(
                     h_flex().w_full().gap_3().items_center()
                         .child(field_label("类型", 76., false))
-                        .child(self.d_tpl_type.element("acc-tpl-type", 210.))
+                        .child(div().w(px(174.)).flex_shrink_0().child(self.d_tpl_type.element("acc-tpl-type", 174.)))
                         .child(field_label("分类", 60., true))
-                        .child(self.d_tpl_category.element("acc-tpl-category", 210.)),
+                        .child(div().w(px(174.)).flex_shrink_0().child(self.d_tpl_category.element("acc-tpl-category", 174.))),
                 )
                 .child(
                     h_flex().w_full().gap_3().items_center()
@@ -2172,9 +2181,9 @@ impl Render for AccountingView {
                 .child(
                     h_flex().w_full().gap_3().items_center()
                         .child(field_label("供应商", 76., false))
-                        .child(div().flex_1().child(Input::new(&self.f_tpl_supplier).id("acc-tpl-supplier").w_full()))
+                        .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.f_tpl_supplier).id("acc-tpl-supplier").w_full()))
                         .child(field_label("付款方式", 60., true))
-                        .child(self.d_tpl_payment.element("acc-tpl-payment", 210.)),
+                        .child(div().w(px(174.)).flex_shrink_0().child(self.d_tpl_payment.element("acc-tpl-payment", 174.))),
                 )
                 .child(
                     h_flex().w_full().gap_3().items_center()
@@ -2186,7 +2195,7 @@ impl Render for AccountingView {
                         .child(Label::new("备注").text_sm().text_color(super::ui_style::muted_c()))
                         .child(Input::new(&self.f_tpl_desc).id("acc-tpl-desc").w_full()),
                 )
-                .when(!self.tpl_error.is_empty(), |p| p.child(Label::new(self.tpl_error.clone()).text_xs().text_color(color(DANGER)).id("acc-tpl-error")));
+                .when(!self.tpl_error.is_empty(), |p| p.child(Label::new(self.tpl_error.clone()).text_xs().text_color(tone(DANGER)).id("acc-tpl-error")));
             let editor_header = h_flex().justify_between().items_center().px(px(20.)).py(px(16.)).flex_shrink_0()
                 .border_b_1().border_color(super::ui_style::border_c())
                 .child(Label::new(if self.editing_template_id.is_empty() { "保存为模板" } else { "编辑模板" }).text_lg().text_color(super::ui_style::text_c()).font_semibold().id("acc-tpl-editor-title"))
@@ -2219,7 +2228,7 @@ impl Render for AccountingView {
                             .child(Label::new(b.category.clone()).text_sm().text_color(super::ui_style::text_c()).flex_1())
                             .child(Label::new(format!("¥{}", format_money(b.amount))).text_sm().text_color(super::ui_style::text_c()).font_semibold())
                             .child(Label::new(b.period_label()).text_xs().text_color(super::ui_style::muted_c()))
-                            .child(Button::new(ElementId::Name(format!("acc-budget-del-{}", i).into())).ghost().xsmall().label("删除").text_color(color(DANGER))
+                            .child(Button::new(ElementId::Name(format!("acc-budget-del-{}", i).into())).ghost().xsmall().label("删除").text_color(tone(DANGER))
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     v.confirm = Some(ConfirmKind::DeleteBudget { id: bid.clone(), message: format!("确定删除 {} 的预算？", bcat) });
                                     cx.notify();
@@ -2270,6 +2279,17 @@ impl Render for AccountingView {
         if let Some(ov) = template_editor_modal { root = root.child(ov); }
         if let Some(ov) = budget_modal { root = root.child(ov); }
         if let Some(ov) = confirm_modal { root = root.child(ov); }
+        if let Some(ov) = render_file_picker(&self.picker, cx) { root = root.child(ov); }
         root
+    }
+}
+
+impl FilePickerHost for AccountingView {
+    fn picker_mut(&mut self) -> &mut FilePickerState {
+        &mut self.picker
+    }
+
+    fn apply_file_picked(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.add_attachment_paths(vec![path], cx);
     }
 }

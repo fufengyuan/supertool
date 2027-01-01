@@ -6,16 +6,18 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::{Sizable, h_flex, label::Label, v_flex};
 use gpui_kit::gpui::relative;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, AppContext, Context, ElementId, IntoElement, Render, Window, div, px};
+use gpui_kit::{AnyElement, App, AppContext, Context, ElementId, FocusHandle, IntoElement, KeyDownEvent, Render, Window, div, px};
 use serde_json::{Value, json};
 
 use super::bridge::CoreBridge;
 use super::dropdown::{Dropdown, on_select_confirm};
 use super::todo_state::{
     ProjectOption, RepeatRule, StatusFilter, SubtaskItem, TodoFilter, TodoGroup, TodoItem, TodoSort,
-    TodoForm, apply_subtask_toggle, apply_toggle, completed_count, format_due_label,
-    group_todos_by_project, normalize_new_text, open_count, parse_projects, parse_subtasks, parse_tags,
-    parse_todos, query_todos, valid_due_date,
+    TodoForm, apply_subtask_toggle, apply_toggle, batch_complete_ids, batch_delete_ids,
+    completed_count, format_due_label, group_todos_by_project, normalize_new_text, open_count,
+    parse_markdown_descriptions, parse_projects, parse_subtasks, parse_tags, parse_todos,
+    prune_selection, query_todos, todos_to_json_with_markdown, todos_to_markdown,
+    todos_to_word_html, toggle_selected, valid_due_date,
 };
 use super::ui_style::{card, color, modal_overlay};
 
@@ -61,6 +63,7 @@ fn parse_hex_color(s: &str) -> u32 {
 pub struct TodoView {
     bridge: CoreBridge,
     todos: Vec<TodoItem>,
+    markdown_descriptions: std::collections::HashMap<String, String>,
     projects: Vec<ProjectOption>,
     tags: Vec<String>,
     filter: TodoFilter,
@@ -79,13 +82,22 @@ pub struct TodoView {
     f_due: gpui_kit::Entity<InputState>,
     f_custom_tag: gpui_kit::Entity<InputState>,
     f_desc: gpui_kit::Entity<TextareaState>,
+    f_markdown: gpui_kit::Entity<TextareaState>,
     f_priority: String,
     f_tag: String,
     f_project_id: String,
     f_repeat: String,
     form_error: String,
-    // 删除确认
+    // 删除确认（单条）
     confirm_delete: Option<String>,
+    // 批量删除确认
+    confirm_batch_delete: bool,
+    // 导出菜单
+    export_menu_open: bool,
+    // 键盘导航焦点与高亮索引
+    focus_handle: FocusHandle,
+    focus_initialized: bool,
+    nav_index: Option<usize>,
     // 清空已完成确认
     confirm_clear_completed: bool,
     // 下一次 reload 成功时要保留显示的状态提示（如清空已完成结果）
@@ -120,11 +132,13 @@ impl TodoView {
         let f_due = cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
         let f_custom_tag = cx.new(|cx| InputState::new(window, cx).placeholder("输入标签名称"));
         let f_desc = cx.new(|cx| TextareaState::new(window, cx));
+        let f_markdown = cx.new(|cx| TextareaState::new(window, cx));
         let subtask_input = cx.new(|cx| InputState::new(window, cx).placeholder("子任务，回车添加"));
 
         cx.subscribe(&search_input, |this, _input, event, cx| {
             if let InputEvent::Change = event {
                 this.filter.search = this.search_input.read(cx).value().to_string();
+                this.nav_index = None;
                 cx.notify();
             }
         })
@@ -151,6 +165,7 @@ impl TodoView {
         let mut view = Self {
             bridge,
             todos: Vec::new(),
+            markdown_descriptions: std::collections::HashMap::new(),
             projects: Vec::new(),
             tags: Vec::new(),
             filter: TodoFilter::default(),
@@ -167,12 +182,18 @@ impl TodoView {
             f_due,
             f_custom_tag,
             f_desc,
+            f_markdown,
             f_priority: "medium".into(),
             f_tag: String::new(),
             f_project_id: String::new(),
             f_repeat: String::new(),
             form_error: String::new(),
             confirm_delete: None,
+            confirm_batch_delete: false,
+            export_menu_open: false,
+            focus_handle: cx.focus_handle(),
+            focus_initialized: false,
+            nav_index: None,
             confirm_clear_completed: false,
             pending_reload_status: None,
             expanded_subtasks: None,
@@ -229,6 +250,7 @@ impl TodoView {
                     "已完成" => StatusFilter::Completed,
                     _ => StatusFilter::All,
                 };
+                v.nav_index = None;
                 cx.notify();
             }
         });
@@ -255,6 +277,7 @@ impl TodoView {
                     "按创建时间" => TodoSort::CreatedAt,
                     _ => TodoSort::Default,
                 };
+                v.nav_index = None;
                 cx.notify();
             }
         });
@@ -393,16 +416,21 @@ impl TodoView {
                 handle.update(app, |this, cx| {
                     this.loading = false;
                     match result {
-                        Ok((todos_value, tags_value, projects_value)) => match parse_todos(&todos_value) {
-                            Ok(todos) => {
-                                this.todos = todos;
-                                this.tags = parse_tags(&tags_value);
-                                this.projects = parse_projects(&projects_value);
-                                this.needs_dropdown_sync = true;
-                                this.status = this.pending_reload_status.take();
+                        Ok((todos_value, tags_value, projects_value)) => {
+                            let markdowns = parse_markdown_descriptions(&todos_value);
+                            match parse_todos(&todos_value) {
+                                Ok(todos) => {
+                                    this.todos = todos;
+                                    this.markdown_descriptions = markdowns;
+                                    this.tags = parse_tags(&tags_value);
+                                    this.projects = parse_projects(&projects_value);
+                                    this.needs_dropdown_sync = true;
+                                    prune_selection(&this.todos, &mut this.selected);
+                                    this.status = this.pending_reload_status.take();
+                                }
+                                Err(e) => this.status = Some(format!("解析待办失败: {}", e)),
                             }
-                            Err(e) => this.status = Some(format!("解析待办失败: {}", e)),
-                        },
+                        }
                         Err(e) => this.status = Some(e),
                     }
                     cx.notify();
@@ -490,6 +518,7 @@ impl TodoView {
     pub fn open_add_modal(&mut self, cx: &mut Context<Self>) {
         self.form_id = None;
         self.form_open = true;
+        self.export_menu_open = false;
         self.form_error.clear();
         self.f_priority = "medium".into();
         self.f_tag.clear();
@@ -503,6 +532,8 @@ impl TodoView {
         self.queue_input(&e, "");
         let e = self.f_desc.clone();
         self.queue_textarea(&e, "");
+        let e = self.f_markdown.clone();
+        self.queue_textarea(&e, "");
         self.needs_dropdown_sync = true;
         cx.notify();
     }
@@ -515,6 +546,7 @@ impl TodoView {
         let Some(t) = self.todos.iter().find(|t| t.id == id).cloned() else { return };
         self.form_id = Some(t.id.clone());
         self.form_open = true;
+        self.export_menu_open = false;
         self.form_error.clear();
         self.f_priority = match t.priority.as_str() {
             "high" | "low" => t.priority.clone(),
@@ -541,6 +573,13 @@ impl TodoView {
         self.queue_input(&e, &t.due_date);
         let e = self.f_desc.clone();
         self.queue_textarea(&e, &t.description);
+        let e = self.f_markdown.clone();
+        let existing_md = self
+            .markdown_descriptions
+            .get(&t.id)
+            .cloned()
+            .unwrap_or_default();
+        self.queue_textarea(&e, &existing_md);
         self.needs_dropdown_sync = true;
         cx.notify();
     }
@@ -582,6 +621,7 @@ impl TodoView {
         };
         let project_id = self.f_project_id.trim().to_string();
         let desc = self.textarea_value(&self.f_desc, cx);
+        let markdown = self.textarea_value(&self.f_markdown, cx);
         let form = TodoForm {
             id: self.form_id.clone().unwrap_or_default(),
             text: text.clone(),
@@ -605,6 +645,7 @@ impl TodoView {
                 "priority": form.priority,
                 "dueDate": due,
                 "description": desc,
+                "markdownDescription": markdown,
                 "tag": tag,
                 "projectId": project_id,
             })
@@ -614,6 +655,7 @@ impl TodoView {
                 "priority": form.priority,
                 "dueDate": due,
                 "description": desc,
+                "markdownDescription": if markdown.is_empty() { Value::Null } else { json!(markdown) },
                 "tag": if tag.is_empty() { "未分类".to_string() } else { tag },
                 "projectId": if project_id.is_empty() { Value::Null } else { json!(project_id) },
             });
@@ -848,6 +890,282 @@ impl TodoView {
         self.reload(cx);
     }
 
+    // ===== G12：批量多选 / 导出菜单 / 键盘导航 =====
+
+    pub fn set_selected(&mut self, id: &str, checked: bool, cx: &mut Context<Self>) {
+        if self.selected.contains(id) != checked {
+            toggle_selected(&mut self.selected, id);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
+        cx.notify();
+    }
+
+    pub fn open_batch_delete_confirm(&mut self, cx: &mut Context<Self>) {
+        if !batch_delete_ids(&self.todos, &self.selected).is_empty() {
+            self.confirm_batch_delete = true;
+            cx.notify();
+        }
+    }
+
+    /// 取消批量删除：按原版语义清空当前多选并关闭弹窗。
+    pub fn cancel_batch_delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_batch_delete = false;
+        self.selected.clear();
+        cx.notify();
+    }
+
+    pub fn batch_complete(&mut self, cx: &mut Context<Self>) {
+        let ids = batch_complete_ids(&self.todos, &self.selected);
+        let repeat_ids: Vec<String> = self
+            .todos
+            .iter()
+            .filter(|t| ids.iter().any(|id| id == &t.id) && !t.repeat_type.is_empty())
+            .map(|t| t.id.clone())
+            .collect();
+        self.selected.clear();
+        if ids.is_empty() {
+            self.pending_reload_status = Some("没有需要完成的选中任务".into());
+            self.reload(cx);
+            return;
+        }
+        let count = ids.len();
+        cx.notify();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move {
+                for id in &ids {
+                    core.update_todo(json!({"id": id, "completed": true})).await?;
+                }
+                for id in &repeat_ids {
+                    core.create_repeat_instance(id).await?;
+                }
+                Ok(count)
+            },
+            move |result, app| {
+                handle.update(app, |this, cx| {
+                    this.pending_reload_status = Some(match result {
+                        Ok(n) => format!("已批量完成 {} 条任务", n),
+                        Err(e) => format!("批量完成失败: {}", e),
+                    });
+                    this.reload(cx);
+                });
+            },
+        );
+    }
+
+    pub fn batch_delete(&mut self, cx: &mut Context<Self>) {
+        let ids = batch_delete_ids(&self.todos, &self.selected);
+        self.confirm_batch_delete = false;
+        self.selected.clear();
+        if let Some(expanded) = self.expanded_subtasks.clone()
+            && ids.iter().any(|id| id == &expanded)
+        {
+            self.expanded_subtasks = None;
+            self.subtasks.clear();
+        }
+        if ids.is_empty() {
+            cx.notify();
+            return;
+        }
+        let count = ids.len();
+        cx.notify();
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move { core.delete_todos_many(ids).await },
+            move |result, app| {
+                handle.update(app, |this, cx| {
+                    this.pending_reload_status = Some(match result {
+                        Ok(v) => format!(
+                            "已批量删除 {} 条任务",
+                            v["deleted"].as_i64().unwrap_or(count as i64)
+                        ),
+                        Err(e) => format!("批量删除失败: {}", e),
+                    });
+                    this.reload(cx);
+                });
+            },
+        );
+    }
+
+    pub fn toggle_export_menu(&mut self, cx: &mut Context<Self>) {
+        self.export_menu_open = !self.export_menu_open;
+        cx.notify();
+    }
+
+    pub fn close_export_menu(&mut self, cx: &mut Context<Self>) {
+        if self.export_menu_open {
+            self.export_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    /// 导出全部任务为真实文件：写入隔离应用目录 `exports/`，不提示无产物成功。
+    pub fn export_todos_as(&mut self, kind: &str, cx: &mut Context<Self>) {
+        self.export_menu_open = false;
+        let (label, ext, content) = match kind {
+            "json" => ("JSON", "json", todos_to_json_with_markdown(&self.todos, &self.markdown_descriptions)),
+            "markdown" => ("Markdown", "md", todos_to_markdown(&self.todos)),
+            "word" => ("Word", "doc", todos_to_word_html(&self.todos)),
+            _ => {
+                self.status = Some("未知导出格式".into());
+                cx.notify();
+                return;
+            }
+        };
+        let bytes = content.len();
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let dir = self.bridge.core().app_dir().join("exports");
+        let path = dir.join(format!("todos_{}.{}", date, ext));
+        let result = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, content.as_bytes()));
+        self.status = Some(match result {
+            Ok(()) => format!(
+                "已导出 {} 条任务 {}（{} 字节）：{}",
+                self.todos.len(),
+                label,
+                bytes,
+                path.display()
+            ),
+            Err(e) => format!("导出 {} 失败: {}", label, e),
+        });
+        cx.notify();
+    }
+
+    fn active_flat_ids(&self) -> Vec<String> {
+        let visible = query_todos(&self.todos, &self.filter, self.sort);
+        let active: Vec<TodoItem> = visible.into_iter().filter(|t| !t.completed).collect();
+        group_todos_by_project(&active, &self.projects)
+            .into_iter()
+            .flat_map(|g| g.todos.into_iter().map(|t| t.id))
+            .collect()
+    }
+
+    fn set_priority(&mut self, id: String, priority: &'static str, cx: &mut Context<Self>) {
+        let label = match priority {
+            "high" => "高",
+            "low" => "低",
+            _ => "中",
+        };
+        let handle = cx.entity().clone();
+        let bridge = self.bridge.clone();
+        bridge.request(
+            cx,
+            move |core| async move {
+                core.update_todo(json!({"id": id, "priority": priority})).await
+            },
+            move |result, app| {
+                handle.update(app, |this, cx| {
+                    this.pending_reload_status = Some(match result {
+                        Ok(_) => format!("优先级已设为 {}", label),
+                        Err(e) => format!("更新优先级失败: {}", e),
+                    });
+                    this.reload(cx);
+                });
+            },
+        );
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        if self.form_open
+            || self.confirm_delete.is_some()
+            || self.confirm_clear_completed
+            || self.confirm_batch_delete
+        {
+            return;
+        }
+        let k = &ev.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        let key = k.key.to_lowercase();
+        if key == "escape" {
+            if self.export_menu_open {
+                self.export_menu_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.nav_index.is_some() {
+                self.nav_index = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        let ids = self.active_flat_ids();
+        if ids.is_empty() {
+            self.nav_index = None;
+            return;
+        }
+        if key == "down" || key == "up" {
+            let next = if key == "down" {
+                match self.nav_index {
+                    Some(i) if i + 1 < ids.len() => i + 1,
+                    Some(i) => i.min(ids.len() - 1),
+                    None => 0,
+                }
+            } else {
+                match self.nav_index {
+                    Some(i) if i > 0 => i - 1,
+                    Some(i) => i.min(ids.len() - 1),
+                    None => ids.len() - 1,
+                }
+            };
+            self.nav_index = Some(next);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let Some(idx) = self.nav_index else { return };
+        if idx >= ids.len() {
+            self.nav_index = Some(ids.len() - 1);
+            cx.notify();
+            return;
+        }
+        let id = ids[idx].clone();
+        match key.as_str() {
+            "enter" => {
+                self.toggle_subtasks_panel(id, cx);
+                cx.stop_propagation();
+            }
+            "space" | " " => {
+                self.toggle_todo(id, cx);
+                cx.stop_propagation();
+            }
+            "delete" | "backspace" => {
+                self.open_delete_confirm(id, cx);
+                cx.stop_propagation();
+            }
+            "1" => {
+                self.set_priority(id, "high", cx);
+                cx.stop_propagation();
+            }
+            "2" => {
+                self.set_priority(id, "medium", cx);
+                cx.stop_propagation();
+            }
+            "3" => {
+                self.set_priority(id, "low", cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
     pub fn first_open_id(&self) -> Option<String> {
         self.todos
             .iter()
@@ -864,6 +1182,7 @@ impl TodoView {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
         todo: TodoItem,
@@ -871,10 +1190,19 @@ impl TodoView {
         subtasks: &[SubtaskItem],
         expanded_subtasks: &Option<String>,
         subtask_input: &gpui_kit::Entity<InputState>,
+        selected_ids: &std::collections::HashSet<String>,
+        markdown_descriptions: &std::collections::HashMap<String, String>,
+        kb_focused: Option<&str>,
         handle: gpui_kit::Entity<TodoView>,
     ) -> AnyElement {
         let id = todo.id.clone();
         let completed = todo.completed;
+        let is_selected = selected_ids.contains(&id);
+        let is_kb_focused = kb_focused == Some(id.as_str());
+        let markdown_description = markdown_descriptions
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
         let today = chrono::Local::now().date_naive();
         let (due_label, overdue_date) = format_due_label(&todo.due_date, today);
         let project = if todo.project_id.trim().is_empty() {
@@ -899,12 +1227,19 @@ impl TodoView {
         let row_handle = handle.clone();
         let check_handle = handle.clone();
         let check_id = id.clone();
+        let select_handle = handle.clone();
+        let select_id = id.clone();
         let sub_handle = handle.clone();
         let sub_id = id.clone();
         let edit_handle = handle.clone();
         let edit_id = id.clone();
         let del_handle = handle.clone();
         let del_id = id.clone();
+        let row_click_handle = handle.clone();
+        let row_click_id = id.clone();
+        let row_focus = self.focus_handle.clone();
+        let detail_edit_handle = handle.clone();
+        let detail_edit_id = id.clone();
 
         let mut meta = h_flex().gap_1().items_center().flex_shrink_0();
         if !due_label.is_empty() {
@@ -958,8 +1293,10 @@ impl TodoView {
                     Button::new(ElementId::Name(format!("todo-subtasks-btn-{}", id).into()))
                         .ghost()
                         .xsmall()
-                        .label("☰")
+                        .label(if is_expanded { "▾" } else { "▸" })
+                        .tooltip(if is_expanded { "收起详情" } else { "展开详情" })
                         .on_click(move |_, _, app| {
+                            app.stop_propagation();
                             let _ = sub_handle.update(app, |v, cx| {
                                 v.toggle_subtasks_panel(sub_id.clone(), cx)
                             });
@@ -970,7 +1307,9 @@ impl TodoView {
                         .ghost()
                         .xsmall()
                         .label("✎")
+                        .tooltip("编辑")
                         .on_click(move |_, _, app| {
+                            app.stop_propagation();
                             let _ = edit_handle.update(app, |v, cx| {
                                 v.open_edit_modal_for(edit_id.clone(), cx)
                             });
@@ -981,7 +1320,9 @@ impl TodoView {
                         .ghost()
                         .xsmall()
                         .label("×")
+                        .tooltip("删除")
                         .on_click(move |_, _, app| {
+                            app.stop_propagation();
                             let _ = del_handle.update(app, |v, cx| {
                                 v.open_delete_confirm(del_id.clone(), cx)
                             });
@@ -1003,11 +1344,38 @@ impl TodoView {
             .px(px(12.))
             .border_b_1()
             .border_color(super::ui_style::border_c())
-            .when(!completed, |d| d.hover(|s| s.bg(super::ui_style::tinted(0x5fc8f5, 0.05))))
+            .when(is_kb_focused, |d| {
+                d.bg(super::ui_style::tinted(super::ui_style::primary_hex(), 0.10))
+            })
+            .when(!completed && !is_kb_focused, |d| {
+                d.hover(|s| s.bg(super::ui_style::tinted(super::ui_style::primary_hex(), 0.05)))
+            })
+            .cursor_pointer()
+            .on_click(move |_, window, app| {
+                window.focus(&row_focus, app);
+                let _ = row_click_handle.update(app, |v, cx| {
+                    v.toggle_subtasks_panel(row_click_id.clone(), cx)
+                });
+            })
+            .child(
+                Checkbox::new(ElementId::Name(format!("todo-select-{}", id).into()))
+                    .checked(is_selected)
+                    .tooltip("选择任务（批量操作）")
+                    .accessibility_label(format!("选择任务 {}", todo.text))
+                    .on_click(move |checked, _, app| {
+                        app.stop_propagation();
+                        let _ = select_handle.update(app, |v, cx| {
+                            v.set_selected(&select_id, *checked, cx)
+                        });
+                    }),
+            )
             .child(
                 Checkbox::new(ElementId::Name(format!("todo-check-{}", id).into()))
                     .checked(completed)
+                    .tooltip("标记完成")
+                    .accessibility_label(format!("完成 {}", todo.text))
                     .on_click(move |_, _, app| {
+                        app.stop_propagation();
                         let _ = check_handle.update(app, |v, cx| v.toggle_todo(check_id.clone(), cx));
                     }),
             )
@@ -1022,15 +1390,123 @@ impl TodoView {
         row_wrap = row_wrap.child(main);
         if is_expanded {
             let mut panel = v_flex()
-                .id(ElementId::Name(format!("todo-subtasks-panel-{}", id).into()))
+                .id(ElementId::Name(format!("todo-detail-panel-{}", id).into()))
                 .w_full()
                 .pl(px(44.))
                 .pr(px(12.))
-                .py(px(8.))
-                .gap_1()
-                .bg(super::ui_style::tinted(0x8b99ad, 0.08))
+                .py(px(10.))
+                .gap_2()
+                .bg(super::ui_style::surface_alt_c())
                 .border_b_1()
                 .border_color(super::ui_style::border_c());
+            // 原版 TodoItem 展开详情：简要描述（无 markdown 时） / Markdown 详细描述 / 标签元信息
+            if !todo.description.trim().is_empty() {
+                panel = panel.child(
+                    v_flex()
+                        .id(ElementId::Name(format!("todo-detail-desc-{}", id).into()))
+                        .gap_1()
+                        .child(
+                            Label::new("描述")
+                                .text_xs()
+                                .text_color(super::ui_style::muted_c()),
+                        )
+                        .child(
+                            Label::new(todo.description.clone())
+                                .text_sm()
+                                .text_color(super::ui_style::text_c()),
+                        ),
+                );
+            }
+            if !markdown_description.trim().is_empty() {
+                panel = panel.child(
+                    v_flex()
+                        .id(ElementId::Name(format!("todo-detail-markdown-{}", id).into()))
+                        .gap_1()
+                        .child(
+                            Label::new("详细描述")
+                                .text_xs()
+                                .text_color(super::ui_style::muted_c()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(super::ui_style::border_c())
+                                .bg(super::ui_style::card_bg())
+                                .px(px(8.))
+                                .py(px(6.))
+                                .child(
+                                    Label::new(markdown_description.clone())
+                                        .text_sm()
+                                        .text_color(super::ui_style::text_c()),
+                                ),
+                        ),
+                );
+            }
+            let mut detail_meta = h_flex()
+                .id(ElementId::Name(format!("todo-detail-meta-{}", id).into()))
+                .gap_2()
+                .items_center()
+                .flex_wrap();
+            if !todo.tag.is_empty() {
+                detail_meta = detail_meta.child(
+                    Label::new(format!("标签 #{}", todo.tag))
+                        .text_xs()
+                        .text_color(super::ui_style::primary_c()),
+                );
+            }
+            if !todo.due_date.is_empty() {
+                detail_meta = detail_meta.child(
+                    Label::new(format!("截止 {}", todo.due_date))
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c()),
+                );
+            }
+            if !todo.priority.is_empty() {
+                detail_meta = detail_meta.child(
+                    Label::new(format!("优先级 {}", priority_label(&todo.priority)))
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c()),
+                );
+            }
+            if !todo.project_id.is_empty() {
+                let pname = project.map(|p| p.name.clone()).unwrap_or_else(|| todo.project_id.clone());
+                detail_meta = detail_meta.child(
+                    Label::new(format!("项目 {}", pname))
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c()),
+                );
+            }
+            let rule = RepeatRule {
+                repeat_type: todo.repeat_type.clone(),
+                interval: todo.repeat_interval,
+                end_date: todo.repeat_end_date.clone(),
+            };
+            if rule.is_active() {
+                detail_meta = detail_meta.child(
+                    Label::new(format!("重复 {}", rule.label()))
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c()),
+                );
+            }
+            detail_meta = detail_meta.child(
+                Button::new(ElementId::Name(format!("todo-detail-edit-{}", id).into()))
+                    .outline()
+                    .xsmall()
+                    .label("编辑详情")
+                    .on_click(move |_, _, app| {
+                        let _ = detail_edit_handle.update(app, |v, cx| {
+                            v.open_edit_modal_for(detail_edit_id.clone(), cx)
+                        });
+                    }),
+            );
+            panel = panel.child(detail_meta);
+            panel = panel.child(
+                Label::new("子任务")
+                    .text_xs()
+                    .text_color(super::ui_style::muted_c()),
+            );
             for (sidx, sub) in subtasks.iter().enumerate() {
                 let sh = row_handle.clone();
                 let sid = sub.id.clone();
@@ -1091,6 +1567,12 @@ impl Render for TodoView {
         if self.needs_dropdown_sync {
             self.sync_dropdowns(window, cx);
         }
+        if !self.focus_initialized {
+            self.focus_initialized = true;
+            cx.defer_in(window, |v, win, cx| {
+                win.focus(&v.focus_handle, cx);
+            });
+        }
 
         let visible = query_todos(&self.todos, &self.filter, self.sort);
         let active_items: Vec<TodoItem> = visible.iter().filter(|t| !t.completed).cloned().collect();
@@ -1107,6 +1589,16 @@ impl Render for TodoView {
         let expanded_subtasks = self.expanded_subtasks.clone();
         let projects = self.projects.clone();
         let subtask_input = self.subtask_input.clone();
+        let selected_ids = self.selected.clone();
+        let markdown_descriptions = self.markdown_descriptions.clone();
+        let flat_active_ids: Vec<String> = active_groups
+            .iter()
+            .flat_map(|g| g.todos.iter().map(|t| t.id.clone()))
+            .collect();
+        let kb_focused_id = self
+            .nav_index
+            .and_then(|i| flat_active_ids.get(i).cloned());
+        let has_kb_focus = kb_focused_id.is_some();
 
         // 列表分组渲染（活动 / 已完成分组；每行固定高度，彻底消除旧布局断层）
         let render_groups = |groups: Vec<TodoGroup>, prefix: &'static str| -> Vec<AnyElement> {
@@ -1169,6 +1661,9 @@ impl Render for TodoView {
                         &subtasks,
                         &expanded_subtasks,
                         &subtask_input,
+                        &selected_ids,
+                        &markdown_descriptions,
+                        kb_focused_id.as_deref(),
                         this.clone(),
                     ));
                 }
@@ -1265,6 +1760,14 @@ impl Render for TodoView {
                                     .text_color(super::ui_style::text_c())
                                     .id("todo-open-badge"),
                             ),
+                    )
+                    .child(
+                        Button::new("todo-export-btn")
+                            .outline()
+                            .xsmall()
+                            .label("导出 ▾")
+                            .tooltip("导出任务")
+                            .on_click(cx.listener(|v, _, _, cx| v.toggle_export_menu(cx))),
                     )
                     .child(
                         Button::new("todo-open-advanced")
@@ -1383,24 +1886,80 @@ impl Render for TodoView {
             }
         }
 
-        let clear_row = (completed > 0 && self.filter.status == StatusFilter::All).then(|| {
+        let clear_btn = (completed > 0 && self.filter.status == StatusFilter::All).then(|| {
+            Button::new("todo-clear-completed")
+                .ghost()
+                .xsmall()
+                .label("清空已完成")
+                .on_click(cx.listener(|v, _, _, cx| v.open_clear_completed_confirm(cx)))
+        });
+
+        let kb_hint = has_kb_focus.then(|| {
             h_flex()
-                .id("todo-clear-completed-row")
+                .id("todo-kbd-hint")
+                .items_center()
+                .gap_2()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(super::ui_style::tinted(0x8b99ad, 0.10))
+                .child(
+                    Label::new("↑↓ 浏览  Enter 展开  Space 完成  Del 删除  1/2/3 优先级")
+                        .text_xs()
+                        .text_color(super::ui_style::muted_c()),
+                )
+        });
+
+        let selected_count = batch_delete_ids(&self.todos, &self.selected).len();
+        let batch_bar = (selected_count > 0 || clear_btn.is_some()).then(|| {
+            let mut bar = h_flex()
+                .id("todo-batch-bar")
                 .w_full()
                 .flex_shrink_0()
-                .justify_end()
-                .child(
-                    Button::new("todo-clear-completed")
-                        .ghost()
-                        .xsmall()
-                        .label("清空已完成")
-                        .on_click(cx.listener(|v, _, _, cx| v.open_clear_completed_confirm(cx))),
-                )
+                .items_center()
+                .justify_between()
+                .gap_3();
+            if selected_count > 0 {
+                bar = bar.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("todo-batch-complete")
+                                .success()
+                                .small()
+                                .label(format!("完成 ({})", selected_count))
+                                .on_click(cx.listener(|v, _, _, cx| v.batch_complete(cx))),
+                        )
+                        .child(
+                            Button::new("todo-batch-delete")
+                                .danger()
+                                .small()
+                                .label(format!("删除 ({})", selected_count))
+                                .on_click(cx.listener(|v, _, _, cx| v.open_batch_delete_confirm(cx))),
+                        )
+                        .child(
+                            Button::new("todo-batch-cancel")
+                                .ghost()
+                                .xsmall()
+                                .label("取消选择")
+                                .on_click(cx.listener(|v, _, _, cx| v.clear_selection(cx))),
+                        ),
+                );
+            } else {
+                bar = bar.child(div());
+            }
+            if let Some(btn) = clear_btn {
+                bar = bar.child(btn);
+            }
+            bar
         });
 
         let mut page = v_flex()
             .id("todo-root")
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
             .bg(super::ui_style::page_bg())
             .p_4()
             .gap_3()
@@ -1408,8 +1967,9 @@ impl Render for TodoView {
             .child(quick)
             .child(toolbar)
             .when_some(progress, |q, p| q.child(p))
+            .when_some(kb_hint, |q, h| q.child(h))
             .child(list)
-            .when_some(clear_row, |q, row| q.child(row));
+            .when_some(batch_bar, |q, b| q.child(b));
         if let Some(status) = self.status.clone() {
             page = page.child(
                 Label::new(status)
@@ -1419,7 +1979,67 @@ impl Render for TodoView {
             );
         }
 
-        let root = div().size_full().relative().child(page);
+        let mut root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .relative()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+                v.handle_key_down(ev, window, cx)
+            }))
+            .child(page);
+
+        // ---------- 导出菜单（根级浮层，避免被后续内容遮挡） ----------
+        if self.export_menu_open {
+            let h_bg = cx.entity().clone();
+            root = root.child(
+                div()
+                    .id("todo-export-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(move |_, _, app| {
+                        let _ = h_bg.update(app, |v, cx| v.close_export_menu(cx));
+                    }),
+            );
+            let item = |id: &'static str, label: &'static str, kind: &'static str| {
+                let h = cx.entity().clone();
+                div()
+                    .id(id)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(super::ui_style::tinted(super::ui_style::primary_hex(), 0.12)))
+                    .on_click(move |_, _, app| {
+                        let _ = h.update(app, |v, cx| v.export_todos_as(kind, cx));
+                    })
+                    .child(Label::new(label).text_sm().text_color(super::ui_style::text_c()))
+                    .into_any_element()
+            };
+            root = root.child(
+                v_flex()
+                    .id("todo-export-menu")
+                    .occlude()
+                    .absolute()
+                    .top(px(176.))
+                    .right(px(24.))
+                    .w(px(210.))
+                    .p_1()
+                    .gap_0p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(super::ui_style::border_c())
+                    .bg(super::ui_style::card_bg())
+                    .child(item("todo-export-json", "导出 JSON", "json"))
+                    .child(item("todo-export-markdown", "导出 Markdown", "markdown"))
+                    .child(item("todo-export-word", "导出 Word", "word")),
+            );
+        }
 
         // ---------- 添加/编辑任务居中 Modal ----------
         let form_modal = self.form_open.then(|| {
@@ -1489,6 +2109,11 @@ impl Render for TodoView {
                     v_flex().gap_1()
                         .child(Label::new("描述").text_xs().text_color(super::ui_style::muted_c()))
                         .child(div().id("todo-modal-desc").h(px(72.)).child(Textarea::new(&self.f_desc))),
+                )
+                .child(
+                    v_flex().gap_1()
+                        .child(Label::new("详细描述 (Markdown)").text_xs().text_color(super::ui_style::muted_c()))
+                        .child(div().id("todo-modal-markdown").h(px(72.)).child(Textarea::new(&self.f_markdown))),
                 )
                 .when(!self.form_error.is_empty(), |m| m.child(
                     Label::new(self.form_error.clone())
@@ -1609,11 +2234,60 @@ impl Render for TodoView {
             .into_any_element()
         });
 
+        // ---------- 批量删除确认居中 Modal ----------
+        let batch_delete_modal = self.confirm_batch_delete.then(|| {
+            let n = batch_delete_ids(&self.todos, &self.selected).len();
+            modal_overlay(
+                "todo-batch-delete-overlay",
+                card("todo-batch-delete-dialog")
+                    .w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        h_flex().justify_between().items_center()
+                            .child(
+                                Label::new("确认删除")
+                                    .text_lg()
+                                    .text_color(super::ui_style::text_c())
+                                    .id("todo-batch-delete-title"),
+                            )
+                            .child(
+                                super::ui_style::modal_close_btn("todo-batch-delete-close")
+                                    .on_click(cx.listener(|v, _, _, cx| v.cancel_batch_delete(cx))),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!("确定删除选中的 {} 条任务吗？此操作不可撤销。", n))
+                            .text_sm()
+                            .text_color(super::ui_style::text_c())
+                            .id("todo-batch-delete-text"),
+                    )
+                    .child(
+                        h_flex().justify_end().gap_2()
+                            .child(
+                                Button::new("todo-batch-delete-cancel")
+                                    .label("取消")
+                                    .on_click(cx.listener(|v, _, _, cx| v.cancel_batch_delete(cx))),
+                            )
+                            .child(
+                                Button::new("todo-batch-delete-confirm")
+                                    .danger()
+                                    .label("确认删除")
+                                    .on_click(cx.listener(|v, _, _, cx| v.batch_delete(cx))),
+                            ),
+                    ),
+            )
+            .into_any_element()
+        });
+
         if let Some(ov) = form_modal {
             root.child(ov).into_any_element()
         } else if let Some(ov) = delete_modal {
             root.child(ov).into_any_element()
         } else if let Some(ov) = clear_modal {
+            root.child(ov).into_any_element()
+        } else if let Some(ov) = batch_delete_modal {
             root.child(ov).into_any_element()
         } else {
             root.into_any_element()

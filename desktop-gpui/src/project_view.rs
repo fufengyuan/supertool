@@ -16,16 +16,19 @@ use serde_json::{Value, json};
 use super::bridge::CoreBridge;
 use super::dropdown::{Dropdown, on_select_confirm};
 use super::project_state::{
-    ARCHIVE_LABELS, ArchiveFilter, CATEGORY_FILTER_LABELS, CommitRow, FORM_CATEGORY_LABELS,
-    FORM_CATEGORY_VALUES, PRESET_COLORS, ProjectRow, ProjectStats, ProjectTodo, archive_from_index,
-    category_filter_value, category_label, completed_priority_color_hex, filter_projects,
-    format_detail_date, format_full_date, format_progress, format_short_date, form_category_index,
-    parse_branch_names, parse_git_commits, parse_project_todos, priority_color_hex, priority_label,
-    repo_basename, short_hash, split_project_todos, validate_project_form,
+    ARCHIVE_LABELS, ArchiveFilter, CATEGORY_FILTER_LABELS, CommitRow, DiffCell, DiffCellKind,
+    DiffFileStatus, FileDiff, FORM_CATEGORY_LABELS, FORM_CATEGORY_VALUES, PRESET_COLORS,
+    ProjectRow, ProjectStats, ProjectTodo, archive_from_index, category_filter_value,
+    category_label, completed_priority_color_hex, filter_projects, format_detail_date,
+    format_full_date, format_progress, format_short_date, form_category_index,
+    normalize_hex_color, parse_branch_names, parse_git_commits, parse_hex_opt,
+    parse_project_todos, parse_split_diff, priority_color_hex, priority_label, repo_basename,
+    short_hash, split_project_todos, validate_project_form,
 };
 use super::ui_style::{
-    border_c, card, color, danger_btn, muted_c, page_bg, primary_btn, primary_c,
-    primary_hex, secondary_btn, surface_alt_c, text_c, tinted,
+    active_theme, border_c, card, code_fg_c, code_muted_c, color, diff_add_c, diff_context_c,
+    diff_del_c, is_light_mode, muted_c, page_bg, primary_c, primary_hex, secondary_btn,
+    surface_alt_c, text_c, tinted,
 };
 
 const ICON_CALENDAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icon-tabler-calendar"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M4 7a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12z"/><path d="M16 3v4"/><path d="M8 3v4"/><path d="M4 11h16"/></svg>"#;
@@ -36,6 +39,107 @@ const ICON_GIT_COMMIT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width
 const ICON_GITHUB: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icon-tabler-brand-github"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 19c-4.3 1.4 -4.3 -2.5 -6 -3m12 5v-3.5c0 -1 .1 -1.4 -.5 -2c2.8 -.3 5.5 -1.4 5.5 -6a4.6 4.6 0 0 0 -1.3 -3.2a4.2 4.2 0 0 0 -.1 -3.2s-1.1 -.3 -3.5 1.3a12.3 12.3 0 0 0 -6.2 0c-2.4 -1.6 -3.5 -1.3 -3.5 -1.3a4.2 4.2 0 0 0 -.1 3.2a4.6 4.6 0 0 0 -1.3 3.2c0 4.6 2.7 5.7 5.5 6c-.6 .6 -.6 1.2 -.5 2v3.5"/></svg>"#;
 const ICON_GIT_BRANCH: &[u8] = include_bytes!("../assets/icons/git-branch.svg");
 const ICON_LINK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icon-tabler-link"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 15l6 -6"/><path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464"/><path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"/></svg>"#;
+
+/* ─────────────────────────── 本页主题对比度辅助（浅色/深色共用） ─────────────────────────── */
+
+fn rel_luminance(hex: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((hex >> shift) & 0xff) as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let la = rel_luminance(a);
+    let lb = rel_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// 主色上的高对比前景：浅色主题（如 aurora #0ea5e9）白字对比不足时改用深色字。
+fn on_primary_fg() -> Hsla {
+    let bg = active_theme().primary;
+    if contrast_ratio(bg, 0x0b1220) > contrast_ratio(bg, active_theme().primary_content) {
+        color(0x0b1220)
+    } else {
+        color(active_theme().primary_content)
+    }
+}
+
+fn primary_btn(id: impl Into<ElementId>) -> Button {
+    Button::new(id).primary().text_color(on_primary_fg())
+}
+
+fn danger_btn(id: impl Into<ElementId>) -> Button {
+    if is_light_mode() {
+        Button::new(id).outline().danger().text_color(color(0xb91c1c))
+    } else {
+        Button::new(id).outline().danger()
+    }
+}
+
+/// 轻量 ghost 按钮：基于 secondary 变体（悬停用主题柔和背景，避免 gpui ghost 在浅色下整块主题紫）。
+fn ghost_btn(id: impl Into<ElementId>) -> Button {
+    Button::new(id).secondary().bg(tinted(0x000000, 0.0))
+}
+
+/// 实心危险确认按钮：浅色主题默认 danger 样式为浅粉底红字（对比不足），改为红底白字高对比。
+fn danger_solid_btn(id: impl Into<ElementId>) -> Button {
+    Button::new(id).secondary().bg(color(0xdc2626)).text_color(color(0xffffff))
+}
+
+/// 语义色（完成绿/警告黄/错误红/信息蓝）随主题适配：浅色用高对比深色。
+fn sem_hex(hex: u32) -> u32 {
+    if !is_light_mode() {
+        return hex;
+    }
+    match hex {
+        0x10b981 => 0x047857,
+        0xf59e0b => 0xb45309,
+        0xf87171 => 0xb91c1c,
+        0xdc2626 => 0xb91c1c,
+        0x5fc8f5 => 0x0369a1,
+        _ => hex,
+    }
+}
+
+fn sem_c(hex: u32) -> Hsla {
+    color(sem_hex(hex))
+}
+
+/// 统计数字前景色：原硬编码亮灰 0xdce3ec 在浅色下白底白字，改为主题正文色。
+fn stat_fg_c(hex: u32) -> Hsla {
+    if hex == 0xdce3ec { text_c() } else { sem_c(hex) }
+}
+
+fn accent_fg_c() -> Hsla {
+    if is_light_mode() { color(0x0369a1) } else { color(0x5fc8f5) }
+}
+
+/// 浅色主题弱化文本改用更深的中性色，避免浅底对比不足。
+fn muted_fg_c() -> Hsla {
+    if is_light_mode() { color(0x475569) } else { muted_c() }
+}
+
+/// 卡片内部的浅色区块背景（浅色主题用 base-200；深色主题沿用半透明白）。
+fn soft_bg_c() -> Hsla {
+    if is_light_mode() { color(active_theme().base_200) } else { tinted(0xffffff, 0.04) }
+}
+
+/// 进度条轨道 / 空态图标背景。
+fn track_bg_c() -> Hsla {
+    if is_light_mode() { tinted(active_theme().base_300, 0.85) } else { tinted(0xffffff, 0.08) }
+}
+
+fn faint_icon_c() -> Hsla {
+    if is_light_mode() { color(0x94a3b8) } else { color(0x8b99ad) }
+}
+
+fn primary_tint(alpha: f32) -> Hsla {
+    tinted(primary_hex(), if is_light_mode() { alpha.min(0.16) } else { alpha })
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailTab { Active, Completed, Git }
@@ -72,6 +176,8 @@ pub struct ProjectView {
     form_url1: gpui_kit::Entity<InputState>,
     form_url2: gpui_kit::Entity<InputState>,
     form_color: String,
+    form_color_error: String,
+    form_color_input: gpui_kit::Entity<InputState>,
     form_category: String,
     form_repo_path: String,
     form_repo_path2: String,
@@ -110,6 +216,8 @@ pub struct ProjectView {
     commits_loading: bool,
     expanded_commit: Option<String>,
     commit_detail: String,
+    commit_files: Vec<FileDiff>,
+    selected_diff_file: usize,
     new_task_input: gpui_kit::Entity<InputState>,
     commit_repo_filter: String,
     d_commit_repo: Dropdown,
@@ -126,6 +234,7 @@ impl ProjectView {
         let form_desc = cx.new(|cx| TextareaState::new(window, cx).placeholder("简要描述项目用途、技术栈等信息..."));
         let form_url1 = cx.new(|cx| InputState::new(window, cx).placeholder("Git 远程仓库地址 1（可选）"));
         let form_url2 = cx.new(|cx| InputState::new(window, cx).placeholder("Git 远程仓库地址 2（可选）"));
+        let form_color_input = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
 
         cx.subscribe(&search_input, |this, _input, ev, cx| {
             if let InputEvent::Change = ev {
@@ -136,6 +245,13 @@ impl ProjectView {
         cx.subscribe(&new_task_input, |this, _input, ev, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.add_project_todo(cx);
+            }
+        }).detach();
+        cx.subscribe(&form_color_input, |this, _input, ev, cx| {
+            if let InputEvent::Change = ev {
+                let raw = this.form_color_input.read(cx).value().to_string();
+                this.apply_color_input(&raw);
+                cx.notify();
             }
         }).detach();
 
@@ -210,6 +326,8 @@ impl ProjectView {
             form_url1,
             form_url2,
             form_color: "#6366f1".into(),
+            form_color_error: String::new(),
+            form_color_input,
             form_category: String::new(),
             form_repo_path: String::new(),
             form_repo_path2: String::new(),
@@ -246,6 +364,8 @@ impl ProjectView {
             commits_loading: false,
             expanded_commit: None,
             commit_detail: String::new(),
+            commit_files: Vec::new(),
+            selected_diff_file: 0,
             new_task_input,
             commit_repo_filter: "all".into(),
             d_commit_repo,
@@ -257,6 +377,30 @@ impl ProjectView {
 
     fn queue_input(&self, input: &gpui_kit::Entity<InputState>, value: &str) {
         self.pending_inputs.borrow_mut().push((input.clone(), value.to_string()));
+    }
+
+    /// 任意色 ColorPicker 实时输入：合法 hex 规范化为 `#RRGGBB` 并即时预览；非法值显示校验错误。
+    fn apply_color_input(&mut self, raw: &str) {
+        let text = raw.trim();
+        if let Some(norm) = normalize_hex_color(text) {
+            self.form_color = norm;
+            self.form_color_error.clear();
+        } else {
+            self.form_color = text.to_string();
+            self.form_color_error = if text.is_empty() {
+                "请输入颜色，例如 #12AB34".into()
+            } else {
+                "颜色格式须为 #RRGGBB（6 位十六进制）".into()
+            };
+        }
+    }
+
+    fn set_color_from_picker(&mut self, hex: &str, cx: &mut Context<Self>) {
+        let hex = hex.trim().to_string();
+        self.form_color = hex.clone();
+        self.form_color_error.clear();
+        self.queue_input(&self.form_color_input, &hex);
+        cx.notify();
     }
 
     fn queue_textarea(&self, input: &gpui_kit::Entity<TextareaState>, value: &str) {
@@ -276,7 +420,19 @@ impl ProjectView {
             .collect();
     }
 
+    /// 模块/侧栏导航进入项目页：回到项目列表（保留搜索、归档/分类筛选状态）并重新拉取数据。
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.detail_id = None;
+        self.pending_detail = None;
+        self.expanded_commit = None;
+        self.commit_detail.clear();
+        self.commit_files.clear();
+        self.selected_diff_file = 0;
+        self.reload_data(cx);
+    }
+
+    /// 页内数据刷新：保留当前详情页状态（保存/归档/任务变更/返回列表后刷新使用）。
+    fn reload_data(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         cx.notify();
         let handle = cx.entity().clone();
@@ -355,6 +511,8 @@ impl ProjectView {
         self.refresh_managed_repos();
         self.form_id.clear();
         self.form_color = "#6366f1".into();
+        self.form_color_error.clear();
+        self.queue_input(&self.form_color_input, "#6366f1");
         self.form_category.clear();
         self.form_repo_path.clear();
         self.form_repo_path2.clear();
@@ -382,7 +540,10 @@ impl ProjectView {
     pub fn open_edit(&mut self, row: ProjectRow, cx: &mut Context<Self>) {
         self.refresh_managed_repos();
         self.form_id = row.id.clone();
-        self.form_color = row.color.clone();
+        let edit_color = if row.color.trim().is_empty() { "#6366f1".to_string() } else { row.color.clone() };
+        self.form_color = edit_color.clone();
+        self.form_color_error.clear();
+        self.queue_input(&self.form_color_input, &edit_color);
         self.form_category = row.category.clone();
         self.form_repo_path = row.repo_path.clone();
         self.form_repo_path2 = row.repo_path2.clone();
@@ -660,7 +821,7 @@ impl ProjectView {
                             this.form_open = false;
                             this.form_from_detail = false;
                             this.status = if is_edit { "项目已保存".into() } else { "项目已创建".into() };
-                            this.reload(cx);
+                            this.reload_data(cx);
                         }
                         Err(e) => {
                             this.form_error = format!("保存项目失败: {}", e);
@@ -689,7 +850,7 @@ impl ProjectView {
                         Ok(_) => if archived { "项目已归档".into() } else { "项目已取消归档".into() },
                         Err(e) => format!("归档失败: {}", e),
                     };
-                    this.reload(cx);
+                    this.reload_data(cx);
                 });
             },
         );
@@ -712,7 +873,7 @@ impl ProjectView {
                     if this.detail_id.as_deref() == Some(id_del.as_str()) {
                         this.detail_id = None;
                     }
-                    this.reload(cx);
+                    this.reload_data(cx);
                 });
             },
         );
@@ -730,13 +891,15 @@ impl ProjectView {
         if self.rows.is_empty() {
             self.pending_detail = Some(id.clone());
             self.detail_id = Some(id);
-            self.reload(cx);
+            self.reload_data(cx);
             return;
         }
         self.detail_id = Some(id.clone());
         self.detail_tab = self.pending_detail_tab.take().unwrap_or(DetailTab::Active);
         self.expanded_commit = None;
         self.commit_detail.clear();
+        self.commit_files.clear();
+        self.selected_diff_file = 0;
         self.commit_repo_filter = "all".into();
         self.needs_commit_filter_sync = true;
         self.project_todos.clear();
@@ -749,7 +912,12 @@ impl ProjectView {
 
     pub fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.detail_id = None;
-        self.reload(cx);
+        self.pending_detail = None;
+        self.expanded_commit = None;
+        self.commit_detail.clear();
+        self.commit_files.clear();
+        self.selected_diff_file = 0;
+        self.reload_data(cx);
         cx.notify();
     }
 
@@ -827,11 +995,15 @@ impl ProjectView {
         if self.expanded_commit.as_deref() == Some(&key) {
             self.expanded_commit = None;
             self.commit_detail.clear();
+            self.commit_files.clear();
+            self.selected_diff_file = 0;
             cx.notify();
             return;
         }
         self.expanded_commit = Some(key);
         self.commit_detail = "正在加载提交详情…".into();
+        self.commit_files.clear();
+        self.selected_diff_file = 0;
         cx.notify();
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
@@ -849,23 +1021,28 @@ impl ProjectView {
             },
             move |res, app| {
                 handle.update(app, |this, cx| {
-                    this.commit_detail = match res {
+                    match res {
                         Ok(v) => {
                             let diff = v.get("diff").and_then(Value::as_str).unwrap_or_default();
-                            let files = v.get("files").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-                            let files = if files == 0 {
-                                diff.lines().filter(|l| l.starts_with("diff --git")).count()
+                            let parsed = parse_split_diff(diff);
+                            if parsed.is_empty() {
+                                this.commit_files.clear();
+                                this.commit_detail = if diff.trim().is_empty() {
+                                    "该提交无文本差异（可能为空提交）".into()
+                                } else {
+                                    "该提交无文本差异（可能为空提交或二进制变更）".into()
+                                };
                             } else {
-                                files
-                            };
-                            if diff.is_empty() {
-                                "该提交无文本差异（可能为空提交或二进制变更）".into()
-                            } else {
-                                format!("{} 个文件变更\n{}", files, diff)
+                                this.commit_detail.clear();
+                                this.commit_files = parsed;
+                                this.selected_diff_file = 0;
                             }
                         }
-                        Err(e) => format!("加载提交详情失败: {}", e),
-                    };
+                        Err(e) => {
+                            this.commit_files.clear();
+                            this.commit_detail = format!("加载提交详情失败: {}", e);
+                        }
+                    }
                     cx.notify();
                 });
             },
@@ -896,7 +1073,7 @@ impl ProjectView {
                     };
                     if let Some(pid) = this.detail_id.clone() {
                         this.load_detail_data(&pid, cx);
-                        this.reload(cx);
+                        this.reload_data(cx);
                     }
                 });
             },
@@ -918,7 +1095,7 @@ impl ProjectView {
                     };
                     if let Some(pid) = this.detail_id.clone() {
                         this.load_detail_data(&pid, cx);
-                        this.reload(cx);
+                        this.reload_data(cx);
                     }
                 });
             },
@@ -939,7 +1116,7 @@ impl ProjectView {
                     };
                     if let Some(pid) = this.detail_id.clone() {
                         this.load_detail_data(&pid, cx);
-                        this.reload(cx);
+                        this.reload_data(cx);
                     }
                 });
             },
@@ -991,9 +1168,9 @@ impl ProjectView {
             .justify_between()
             .child(
                 v_flex().id("project-header-text").gap(px(4.))
-                    .child(Label::new("项目").text_xs().text_color(muted_c()).id("project-eyebrow"))
+                    .child(Label::new("项目").text_xs().text_color(muted_fg_c()).id("project-eyebrow"))
                     .child(Label::new("项目列表").text_xl().text_color(text_c()).id("project-title"))
-                    .child(Label::new("项目进度、任务与投入统计").text_sm().text_color(muted_c()).id("project-subtitle")),
+                    .child(Label::new("项目进度、任务与投入统计").text_sm().text_color(muted_fg_c()).id("project-subtitle")),
             )
             .child(
                 primary_btn("project-add").label("+ 添加项目")
@@ -1007,7 +1184,7 @@ impl ProjectView {
                         Input::new(&self.search_input)
                             .id("project-search")
                             .w_full()
-                            .prefix(Icon::new(IconName::Search).size(px(16.)).text_color(muted_c())),
+                            .prefix(Icon::new(IconName::Search).size(px(16.)).text_color(muted_fg_c())),
                     ),
                 )
                 .child(div().w(px(130.)).flex_shrink_0().child(self.d_archive.element("proj-filter-archive", 130.)))
@@ -1028,25 +1205,25 @@ impl ProjectView {
         if visible.is_empty() {
             let mut empty = v_flex().id("project-empty").py(px(44.)).items_center().gap(px(8.));
             if !self.loading && !has_search && category_all {
-                empty = empty.child(Icon::new(IconName::Folder).size(px(56.)).text_color(tinted(0x8b99ad, 0.55)));
+                empty = empty.child(Icon::new(IconName::Folder).size(px(56.)).text_color(faint_icon_c()));
             }
             empty = empty
-                .child(Label::new(filtered_empty_text).text_base().text_color(muted_c()).id("project-empty-text"))
-                .child(Label::new(empty_subtext).text_xs().text_color(muted_c()).id("project-empty-sub"));
+                .child(Label::new(filtered_empty_text).text_base().text_color(muted_fg_c()).id("project-empty-text"))
+                .child(Label::new(empty_subtext).text_xs().text_color(muted_fg_c()).id("project-empty-sub"));
             if !self.loading && !has_search && category_all {
                 empty = empty.child(
                     h_flex().gap_3().items_center().justify_center().mt(px(4.))
                         .child(
                             h_flex().gap(px(6.)).items_center()
                                 .child(div().px(px(6.)).py(px(2.)).rounded(px(4.)).bg(surface_alt_c()).border_1().border_color(border_c())
-                                    .child(Label::new("Enter").text_xs().text_color(muted_c()).id("project-hint-enter-key")))
-                                .child(Label::new("创建项目").text_xs().text_color(muted_c()).id("project-hint-enter-text")),
+                                    .child(Label::new("Enter").text_xs().text_color(muted_fg_c()).id("project-hint-enter-key")))
+                                .child(Label::new("创建项目").text_xs().text_color(muted_fg_c()).id("project-hint-enter-text")),
                         )
                         .child(
                             h_flex().gap(px(6.)).items_center()
                                 .child(div().px(px(6.)).py(px(2.)).rounded(px(4.)).bg(surface_alt_c()).border_1().border_color(border_c())
-                                    .child(Label::new("Esc").text_xs().text_color(muted_c()).id("project-hint-esc-key")))
-                                .child(Label::new("关闭弹窗").text_xs().text_color(muted_c()).id("project-hint-esc-text")),
+                                    .child(Label::new("Esc").text_xs().text_color(muted_fg_c()).id("project-hint-esc-key")))
+                                .child(Label::new("关闭弹窗").text_xs().text_color(muted_fg_c()).id("project-hint-esc-text")),
                         ),
                 );
             }
@@ -1060,7 +1237,7 @@ impl ProjectView {
             root = root.child(v_flex().id("project-list").gap_4().children(rows_el));
         }
 
-        root.child(Label::new(status).text_xs().text_color(muted_c()).id("project-status"))
+        root.child(Label::new(status).text_xs().text_color(muted_fg_c()).id("project-status"))
             .into_any_element()
     }
 
@@ -1077,61 +1254,61 @@ impl ProjectView {
         let badges = h_flex().gap_2().items_center().flex_wrap()
             .child(Label::new(p.name.clone()).text_lg().text_color(text_c()).id(ElementId::Name(format!("proj-name-{}", i).into())))
             .when(!p.category.is_empty(), |q| q.child(
-                div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(tinted(primary_hex(), 0.14))
-                    .child(Label::new(category_label(&p.category)).text_xs().text_color(primary_c()).id(ElementId::Name(format!("proj-cat-{}", i).into()))),
+                div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(primary_tint(0.14))
+                    .child(Label::new(category_label(&p.category)).text_xs().text_color(accent_fg_c()).id(ElementId::Name(format!("proj-cat-{}", i).into()))),
             ))
             .when(p.archived, |q| q.child(
-                div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(tinted(0xf59e0b, 0.16))
-                    .child(Label::new("已归档").text_xs().text_color(color(0xf59e0b)).id(ElementId::Name(format!("proj-archived-{}", i).into()))),
+                div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(tinted(sem_hex(0xf59e0b), 0.16))
+                    .child(Label::new("已归档").text_xs().text_color(sem_c(0xf59e0b)).id(ElementId::Name(format!("proj-archived-{}", i).into()))),
             ));
 
         let meta = h_flex().gap_4().flex_wrap()
             .when(!p.created_at.is_empty(), |q| q.child(
                 h_flex().gap(px(4.)).items_center()
-                    .child(svg_icon(ICON_CALENDAR, 13., muted_c()))
-                    .child(Label::new(format!("创建于 {}", format_short_date(&p.created_at))).text_xs().text_color(muted_c())
+                    .child(svg_icon(ICON_CALENDAR, 13., muted_fg_c()))
+                    .child(Label::new(format!("创建于 {}", format_short_date(&p.created_at))).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-created-{}", i).into()))),
             ))
             .when(!p.updated_at.is_empty(), |q| q.child(
                 h_flex().gap(px(4.)).items_center()
-                    .child(svg_icon(ICON_PENCIL, 12., muted_c()))
-                    .child(Label::new(format!("更新于 {}", format_short_date(&p.updated_at))).text_xs().text_color(muted_c())
+                    .child(svg_icon(ICON_PENCIL, 12., muted_fg_c()))
+                    .child(Label::new(format!("更新于 {}", format_short_date(&p.updated_at))).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-updated-{}", i).into()))),
             ));
 
         let git_block = v_flex().gap(px(4.))
             .when(!p.repo_path.is_empty(), |q| q.child(
                 h_flex().gap(px(6.)).items_center()
-                    .child(Icon::new(IconName::Folder).size(px(13.)).text_color(muted_c()))
-                    .child(Label::new(repo_basename(&p.repo_path)).text_xs().text_color(muted_c())
+                    .child(Icon::new(IconName::Folder).size(px(13.)).text_color(muted_fg_c()))
+                    .child(Label::new(repo_basename(&p.repo_path)).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-repo1-name-{}", i).into())))
                     .when(!p.branch.is_empty(), |r| r.child(
-                        div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(tinted(primary_hex(), 0.16))
-                            .child(Label::new(p.branch.clone()).text_xs().text_color(primary_c())
+                        div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(primary_tint(0.16))
+                            .child(Label::new(p.branch.clone()).text_xs().text_color(accent_fg_c())
                                 .id(ElementId::Name(format!("proj-branch1-{}", i).into()))),
                     )),
             ))
             .when(!p.repo_path2.is_empty(), |q| q.child(
                 h_flex().gap(px(6.)).items_center()
-                    .child(Icon::new(IconName::Folder).size(px(13.)).text_color(muted_c()))
-                    .child(Label::new(repo_basename(&p.repo_path2)).text_xs().text_color(muted_c())
+                    .child(Icon::new(IconName::Folder).size(px(13.)).text_color(muted_fg_c()))
+                    .child(Label::new(repo_basename(&p.repo_path2)).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-repo2-name-{}", i).into())))
                     .when(!p.branch2.is_empty(), |r| r.child(
-                        div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(tinted(primary_hex(), 0.16))
-                            .child(Label::new(p.branch2.clone()).text_xs().text_color(primary_c())
+                        div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(primary_tint(0.16))
+                            .child(Label::new(p.branch2.clone()).text_xs().text_color(accent_fg_c())
                                 .id(ElementId::Name(format!("proj-branch2-{}", i).into()))),
                     )),
             ))
             .when(!p.git_url1.is_empty(), |q| q.child(
                 h_flex().gap(px(6.)).items_center()
-                    .child(Icon::new(IconName::Globe).size(px(13.)).text_color(muted_c()))
-                    .child(Label::new(p.git_url1.clone()).text_xs().text_color(muted_c())
+                    .child(Icon::new(IconName::Globe).size(px(13.)).text_color(muted_fg_c()))
+                    .child(Label::new(p.git_url1.clone()).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-url1-{}", i).into()))),
             ))
             .when(!p.git_url2.is_empty(), |q| q.child(
                 h_flex().gap(px(6.)).items_center()
-                    .child(Icon::new(IconName::Globe).size(px(13.)).text_color(muted_c()))
-                    .child(Label::new(p.git_url2.clone()).text_xs().text_color(muted_c())
+                    .child(Icon::new(IconName::Globe).size(px(13.)).text_color(muted_fg_c()))
+                    .child(Label::new(p.git_url2.clone()).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-url2-{}", i).into()))),
             ));
 
@@ -1141,7 +1318,7 @@ impl ProjectView {
                 v_flex().id(ElementId::Name(format!("proj-info-{}", i).into())).flex_1().min_w(px(0.)).gap_2()
                     .child(badges)
                     .when(!p.description.is_empty(), |q| q.child(
-                        Label::new(p.description.clone()).text_sm().text_color(muted_c())
+                        Label::new(p.description.clone()).text_sm().text_color(muted_fg_c())
                             .id(ElementId::Name(format!("proj-desc-{}", i).into())),
                     ))
                     .child(meta)
@@ -1155,9 +1332,9 @@ impl ProjectView {
                 ("进行中", st.open().to_string(), 0xf59e0b),
             ].into_iter().enumerate().map(|(j, (lbl, val, c))| {
                 v_flex().items_center().gap(px(2.))
-                    .child(Label::new(val).text_lg().text_color(color(c))
+                    .child(Label::new(val).text_lg().text_color(stat_fg_c(c))
                         .id(ElementId::Name(format!("proj-rstat-val-{}-{}", i, j).into())))
-                    .child(Label::new(lbl).text_xs().text_color(muted_c())
+                    .child(Label::new(lbl).text_xs().text_color(muted_fg_c())
                         .id(ElementId::Name(format!("proj-rstat-lbl-{}-{}", i, j).into())))
             }));
 
@@ -1168,7 +1345,7 @@ impl ProjectView {
                     .child(
                         h_flex().gap_2().items_center().w_full()
                             .child(
-                                div().flex_1().min_w(px(100.)).h(px(8.)).rounded_full().bg(tinted(0xffffff, 0.08))
+                                div().flex_1().min_w(px(100.)).h(px(8.)).rounded_full().bg(track_bg_c())
                                     .child(div().h_full().w(relative(progress_frac)).rounded_full().bg(pcolor)),
                             )
                             .child(Label::new(format_progress(st.progress)).text_sm().text_color(text_c())
@@ -1178,8 +1355,7 @@ impl ProjectView {
             .child(
                 h_flex().id(ElementId::Name(format!("proj-actions-{}", i).into())).gap_1().items_center().justify_end().w_full()
                     .child(
-                        Button::new(ElementId::Name(format!("proj-archive-{}", i).into()))
-                            .ghost().xsmall().label(if p.archived { "取消归档" } else { "归档" })
+                        ghost_btn(ElementId::Name(format!("proj-archive-{}", i).into())).xsmall().label(if p.archived { "取消归档" } else { "归档" })
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 cx.stop_propagation();
                                 v.toggle_archive(pid_arch.clone(), cx);
@@ -1234,14 +1410,14 @@ impl ProjectView {
 
         let breadcrumb = h_flex().id("proj-detail-breadcrumb").gap_2().items_center()
             .child(
-                Button::new("proj-back").ghost().xsmall()
-                    .icon(svg_icon(ICON_CHEVRON_LEFT, 16., primary_c()))
+                ghost_btn("proj-back").xsmall()
+                    .icon(svg_icon(ICON_CHEVRON_LEFT, 16., accent_fg_c()))
                     .label("项目")
-                    .text_color(primary_c())
+                    .text_color(accent_fg_c())
                     .on_click(cx.listener(|v, _, _, cx| v.back_to_list(cx))),
             )
-            .child(Label::new("›").text_color(muted_c()).id("proj-crumb-sep"))
-            .child(Label::new(project.name.clone()).text_color(muted_c()).id("proj-crumb-name"));
+            .child(Label::new("›").text_color(muted_fg_c()).id("proj-crumb-sep"))
+            .child(Label::new(project.name.clone()).text_color(muted_fg_c()).id("proj-crumb-name"));
 
         let detail_header = card("proj-detail-header").flex().flex_col().gap_3()
             .child(
@@ -1251,18 +1427,18 @@ impl ProjectView {
                         v_flex().flex_1().min_w(px(0.)).gap_2()
                             .child(Label::new(project.name.clone()).text_xl().text_color(text_c()).id("proj-detail-name"))
                             .when(!project.description.is_empty(), |q| q.child(
-                                Label::new(project.description.clone()).text_sm().text_color(muted_c()).id("proj-detail-desc"),
+                                Label::new(project.description.clone()).text_sm().text_color(muted_fg_c()).id("proj-detail-desc"),
                             ))
                             .child(
                                 h_flex().gap_3().items_center()
                                     .when(!project.category.is_empty(), |q| q.child(
-                                        div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(tinted(0xffffff, 0.06)).border_1().border_color(border_c())
-                                            .child(Label::new(category_label(&project.category)).text_xs().text_color(muted_c()).id("proj-detail-cat")),
+                                        div().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(soft_bg_c()).border_1().border_color(border_c())
+                                            .child(Label::new(category_label(&project.category)).text_xs().text_color(muted_fg_c()).id("proj-detail-cat")),
                                     ))
                                     .when(!project.created_at.is_empty(), |q| q.child(
                                         h_flex().gap_1().items_center()
-                                            .child(svg_icon(ICON_CALENDAR, 14., muted_c()))
-                                            .child(Label::new(format_detail_date(&project.created_at)).text_xs().text_color(muted_c())
+                                            .child(svg_icon(ICON_CALENDAR, 14., muted_fg_c()))
+                                            .child(Label::new(format_detail_date(&project.created_at)).text_xs().text_color(muted_fg_c())
                                                 .id("proj-detail-created")),
                                     )),
                             ),
@@ -1279,16 +1455,16 @@ impl ProjectView {
                                 ("完成率", format_progress(st.progress), 0xdce3ec),
                             ].into_iter().enumerate().map(|(i, (label, val, c))| {
                                 v_flex().items_center().gap(px(2.))
-                                    .child(Label::new(val).text_xl().text_color(color(c))
+                                    .child(Label::new(val).text_xl().text_color(stat_fg_c(c))
                                         .id(ElementId::Name(format!("proj-stat-val-{}", i).into())))
-                                    .child(Label::new(label).text_xs().text_color(muted_c())
+                                    .child(Label::new(label).text_xs().text_color(muted_fg_c())
                                         .id(ElementId::Name(format!("proj-stat-lbl-{}", i).into())))
                             })),
                     )
                     .child(
                         h_flex().gap_3().items_center()
                             .child(
-                                div().flex_1().h(px(12.)).rounded_full().bg(tinted(0xffffff, 0.08)).overflow_hidden()
+                                div().flex_1().h(px(12.)).rounded_full().bg(track_bg_c()).overflow_hidden()
                                     .child(div().h_full().w(relative(progress_frac)).rounded_full().bg(pcolor)),
                             )
                             .child(Label::new(format_progress(st.progress)).text_sm().text_color(text_c()).id("proj-detail-progress-text")),
@@ -1301,28 +1477,39 @@ impl ProjectView {
             "📜 Git 提交".to_string(),
         ];
         let tab_types = [DetailTab::Active, DetailTab::Completed, DetailTab::Git];
-        let mut tabs = h_flex().id("proj-detail-tabs").w_full().gap_1().p_1().rounded(px(10.)).bg(tinted(0xffffff, 0.04));
+        let mut tabs = h_flex().id("proj-detail-tabs").w_full().gap_1().p_1().rounded(px(10.)).bg(soft_bg_c());
         for (i, (t, lbl)) in tab_types.into_iter().zip(tab_labels.into_iter()).enumerate() {
             let selected = tab == t;
-            let id = ElementId::Name(format!("proj-tab-{}", i).into());
-            let btn = match t {
-                DetailTab::Active => Button::new(id).ghost().w_full().icon(Icon::new(IconName::File)).label(lbl),
-                DetailTab::Completed => Button::new(id).ghost().w_full().icon(Icon::new(IconName::CircleCheck)).label(lbl),
-                DetailTab::Git => Button::new(id).ghost().w_full().label(lbl),
-            };
-            let btn = if selected {
-                btn.bg(tinted(primary_hex(), 0.18)).text_color(primary_c())
-            } else {
-                btn.text_color(muted_c())
-            };
-            tabs = tabs.child(
-                div().flex_1().child(
-                    btn.on_click(cx.listener(move |v, _, _, cx| {
-                        v.detail_tab = t;
-                        cx.notify();
-                    })),
-                ),
-            );
+            let fg = if selected { accent_fg_c() } else { muted_fg_c() };
+            let mut inner = h_flex().gap(px(6.)).items_center().justify_center().w_full().h_full();
+            match t {
+                DetailTab::Active => {
+                    inner = inner.child(Icon::new(IconName::File).size(px(14.)).text_color(fg));
+                }
+                DetailTab::Completed => {
+                    inner = inner.child(Icon::new(IconName::CircleCheck).size(px(14.)).text_color(fg));
+                }
+                DetailTab::Git => {}
+            }
+            let tab_el = div()
+                .id(ElementId::Name(format!("proj-tab-{}", i).into()))
+                .flex_1().h(px(32.)).rounded(px(8.)).cursor_pointer()
+                .flex().items_center()
+                .when(selected, |s| s.bg(primary_tint(0.18)).border_1().border_color(primary_c()))
+                .hover(move |s| {
+                    if selected {
+                        s.bg(primary_tint(0.22))
+                    } else {
+                        s.bg(tinted(active_theme().base_content, 0.06))
+                    }
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.detail_tab = t;
+                    cx.notify();
+                }))
+                .child(inner.child(Label::new(lbl).text_sm().text_color(fg)
+                    .id(ElementId::Name(format!("proj-tab-label-{}", i).into()))));
+            tabs = tabs.child(tab_el);
         }
 
         let body: AnyElement = match tab {
@@ -1337,8 +1524,8 @@ impl ProjectView {
                 if active.is_empty() {
                     list = list.child(
                         v_flex().id("proj-task-active-empty").py(px(40.)).items_center().gap_2()
-                            .child(Icon::new(IconName::FileText).size(px(32.)).text_color(tinted(0x8b99ad, 0.55)))
-                            .child(Label::new("暂无进行中的任务").text_sm().text_color(muted_c()).id("proj-task-active-empty-text")),
+                            .child(Icon::new(IconName::FileText).size(px(32.)).text_color(faint_icon_c()))
+                            .child(Label::new("暂无进行中的任务").text_sm().text_color(muted_fg_c()).id("proj-task-active-empty-text")),
                     );
                 } else {
                     let rows_el: Vec<AnyElement> = active.iter().enumerate().map(|(i, t)| {
@@ -1346,7 +1533,7 @@ impl ProjectView {
                         let tid_del = t.id.clone();
                         let pc = priority_color_hex(&t.priority);
                         h_flex().id(ElementId::Name(format!("proj-task-row-{}", i).into()))
-                            .gap_3().items_center().px_3().py_3().rounded(px(8.)).bg(tinted(0xffffff, 0.04))
+                            .gap_3().items_center().px_3().py_3().rounded(px(8.)).bg(soft_bg_c())
                             .child(
                                 Checkbox::new(ElementId::Name(format!("proj-task-check-{}", i).into()))
                                     .checked(false)
@@ -1360,8 +1547,8 @@ impl ProjectView {
                                 .id(ElementId::Name(format!("proj-task-text-{}", i).into())))
                             .when(!t.due_date.is_empty(), |q| q.child(
                                 h_flex().gap_1().items_center()
-                                    .child(svg_icon(ICON_CALENDAR, 13., muted_c()))
-                                    .child(Label::new(format_full_date(&t.due_date)).text_xs().text_color(muted_c())
+                                    .child(svg_icon(ICON_CALENDAR, 13., muted_fg_c()))
+                                    .child(Label::new(format_full_date(&t.due_date)).text_xs().text_color(muted_fg_c())
                                         .id(ElementId::Name(format!("proj-task-due-{}", i).into()))),
                             ))
                             .child(
@@ -1370,9 +1557,8 @@ impl ProjectView {
                                         .id(ElementId::Name(format!("proj-task-prio-{}", i).into()))),
                             )
                             .child(
-                                Button::new(ElementId::Name(format!("proj-task-del-{}", i).into()))
-                                    .ghost().xsmall().label("删除").tooltip("删除任务")
-                                    .text_color(tinted(0xf87171, 0.85))
+                                ghost_btn(ElementId::Name(format!("proj-task-del-{}", i).into())).xsmall().label("删除").tooltip("删除任务")
+                                    .text_color(sem_c(0xf87171))
                                     .on_click(cx.listener(move |v, _, _, cx| v.delete_project_todo(tid_del.clone(), cx))),
                             )
                             .into_any_element()
@@ -1381,12 +1567,12 @@ impl ProjectView {
                 }
                 if st.total > 0 {
                     list = list.child(
-                        h_flex().id("proj-task-progress").gap_3().items_center().p_3().rounded(px(8.)).bg(tinted(0xffffff, 0.04))
+                        h_flex().id("proj-task-progress").gap_3().items_center().p_3().rounded(px(8.)).bg(soft_bg_c())
                             .child(
-                                div().flex_1().h(px(8.)).rounded_full().bg(tinted(0xffffff, 0.08)).overflow_hidden()
+                                div().flex_1().h(px(8.)).rounded_full().bg(track_bg_c()).overflow_hidden()
                                     .child(div().h_full().w(relative(progress_frac)).rounded_full().bg(pcolor)),
                             )
-                            .child(Label::new(format!("{} / {} 任务完成", st.completed, st.total)).text_xs().text_color(muted_c())
+                            .child(Label::new(format!("{} / {} 任务完成", st.completed, st.total)).text_xs().text_color(muted_fg_c())
                                 .id("proj-task-progress-text")),
                     );
                 }
@@ -1395,8 +1581,8 @@ impl ProjectView {
             DetailTab::Completed => {
                 if completed.is_empty() {
                     v_flex().id("proj-detail-completed").flex_1().py(px(40.)).items_center().gap_2()
-                        .child(Icon::new(IconName::Search).size(px(28.)).text_color(tinted(0x8b99ad, 0.45)))
-                        .child(Label::new("暂无已完成任务").text_sm().text_color(muted_c()).id("proj-done-empty-text"))
+                        .child(Icon::new(IconName::Search).size(px(28.)).text_color(faint_icon_c()))
+                        .child(Label::new("暂无已完成任务").text_sm().text_color(muted_fg_c()).id("proj-done-empty-text"))
                         .into_any_element()
                 } else {
                     let rows_el: Vec<AnyElement> = completed.iter().enumerate().map(|(i, t)| {
@@ -1404,7 +1590,7 @@ impl ProjectView {
                         let tid_restore = t.id.clone();
                         let pc = completed_priority_color_hex(&t.priority);
                         h_flex().id(ElementId::Name(format!("proj-done-row-{}", i).into()))
-                            .gap_3().items_center().p_3().rounded(px(8.)).bg(tinted(0xffffff, 0.04))
+                            .gap_3().items_center().p_3().rounded(px(8.)).bg(soft_bg_c())
                             .child(
                                 Checkbox::new(ElementId::Name(format!("proj-done-check-{}", i).into()))
                                     .checked(true)
@@ -1414,12 +1600,12 @@ impl ProjectView {
                                         }
                                     })),
                             )
-                            .child(Label::new(t.text.clone()).text_sm().text_color(muted_c()).line_through().flex_1()
+                            .child(Label::new(t.text.clone()).text_sm().text_color(muted_fg_c()).line_through().flex_1()
                                 .id(ElementId::Name(format!("proj-done-text-{}", i).into())))
                             .when(!t.completed_at.is_empty(), |q| q.child(
                                 h_flex().gap_1().items_center()
-                                    .child(Icon::new(IconName::CircleCheck).size(px(13.)).text_color(color(0x10b981)))
-                                    .child(Label::new(format_detail_date(&t.completed_at)).text_xs().text_color(color(0x10b981))
+                                    .child(Icon::new(IconName::CircleCheck).size(px(13.)).text_color(sem_c(0x10b981)))
+                                    .child(Label::new(format_detail_date(&t.completed_at)).text_xs().text_color(sem_c(0x10b981))
                                         .id(ElementId::Name(format!("proj-done-time-{}", i).into()))),
                             ))
                             .child(
@@ -1428,8 +1614,7 @@ impl ProjectView {
                                         .id(ElementId::Name(format!("proj-done-prio-{}", i).into()))),
                             )
                             .child(
-                                Button::new(ElementId::Name(format!("proj-done-restore-{}", i).into()))
-                                    .ghost().xsmall().icon(Icon::new(IconName::Undo)).label("恢复")
+                                ghost_btn(ElementId::Name(format!("proj-done-restore-{}", i).into())).xsmall().icon(Icon::new(IconName::Undo)).label("恢复")
                                     .tooltip("恢复为未完成")
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(t) = v.project_todos.iter().find(|t| t.id == tid_restore).cloned() {
@@ -1448,15 +1633,15 @@ impl ProjectView {
         let archived = project.archived;
         let archive_btn = if archived {
             Button::new("proj-detail-archive").label("取消归档")
-                .bg(tinted(0x10b981, 0.16)).text_color(color(0x10b981)).border_1().border_color(tinted(0x10b981, 0.4))
+                .bg(tinted(sem_hex(0x10b981), 0.16)).text_color(sem_c(0x10b981)).border_1().border_color(tinted(sem_hex(0x10b981), 0.4))
         } else {
             Button::new("proj-detail-archive").label("归档项目")
-                .bg(tinted(0xf59e0b, 0.14)).text_color(color(0xf59e0b)).border_1().border_color(tinted(0xf59e0b, 0.4))
+                .bg(tinted(sem_hex(0xf59e0b), 0.14)).text_color(sem_c(0xf59e0b)).border_1().border_color(tinted(sem_hex(0xf59e0b), 0.4))
         };
 
         let actions = h_flex().id("proj-detail-actions").gap_3().mt_1()
             .child(
-                Button::new("proj-detail-back2").ghost()
+                ghost_btn("proj-detail-back2")
                     .icon(svg_icon(ICON_CHEVRON_LEFT, 16., text_c()))
                     .label("返回列表")
                     .on_click(cx.listener(|v, _, _, cx| v.back_to_list(cx))),
@@ -1490,7 +1675,7 @@ impl ProjectView {
             .child(tabs)
             .child(body)
             .child(actions)
-            .child(Label::new(status).text_xs().text_color(muted_c()).id("proj-detail-status"));
+            .child(Label::new(status).text_xs().text_color(muted_fg_c()).id("proj-detail-status"));
         let _ = &mut root;
         root.into_any_element()
     }
@@ -1498,8 +1683,8 @@ impl ProjectView {
     fn render_git_tab(&self, project: &ProjectRow, cx: &mut Context<Self>) -> AnyElement {
         if !project.has_git_repos() {
             return v_flex().id("proj-detail-git-empty").flex_1().py(px(40.)).items_center().gap_3()
-                .child(Label::new("📜").text_xl().text_color(muted_c()).id("proj-git-empty-icon"))
-                .child(Label::new("此项目未配置 Git 仓库").text_sm().text_color(muted_c()).id("proj-git-empty-text"))
+                .child(Label::new("📜").text_xl().text_color(muted_fg_c()).id("proj-git-empty-icon"))
+                .child(Label::new("此项目未配置 Git 仓库").text_sm().text_color(muted_fg_c()).id("proj-git-empty-text"))
                 .child(
                     secondary_btn("proj-git-edit-config").icon(Icon::new(IconName::Settings)).label("编辑项目配置")
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -1516,7 +1701,7 @@ impl ProjectView {
         if !project.repo_path.is_empty() {
             repo_cards = repo_cards.child(
                 div().id("proj-repo1-card").min_w(px(250.)).flex_1().p_3().rounded(px(8.))
-                    .bg(tinted(0xffffff, 0.04)).border_l_4().border_color(pcolor)
+                    .bg(soft_bg_c()).border_l_4().border_color(pcolor)
                     .flex().flex_col().gap_1()
                     .child(
                         h_flex().justify_between().items_center()
@@ -1526,17 +1711,17 @@ impl ProjectView {
                                     .child(Label::new("本地仓库 1").text_xs().text_color(text_c()).id("proj-repo1-label")),
                             )
                             .when(!project.branch.is_empty(), |q| q.child(
-                                div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(tinted(primary_hex(), 0.18))
-                                    .child(Label::new(project.branch.clone()).text_xs().text_color(primary_c()).id("proj-repo1-branch")),
+                                div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(primary_tint(0.18))
+                                    .child(Label::new(project.branch.clone()).text_xs().text_color(accent_fg_c()).id("proj-repo1-branch")),
                             )),
                     )
-                    .child(Label::new(project.repo_path.clone()).text_xs().text_color(muted_c()).id("proj-repo1-path")),
+                    .child(Label::new(project.repo_path.clone()).text_xs().text_color(muted_fg_c()).id("proj-repo1-path")),
             );
         }
         if !project.repo_path2.is_empty() {
             repo_cards = repo_cards.child(
                 div().id("proj-repo2-card").min_w(px(250.)).flex_1().p_3().rounded(px(8.))
-                    .bg(tinted(0xffffff, 0.04)).border_l_4().border_color(pcolor)
+                    .bg(soft_bg_c()).border_l_4().border_color(pcolor)
                     .flex().flex_col().gap_1()
                     .child(
                         h_flex().justify_between().items_center()
@@ -1546,37 +1731,37 @@ impl ProjectView {
                                     .child(Label::new("本地仓库 2").text_xs().text_color(text_c()).id("proj-repo2-label")),
                             )
                             .when(!project.branch2.is_empty(), |q| q.child(
-                                div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(tinted(primary_hex(), 0.18))
-                                    .child(Label::new(project.branch2.clone()).text_xs().text_color(primary_c()).id("proj-repo2-branch")),
+                                div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(primary_tint(0.18))
+                                    .child(Label::new(project.branch2.clone()).text_xs().text_color(accent_fg_c()).id("proj-repo2-branch")),
                             )),
                     )
-                    .child(Label::new(project.repo_path2.clone()).text_xs().text_color(muted_c()).id("proj-repo2-path")),
+                    .child(Label::new(project.repo_path2.clone()).text_xs().text_color(muted_fg_c()).id("proj-repo2-path")),
             );
         }
         if !project.git_url1.is_empty() {
             repo_cards = repo_cards.child(
                 div().id("proj-remote1-card").min_w(px(250.)).flex_1().p_3().rounded(px(8.))
-                    .bg(tinted(0xffffff, 0.04)).border_l_4().border_color(pcolor)
+                    .bg(soft_bg_c()).border_l_4().border_color(pcolor)
                     .flex().flex_col().gap_1()
                     .child(
                         h_flex().gap_1().items_center()
                             .child(Icon::new(IconName::Globe).size(px(14.)).text_color(text_c()))
                             .child(Label::new("远程仓库 1").text_xs().text_color(text_c()).id("proj-remote1-label")),
                     )
-                    .child(Label::new(project.git_url1.clone()).text_xs().text_color(muted_c()).id("proj-remote1-url")),
+                    .child(Label::new(project.git_url1.clone()).text_xs().text_color(muted_fg_c()).id("proj-remote1-url")),
             );
         }
         if !project.git_url2.is_empty() {
             repo_cards = repo_cards.child(
                 div().id("proj-remote2-card").min_w(px(250.)).flex_1().p_3().rounded(px(8.))
-                    .bg(tinted(0xffffff, 0.04)).border_l_4().border_color(pcolor)
+                    .bg(soft_bg_c()).border_l_4().border_color(pcolor)
                     .flex().flex_col().gap_1()
                     .child(
                         h_flex().gap_1().items_center()
                             .child(Icon::new(IconName::Globe).size(px(14.)).text_color(text_c()))
                             .child(Label::new("远程仓库 2").text_xs().text_color(text_c()).id("proj-remote2-label")),
                     )
-                    .child(Label::new(project.git_url2.clone()).text_xs().text_color(muted_c()).id("proj-remote2-url")),
+                    .child(Label::new(project.git_url2.clone()).text_xs().text_color(muted_fg_c()).id("proj-remote2-url")),
             );
         }
 
@@ -1599,7 +1784,7 @@ impl ProjectView {
                         h_flex().gap_2().items_center()
                             .when(local_repos > 1, |q| q.child(self.d_commit_repo.element("proj-commit-repo-filter", 140.)))
                             .child(
-                                Button::new("proj-git-refresh").ghost().xsmall()
+                                ghost_btn("proj-git-refresh").xsmall()
                                     .icon(Icon::new(IconName::RefreshCw)).label("刷新")
                                     .tooltip("刷新")
                                     .on_click(cx.listener(|v, _, _, cx| v.load_commits(cx))),
@@ -1610,8 +1795,8 @@ impl ProjectView {
         if local_repos == 0 {
             panel = panel.child(
                 v_flex().id("proj-git-no-local").py(px(24.)).items_center().gap_2()
-                    .child(Icon::new(IconName::Folder).size(px(24.)).text_color(tinted(0x8b99ad, 0.55)))
-                    .child(Label::new("项目未配置本地仓库路径，无法拉取 Git 提交记录").text_sm().text_color(muted_c())
+                    .child(Icon::new(IconName::Folder).size(px(24.)).text_color(faint_icon_c()))
+                    .child(Label::new("项目未配置本地仓库路径，无法拉取 Git 提交记录").text_sm().text_color(muted_fg_c())
                         .id("proj-git-no-local-text")),
             );
         } else if self.commits_loading {
@@ -1619,15 +1804,15 @@ impl ProjectView {
                 v_flex().id("proj-git-loading").py(px(24.)).items_center().gap_2()
                     .child(
                         h_flex().gap_2().items_center()
-                            .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(muted_c()))
-                            .child(Label::new("加载中...").text_sm().text_color(muted_c()).id("proj-git-loading-text")),
+                            .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(muted_fg_c()))
+                            .child(Label::new("加载中...").text_sm().text_color(muted_fg_c()).id("proj-git-loading-text")),
                     ),
             );
         } else if filtered.is_empty() {
             panel = panel.child(
                 v_flex().id("proj-git-empty").py(px(24.)).items_center().gap_2()
-                    .child(svg_icon(ICON_GIT_COMMIT, 24., tinted(0x8b99ad, 0.55)))
-                    .child(Label::new("暂无提交记录").text_sm().text_color(muted_c()).id("proj-git-empty-text")),
+                    .child(svg_icon(ICON_GIT_COMMIT, 24., faint_icon_c()))
+                    .child(Label::new("暂无提交记录").text_sm().text_color(muted_fg_c()).id("proj-git-empty-text")),
             );
         } else {
             let commit_els: Vec<AnyElement> = filtered.iter().enumerate().map(|(ci, c)| {
@@ -1635,7 +1820,7 @@ impl ProjectView {
                 let key = format!("{}-{}", c.repo_key, c.hash);
                 let is_open = self.expanded_commit.as_deref() == Some(&key);
                 let mut row = v_flex().id(ElementId::Name(format!("proj-commit-{}", ci).into()))
-                    .gap_1().p_3().rounded(px(8.)).bg(tinted(0xffffff, 0.04))
+                    .gap_1().p_3().rounded(px(8.)).bg(soft_bg_c())
                     .border_l_4().border_color(primary_c())
                     .child(
                         h_flex().justify_between().items_center().gap_2()
@@ -1644,47 +1829,49 @@ impl ProjectView {
                                     .child(
                                         div().id(ElementId::Name(format!("proj-commit-chev-{}", ci).into())).w(px(14.)).flex().justify_center()
                                             .child(if is_open {
-                                                Label::new("▾").text_xs().text_color(tinted(0x8b99ad, 0.8))
+                                                Label::new("▾").text_xs().text_color(muted_fg_c())
                                                     .id(ElementId::Name(format!("proj-commit-chev-open-{}", ci).into()))
                                             } else {
-                                                Label::new("▸").text_xs().text_color(tinted(0x8b99ad, 0.8))
+                                                Label::new("▸").text_xs().text_color(muted_fg_c())
                                                     .id(ElementId::Name(format!("proj-commit-chev-closed-{}", ci).into()))
                                             }),
                                     )
                                     .child(
-                                        div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(tinted(primary_hex(), 0.12))
-                                            .child(Label::new(c.repo.clone()).text_xs().text_color(primary_c())
+                                        div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(primary_tint(0.12))
+                                            .child(Label::new(c.repo.clone()).text_xs().text_color(accent_fg_c())
                                                 .id(ElementId::Name(format!("proj-commit-repo-{}", ci).into()))),
                                     )
-                                    .child(Label::new(short_hash(&c.hash)).text_xs().text_color(muted_c())
+                                    .child(Label::new(short_hash(&c.hash)).text_xs().text_color(muted_fg_c())
                                         .id(ElementId::Name(format!("proj-commit-hash-{}", ci).into()))),
                             )
-                            .child(Label::new(format_detail_date(&c.date)).text_xs().text_color(muted_c())
+                            .child(Label::new(format_detail_date(&c.date)).text_xs().text_color(muted_fg_c())
                                 .id(ElementId::Name(format!("proj-commit-date-{}", ci).into()))),
                     )
-                    .child(Label::new(c.author.clone()).text_xs().text_color(primary_c())
+                    .child(Label::new(c.author.clone()).text_xs().text_color(accent_fg_c())
                         .id(ElementId::Name(format!("proj-commit-author-{}", ci).into())))
                     .child(Label::new(c.message.clone()).text_sm().text_color(text_c())
                         .id(ElementId::Name(format!("proj-commit-msg-{}", ci).into())));
                 if is_open {
-                    let lines: Vec<AnyElement> = self.commit_detail.lines().enumerate().map(|(li, line)| {
-                        let col = if line.starts_with('+') && !line.starts_with("+++") {
-                            color(0x10b981)
-                        } else if line.starts_with('-') && !line.starts_with("---") {
-                            color(0xf87171)
-                        } else if line.starts_with("@@") {
-                            color(0x5fc8f5)
+                    let detail: AnyElement = if self.commit_files.is_empty() {
+                        let msg = if self.commit_detail.is_empty() {
+                            "该提交无文本差异（可能为空提交或二进制变更）".to_string()
                         } else {
-                            color(0x9aa4b2)
+                            self.commit_detail.clone()
                         };
-                        Label::new(line.to_string()).text_xs().text_color(col)
-                            .id(ElementId::Name(format!("proj-diff-line-{}-{}", ci, li).into()))
+                        v_flex()
+                            .id(ElementId::Name(format!("proj-diff-status-wrap-{}", ci).into()))
+                            .w_full().py(px(18.)).items_center().justify_center()
+                            .child(Label::new(msg).text_xs().text_color(muted_fg_c())
+                                .id(ElementId::Name(format!("proj-diff-status-{}", ci).into())))
                             .into_any_element()
-                    }).collect();
+                    } else {
+                        self.render_split_diff(ci, cx)
+                    };
                     row = row.child(
-                        div().id("proj-commit-diff").mt_1().pt_2().border_t_1().border_color(border_c())
-                            .max_h(px(300.)).overflow_y_scroll().p_2().rounded(px(4.)).bg(surface_alt_c())
-                            .child(v_flex().gap(px(1.)).children(lines)),
+                        div().id(ElementId::Name(format!("proj-commit-diff-{}", ci).into()))
+                            .w_full().mt_1().pt_2().border_t_1().border_color(border_c())
+                            .child(detail)
+                            .on_click(cx.listener(|_, _, _, cx| { cx.stop_propagation(); })),
                     );
                 }
                 row.on_click(cx.listener(move |v, _, _, cx| {
@@ -1698,6 +1885,152 @@ impl ProjectView {
         let mut wrap = v_flex().id("proj-detail-git").flex_1().gap_3().child(repo_cards).child(panel);
         let _ = &mut wrap;
         wrap.into_any_element()
+    }
+
+    /// 原版 `SplitDiffViewer` 样式：按文件分组的文件列表 + 左旧右新双栏行对齐（增绿/删红）。
+    fn render_split_diff(&self, ci: usize, cx: &mut Context<Self>) -> AnyElement {
+        let files = &self.commit_files;
+        if files.is_empty() {
+            return div().into_any_element();
+        }
+        let sel = self.selected_diff_file.min(files.len() - 1);
+        let count = files.len();
+
+        let mut file_rows: Vec<AnyElement> = Vec::new();
+        for (fi, f) in files.iter().enumerate() {
+            let selected = fi == sel;
+            let st_hex = match f.status {
+                DiffFileStatus::Added => 0x10b981,
+                DiffFileStatus::Deleted => 0xf87171,
+                DiffFileStatus::Modified => 0xf59e0b,
+            };
+            let summary = f.changes_summary();
+            let fname = f.basename();
+            let row = h_flex()
+                .id(ElementId::Name(format!("proj-diff-file-{}-{}", ci, fi).into()))
+                .w_full().gap_2().items_center().px_2().py_1().rounded(px(4.)).cursor_pointer()
+                .hover(|s| s.bg(tinted(active_theme().base_content, 0.05)))
+                .when(selected, |s| s.bg(primary_tint(0.12)))
+                .child(
+                    div().w(px(20.)).h(px(20.)).flex_shrink_0().rounded(px(4.))
+                        .flex().items_center().justify_center()
+                        .bg(tinted(sem_hex(st_hex), if is_light_mode() { 0.16 } else { 0.20 }))
+                        .child(Label::new(f.status.label()).text_xs().text_color(sem_c(st_hex))
+                            .id(ElementId::Name(format!("proj-diff-file-status-{}-{}", ci, fi).into()))),
+                )
+                .child(Label::new(fname).text_xs().text_color(text_c()).flex_1()
+                    .id(ElementId::Name(format!("proj-diff-file-name-{}-{}", ci, fi).into())))
+                .child(Label::new(summary).text_xs().text_color(muted_fg_c())
+                    .id(ElementId::Name(format!("proj-diff-file-changes-{}-{}", ci, fi).into())))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    v.selected_diff_file = fi;
+                    cx.notify();
+                }));
+            file_rows.push(row.into_any_element());
+        }
+
+        let file_list = v_flex()
+            .id(ElementId::Name(format!("proj-diff-files-{}", ci).into()))
+            .w_full().rounded(px(8.)).border_1().border_color(border_c()).bg(soft_bg_c()).overflow_hidden()
+            .child(
+                h_flex().w_full().justify_between().items_center().px_3().py_2()
+                    .border_b_1().border_color(border_c())
+                    .child(Label::new("变更文件").text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c())
+                        .id(ElementId::Name(format!("proj-diff-files-title-{}", ci).into())))
+                    .child(Label::new(format!("{} 个文件", count)).text_xs().text_color(muted_fg_c())
+                        .id(ElementId::Name(format!("proj-diff-files-count-{}", ci).into()))),
+            )
+            .child(
+                div().p_1().max_h(px(112.)).overflow_y_scrollbar()
+                    .child(v_flex().gap(px(2.)).children(file_rows)),
+            );
+
+        let selected_file = &files[sel];
+        let split_content: AnyElement = if selected_file.rows.is_empty() {
+            v_flex().id(ElementId::Name(format!("proj-diff-binary-{}", ci).into()))
+                .w_full().h(px(120.)).items_center().justify_center()
+                .child(Label::new("该文件无文本差异（二进制变更或空变更）").text_sm().text_color(muted_fg_c())
+                    .id(ElementId::Name(format!("proj-diff-binary-text-{}", ci).into())))
+                .into_any_element()
+        } else {
+            let old_content = selected_file.old_content.clone();
+            let new_content = selected_file.new_content.clone();
+            let mut left_rows = Vec::new();
+            let mut right_rows = Vec::new();
+            for (ri, r) in selected_file.rows.iter().enumerate() {
+                left_rows.push(diff_cell_el(ci, sel, "old", ri, &r.old));
+                right_rows.push(diff_cell_el(ci, sel, "new", ri, &r.new));
+            }
+            let old_header = h_flex()
+                .w_full().justify_between().items_center().gap_2().px_3().py_2()
+                .bg(soft_bg_c()).border_b_1().border_color(border_c())
+                .child(
+                    h_flex().gap_2().items_center().min_w(px(0.))
+                        .child(Label::new("旧版本").text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c())
+                            .id(ElementId::Name(format!("proj-diff-old-title-{}", ci).into())))
+                        .child(Label::new(selected_file.old_name.clone()).text_xs().text_color(muted_fg_c())
+                            .id(ElementId::Name(format!("proj-diff-old-name-{}", ci).into()))),
+                )
+                .child(
+                    ghost_btn(ElementId::Name(format!("proj-diff-copy-old-{}", ci).into())).xsmall().label("复制").tooltip("复制旧版本内容")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(old_content.clone()));
+                            v.status = "已复制旧版本内容".into();
+                            cx.notify();
+                        })),
+                );
+            let new_header = h_flex()
+                .w_full().justify_between().items_center().gap_2().px_3().py_2()
+                .bg(soft_bg_c()).border_b_1().border_color(border_c())
+                .child(
+                    h_flex().gap_2().items_center().min_w(px(0.))
+                        .child(Label::new("新版本").text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c())
+                            .id(ElementId::Name(format!("proj-diff-new-title-{}", ci).into())))
+                        .child(Label::new(selected_file.new_name.clone()).text_xs().text_color(muted_fg_c())
+                            .id(ElementId::Name(format!("proj-diff-new-name-{}", ci).into()))),
+                )
+                .child(
+                    ghost_btn(ElementId::Name(format!("proj-diff-copy-new-{}", ci).into())).xsmall().label("复制").tooltip("复制新版本内容")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(new_content.clone()));
+                            v.status = "已复制新版本内容".into();
+                            cx.notify();
+                        })),
+                );
+            h_flex()
+                .id(ElementId::Name(format!("proj-split-panes-{}", ci).into()))
+                .w_full().h(px(380.)).rounded(px(8.))
+                .border_1().border_color(border_c()).bg(diff_context_c()).overflow_hidden()
+                .child(
+                    div().id(ElementId::Name(format!("proj-diff-left-{}", ci).into()))
+                        .flex_1().min_w(px(0.)).h_full().flex().flex_col()
+                        .border_r_1().border_color(border_c())
+                        .child(old_header)
+                        .child(div().id(ElementId::Name(format!("proj-diff-old-lines-{}", ci).into()))
+                            .flex_1().min_h(px(0.)).overflow_y_scrollbar().children(left_rows)),
+                )
+                .child(
+                    div().id(ElementId::Name(format!("proj-diff-right-{}", ci).into()))
+                        .flex_1().min_w(px(0.)).h_full().flex().flex_col()
+                        .child(new_header)
+                        .child(div().id(ElementId::Name(format!("proj-diff-new-lines-{}", ci).into()))
+                            .flex_1().min_h(px(0.)).overflow_y_scrollbar().children(right_rows)),
+                )
+                .into_any_element()
+        };
+
+        v_flex()
+            .id(ElementId::Name(format!("proj-split-diff-{}", ci).into()))
+            .w_full().gap_2()
+            .child(file_list)
+            .child(split_content)
+            .into_any_element()
     }
 
     pub fn render_project_modals(&self, this: gpui_kit::Entity<Self>, cx: &App) -> AnyElement {
@@ -1733,7 +2066,7 @@ impl ProjectView {
             .border_b_1().border_color(border_c())
             .child(Label::new(title).text_lg().text_color(text_c()).id("project-form-title"))
             .child(
-                Button::new("proj-form-close").ghost().xsmall().label("×")
+                ghost_btn("proj-form-close").xsmall().label("×")
                     .on_click(move |_, _, app| {
                         let _ = h_close.update(app, |v, cx| {
                             v.form_open = false;
@@ -1743,49 +2076,72 @@ impl ProjectView {
                     }),
             );
 
-        // 项目颜色：当前色块 + 十六进制 + 8 套预设可点色板（替代不可用的系统原生 color input）
-        let mut palette = h_flex().gap(px(4.)).flex_wrap().w(px(140.));
+        // 任意色 ColorPicker：实时预览色块 + 任意 #RRGGBB 手输 + 8 套预设色块
+        // （对齐原版 ColorPicker.vue 行为；手输非法值实时提示并阻止保存）
+        let preview_hex = parse_hex_opt(&self.form_color);
+        let mut preview_sw = div()
+            .id("proj-color-preview-swatch")
+            .w(px(26.)).h(px(26.)).flex_shrink_0().rounded(px(6.))
+            .border_1().border_color(if self.form_color_error.is_empty() { border_c() } else { sem_c(0xf87171) });
+        if let Some(hx) = preview_hex {
+            preview_sw = preview_sw.bg(color(hx));
+        } else {
+            preview_sw = preview_sw.bg(soft_bg_c());
+        }
+
+        let mut palette = h_flex().gap(px(4.)).flex_wrap().w_full();
         for (i, hex) in PRESET_COLORS.iter().enumerate() {
             let hx = hex.to_string();
-            let selected = self.form_color.eq_ignore_ascii_case(hex);
+            let selected = normalize_hex_color(&self.form_color)
+                .map(|c| c.eq_ignore_ascii_case(hex))
+                .unwrap_or(false);
             let mut sw = div()
                 .id(ElementId::Name(format!("proj-color-{}", i).into()))
                 .w(px(22.)).h(px(22.)).rounded(px(4.)).bg(color(parse_hex(hex)))
                 .border_1().border_color(border_c());
             if selected {
-                sw = sw.border_2().border_color(color(0xffffff));
+                sw = sw.border_2().border_color(primary_c());
             }
             let h_color_clone = h_color.clone();
             palette = palette.child(
                 sw.on_click(move |_, _, app| {
                     let hx = hx.clone();
-                    let _ = h_color_clone.update(app, |v, cx| {
-                        v.form_color = hx.clone();
-                        cx.notify();
-                    });
+                    let _ = h_color_clone.update(app, |v, cx| v.set_color_from_picker(&hx, cx));
                 }),
             );
         }
-        let color_picker = v_flex().w(px(140.)).flex_shrink_0().gap(px(6.))
-            .child(Label::new("项目颜色").text_xs().text_color(muted_c()).id("project-form-color-label"))
+        let color_valid = self.form_color_error.is_empty();
+        let color_text = if color_valid {
+            format!("当前颜色 {}", normalize_hex_color(&self.form_color).unwrap_or_else(|| self.form_color.clone()))
+        } else {
+            self.form_color_error.clone()
+        };
+        let color_picker = v_flex().w(px(176.)).flex_shrink_0().gap(px(6.))
+            .child(Label::new("项目颜色").text_xs().text_color(text_c()).id("project-form-color-label"))
             .child(
                 h_flex().id("proj-color-current").gap_2().items_center().px_2().py_1().rounded(px(8.))
-                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.04))
-                    .child(div().w(px(24.)).h(px(24.)).rounded(px(5.)).bg(color(parse_hex(&self.form_color))))
-                    .child(Label::new(self.form_color.clone()).text_xs().text_color(muted_c()).id("proj-color-hex")),
+                    .border_1().border_color(if color_valid { border_c() } else { sem_c(0xf87171) })
+                    .bg(soft_bg_c())
+                    .child(preview_sw)
+                    .child(Input::new(&self.form_color_input).id("proj-color-hex-input").w(px(112.))),
+            )
+            .child(
+                Label::new(color_text).text_xs()
+                    .text_color(if color_valid { muted_fg_c() } else { sem_c(0xf87171) })
+                    .id(if color_valid { "project-form-color-preview" } else { "project-form-color-error" }),
             )
             .child(palette);
 
         let row_name_color = h_flex().gap_4().items_start()
             .child(
                 v_flex().flex_1().gap(px(6.))
-                    .child(Label::new("项目名称 *").text_xs().text_color(muted_c()).id("project-form-name-label"))
+                    .child(Label::new("项目名称 *").text_xs().text_color(muted_fg_c()).id("project-form-name-label"))
                     .child(Input::new(&self.form_name).id("project-form-name").w_full()),
             )
             .child(color_picker);
 
         let desc_field = v_flex().gap(px(6.))
-            .child(Label::new("项目描述").text_xs().text_color(muted_c()).id("project-form-desc-label"))
+            .child(Label::new("项目描述").text_xs().text_color(muted_fg_c()).id("project-form-desc-label"))
             .child(
                 div().id("project-form-desc-wrap").child(
                     Textarea::new(&self.form_desc).w_full().h(px(68.)),
@@ -1793,10 +2149,10 @@ impl ProjectView {
             );
 
         let category_field = v_flex().gap(px(6.))
-            .child(Label::new("项目分类").text_xs().text_color(muted_c()).id("project-form-category-label"))
+            .child(Label::new("项目分类").text_xs().text_color(muted_fg_c()).id("project-form-category-label"))
             .child(self.d_form_category.element("project-form-category", 592.));
 
-        let fieldset_bg = tinted(0xffffff, 0.04);
+        let fieldset_bg = soft_bg_c();
         let git_urls_panel = v_flex()
             .w_full().gap(px(12.)).p(px(16.)).rounded(px(12.))
             .border_1().border_color(border_c()).bg(fieldset_bg)
@@ -1817,22 +2173,22 @@ impl ProjectView {
                     .child(
                         h_flex().gap_1().items_baseline()
                             .child(Label::new("关联本地 Git 仓库").text_sm().text_color(text_c()).id("project-form-repo1-title"))
-                            .child(Label::new("（仓库 1）").text_xs().text_color(muted_c()).id("project-form-repo1-subtitle")),
+                            .child(Label::new("（仓库 1）").text_xs().text_color(muted_fg_c()).id("project-form-repo1-subtitle")),
                     ),
             )
             .child(self.d_form_repo1.element("project-form-repo1", 560.))
             .when(self.managed_repos.is_empty(), |q| q.child(
-                Label::new("暂无已管理的 Git 仓库，可先到「Git 仓库」页添加").text_xs().text_color(tinted(0x8b99ad, 0.8))
+                Label::new("暂无已管理的 Git 仓库，可先到「Git 仓库」页添加").text_xs().text_color(muted_fg_c())
                     .id("project-form-repo1-hint"),
             ))
             .when(!self.form_repo_path.is_empty(), |q| q.child(
                 h_flex().id("project-form-repo1-selected").gap_2().items_center().px_3().py_2().rounded(px(10.))
-                    .bg(tinted(primary_hex(), 0.10)).border_1().border_color(primary_c())
-                    .child(svg_icon(ICON_GITHUB, 14., primary_c()))
-                    .child(Label::new(repo_basename(&self.form_repo_path)).text_sm().text_color(primary_c()).flex_1()
+                    .bg(primary_tint(0.10)).border_1().border_color(primary_c())
+                    .child(svg_icon(ICON_GITHUB, 14., accent_fg_c()))
+                    .child(Label::new(repo_basename(&self.form_repo_path)).text_sm().text_color(accent_fg_c()).flex_1()
                         .id("project-form-repo1-name"))
                     .child(
-                        Button::new("project-form-repo1-clear").ghost().xsmall().label("×").tooltip("移除")
+                        ghost_btn("project-form-repo1-clear").xsmall().label("×").tooltip("移除")
                             .on_click(move |_, _, app| {
                                 let _ = h_repo1_clear.update(app, |v, cx| v.clear_repo(1, cx));
                             }),
@@ -1848,19 +2204,19 @@ impl ProjectView {
                     .child(
                         h_flex().gap_1().items_baseline()
                             .child(Label::new("关联本地 Git 仓库").text_sm().text_color(text_c()).id("project-form-repo2-title"))
-                            .child(Label::new("（仓库 2 / 后端）").text_xs().text_color(muted_c()).id("project-form-repo2-subtitle")),
+                            .child(Label::new("（仓库 2 / 后端）").text_xs().text_color(muted_fg_c()).id("project-form-repo2-subtitle")),
                     ),
             )
-            .child(Label::new("可选 — 适用于前后端分离项目").text_xs().text_color(muted_c()).id("project-form-repo2-hint"))
+            .child(Label::new("可选 — 适用于前后端分离项目").text_xs().text_color(muted_fg_c()).id("project-form-repo2-hint"))
             .child(self.d_form_repo2.element("project-form-repo2", 560.))
             .when(!self.form_repo_path2.is_empty(), |q| q.child(
                 h_flex().id("project-form-repo2-selected").gap_2().items_center().px_3().py_2().rounded(px(10.))
-                    .bg(tinted(primary_hex(), 0.10)).border_1().border_color(primary_c())
-                    .child(svg_icon(ICON_GITHUB, 14., primary_c()))
-                    .child(Label::new(repo_basename(&self.form_repo_path2)).text_sm().text_color(primary_c()).flex_1()
+                    .bg(primary_tint(0.10)).border_1().border_color(primary_c())
+                    .child(svg_icon(ICON_GITHUB, 14., accent_fg_c()))
+                    .child(Label::new(repo_basename(&self.form_repo_path2)).text_sm().text_color(accent_fg_c()).flex_1()
                         .id("project-form-repo2-name"))
                     .child(
-                        Button::new("project-form-repo2-clear").ghost().xsmall().label("×").tooltip("移除")
+                        ghost_btn("project-form-repo2-clear").xsmall().label("×").tooltip("移除")
                             .on_click(move |_, _, app| {
                                 let _ = h_repo2_clear.update(app, |v, cx| v.clear_repo(2, cx));
                             }),
@@ -1870,28 +2226,28 @@ impl ProjectView {
         let branch1_field = v_flex().gap(px(6.))
             .child(
                 h_flex().gap_1().items_center()
-                    .child(svg_icon(ICON_GIT_BRANCH, 14., muted_c()))
+                    .child(svg_icon(ICON_GIT_BRANCH, 14., muted_fg_c()))
                     .child(Label::new("选择分支（仓库 1）").text_xs().text_color(text_c()).id("project-form-branch1-label")),
             )
             .child(
                 h_flex().gap_2().items_center()
                     .child(self.d_form_branch1.element("project-form-branch1", 480.))
                     .when(self.branches1_loading, |q| q.child(
-                        Label::new("加载中...").text_xs().text_color(muted_c()).id("project-form-branch1-loading"),
+                        Label::new("加载中...").text_xs().text_color(muted_fg_c()).id("project-form-branch1-loading"),
                     )),
             );
 
         let branch2_field = v_flex().gap(px(6.))
             .child(
                 h_flex().gap_1().items_center()
-                    .child(svg_icon(ICON_GIT_BRANCH, 14., muted_c()))
+                    .child(svg_icon(ICON_GIT_BRANCH, 14., muted_fg_c()))
                     .child(Label::new("选择分支（仓库 2）").text_xs().text_color(text_c()).id("project-form-branch2-label")),
             )
             .child(
                 h_flex().gap_2().items_center()
                     .child(self.d_form_branch2.element("project-form-branch2", 480.))
                     .when(self.branches2_loading, |q| q.child(
-                        Label::new("加载中...").text_xs().text_color(muted_c()).id("project-form-branch2-loading"),
+                        Label::new("加载中...").text_xs().text_color(muted_fg_c()).id("project-form-branch2-loading"),
                     )),
             );
 
@@ -1912,7 +2268,7 @@ impl ProjectView {
         }
         if !self.form_error.is_empty() {
             body = body.child(
-                Label::new(self.form_error.clone()).text_xs().text_color(color(0xf87171)).id("project-form-error"),
+                Label::new(self.form_error.clone()).text_xs().text_color(sem_c(0xf87171)).id("project-form-error"),
             );
         }
 
@@ -1928,7 +2284,7 @@ impl ProjectView {
             .px(px(24.)).py(px(16.))
             .border_t_1().border_color(border_c())
             .child(
-                Button::new("proj-form-cancel").ghost().label("取消")
+                ghost_btn("proj-form-cancel").label("取消")
                     .on_click(move |_, _, app| {
                         let _ = h_cancel.update(app, |v, cx| {
                             v.form_open = false;
@@ -1987,7 +2343,7 @@ impl ProjectView {
                     .border_b_1().border_color(border_c())
                     .child(Label::new("确认").text_lg().text_color(text_c()).id("proj-del-title"))
                     .child(
-                        Button::new("proj-del-x").ghost().xsmall().label("×")
+                        ghost_btn("proj-del-x").xsmall().label("×")
                             .on_click(move |_, _, app| {
                                 let _ = h_close.update(app, |v, cx| {
                                     v.confirm_delete = None;
@@ -1998,7 +2354,7 @@ impl ProjectView {
             )
             .child(
                 h_flex().gap_3().items_start().px(px(24.)).py(px(24.))
-                    .child(Icon::new(IconName::TriangleAlert).size(px(20.)).text_color(color(0xf59e0b)))
+                    .child(Icon::new(IconName::TriangleAlert).size(px(20.)).text_color(sem_c(0xf59e0b)))
                     .child(
                         Label::new(format!("确定要删除项目「{}」吗？此操作不可撤销。", name))
                             .text_sm().text_color(text_c()).id("proj-del-message"),
@@ -2008,7 +2364,7 @@ impl ProjectView {
                 h_flex().w_full().justify_end().items_center().gap(px(12.))
                     .px(px(24.)).py(px(16.)).border_t_1().border_color(border_c())
                     .child(
-                        Button::new("proj-del-cancel").ghost().label("取消")
+                        ghost_btn("proj-del-cancel").label("取消")
                             .on_click(move |_, _, app| {
                                 let _ = h_cancel.update(app, |v, cx| {
                                     v.confirm_delete = None;
@@ -2017,7 +2373,7 @@ impl ProjectView {
                             }),
                     )
                     .child(
-                        Button::new("proj-del-confirm").danger().label("删除")
+                        danger_solid_btn("proj-del-confirm").label("删除")
                             .on_click(move |_, _, app| {
                                 let id = delete_id.clone();
                                 let _ = h_confirm.update(app, |v, cx| v.delete_project(id.clone(), cx));
@@ -2034,6 +2390,40 @@ impl ProjectView {
             .child(dialog)
             .into_any_element()
     }
+}
+
+fn diff_cell_el(ci: usize, sel: usize, side: &str, ri: usize, cell: &DiffCell) -> AnyElement {
+    let (bg, fg) = match cell.kind {
+        DiffCellKind::Context => (tinted(0x000000, 0.0), code_fg_c()),
+        DiffCellKind::Remove => diff_del_c(),
+        DiffCellKind::Add => diff_add_c(),
+        DiffCellKind::Whitespace => (soft_bg_c(), code_muted_c()),
+        DiffCellKind::Placeholder => {
+            let bg = if is_light_mode() {
+                tinted(active_theme().base_300, 0.35)
+            } else {
+                tinted(0xffffff, 0.02)
+            };
+            (bg, code_muted_c())
+        }
+    };
+    let num = cell.line_num.map(|n| n.to_string()).unwrap_or_default();
+    h_flex()
+        .id(ElementId::Name(format!("proj-diff-{}-row-{}-{}-{}", side, ci, sel, ri).into()))
+        .w_full().h(px(20.)).flex_shrink_0()
+        .when(cell.kind != DiffCellKind::Context, |s| s.bg(bg))
+        .child(
+            div().w(px(40.)).h_full().flex_shrink_0().flex().items_center().justify_end().pr_1()
+                .bg(soft_bg_c()).border_r_1().border_color(border_c())
+                .child(Label::new(num).text_xs().text_color(code_muted_c())
+                    .id(ElementId::Name(format!("proj-diff-{}-num-{}-{}-{}", side, ci, sel, ri).into()))),
+        )
+        .child(
+            div().flex_1().min_w(px(0.)).h_full().flex().items_center().pl_2().overflow_hidden()
+                .child(Label::new(cell.content.clone()).text_xs().text_color(fg).whitespace_nowrap()
+                    .id(ElementId::Name(format!("proj-diff-{}-txt-{}-{}-{}", side, ci, sel, ri).into()))),
+        )
+        .into_any_element()
 }
 
 fn svg_icon(data: &'static [u8], size: f32, col: Hsla) -> Icon {
@@ -2152,6 +2542,7 @@ mod project_crud_tests {
         row.category = "infrastructure".into();
         row.branch2 = "release".into();
         row.git_repo_id2 = "gr_two_new".into();
+        row.color = "#12AB34".into();
         row.updated_at = chrono::Utc::now().to_rfc3339();
         core.update_project(row.to_core_params()).await.unwrap();
         let projects = core.get_all_projects(false).await.unwrap();
@@ -2160,6 +2551,8 @@ mod project_crud_tests {
         assert_eq!(saved.category, "infrastructure");
         assert_eq!(saved.branch2, "release");
         assert_eq!(saved.git_repo_id2, "gr_two_new");
+        // 任意色 ColorPicker 保存：真实写入 projects.color 并回读一致
+        assert_eq!(saved.color, "#12AB34");
 
         // 归档
         row.archived = true;
@@ -2201,5 +2594,61 @@ mod project_crud_tests {
         assert_eq!(core.get_all_todos().await.unwrap().as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_cmd(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test]
+    async fn project_git_split_diff_parses_real_temp_repo_commit() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("lite-project-git-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-q"]);
+        git_cmd(&repo, &["config", "user.name", "G10 Tester"]);
+        git_cmd(&repo, &["config", "user.email", "g10@example.test"]);
+        git_cmd(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("app.txt"), "line one\nold line two\nline three\n").unwrap();
+        git_cmd(&repo, &["add", "app.txt"]);
+        git_cmd(&repo, &["commit", "-q", "-m", "initial commit"]);
+        std::fs::write(repo.join("app.txt"), "line one\nnew line two\nline three\nadded line four\n").unwrap();
+        std::fs::write(repo.join("notes.md"), "hello diff\n").unwrap();
+        git_cmd(&repo, &["add", "app.txt", "notes.md"]);
+        git_cmd(&repo, &["commit", "-q", "-m", "change app and add notes"]);
+
+        let detail = supertool_core::logic::git::git_commit_diff(
+            repo.to_str().unwrap(),
+            "HEAD",
+        )
+        .await
+        .unwrap();
+        let diff = detail.get("diff").and_then(|v| v.as_str()).unwrap_or_default();
+        let files = parse_split_diff(diff);
+        assert_eq!(files.len(), 2, "真实提交应按文件分组为 2 个文件");
+        let app = files.iter().find(|f| f.path == "app.txt").expect("app.txt diff");
+        assert_eq!(app.status, DiffFileStatus::Modified);
+        assert_eq!(app.additions, 2);
+        assert_eq!(app.deletions, 1);
+        assert_eq!(app.old_content, "line one\nold line two\nline three");
+        assert_eq!(app.new_content, "line one\nnew line two\nline three\nadded line four");
+        assert!(app.rows.iter().any(|r| r.old.kind == DiffCellKind::Remove && r.old.content == "old line two"));
+        assert!(app.rows.iter().any(|r| r.new.kind == DiffCellKind::Add && r.new.content == "new line two"));
+        assert!(app.rows.iter().any(|r| r.new.kind == DiffCellKind::Add && r.new.content == "added line four"));
+        let notes = files.iter().find(|f| f.path == "notes.md").expect("notes.md diff");
+        assert_eq!(notes.status, DiffFileStatus::Added);
+        assert_eq!(notes.additions, 1);
+        assert_eq!(notes.old_name, "/dev/null");
+        assert!(notes.rows.iter().any(|r| r.new.kind == DiffCellKind::Add && r.new.content == "hello diff"));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

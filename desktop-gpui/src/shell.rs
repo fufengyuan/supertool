@@ -156,6 +156,10 @@ impl NavId {
 }
 
 /// 原版有入口、但 Lite 不原生重写的模块承接提示（不出现无提示死按钮）
+fn is_more_hub_nav(nav: NavId) -> bool {
+    matches!(nav, NavId::MoreHub | NavId::Settings | NavId::Projects | NavId::Audit | NavId::Alert | NavId::Backup | NavId::Accounting | NavId::Weekly | NavId::DiskCleaner)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandoffPage {
     pub label: &'static str,
@@ -195,6 +199,7 @@ pub struct LiteShell {
     terminal_counter: usize,
     server_host: String,
     server_port: u32,
+    hub_return: bool,
 }
 
 impl LiteShell {
@@ -218,10 +223,10 @@ impl LiteShell {
         let accounting_view = cx.new(|cx| AccountingView::new(window, cx, bridge.clone()));
         let weekly_view = cx.new(|cx| WeeklyView::new(window, cx, bridge.clone()));
         let shell_handle = cx.entity().clone();
-        let more_hub_view = cx.new(|cx| MoreHubView::new(window, cx, shell_handle));
+        let more_hub_view = cx.new(|cx| MoreHubView::new(window, cx, shell_handle.clone()));
         let vpn_view = cx.new(|cx| VpnView::new(window, cx, bridge.clone()));
         let disk_cleaner_view = cx.new(|cx| DiskCleanerView::new(window, cx, bridge.clone()));
-        let devtools_view = cx.new(|cx| DevToolsView::new(window, cx, bridge.clone()));
+        let devtools_view = cx.new(|cx| DevToolsView::new(window, cx, bridge.clone(), shell_handle));
         cx.subscribe(&settings_view, |this, _s, ev: &TerminalFontSizeEvent, cx| {
             for (_, tv) in &this.terminals {
                 tv.update(cx, |t, cx| t.set_font_size(ev.0, cx));
@@ -265,6 +270,7 @@ impl LiteShell {
             terminal_counter: 0,
             server_host: String::new(),
             server_port: 22,
+            hub_return: false,
         };
         match std::env::var("SUPERTOOL_LITE_M4_DEMO").as_deref() {
             Ok("todos") => shell.open_nav(NavId::Todos, cx),
@@ -365,7 +371,7 @@ impl LiteShell {
                     cx.spawn(async move |_this, app| {
                         let _ = rx.await;
                         let _ = h.update(app, |v, cx| {
-                            v.select_tool("diff", cx);
+                            v.select_tool_deferred("diff", cx);
                             v.load_example(cx);
                             v.run(cx);
                         });
@@ -799,7 +805,7 @@ impl LiteShell {
                     }
                     "devtools-tool-workspace" => {
                         this.open_nav(NavId::DevTools, app);
-                        this.devtools_view.update(app, |v, cx| v.select_tool("json", cx));
+                        this.devtools_view.update(app, |v, cx| v.select_tool_deferred("json", cx));
                     }
                     "accounting-form" => {
                         this.open_nav(NavId::Accounting, app);
@@ -1018,14 +1024,27 @@ impl LiteShell {
         self.project_view.update(cx, |v, cx| v.open_detail(id, cx));
     }
 
+    pub fn open_nav_from_hub(&mut self, nav: NavId, cx: &mut Context<Self>) {
+        self.open_nav(nav, cx);
+        self.hub_return = true;
+        cx.notify();
+    }
+
     pub(crate) fn open_nav(&mut self, nav: NavId, cx: &mut Context<Self>) {
         self.handoff = None;
+        self.hub_return = false;
         self.tabs.open_or_focus_main(nav);
+        if nav == NavId::Overview { self.overview_view.update(cx, |v, cx| v.refresh(cx)); }
+        if nav == NavId::Todos { self.todo_view.update(cx, |v, cx| v.reload(cx)); }
         if nav == NavId::CiCd { self.cicd_view.update(cx, |v, cx| v.ensure_loaded(cx)); }
         if nav == NavId::Logs { self.logs_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Nginx { self.nginx_view.update(cx, |v, cx| v.reload(cx)); }
         if nav == NavId::Notes { self.notes_view.update(cx, |v, cx| v.reload(cx)); }
         if nav == NavId::Projects { self.project_view.update(cx, |v, cx| v.reload(cx)); }
         if nav == NavId::Backup { self.backup_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Mfa { self.mfa_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Weekly { self.weekly_view.update(cx, |v, cx| v.reload(cx)); }
+        if nav == NavId::Vpn { self.vpn_view.update(cx, |v, cx| v.reload(cx)); }
         while self.tabs.tabs.len() > 6 {
             let idx = (0..self.tabs.tabs.len()).find(|i| *i != self.tabs.active).unwrap_or(0);
             self.close_tab(idx, cx);
@@ -1387,6 +1406,9 @@ impl Render for LiteShell {
         }
         let this = cx.entity().clone();
         let nav_collapsed = self.sidebar_collapsed;
+        let show_hub_return = self.hub_return && self.handoff.is_none() && self.tabs.active_terminal().is_none() && self.tabs.active_main() != Some(NavId::MoreHub);
+        let return_handle = cx.entity().clone();
+        let home_handle = cx.entity().clone();
 
         let root = div()
             .size_full()
@@ -1465,7 +1487,7 @@ impl Render for LiteShell {
                     )
                     // 底部工具条：原版双图标按钮（更多功能（含设置） / AI 配置助手）
                     .child({
-                        let active_more = self.tabs.active_main() == Some(NavId::MoreHub) && self.handoff.is_none();
+                        let active_more = self.handoff.is_none() && self.tabs.active_main().is_some_and(is_more_hub_nav);
                         let active_ai = self.tabs.active_main() == Some(NavId::AiChat) && self.handoff.is_none();
                         let h_more = cx.entity().clone();
                         let h_ai = cx.entity().clone();
@@ -1543,6 +1565,12 @@ impl Render for LiteShell {
                             .border_b_1()
                             .border_color(super::ui_style::border_c())
                             .overflow_hidden()
+                            .child(
+                                Button::new("tab-home").ghost().xsmall().label("← 主页").tooltip("返回综合看板")
+                                    .on_click(move |_, _, app| {
+                                        let _ = home_handle.update(app, |shell, cx| shell.open_nav(NavId::Overview, cx));
+                                    }),
+                            )
                             .children(self.tabs.tabs.iter().enumerate().map(|(i, tab)| {
                                 let active = i == self.tabs.active;
                                 let select_handle = this.clone();
@@ -1609,6 +1637,31 @@ impl Render for LiteShell {
                                 pill.into_any_element()
                             })),
                     )
+                    .when(show_hub_return, |p| {
+                        p.child(
+                            h_flex()
+                                .id("hub-return-bar")
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(12.))
+                                .py(px(4.))
+                                .gap_2()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(super::ui_style::border_c())
+                                .bg(super::ui_style::card_bg())
+                                .child(
+                                    Button::new("hub-return-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("← 返回更多功能")
+                                        .on_click(move |_, _, app| {
+                                            let _ = return_handle.update(app, |shell, cx| shell.open_nav(NavId::MoreHub, cx));
+                                        }),
+                                )
+                                .child(Label::new("从「更多功能」进入").text_xs().text_color(super::ui_style::muted_c())),
+                        )
+                    })
                     .child(self.render_content(cx)),
             );
         let mut root = root;

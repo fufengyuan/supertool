@@ -237,6 +237,8 @@ fn append_basic_settings(
 
 fn append_http_block(conn: &Connection, preset_id: &str, out: &mut String) -> Result<(), String> {
     out.push_str("http {\n");
+    // 预设级额外参数：position=1 前置（紧跟在 http { 之后）
+    append_preset_params(conn, preset_id, 1, out)?;
 
     // HTTP-level params
     let params = get_http_params_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
@@ -334,7 +336,58 @@ fn append_http_block(conn: &Connection, preset_id: &str, out: &mut String) -> Re
         append_server_block(conn, s, out)?;
     }
 
+    // 预设级额外参数：position=0 追加（http 块闭合之前）
+    append_preset_params(conn, preset_id, 0, out)?;
     out.push_str("}\n\n");
+    Ok(())
+}
+
+/// 输出预设级（serverId/locationId/upstreamId 均为空）的额外参数。
+/// `position=1` 前置、`position=0` 追加；`template_value` 指向模板 id 时展开模板内容。
+fn append_preset_params(
+    conn: &Connection,
+    preset_id: &str,
+    position: i64,
+    out: &mut String,
+) -> Result<(), String> {
+    let params = crate::db::nginx::get_params_by_preset(conn, preset_id)
+        .map_err(|e| e.to_string())?;
+    for p in &params {
+        if p.position != position {
+            continue;
+        }
+        if !p.server_id.trim().is_empty()
+            || !p.location_id.trim().is_empty()
+            || !p.upstream_id.trim().is_empty()
+        {
+            continue;
+        }
+        let tpl_id = p.template_value.trim();
+        if !tpl_id.is_empty() {
+            if let Ok(Some(tpl)) = crate::db::nginx::get_nginx_template_by_id(conn, tpl_id) {
+                for line in tpl.content.lines() {
+                    let line = line.trim_end();
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("  {}\n", line));
+                }
+                continue;
+            }
+        }
+        let name = p.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = p.value.trim();
+        if value.is_empty() {
+            out.push_str(&format!("  {};\n", name));
+        } else if value.ends_with('}') && (value.contains("{\n") || value.contains("{ \n")) {
+            out.push_str(&format!("  {} {}\n", name, value));
+        } else {
+            out.push_str(&format!("  {} {};\n", name, value));
+        }
+    }
     Ok(())
 }
 
@@ -443,6 +496,7 @@ fn append_http_block_decomposed(
     sub_files: &mut Vec<NginxSubFile>,
 ) -> Result<(), String> {
     out.push_str("http {\n");
+    append_preset_params(conn, preset_id, 1, out)?;
 
     // HTTP-level params
     let params = get_http_params_by_preset(conn, preset_id).map_err(|e| e.to_string())?;
@@ -558,6 +612,7 @@ fn append_http_block_decomposed(
         push_include_once(out, &filename);
     }
 
+    append_preset_params(conn, preset_id, 0, out)?;
     out.push_str("}\n\n");
     Ok(())
 }
@@ -3793,5 +3848,64 @@ mod tests {
             !result.contains("\n   65;"),
             "空名称参数绝不能被拼成 `  65;` 这种非法指令。\n实际:\n{result}"
         );
+    }
+
+    #[test]
+    fn preset_level_extra_params_and_template_are_emitted_in_http_block() {
+        let (conn, preset_id) = setup_test_db();
+        let now = "2025-01-01T00:00:00Z";
+        crate::db::nginx::add_nginx_template(
+            &conn,
+            &NginxTemplate {
+                id: "tpl-g15".into(),
+                preset_id: preset_id.clone(),
+                name: "g15-tpl".into(),
+                content: "proxy_set_header X-G15 \"yes\";\nadd_header X-Tpl ok;".into(),
+                created_at: now.into(),
+            },
+        )
+        .unwrap();
+        crate::db::nginx::add_nginx_param(
+            &conn,
+            &NginxParam {
+                id: "p-g15-pre".into(),
+                preset_id: preset_id.clone(),
+                server_id: "".into(),
+                location_id: "".into(),
+                upstream_id: "".into(),
+                name: "client_max_body_size".into(),
+                value: "8m".into(),
+                position: 1,
+                template_value: "".into(),
+                sort: 1,
+                created_at: now.into(),
+            },
+        )
+        .unwrap();
+        crate::db::nginx::add_nginx_param(
+            &conn,
+            &NginxParam {
+                id: "p-g15-tpl".into(),
+                preset_id: preset_id.clone(),
+                server_id: "".into(),
+                location_id: "".into(),
+                upstream_id: "".into(),
+                name: "".into(),
+                value: "".into(),
+                position: 0,
+                template_value: "tpl-g15".into(),
+                sort: 2,
+                created_at: now.into(),
+            },
+        )
+        .unwrap();
+        let conf = generate_nginx_config(&conn, &preset_id).unwrap();
+        let http_start = conf.find("http {").expect("http block should exist");
+        assert!(conf[http_start..].contains("client_max_body_size 8m;"), "preset-level param must be emitted in http block:\n{conf}");
+        assert!(conf[http_start..].contains("proxy_set_header X-G15 \"yes\";"), "template content must be expanded:\n{conf}");
+        assert!(conf[http_start..].contains("add_header X-Tpl ok;"), "all template lines must be expanded:\n{conf}");
+        let decomp = generate_nginx_config_decomposed(&conn, &preset_id).unwrap();
+        assert!(decomp.main_config.contains("client_max_body_size 8m;"), "decomposed main config must include preset params");
+        assert!(decomp.main_config.contains("proxy_set_header X-G15 \"yes\";"));
     }
 }

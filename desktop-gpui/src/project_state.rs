@@ -342,10 +342,28 @@ pub fn repo_basename(path: &str) -> String {
         .to_string()
 }
 
+/// 规范化任意输入的颜色：允许省略 `#`，返回带 `#` 的 6 位十六进制色值（保留输入大小写）。
+/// 对齐 ColorPicker 的「任意色」语义：任意合法 `#RRGGBB` 都可作为项目颜色。
+pub fn normalize_hex_color(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let body = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if body.len() == 6 && body.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("#{}", body))
+    } else {
+        None
+    }
+}
+
+/// 解析合法 `#RRGGBB` 为 RGB 数值（供色块实时预览使用）。
+pub fn parse_hex_opt(hex: &str) -> Option<u32> {
+    let norm = normalize_hex_color(hex)?;
+    u32::from_str_radix(&norm[1..], 16).ok()
+}
+
 pub fn validate_project_form(name: &str, color: &str) -> Result<(), String> {
     if name.trim().is_empty() { return Err("项目名称不能为空".into()); }
-    if !color.starts_with('#') || color.len() != 7 || !color[1..].chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("项目颜色须为 #RRGGBB 格式".into());
+    if normalize_hex_color(color).as_deref() != Some(color.trim()) {
+        return Err("项目颜色须为 #RRGGBB 格式（例如 #12AB34）".into());
     }
     Ok(())
 }
@@ -353,6 +371,307 @@ pub fn validate_project_form(name: &str, color: &str) -> Result<(), String> {
 pub const PRESET_COLORS: [&str; 8] = [
     "#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#a855f7", "#ec4899", "#64748b",
 ];
+
+// ==================== Git 提交双栏分文件 Diff 解析 ====================
+/// 对齐原版 `SplitDiffViewer.vue`：按文件分组、左旧右新、增删行红绿配色。
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffFileStatus { Added, Deleted, Modified }
+
+impl DiffFileStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            DiffFileStatus::Added => "A",
+            DiffFileStatus::Deleted => "D",
+            DiffFileStatus::Modified => "M",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffCellKind { Context, Remove, Add, Whitespace, Placeholder }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffCell {
+    pub line_num: Option<u32>,
+    pub content: String,
+    pub kind: DiffCellKind,
+}
+
+impl DiffCell {
+    fn placeholder() -> Self {
+        Self { line_num: None, content: String::new(), kind: DiffCellKind::Placeholder }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitDiffRow {
+    pub old: DiffCell,
+    pub new: DiffCell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub status: DiffFileStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    pub rows: Vec<SplitDiffRow>,
+    pub old_content: String,
+    pub new_content: String,
+}
+
+impl FileDiff {
+    /// 文件列表右侧变更摘要：`+新增 -删除`（二进制/无文本差异返回中文提示）。
+    pub fn changes_summary(&self) -> String {
+        if self.rows.is_empty() {
+            "二进制/无文本差异".to_string()
+        } else {
+            format!("+{} -{}", self.additions, self.deletions)
+        }
+    }
+
+    pub fn basename(&self) -> String {
+        let p = if self.path.is_empty() { self.new_path.as_str() } else { self.path.as_str() };
+        p.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
+    }
+}
+
+fn parse_diff_git_paths(header: &str) -> (String, String) {
+    let rest = header.strip_prefix("diff --git ").unwrap_or("").trim();
+    if let Some(idx) = rest.rfind(" b/") {
+        let old = rest[..idx].trim();
+        let new = rest[idx + 3..].trim();
+        (
+            old.strip_prefix("a/").unwrap_or(old).to_string(),
+            new.strip_prefix("b/").unwrap_or(new).to_string(),
+        )
+    } else {
+        let mut parts = rest.split_whitespace();
+        let old = parts.next().unwrap_or("").strip_prefix("a/").unwrap_or("");
+        let new = parts.next().unwrap_or("").strip_prefix("b/").unwrap_or("");
+        (old.to_string(), new.to_string())
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
+    let inner = line.trim_start_matches('@').trim();
+    let mut parts = inner.split_whitespace();
+    let old = parts.next()?;
+    let new = parts.next()?;
+    let old_start = old.trim_start_matches('-').split(',').next()?.parse::<u32>().ok()?;
+    let new_start = new.trim_start_matches('+').split(',').next()?.parse::<u32>().ok()?;
+    Some((old_start, new_start))
+}
+
+fn flush_change_block(
+    removes: &mut Vec<(String, u32)>,
+    adds: &mut Vec<(String, u32)>,
+    rows: &mut Vec<SplitDiffRow>,
+) {
+    if removes.is_empty() && adds.is_empty() {
+        return;
+    }
+    let mut rem_used = vec![false; removes.len()];
+    let mut add_used = vec![false; adds.len()];
+    // 仅缩进/空白变化的行对：标记为 whitespace（淡色），两侧同一行展示
+    for i in 0..removes.len() {
+        for j in 0..adds.len() {
+            if !add_used[j] && removes[i].0.trim() == adds[j].0.trim() {
+                rows.push(SplitDiffRow {
+                    old: DiffCell { line_num: Some(removes[i].1), content: removes[i].0.clone(), kind: DiffCellKind::Whitespace },
+                    new: DiffCell { line_num: Some(adds[j].1), content: adds[j].0.clone(), kind: DiffCellKind::Whitespace },
+                });
+                rem_used[i] = true;
+                add_used[j] = true;
+                break;
+            }
+        }
+    }
+    // 真正的删除/新增按索引成对对齐，一侧不足时以 placeholder 填充
+    let rem_idx: Vec<usize> = (0..removes.len()).filter(|i| !rem_used[*i]).collect();
+    let add_idx: Vec<usize> = (0..adds.len()).filter(|j| !add_used[*j]).collect();
+    let count = rem_idx.len().max(add_idx.len());
+    for k in 0..count {
+        let old = rem_idx.get(k).map(|i| DiffCell {
+            line_num: Some(removes[*i].1), content: removes[*i].0.clone(), kind: DiffCellKind::Remove,
+        }).unwrap_or_else(DiffCell::placeholder);
+        let new = add_idx.get(k).map(|j| DiffCell {
+            line_num: Some(adds[*j].1), content: adds[*j].0.clone(), kind: DiffCellKind::Add,
+        }).unwrap_or_else(DiffCell::placeholder);
+        rows.push(SplitDiffRow { old, new });
+    }
+    removes.clear();
+    adds.clear();
+}
+
+fn parse_file_section(section: &[&str]) -> Option<FileDiff> {
+    let header = *section.first()?;
+    let (header_old, header_new) = parse_diff_git_paths(header);
+    let mut old_path = header_old;
+    let mut new_path = header_new;
+    let mut old_name = old_path.clone();
+    let mut new_name = new_path.clone();
+    let mut status = DiffFileStatus::Modified;
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut rows: Vec<SplitDiffRow> = Vec::new();
+    let mut old_out: Vec<String> = Vec::new();
+    let mut new_out: Vec<String> = Vec::new();
+    let mut in_hunk = false;
+    let mut old_num: u32 = 0;
+    let mut new_num: u32 = 0;
+    let mut removes: Vec<(String, u32)> = Vec::new();
+    let mut adds: Vec<(String, u32)> = Vec::new();
+
+    for line in section.iter().skip(1) {
+        let l = *line;
+        if !in_hunk {
+            if l.starts_with("new file mode") { status = DiffFileStatus::Added; continue; }
+            if l.starts_with("deleted file mode") { status = DiffFileStatus::Deleted; continue; }
+            if l.starts_with("rename from ") {
+                old_name = l.trim_start_matches("rename from ").to_string();
+                old_path = old_name.clone();
+                continue;
+            }
+            if l.starts_with("rename to ") {
+                new_name = l.trim_start_matches("rename to ").to_string();
+                new_path = new_name.clone();
+                continue;
+            }
+            if l.starts_with("--- ") {
+                let p = l.trim_start_matches("--- ").trim();
+                if p == "/dev/null" {
+                    old_name = "/dev/null".into();
+                    status = DiffFileStatus::Added;
+                } else {
+                    let p2 = p.strip_prefix("a/").unwrap_or(p);
+                    old_name = p2.to_string();
+                    old_path = p2.to_string();
+                }
+                continue;
+            }
+            if l.starts_with("+++ ") {
+                let p = l.trim_start_matches("+++ ").trim();
+                if p == "/dev/null" {
+                    new_name = "/dev/null".into();
+                    status = DiffFileStatus::Deleted;
+                } else {
+                    let p2 = p.strip_prefix("b/").unwrap_or(p);
+                    new_name = p2.to_string();
+                    new_path = p2.to_string();
+                }
+                continue;
+            }
+            if l.starts_with("@@") {
+                in_hunk = true;
+                if let Some((o, n)) = parse_hunk_header(l) {
+                    old_num = o;
+                    new_num = n;
+                }
+                continue;
+            }
+            continue;
+        }
+
+        if l.starts_with("@@") {
+            flush_change_block(&mut removes, &mut adds, &mut rows);
+            if let Some((o, n)) = parse_hunk_header(l) {
+                old_num = o;
+                new_num = n;
+            }
+            continue;
+        }
+        if l.starts_with("\\ No newline") {
+            continue;
+        }
+        let mut chars = l.chars();
+        let prefix = chars.next();
+        let content: String = chars.as_str().to_string();
+        match prefix {
+            Some('-') => {
+                let num = old_num;
+                old_num += 1;
+                deletions += 1;
+                removes.push((content.clone(), num));
+                old_out.push(content);
+            }
+            Some('+') => {
+                let num = new_num;
+                new_num += 1;
+                additions += 1;
+                adds.push((content.clone(), num));
+                new_out.push(content);
+            }
+            Some(' ') | None => {
+                flush_change_block(&mut removes, &mut adds, &mut rows);
+                let old_line = old_num;
+                let new_line = new_num;
+                old_num += 1;
+                new_num += 1;
+                old_out.push(content.clone());
+                new_out.push(content.clone());
+                rows.push(SplitDiffRow {
+                    old: DiffCell { line_num: Some(old_line), content: content.clone(), kind: DiffCellKind::Context },
+                    new: DiffCell { line_num: Some(new_line), content, kind: DiffCellKind::Context },
+                });
+            }
+            Some(_) => {
+                // 其他元数据行（如 \ No newline 之外的异常行）：保持已积累块顺序
+            }
+        }
+    }
+    flush_change_block(&mut removes, &mut adds, &mut rows);
+
+    let path = if new_name != "/dev/null" && !new_path.is_empty() { new_path.clone() } else { old_path.clone() };
+    Some(FileDiff {
+        path,
+        old_path,
+        new_path,
+        old_name,
+        new_name,
+        status,
+        additions,
+        deletions,
+        rows,
+        old_content: old_out.join("\n"),
+        new_content: new_out.join("\n"),
+    })
+}
+
+/// 把 `git show`/`git diff` 输出按文件分组解析为双栏 diff 行。
+pub fn parse_split_diff(raw: &str) -> Vec<FileDiff> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut starts: Vec<usize> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.starts_with("diff --git ") {
+            starts.push(i);
+        }
+    }
+    if starts.is_empty() {
+        if lines.iter().any(|l| l.starts_with("--- ") || l.starts_with("+++ ")) {
+            // 容错：缺少 `diff --git` 头的单文件 diff
+            let pseudo = format!("diff --git a/unknown b/unknown");
+            let mut sec: Vec<&str> = vec![pseudo.as_str()];
+            sec.extend(lines.iter().copied());
+            return parse_file_section(&sec).into_iter().collect();
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for idx in 0..starts.len() {
+        let start = starts[idx];
+        let end = starts.get(idx + 1).copied().unwrap_or(lines.len());
+        if let Some(fd) = parse_file_section(&lines[start..end]) {
+            out.push(fd);
+        }
+    }
+    out
+}
 
 #[cfg(test)]
 mod w3_project_tests {
@@ -401,6 +720,75 @@ mod w3_project_tests {
         assert!(validate_project_form("  ", "#0ea5e9").is_err());
         assert!(validate_project_form("Demo", "red").is_err());
         assert_eq!(p.local_repo_count(), 1);
+        // 任意色 ColorPicker：任意合法 hex（保留大小写）与非法值校验
+        assert_eq!(normalize_hex_color("#12AB34").as_deref(), Some("#12AB34"));
+        assert_eq!(normalize_hex_color(" 12ab34 ").as_deref(), Some("#12ab34"));
+        assert_eq!(parse_hex_opt("#12AB34"), Some(0x12ab34));
+        assert_eq!(parse_hex_opt("#GGGGGG"), None);
+        assert_eq!(normalize_hex_color("#12345").as_deref(), None);
+        assert_eq!(normalize_hex_color("#1234567").as_deref(), None);
+        assert!(validate_project_form("Demo", "#12AB34").is_ok());
+        assert!(validate_project_form("Demo", "#12AB3").is_err());
+        assert!(validate_project_form("Demo", "").is_err());
+    }
+
+    #[test]
+    fn split_diff_groups_files_and_aligns_old_new_rows() {
+        let raw = "commit deadbeef\nAuthor: Dev\n\ndiff --git a/src/app.txt b/src/app.txt\nindex 111..222 100644\n--- a/src/app.txt\n+++ b/src/app.txt\n@@ -1,3 +1,3 @@\n keep\n-old line\n+new line\n end\n\\ No newline at end of file\ndiff --git a/notes.md b/notes.md\nnew file mode 100644\nindex 000..333\n--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,2 @@\n+hello\n+world\n";
+        let files = parse_split_diff(raw);
+        assert_eq!(files.len(), 2);
+        let f0 = &files[0];
+        assert_eq!(f0.path, "src/app.txt");
+        assert_eq!(f0.basename(), "app.txt");
+        assert_eq!(f0.status, DiffFileStatus::Modified);
+        assert_eq!(f0.additions, 1);
+        assert_eq!(f0.deletions, 1);
+        assert_eq!(f0.changes_summary(), "+1 -1");
+        assert_eq!(f0.old_name, "src/app.txt");
+        assert_eq!(f0.new_name, "src/app.txt");
+        assert_eq!(f0.rows.len(), 3);
+        assert_eq!(f0.rows[0].old.kind, DiffCellKind::Context);
+        assert_eq!(f0.rows[1].old.kind, DiffCellKind::Remove);
+        assert_eq!(f0.rows[1].old.line_num, Some(2));
+        assert_eq!(f0.rows[1].old.content, "old line");
+        assert_eq!(f0.rows[1].new.kind, DiffCellKind::Add);
+        assert_eq!(f0.rows[1].new.line_num, Some(2));
+        assert_eq!(f0.rows[1].new.content, "new line");
+        assert_eq!(f0.rows[2].old.kind, DiffCellKind::Context);
+        assert_eq!(f0.old_content, "keep\nold line\nend");
+        assert_eq!(f0.new_content, "keep\nnew line\nend");
+        let f1 = &files[1];
+        assert_eq!(f1.path, "notes.md");
+        assert_eq!(f1.status, DiffFileStatus::Added);
+        assert_eq!(f1.old_name, "/dev/null");
+        assert_eq!(f1.additions, 2);
+        assert_eq!(f1.deletions, 0);
+        assert_eq!(f1.rows[0].old.kind, DiffCellKind::Placeholder);
+        assert_eq!(f1.rows[0].new.kind, DiffCellKind::Add);
+        assert_eq!(f1.rows[0].new.content, "hello");
+        assert_eq!(f1.old_content, "");
+        assert_eq!(f1.new_content, "hello\nworld");
+    }
+
+    #[test]
+    fn split_diff_pairs_whitespace_only_changes_and_deleted_files() {
+        let raw = "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n-    indented();\n+\tindented();\n ctx\ndiff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n";
+        let files = parse_split_diff(raw);
+        assert_eq!(files.len(), 2);
+        let f0 = &files[0];
+        assert_eq!(f0.rows[0].old.kind, DiffCellKind::Whitespace);
+        assert_eq!(f0.rows[0].new.kind, DiffCellKind::Whitespace);
+        assert_eq!(f0.rows[0].old.content, "    indented();");
+        assert_eq!(f0.rows[0].new.content, "\tindented();");
+        assert_eq!(f0.rows[1].old.kind, DiffCellKind::Context);
+        let f1 = &files[1];
+        assert_eq!(f1.status, DiffFileStatus::Deleted);
+        assert_eq!(f1.new_name, "/dev/null");
+        assert_eq!(f1.deletions, 1);
+        assert_eq!(f1.rows[0].old.kind, DiffCellKind::Remove);
+        assert_eq!(f1.rows[0].new.kind, DiffCellKind::Placeholder);
+        assert_eq!(f1.new_content, "");
+        assert!(parse_split_diff("").is_empty());
     }
 
     #[test]

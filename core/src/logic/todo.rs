@@ -226,6 +226,10 @@ impl super::CoreService {
                 sets.push(format!("description = ?{}", sets.len() + 1));
                 vals.push(Some(v.to_string()));
             }
+            if let Some(v) = params.get("markdownDescription") {
+                sets.push(format!("markdownDescription = ?{}", sets.len() + 1));
+                vals.push(v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()));
+            }
             if let Some(v) = params.get("tag").and_then(|v| v.as_str()) {
                 sets.push(format!("tag = ?{}", sets.len() + 1));
                 vals.push(Some(v.to_string()));
@@ -976,6 +980,21 @@ mod subtask_patch_semantics_tests {
         assert_eq!(row["priority"], json!("high"), "不该把 priority 重置成 medium");
         assert_eq!(row["tag"], json!("finance"), "不该清空 tag");
         assert_eq!(row["completed"], json!(true));
+
+        // markdownDescription 可写入与清空，同时不丢失其他字段
+        s.update_todo(json!({"id": tid, "markdownDescription": "# 标题\n- 项"}))
+            .await
+            .unwrap();
+        let all = s.get_all_todos().await.unwrap();
+        let row = all.as_array().unwrap().iter().find(|r| r["id"] == json!(tid)).unwrap();
+        assert_eq!(row["markdownDescription"], json!("# 标题\n- 项"));
+        assert_eq!(row["text"], json!("重要任务"));
+        s.update_todo(json!({"id": tid, "markdownDescription": ""}))
+            .await
+            .unwrap();
+        let all = s.get_all_todos().await.unwrap();
+        let row = all.as_array().unwrap().iter().find(|r| r["id"] == json!(tid)).unwrap();
+        assert!(row["markdownDescription"].is_null(), "空串清空 markdownDescription 应写 NULL");
     }
 
     /// 项目清空时 Lite 传 ""、原版传 null：都应落 NULL，而不是空串。
