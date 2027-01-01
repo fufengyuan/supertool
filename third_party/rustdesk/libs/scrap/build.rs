@@ -136,7 +136,7 @@ fn fallback_vcpkg_shim() -> Option<PathBuf> {
     };
     let mut candidates = Vec::new();
     if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        candidates.push(Path::new(&manifest).join("../../../vcpkg-shim"));
+        candidates.push(Path::new(&manifest).join("../../../../vcpkg-shim"));
     }
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".local/share/supertool-build/vcpkg-shim"));
