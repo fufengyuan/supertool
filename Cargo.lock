@@ -3689,6 +3689,7 @@ dependencies = [
  "qrcodegen",
  "regex",
  "reqwest 0.12.28",
+ "rind-app",
  "ropey",
  "rusqlite",
  "rustdesk",
@@ -13239,6 +13240,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "rind-app"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "gpui-kit",
+ "plist",
+ "rind-core",
+ "rind-i18n",
+]
+
+[[package]]
+name = "rind-core"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs 6.0.0",
+ "glob",
+ "include_dir",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "plist",
+ "rayon",
+ "regex",
+ "serde 1.0.230",
+ "serde_json 1.0.157",
+ "sysinfo 0.33.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "rind-i18n"
+version = "0.2.5"
+dependencies = [
+ "rind-core",
+ "serde 1.0.230",
+ "serde_json 1.0.157",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15644,6 +15692,20 @@ name = "sysinfo"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "355dbe4f8799b304b05e1b0f05fc59b2a18d36645cf169607da45bde2f69a1be"
+dependencies = [
+ "core-foundation-sys 0.8.7",
+ "libc",
+ "memchr",
+ "ntapi",
+ "rayon",
+ "windows 0.54.0",
+]
+
+[[package]]
+name = "sysinfo"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fc858248ea01b66f19d8e8a6d55f41deaf91e9d495246fd01368d99935c6c01"
 dependencies = [
  "core-foundation-sys 0.8.7",
  "libc",

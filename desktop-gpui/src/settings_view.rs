@@ -25,10 +25,7 @@ use super::ui_style::{
     primary_hex, secondary_btn, text_c, tinted,
 };
 use super::w4_state::{AuditRow, audit_to_csv, redact_field};
-use super::w7_state::{
-    CleanItem, canonical_delete_target, classify_risk, format_bytes, load_clean_dirs,
-    needs_non_tmp_second_confirm, total_selected_size, validate_scan_path,
-};
+use super::w7_state::format_bytes;
 
 const ICON_SETTINGS: &[u8] = include_bytes!("../assets/icons/settings.svg");
 const ICON_BELL: &[u8] = include_bytes!("../assets/icons/bell.svg");
@@ -330,15 +327,6 @@ pub struct SettingsView {
     auto_backup_freq: String,
     auto_backup_time: gpui_kit::Entity<InputState>,
     auto_backup_path: gpui_kit::Entity<InputState>,
-    disk_path_input: gpui_kit::Entity<InputState>,
-    disk_whitelist: Vec<String>,
-    disk_scanning: bool,
-    disk_scanned_files: usize,
-    disk_current_dir: String,
-    disk_items: Vec<CleanItem>,
-    disk_confirm_delete: bool,
-    disk_non_tmp_step: bool,
-    disk_status: String,
     audit_rows: Vec<AuditRow>,
     audit_status: String,
     audit_loaded: bool,
@@ -376,7 +364,6 @@ impl SettingsView {
         let backup_import_path = cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/backup.stbackup"));
         let auto_backup_time = cx.new(|cx| InputState::new(window, cx).placeholder("03:00"));
         let auto_backup_path = cx.new(|cx| InputState::new(window, cx).placeholder("自动备份输出目录"));
-        let disk_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("/tmp/disk-w7-test-*"));
         let skill_form_name = cx.new(|cx| InputState::new(window, cx).placeholder("如：CICD 部署配置"));
         let skill_form_id_input = cx.new(|cx| InputState::new(window, cx).placeholder("如：cicd"));
         let skill_form_desc = cx.new(|cx| InputState::new(window, cx).placeholder("目录里展示的一句话"));
@@ -483,15 +470,6 @@ impl SettingsView {
             auto_backup_freq: "daily".into(),
             auto_backup_time,
             auto_backup_path,
-            disk_path_input,
-            disk_whitelist: Vec::new(),
-            disk_scanning: false,
-            disk_scanned_files: 0,
-            disk_current_dir: String::new(),
-            disk_items: Vec::new(),
-            disk_confirm_delete: false,
-            disk_non_tmp_step: false,
-            disk_status: "安全模式：/tmp 子目录默认允许；非 /tmp 目录需显式加入白名单并二次确认".into(),
             audit_rows: Vec::new(),
             audit_status: "正在加载审计记录…".into(),
             audit_loaded: false,
@@ -531,11 +509,6 @@ impl SettingsView {
         }).detach();
         cx.subscribe(&view.auto_backup_path, |this, _i, ev, cx| match ev {
             InputEvent::Blur | InputEvent::PressEnter { .. } => this.save_auto_backup(cx),
-            _ => {}
-        }).detach();
-        cx.subscribe(&view.disk_path_input, |this, _i, ev, cx| match ev {
-            InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => this.start_disk_scan(cx),
             _ => {}
         }).detach();
 
@@ -1196,11 +1169,6 @@ fn skill_summary(description: &str, prompt: &str, max: usize) -> String {
 
 // CHUNK3
 
-enum DiskScanEvent {
-    Progress { files: usize, dir: String },
-    Done { files: usize, items: Vec<CleanItem> },
-}
-
 impl SettingsView {
     fn reload_ai(&mut self, cx: &mut Context<Self>) {
         let handle = cx.entity().clone();
@@ -1652,7 +1620,6 @@ impl SettingsView {
     }
 
     fn reload_data(&mut self, cx: &mut Context<Self>) {
-        self.disk_whitelist = load_clean_dirs(&self.lite_dir);
         let handle = cx.entity().clone();
         let bridge = self.bridge.clone();
         let dir = self.lite_dir.clone();
@@ -1826,156 +1793,6 @@ impl SettingsView {
                 });
             },
         );
-    }
-
-    fn start_disk_scan(&mut self, cx: &mut Context<Self>) {
-        let path = self.input_value(&self.disk_path_input, cx).trim().to_string();
-        let whitelist = self.disk_whitelist.clone();
-        let dir = match validate_scan_path(&path, &whitelist) {
-            Ok(p) => p,
-            Err(e) => {
-                self.disk_status = e;
-                cx.notify();
-                return;
-            }
-        };
-        self.disk_scanning = true;
-        self.disk_scanned_files = 0;
-        self.disk_current_dir = dir.clone();
-        self.disk_items.clear();
-        self.disk_confirm_delete = false;
-        self.disk_non_tmp_step = false;
-        self.disk_status = format!("正在异步扫描 {} …", dir);
-        cx.notify();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DiskScanEvent>();
-        let handle = cx.entity().clone();
-        self.bridge.tokio_handle().spawn(async move {
-            let root = PathBuf::from(&dir);
-            let mut files = 0usize;
-            let mut items: Vec<CleanItem> = Vec::new();
-            fn walk(
-                path: &std::path::Path,
-                root: &std::path::Path,
-                files: &mut usize,
-                items: &mut Vec<CleanItem>,
-                tx: &tokio::sync::mpsc::UnboundedSender<DiskScanEvent>,
-            ) {
-                let Ok(rd) = std::fs::read_dir(path) else { return; };
-                let mut total = 0u64;
-                let mut count = 0usize;
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    let Ok(meta) = entry.metadata() else { continue; };
-                    let _ = tx.send(DiskScanEvent::Progress { files: *files, dir: p.to_string_lossy().to_string() });
-                    if meta.is_dir() {
-                        walk(&p, root, files, items, tx);
-                    } else {
-                        *files += 1;
-                        count += 1;
-                        total += meta.len();
-                        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        let risk = classify_risk(p.to_string_lossy().strip_prefix("/tmp/").unwrap_or(""));
-                        items.push(CleanItem {
-                            path: p.to_string_lossy().to_string(),
-                            name,
-                            size: meta.len(),
-                            files: 1,
-                            risk,
-                            checked: risk.default_checked(),
-                        });
-                    }
-                }
-                if path != root {
-                    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string();
-                    let risk = classify_risk(&rel);
-                    items.push(CleanItem {
-                        path: path.to_string_lossy().to_string(),
-                        name: rel,
-                        size: total,
-                        files: count,
-                        risk,
-                        checked: risk.default_checked(),
-                    });
-                }
-                items.sort_by(|a, b| b.size.cmp(&a.size));
-                if items.len() > 40 { items.truncate(40); }
-            }
-            walk(&root, &root, &mut files, &mut items, &tx);
-            let _ = tx.send(DiskScanEvent::Done { files, items });
-        });
-        cx.spawn(async move |_this, app| {
-            while let Some(ev) = rx.recv().await {
-                app.update(|cx| {
-                    handle.update(cx, |this, cx| {
-                        match ev {
-                            DiskScanEvent::Progress { files, dir } => {
-                                this.disk_scanned_files = files;
-                                this.disk_current_dir = dir;
-                            }
-                            DiskScanEvent::Done { files, items } => {
-                                this.disk_scanned_files = files;
-                                this.disk_items = items;
-                                this.disk_scanning = false;
-                                this.disk_status = format!("扫描完成：{} 个文件，{} 个排行项", files, this.disk_items.len());
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            }
-        }).detach();
-    }
-
-    fn toggle_disk_item(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if let Some(item) = self.disk_items.get_mut(idx) {
-            item.checked = !item.checked;
-        }
-        cx.notify();
-    }
-
-    fn delete_disk_selected(&mut self, cx: &mut Context<Self>) {
-        self.disk_confirm_delete = false;
-        let root = self.input_value(&self.disk_path_input, cx).trim().to_string();
-        let whitelist = self.disk_whitelist.clone();
-        let targets: Vec<String> = self.disk_items.iter().filter(|i| i.checked).map(|i| i.path.clone()).collect();
-        if targets.is_empty() {
-            self.disk_status = "未勾选任何待清理项".into();
-            cx.notify();
-            return;
-        }
-        for p in &targets {
-            if let Err(e) = validate_scan_path(p, &whitelist) {
-                self.disk_status = format!("安全拦截：拒绝删除 {}（{}）", p, e);
-                cx.notify();
-                return;
-            }
-            if let Err(e) = canonical_delete_target(&root, p, &whitelist) {
-                self.disk_status = format!("安全拦截：{}", e);
-                cx.notify();
-                return;
-            }
-        }
-        if needs_non_tmp_second_confirm(&root) && !self.disk_non_tmp_step {
-            self.disk_non_tmp_step = true;
-            self.disk_confirm_delete = true;
-            self.disk_status = format!("已列出 {} 项待删清单，请核对后再次点击「确认永久删除」完成二次确认", targets.len());
-            cx.notify();
-            return;
-        }
-        self.disk_non_tmp_step = false;
-        let mut freed = 0u64;
-        for p in &targets {
-            let Ok(meta) = std::fs::symlink_metadata(p) else { continue; };
-            let size = if meta.is_dir() {
-                std::fs::read_dir(p).map(|rd| rd.count() as u64).unwrap_or(0)
-            } else {
-                meta.len()
-            };
-            let res = if meta.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-            if res.is_ok() { freed += size; }
-        }
-        self.disk_status = format!("已清理 {} 项（释放约 {}）", targets.len(), format_bytes(freed));
-        cx.notify();
     }
 
     fn reload_audit(&mut self, cx: &mut Context<Self>) {
@@ -3038,9 +2855,6 @@ impl SettingsView {
 impl SettingsView {
     fn render_data(&self, this: &gpui_kit::Entity<Self>, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let prod = resolve_production_db();
-        let selected_size = total_selected_size(&self.disk_items);
-        let selected_count = self.disk_items.iter().filter(|i| i.checked).count();
-
         let mut panel = v_flex().id("settings-data").gap_4();
 
         // 数据备份卡
@@ -3203,82 +3017,6 @@ impl SettingsView {
                         .id("settings-encryption-note"),
                 ),
         );
-
-        // 磁盘清理卡
-        let h_scan = this.clone();
-        let h_clean = this.clone();
-        let mut disk_card = card("settings-disk").flex().flex_col().gap_2()
-            .child(
-                h_flex().gap_2().items_center()
-                    .child(svg_icon(ICON_DOWNLOAD, 16., text_c()))
-                    .child(
-                        Label::new("磁盘清理")
-                            .text_base()
-                            .text_color(text_c())
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .id("settings-disk-title"),
-                    ),
-            )
-            .child(
-                h_flex().gap_2().items_center()
-                    .child(Label::new("扫描路径:").text_sm().text_color(text_c()).id("settings-disk-path-label"))
-                    .child(Input::new(&self.disk_path_input).w(px(360.)))
-                    .child(primary_btn("settings-disk-scan").xsmall().label("扫描目录").on_click(move |_, _, app| {
-                        let _ = h_scan.update(app, |v, cx| v.start_disk_scan(cx));
-                    })),
-            )
-            .child(
-                Label::new("/tmp 子目录默认允许；非 /tmp 目录须加白名单并二次确认；禁区永不放行").text_xs().text_color(muted_c()).id("settings-disk-hint"),
-            );
-        if self.disk_scanning {
-            disk_card = disk_card.child(
-                Label::new(format!("扫描中 · 已扫描 {} 个文件 · 当前: {}", self.disk_scanned_files, self.disk_current_dir))
-                    .text_xs()
-                    .text_color(primary_c())
-                    .id("settings-disk-progress"),
-            );
-        }
-        if self.disk_items.is_empty() {
-            disk_card = disk_card.child(
-                Label::new("尚未扫描（输入 /tmp/disk-w7-test-* 后点「扫描目录」）").text_xs().text_color(muted_c()).id("settings-disk-empty"),
-            );
-        } else {
-            let visible: Vec<(usize, CleanItem)> = self.disk_items.iter().cloned().enumerate().collect();
-            disk_card = disk_card.child(
-                v_flex().id("settings-disk-list").gap_1().max_h(px(260.)).overflow_y_scrollbar()
-                    .children(visible.into_iter().map(|(idx, item)| {
-                        let h = this.clone();
-                        let risk_color = item.risk.color();
-                        h_flex().id(ElementId::Name(format!("settings-disk-row-{}", idx).into()))
-                            .gap_2().items_center().px_2().py_1().rounded(px(4.)).bg(super::ui_style::card_bg())
-                            .child(Checkbox::new(ElementId::Name(format!("settings-disk-check-{}", idx).into()))
-                                .checked(item.checked)
-                                .on_click(move |_, _, app| {
-                                    let _ = h.update(app, |v, cx| v.toggle_disk_item(idx, cx));
-                                }))
-                            .child(Label::new(item.risk.label()).text_xs().w(px(84.)).text_color(color(risk_color)).id(ElementId::Name(format!("settings-disk-risk-{}", idx).into())))
-                            .child(Label::new(item.name.clone()).text_xs().flex_1().text_color(text_c()).id(ElementId::Name(format!("settings-disk-name-{}", idx).into())))
-                            .child(Label::new(format!("{} · {} 文件", format_bytes(item.size), item.files)).text_xs().text_color(muted_c()).id(ElementId::Name(format!("settings-disk-size-{}", idx).into())))
-                    })),
-            );
-            disk_card = disk_card.child(
-                h_flex().justify_between().items_center()
-                    .child(
-                        Label::new(format!("已选 {} 项 · 合计 {}", selected_count, format_bytes(selected_size)))
-                            .text_sm().text_color(primary_c()).id("settings-disk-selected"),
-                    )
-                    .child(danger_btn("settings-disk-delete").label("清理已选…").on_click(move |_, _, app| {
-                        let _ = h_clean.update(app, |v, cx| {
-                            v.disk_confirm_delete = true;
-                            cx.notify();
-                        });
-                    })),
-            );
-        }
-        disk_card = disk_card.child(
-            Label::new(self.disk_status.clone()).text_xs().text_color(muted_c()).id("settings-disk-status"),
-        );
-        panel = panel.child(disk_card);
 
         // 操作审计卡
         let h_audit = this.clone();
@@ -4333,42 +4071,6 @@ impl SettingsView {
                                 }))
                                 .child(primary_btn("settings-backup-import-confirm").label("确认导入").on_click(move |_, _, app| {
                                     let _ = h_ok.update(app, |v, cx| v.import_backup(cx));
-                                })),
-                        )),
-                ).into_any_element(),
-            );
-        }
-
-        if self.disk_confirm_delete {
-            let h_cancel = this.clone();
-            let h_ok = this.clone();
-            let h_close = this.clone();
-            let selected = total_selected_size(&self.disk_items);
-            modals.push(
-                super::ui_style::modal_overlay(
-                    "settings-disk-confirm-overlay",
-                    super::ui_style::modal_card("settings-disk-confirm-modal").w(px(480.))
-                        .child(super::ui_style::modal_header(
-                            super::ui_style::modal_title("清理已选项目").id("settings-disk-confirm-title"),
-                            super::ui_style::modal_close_btn("settings-disk-confirm-x").on_click(move |_, _, app| {
-                                let _ = h_close.update(app, |v, cx| { v.disk_confirm_delete = false; cx.notify(); });
-                            }),
-                        ))
-                        .child(div().px(px(24.)).py(px(18.))
-                            .child(Label::new(format!(
-                                "将永久删除 {} 项，释放约 {}。{}",
-                                self.disk_items.iter().filter(|i| i.checked).count(),
-                                format_bytes(selected),
-                                if self.disk_non_tmp_step { "非 /tmp 目录需二次确认，请核对清单后再次确认。" } else { "此操作不可撤销。" }
-                            ))
-                            .text_sm().text_color(text_c()).id("settings-disk-confirm-desc")))
-                        .child(super::ui_style::modal_footer(
-                            h_flex().gap(px(8.)).justify_end()
-                                .child(secondary_btn("settings-disk-confirm-cancel").label("取消").on_click(move |_, _, app| {
-                                    let _ = h_cancel.update(app, |v, cx| { v.disk_confirm_delete = false; cx.notify(); });
-                                }))
-                                .child(danger_btn("settings-disk-confirm-ok").label("确认永久删除").on_click(move |_, _, app| {
-                                    let _ = h_ok.update(app, |v, cx| v.delete_disk_selected(cx));
                                 })),
                         )),
                 ).into_any_element(),

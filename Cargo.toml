@@ -4,6 +4,10 @@ members = [
   "tauri", "cli", "core", "webserver", "desktop-gpui",
   # 局域网聊天（移植自 DumKing/lanchat，原样集成，不改其实现）
   "third_party/lanchat/src-tauri",
+  # Rind 磁盘清理/空间分析（内置自 ahjdzx/rind，GPL-3.0-or-later，见 third_party/rind/UPSTREAM.md）
+  "third_party/rind/crates/rind-core",
+  "third_party/rind/crates/rind-i18n",
+  "third_party/rind/crates/rind-app",
   # 局域网远程控制引擎（RustDesk fork，AGPL-3.0，tauri-embed feature，无 GUI/tray/whiteboard）
   # 说明见 third_party/rustdesk/UPSTREAM.md 与 docs/rustdesk-integration.md
   "third_party/rustdesk",

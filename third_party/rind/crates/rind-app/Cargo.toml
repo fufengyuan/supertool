@@ -1,0 +1,21 @@
+[package]
+name = "rind-app"
+version = "0.2.5"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ahjdzx/rind"
+rust-version = "1.89"
+description = "Rind GPUI pages (vendored from ahjdzx/rind, gpui-kit 1.1 / Linux adapted)"
+
+[lib]
+name = "rind_app"
+path = "src/lib.rs"
+
+[dependencies]
+rind-core = { path = "../rind-core" }
+rind-i18n = { path = "../rind-i18n" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+gpui-kit = { version = "=1.1.0", features = ["assets"] }
+plist = "1"

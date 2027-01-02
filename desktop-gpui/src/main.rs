@@ -37,7 +37,6 @@ mod dropdown;
 mod file_picker;
 mod w7_state;
 mod vpn_view;
-mod disk_cleaner_view;
 mod devtools_view;
 mod notes_view;
 mod monitor;
@@ -115,9 +114,12 @@ fn main() {
     }
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(rind_app::app_assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_global(rind_app::app::EmbeddedMode);
+            cx.set_global(rind_app::services::CleanupPrefs::default());
+            cx.set_global(rind_app::strings::LangSetting::new(rind_app::strings::Lang::detect()));
             let prefs = theme::load_prefs(bridge.core().app_dir());
             theme::apply_theme_with_prefs(cx, &prefs);
             let bridge = bridge.clone();

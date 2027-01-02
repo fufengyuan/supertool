@@ -13,6 +13,7 @@ rusqlite = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 supertool-core = { path = "../core" }
+rind-app = { path = "../third_party/rind/crates/rind-app" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 anyhow = "1"

@@ -12,7 +12,6 @@ use super::accounting_view::AccountingView;
 use super::weekly_view::WeeklyView;
 use super::more_hub_view::MoreHubView;
 use super::vpn_view::VpnView;
-use super::disk_cleaner_view::DiskCleanerView;
 use super::devtools_view::DevToolsView;
 use super::audit_view::AuditView;
 use super::git_view::GitView;
@@ -198,7 +197,7 @@ pub struct LiteShell {
     weekly_view: Entity<WeeklyView>,
     more_hub_view: Entity<MoreHubView>,
     vpn_view: Entity<VpnView>,
-    disk_cleaner_view: Entity<DiskCleanerView>,
+    disk_cleaner_view: Entity<rind_app::RindApp>,
     devtools_view: Entity<DevToolsView>,
     messages_view: Entity<MessagesView>,
     status: String,
@@ -231,7 +230,11 @@ impl LiteShell {
         let shell_handle = cx.entity().clone();
         let more_hub_view = cx.new(|cx| MoreHubView::new(window, cx, shell_handle.clone()));
         let vpn_view = cx.new(|cx| VpnView::new(window, cx, bridge.clone()));
-        let disk_cleaner_view = cx.new(|cx| DiskCleanerView::new(window, cx, bridge.clone()));
+        let rind_services = std::sync::Arc::new(rind_app::Services::new(
+            false,
+            rind_app::strings::Lang::detect(),
+        ));
+        let disk_cleaner_view = cx.new(|cx| rind_app::RindApp::new_embedded(rind_services, window, cx));
         let devtools_view = cx.new(|cx| DevToolsView::new(window, cx, bridge.clone(), shell_handle));
         let messages_view = cx.new(|cx| MessagesView::new(window, cx, bridge.clone()));
         cx.subscribe(&settings_view, |this, _s, ev: &TerminalFontSizeEvent, cx| {
@@ -361,11 +364,7 @@ impl LiteShell {
                 }
                 "w7-disk" => {
                     shell.open_nav(NavId::DiskCleaner, cx);
-                    shell.disk_cleaner_view.update(cx, |v, cx| {
-                        let _ = v.path_input.update(cx, |s, cx| s.set_value("/tmp/disk-w7-test-demo", window, cx));
-                        v.path = "/tmp/disk-w7-test-demo".into();
-                        v.start_scan(cx);
-                    });
+                    shell.disk_cleaner_view.update(cx, |v, cx| v.demo_scan_cleanup(cx));
                 }
                 "w7-devtools" => {
                     shell.open_nav(NavId::DevTools, cx);
@@ -1026,11 +1025,18 @@ impl LiteShell {
                         this.tabs.select(2);
                         app.notify();
                     }
-                    "disk-whitelist" => {
+                    "disk-whitelist" | "rind-disk" => {
                         this.open_nav(NavId::DiskCleaner, app);
-                        let dir = std::env::var("SUPERTOOL_LITE_P4_DISK_DIR").unwrap_or_else(|_| "/tmp/p4-disk-demo".into());
-                        let custom = std::env::var("SUPERTOOL_LITE_P4_CUSTOM_DIR").unwrap_or_default();
-                        this.disk_cleaner_view.update(app, |v, cx| v.demo_prepare(&dir, &custom, win, cx));
+                        match std::env::var("SUPERTOOL_LITE_P4_DISK_DIR") {
+                            Ok(dir) if !dir.trim().is_empty() => {
+                                this.disk_cleaner_view.update(app, |v, cx| {
+                                    v.demo_analyze_space(std::path::PathBuf::from(dir), cx)
+                                });
+                            }
+                            _ => {
+                                this.disk_cleaner_view.update(app, |v, cx| v.demo_scan_cleanup(cx));
+                            }
+                        }
                     }
                     _ => {}
                 }

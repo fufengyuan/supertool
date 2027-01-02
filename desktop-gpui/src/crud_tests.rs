@@ -333,10 +333,6 @@ mod phase4_integration_tests {
     use super::tests::prod_fingerprint_and_bytes;
     use crate::db_sql::{WriteRisk, check_read_only_sql, classify_write_sql};
     use crate::server_state::{ServerGroupRow, build_group_tree, parse_server_groups, validate_group_parent};
-    use crate::w7_state::{
-        canonical_delete_target, deletion_list_text, load_clean_dirs, save_clean_dirs,
-        validate_custom_clean_dir, validate_scan_path,
-    };
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
     use supertool_core::commands_database;
@@ -442,32 +438,6 @@ mod phase4_integration_tests {
         assert_eq!(prod_fingerprint_and_bytes(), before, "SQLite 写联测不触碰生产库");
     }
 
-    #[test]
-    fn disk_cleaner_whitelist_and_delete_only_in_tmp_dir() {
-        let before = prod_fingerprint_and_bytes();
-        let dir = temp_dir("disk");
-        let scan_root = dir.join("scan");
-        std::fs::create_dir_all(&scan_root).unwrap();
-        let target = scan_root.join("old.log");
-        std::fs::write(&target, b"delete me").unwrap();
-        let root_s = scan_root.to_string_lossy().to_string();
-        let target_s = target.to_string_lossy().to_string();
-        assert_eq!(validate_scan_path(&root_s, &[]).unwrap(), root_s);
-        assert!(canonical_delete_target(&root_s, &target_s, &[]).is_ok());
-        let item = crate::w7_state::CleanItem {
-            path: target_s.clone(), name: "old.log".into(), size: 9, files: 1,
-            risk: crate::w7_state::RiskLevel::Safe, checked: true,
-        };
-        assert!(deletion_list_text(&[item]).contains(&target_s));
-        save_clean_dirs(&dir, &["/mnt/lite-clean-demo".into()]).unwrap();
-        assert_eq!(load_clean_dirs(&dir), vec!["/mnt/lite-clean-demo"]);
-        let home = dirs::home_dir().unwrap();
-        assert!(validate_custom_clean_dir(&home.join(".ssh").to_string_lossy()).is_err());
-        assert!(validate_custom_clean_dir("/var/lib").is_err());
-        std::fs::remove_file(&target).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(prod_fingerprint_and_bytes(), before, "磁盘清理测试不触碰生产库");
-    }
 }
 
 #[cfg(test)]
