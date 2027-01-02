@@ -41,6 +41,14 @@ use gpui_kit::{
     div, px,
 };
 
+/// 侧栏展开/收起宽度：展开保留分组文字但收窄留白，收起为紧凑图标轨。
+pub(crate) const SIDEBAR_WIDTH_EXPANDED: f32 = 180.;
+pub(crate) const SIDEBAR_WIDTH_COLLAPSED: f32 = 52.;
+
+pub(crate) fn sidebar_width(collapsed: bool) -> f32 {
+    if collapsed { SIDEBAR_WIDTH_COLLAPSED } else { SIDEBAR_WIDTH_EXPANDED }
+}
+
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[action(namespace = lite)]
 pub struct ConnectServer {
@@ -692,6 +700,8 @@ impl LiteShell {
                 _ => shell.open_nav(NavId::Overview, cx),
             }
         }
+        // 首次启动保持展开，用户点开任一菜单页面后才自动收起。
+        shell.sidebar_collapsed = false;
         cx.defer_in(window, move |this, win, app| {
             if let Ok(mode) = std::env::var("SUPERTOOL_LITE_P4_DEMO") {
                 match mode.as_str() {
@@ -1053,6 +1063,8 @@ impl LiteShell {
     pub(crate) fn open_nav(&mut self, nav: NavId, cx: &mut Context<Self>) {
         self.handoff = None;
         self.hub_return = false;
+        // 打开菜单页面即自动收起侧栏，为右侧内容让出空间。
+        self.sidebar_collapsed = true;
         self.tabs.open_or_focus_main(nav);
         if nav == NavId::Overview { self.overview_view.update(cx, |v, cx| v.refresh(cx)); }
         if nav == NavId::Todos { self.todo_view.update(cx, |v, cx| v.reload(cx)); }
@@ -1099,6 +1111,7 @@ impl LiteShell {
     fn open_handoff(&mut self, page: HandoffPage, cx: &mut Context<Self>) {
         self.handoff = Some(page);
         self.tabs.active = 0;
+        self.sidebar_collapsed = true;
         self.status = format!("{}（由原版/Web 承接）", page.label);
         cx.notify();
     }
@@ -1371,8 +1384,9 @@ impl LiteShell {
             .id(ElementId::Name(format!("nav-{}-{}", group_idx, item_idx).into()))
             .items_center()
             .gap_2()
-            .px_2()
             .py_1()
+            .when(self.sidebar_collapsed, |this| this.px_1().justify_center())
+            .when(!self.sidebar_collapsed, |this| this.px_2())
             .rounded(px(8.))
             .border_l_2()
             .border_color(if active { hex_color(PRIMARY) } else { super::ui_style::tinted(0x5fc8f5, 0.0) })
@@ -1471,7 +1485,7 @@ impl Render for LiteShell {
                 shell.status = format!("终端标签已重命名为 {}", action.title);
                 cx.notify();
             }))
-            // 原版风格侧边栏：232px 展开 / 68px 折叠（gpui-kit Sidebar 默认 255/48，接近）
+            // 紧凑侧栏：180px 展开 / 52px 收起（打开菜单页面后自动收起）
             .child(
                 div()
                     .id("lite-sidebar")
@@ -1479,7 +1493,7 @@ impl Render for LiteShell {
                     .flex_col()
                     .flex_shrink_0()
                     .h_full()
-                    .w(if nav_collapsed { px(68.) } else { px(232.) })
+                    .w(px(sidebar_width(nav_collapsed)))
                     .bg(super::ui_style::sidebar_bg())
                     .border_r_1()
                     .border_color(super::ui_style::border_c())
@@ -1490,7 +1504,8 @@ impl Render for LiteShell {
                             .id("lite-nav-groups")
                             .flex_1()
                             .overflow_y_scroll()
-                            .p_2()
+                            .when(nav_collapsed, |this| this.px_1().py_2())
+                            .when(!nav_collapsed, |this| this.p_2())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -1742,5 +1757,27 @@ impl Render for LiteShell {
             root = root.child(modal);
         }
         root.into_any_element()
+    }
+}
+
+
+#[cfg(test)]
+mod sidebar_layout_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_widths_are_compact() {
+        assert_eq!(sidebar_width(false), 180.);
+        assert_eq!(sidebar_width(true), 52.);
+        assert!(sidebar_width(false) < 232.);
+        assert!(sidebar_width(true) < 68.);
+    }
+
+    #[test]
+    fn sidebar_rail_fits_icon_and_padding() {
+        // 收起轨内可用宽度（左右各 4px 内边距）仍能容纳 28px 导航图标块与 32px 底部按钮。
+        let inner = SIDEBAR_WIDTH_COLLAPSED - 8.;
+        assert!(inner >= 28.);
+        assert!(SIDEBAR_WIDTH_COLLAPSED - 16. >= 32.);
     }
 }
