@@ -1128,7 +1128,7 @@ impl LiteShell {
         self.server_port = port.max(1) as u32;
         self.handoff = None;
         self.terminal_counter += 1;
-        let title = format!("终端 {} · {}", server_name, self.terminal_counter);
+        let title = format!("终端 {}", server_name);
         let server_view_handle = self.server_view.clone();
         let view = cx.new(|cx| {
             TerminalView::new_full(
@@ -1740,6 +1740,15 @@ impl Render for LiteShell {
             let pv = self.project_view.clone();
             let modal = pv.read(cx).render_project_modals(pv.clone(), cx);
             root = root.child(modal);
+        }
+        if let Some(ti) = self.tabs.active_terminal() {
+            if let Some((_, view)) = self.terminals.get(ti) {
+                if view.read(cx).has_terminal_modal() {
+                    let tv = view.clone();
+                    let modal = tv.read(cx).render_terminal_modals(tv.clone(), cx);
+                    root = root.child(modal);
+                }
+            }
         }
         root.into_any_element()
     }

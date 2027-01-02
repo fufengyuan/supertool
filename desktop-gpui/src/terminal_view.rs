@@ -8,7 +8,7 @@ use super::server_view::ServerView;
 use super::snippets::{Snippet, filter_snippets, load_snippets, save_snippets};
 use super::monitor::{MonitorTracker, format_bytes, format_rate, format_uptime};
 use super::ui_icons::icon as ui_icon;
-use super::ui_style::{border_c, card_bg, color, muted_c, primary_c, text_c, tinted};
+use super::mx_style::{self as mx, border_c, card_bg, color, muted_c, primary_c, text_c, tinted};
 use std::sync::atomic::{AtomicBool, Ordering};
 use super::sftp_helper::SftpEntry;
 use super::shell::CloseActiveTerminal;
@@ -35,19 +35,12 @@ use std::sync::{Arc, Mutex};
 use supertool_core::logic::pty_stream::{PtyStreamEvent, PtyStreamHandle, spawn_pty_stream};
 use unicode_width::UnicodeWidthChar;
 
-const TERMINAL_FONT_SIZE: f32 = 14.0;
-const TERMINAL_LINE_HEIGHT: f32 = 20.0;
-const TERMINAL_CELL_WIDTH: f32 = 8.5;
+const TERMINAL_FONT_SIZE: f32 = 13.0;
+const TERMINAL_LINE_HEIGHT: f32 = 18.6;
+const TERMINAL_CELL_WIDTH: f32 = 7.9;
 
 fn terminal_font() -> Font {
-    let mut f = gpui_kit::font("DejaVu Sans Mono");
-    f.weight = FontWeight::default();
-    f.style = FontStyle::Normal;
-    f.fallbacks = Some(FontFallbacks::from_fonts(vec![
-        "Noto Sans CJK SC".into(),
-        "WenQuanYi Micro Hei Mono".into(),
-    ]));
-    f
+    mx::mono_font()
 }
 
 #[derive(Debug)]
@@ -276,6 +269,7 @@ pub struct TerminalView {
     pub(super) snippet_name_input: Option<gpui_kit::Entity<InputState>>,
     pub(super) snippet_search_input: Option<gpui_kit::Entity<InputState>>,
     pub(super) rename_open: bool,
+    pub(super) close_confirm: bool,
     pub(super) rename_input: Option<gpui_kit::Entity<InputState>>,
     demo_mode: bool,
     demo_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DemoStep>>,
@@ -398,6 +392,7 @@ impl TerminalView {
             snippet_name_input: make_input("片段名称"),
             snippet_search_input: make_input("搜索片段…"),
             rename_open: false,
+            close_confirm: false,
             rename_input: make_input("终端标签名称"),
             demo_mode: std::env::var("SUPERTOOL_LITE_M2_DEMO").is_ok()
                 || std::env::var("SUPERTOOL_LITE_M6_DEMO").is_ok(),
@@ -1063,6 +1058,7 @@ impl TerminalView {
         close_button: Button,
         active: bool,
     ) -> gpui_kit::AnyElement {
+        let has_env = !super::server_state::env_label(env).is_empty();
         v_flex()
             .id(ElementId::Name(format!("term-pane-{}", id).into()))
             .flex_1()
@@ -1070,36 +1066,63 @@ impl TerminalView {
             .min_h(px(0.))
             .h_full()
             .overflow_hidden()
-            .rounded(px(4.))
+            .bg(mx::c(mx::color::TERMINAL))
             .border_1()
-            .border_color(if active { tinted(0x5fc8f5, 0.55) } else { tinted(0x2a2a31, 1.0) })
+            .border_color(mx::c(mx::color::SEPARATOR))
             .child(
                 h_flex()
                     .id(ElementId::Name(format!("term-pane-header-{}", id).into()))
                     .w_full()
-                    .h(px(24.))
+                    .h(px(mx::size::IDENTITY_STRIP))
                     .flex_shrink_0()
                     .px(px(8.))
                     .gap(px(6.))
                     .items_center()
                     .justify_between()
-                    .bg(gpui_kit::rgb(0x1b1b21))
+                    .bg(mx::c(if active {
+                        mx::color::RAISED
+                    } else {
+                        mx::color::APP
+                    }))
                     .border_b_1()
-                    .border_color(gpui_kit::rgb(0x2a2a31))
+                    .border_color(mx::c(mx::color::SEPARATOR))
+                    .relative()
+                    .when(active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right(px(0.))
+                                .h(px(2.))
+                                .bg(mx::c(mx::color::ACCENT)),
+                        )
+                    })
                     .child(
                         h_flex().gap(px(6.)).items_center().min_w(px(0.))
-                            .child(Label::new(title).text_size(px(11.)).text_color(gpui_kit::rgb(0xbfc7d5)).overflow_hidden().whitespace_nowrap().text_ellipsis())
-                            .when(super::server_state::is_prod_env(env), |h| {
-                                let hex = super::server_state::env_color_hex(env);
-                                h.child(
-                                    div().px(px(4.)).py(px(1.)).rounded(px(3.)).bg(color(hex))
-                                        .child(Label::new(super::server_state::env_label(env)).text_size(px(9.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(gpui_kit::rgb(0x1b1418))),
-                                )
-                            }),
+                            .when(has_env, |h| h.child(mx::env_plate(env, true)))
+                            .child(
+                                Label::new(title)
+                                    .text_size(px(12.))
+                                    .font_family(mx::MONO_FONT)
+                                    .text_color(mx::c(if active {
+                                        mx::color::TEXT
+                                    } else {
+                                        mx::color::TEXT_TERTIARY
+                                    }))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis(),
+                            ),
                     )
                     .child(
                         h_flex().gap(px(4.)).items_center()
-                            .child(Label::new("PTY").text_size(px(9.)).text_color(gpui_kit::rgb(0x6f7a8a)))
+                            .child(
+                                Label::new("PTY")
+                                    .text_size(px(10.))
+                                    .font_family(mx::MONO_FONT)
+                                    .text_color(mx::c(mx::color::TEXT_TERTIARY)),
+                            )
                             .child(close_button),
                     ),
             )
@@ -1119,15 +1142,16 @@ impl TerminalView {
     fn render_split_area(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let me = cx.entity().clone();
         let self_title = format!("会话 1 · {}@{}", self.server_name, self.server_host);
+        let h_self_close = me.clone();
         let self_close = Button::new("term-pane-close-self")
-            .ghost()
+            .custom(mx::ghost_variant(cx))
             .xsmall()
             .w(px(18.))
             .h(px(18.))
             .p_0()
             .child(ui_icon("x", 11.))
-            .on_click(|_, window, app| {
-                window.dispatch_action(Box::new(CloseActiveTerminal), app);
+            .on_click(move |_, window, app| {
+                let _ = h_self_close.update(app, |v, cx| v.request_close_active(window, cx));
             });
         let self_pane = Self::pane_chrome(
             "self",
@@ -1154,7 +1178,7 @@ impl TerminalView {
             let h = me.clone();
             let cid = child.entity_id();
             let close = Button::new(ElementId::Name(format!("term-pane-close-{}", i).into()))
-                .ghost()
+                .custom(mx::ghost_variant(cx))
                 .xsmall()
                 .w(px(18.))
                 .h(px(18.))
@@ -1179,7 +1203,7 @@ impl TerminalView {
                 .w_full()
                 .h_full()
                 .gap(px(2.))
-                .bg(gpui_kit::rgb(0x0b0b0e))
+                .bg(mx::c(mx::color::SEPARATOR))
                 .items_stretch()
                 .children(panes)
                 .into_any_element()
@@ -1189,7 +1213,7 @@ impl TerminalView {
                 .w_full()
                 .h_full()
                 .gap(px(2.))
-                .bg(gpui_kit::rgb(0x0b0b0e))
+                .bg(mx::c(mx::color::SEPARATOR))
                 .children(panes)
                 .into_any_element()
         }
@@ -1216,7 +1240,7 @@ impl TerminalView {
                             .child(Label::new("主机监视").text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c())),
                     )
                     .child(
-                        Button::new("monitor-close-btn").ghost().xsmall().w(px(22.)).h(px(22.)).p_0()
+                        Button::new("monitor-close-btn").custom(mx::ghost_variant(cx)).xsmall().w(px(22.)).h(px(22.)).p_0()
                             .child(ui_icon("x", 12.).text_color(muted_c()))
                             .on_click(cx.listener(|v, _, _, cx| v.toggle_monitor(cx))),
                     ),
@@ -1231,8 +1255,8 @@ impl TerminalView {
         if let Some(err) = &snap.error {
             col = col.child(
                 v_flex().w_full().gap(px(3.)).p(px(8.)).rounded(px(6.))
-                    .border_1().border_color(tinted(0xf87171, 0.45)).bg(tinted(0xf87171, 0.08))
-                    .child(Label::new("监视数据不可用").text_size(px(11.)).text_color(color(0xf87171)))
+                    .border_1().border_color(tinted(mx::color::ERROR, 0.45)).bg(tinted(mx::color::ERROR, 0.08))
+                    .child(Label::new("监视数据不可用").text_size(px(11.)).text_color(mx::c(mx::color::ERROR)))
                     .child(Label::new(err.clone()).text_size(px(10.)).text_color(muted_c())),
             );
         }
@@ -1240,21 +1264,21 @@ impl TerminalView {
         if snap.has_values() {
             let cpu = snap.cpu_percent;
             let mem_pct = snap.mem_percent();
-            let cpu_hex: u32 = 0x5fc8f5;
+            let cpu_hex: u32 = mx::color::ACCENT;
             let mut cpu_card = v_flex()
                 .id("monitor-cpu-card")
                 .w_full().gap(px(4.)).p(px(8.)).rounded(px(6.))
-                .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                .border_1().border_color(border_c()).bg(mx::c(mx::color::LOCAL).opacity(0.12))
                 .child(
                     h_flex().w_full().justify_between().items_center()
                         .child(Label::new("CPU").text_size(px(11.)).text_color(muted_c()))
                         .child(Label::new(match snap.cpu_percent {
                             Some(v) => format!("{:.0}%", v),
                             None => "采样中…".to_string(),
-                        }).text_size(px(15.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(color(cpu_hex)).id("monitor-cpu-value")),
+                        }).text_size(px(15.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(mx::c(cpu_hex)).id("monitor-cpu-value")),
                 );
             if let Some(v) = cpu {
-                cpu_card = cpu_card.child(Progress::new("monitor-cpu-progress").value(v).h(px(4.)));
+                cpu_card = cpu_card.child(Progress::new("monitor-cpu-progress").value(v).color(mx::c(mx::color::ACCENT)).h(px(4.)));
             }
             cpu_card = cpu_card.child(
                 h_flex()
@@ -1262,7 +1286,7 @@ impl TerminalView {
                     .w_full().h(px(26.)).items_end().gap(px(1.))
                     .children(self.monitor.history.iter().map(|p| {
                         let h = p.map(|v| 3.0 + v.clamp(0.0, 100.0) / 100.0 * 22.0).unwrap_or(2.0);
-                        let bg = p.map(|_| color(cpu_hex)).unwrap_or_else(|| tinted(0x6f7a8a, 0.4));
+                        let bg = p.map(|_| mx::c(cpu_hex)).unwrap_or_else(|| tinted(mx::color::TEXT_TERTIARY, 0.4));
                         div().w(px(3.)).h(px(h)).rounded_t(px(1.)).bg(bg).into_any_element()
                     })),
             );
@@ -1274,7 +1298,7 @@ impl TerminalView {
             let mut mem_card = v_flex()
                 .id("monitor-mem-card")
                 .w_full().gap(px(4.)).p(px(8.)).rounded(px(6.))
-                .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                .border_1().border_color(border_c()).bg(mx::c(mx::color::LOCAL).opacity(0.12))
                 .child(
                     h_flex().w_full().justify_between().items_center()
                         .child(Label::new("内存").text_size(px(11.)).text_color(muted_c()))
@@ -1282,7 +1306,7 @@ impl TerminalView {
                             .text_size(px(11.)).text_color(text_c()).id("monitor-mem-value")),
                 );
             if let Some(v) = mem_pct {
-                mem_card = mem_card.child(Progress::new("monitor-mem-progress").value(v).h(px(4.)));
+                mem_card = mem_card.child(Progress::new("monitor-mem-progress").value(v).color(mx::c(mx::color::ACCENT)).h(px(4.)));
             }
             let swap_pct = if snap.swap_total > 0 { snap.swap_used as f32 / snap.swap_total as f32 * 100.0 } else { 0.0 };
             mem_card = mem_card.child(
@@ -1292,7 +1316,7 @@ impl TerminalView {
                         .text_size(px(10.)).text_color(text_c()).id("monitor-swap-value")),
             );
             if snap.swap_total > 0 {
-                mem_card = mem_card.child(Progress::new("monitor-swap-progress").value(swap_pct).h(px(3.)));
+                mem_card = mem_card.child(Progress::new("monitor-swap-progress").value(swap_pct).color(mx::c(mx::color::WARN)).h(px(3.)));
             }
             col = col.child(mem_card);
 
@@ -1307,11 +1331,11 @@ impl TerminalView {
                 v_flex()
                     .id("monitor-net-card")
                     .w_full().gap(px(4.)).p(px(8.)).rounded(px(6.))
-                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                    .border_1().border_color(border_c()).bg(mx::c(mx::color::LOCAL).opacity(0.12))
                     .child(
                         h_flex().w_full().justify_between().items_center()
                             .child(Label::new("网络").text_size(px(11.)).text_color(muted_c()))
-                            .child(Label::new(net_text).text_size(px(11.)).text_color(color(0x10b981)).id("monitor-net-value")),
+                            .child(Label::new(net_text).text_size(px(11.)).text_color(mx::c(mx::color::OK)).id("monitor-net-value")),
                     )
                     .child(
                         h_flex().w_full().justify_between().items_center()
@@ -1330,19 +1354,19 @@ impl TerminalView {
                 let mut disks = v_flex()
                     .id("monitor-disks-card")
                     .w_full().gap(px(5.)).p(px(8.)).rounded(px(6.))
-                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                    .border_1().border_color(border_c()).bg(mx::c(mx::color::LOCAL).opacity(0.12))
                     .child(Label::new("磁盘").text_size(px(11.)).text_color(muted_c()));
                 for d in &snap.disks {
-                    let pct_color = if d.percent >= 90 { 0xf87171 } else if d.percent >= 75 { 0xf59e0b } else { 0x10b981 };
+                    let pct_color = if d.percent >= 90 { mx::color::ERROR } else if d.percent >= 75 { mx::color::WARN } else { mx::color::OK };
                     disks = disks.child(
                         v_flex().id(ElementId::Name(format!("monitor-disk-row-{}", d.mount).into())).w_full().gap(px(2.))
                             .child(
                                 h_flex().w_full().justify_between().items_center()
                                     .child(Label::new(d.mount.clone()).text_size(px(10.)).text_color(text_c()).overflow_hidden().whitespace_nowrap().text_ellipsis())
                                     .child(Label::new(format!("{}% · {}", d.percent, format_bytes(d.used_kb as f64 * 1024.0)))
-                                        .text_size(px(10.)).text_color(color(pct_color))),
+                                        .text_size(px(10.)).text_color(mx::c(pct_color))),
                             )
-                            .child(Progress::new(ElementId::Name(format!("monitor-disk-{}", d.mount).into())).value(d.percent as f32).h(px(3.))),
+                            .child(Progress::new(ElementId::Name(format!("monitor-disk-{}", d.mount).into())).value(d.percent as f32).color(mx::c(pct_color)).h(px(3.))),
                     );
                 }
                 col = col.child(disks);
@@ -1353,7 +1377,7 @@ impl TerminalView {
                 let mut ps = v_flex()
                     .id("monitor-proc-card")
                     .w_full().gap(px(3.)).p(px(8.)).rounded(px(6.))
-                    .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                    .border_1().border_color(border_c()).bg(mx::c(mx::color::LOCAL).opacity(0.12))
                     .child(
                         h_flex().w_full().justify_between()
                             .child(Label::new("进程 TOP").text_size(px(11.)).text_color(muted_c()))
@@ -1363,7 +1387,7 @@ impl TerminalView {
                     ps = ps.child(
                         h_flex().id(ElementId::Name(format!("monitor-proc-row-{}", p.pid).into())).w_full().gap(px(6.)).items_center()
                             .child(Label::new(format!("{}", p.pid)).text_size(px(9.)).text_color(muted_c()).w(px(54.)).whitespace_nowrap().overflow_hidden())
-                            .child(Label::new(format!("{:.1}/{:.1}", p.cpu_percent, p.mem_percent)).text_size(px(9.)).text_color(color(0x5fc8f5)).w(px(68.)).whitespace_nowrap().overflow_hidden())
+                            .child(Label::new(format!("{:.1}/{:.1}", p.cpu_percent, p.mem_percent)).text_size(px(9.)).text_color(primary_c()).w(px(68.)).whitespace_nowrap().overflow_hidden())
                             .child(Label::new(p.command.clone()).text_size(px(10.)).text_color(text_c()).flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis()),
                     );
                 }
@@ -1384,61 +1408,142 @@ impl TerminalView {
         .into_any_element()
     }
 
+    /// PROD 环境关闭会话需要确认（避免误关生产会话/全部分屏）。
+    fn request_close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::server_state::normalize_env(&self.server_environment) == "prod" {
+            self.close_confirm = true;
+            cx.notify();
+            return;
+        }
+        window.dispatch_action(Box::new(CloseActiveTerminal), cx);
+    }
+
+    fn render_close_confirm_modal(&self, this: &gpui_kit::Entity<Self>, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let h_cancel = this.clone();
+        let h_close = this.clone();
+        let h_ok = this.clone();
+        let env = super::server_state::env_label(&self.server_environment);
+        let target = format!("{}@{} · {}", self.server_name, self.server_host, env);
+        mx::modal_overlay(
+            "term-close-confirm-overlay",
+            mx::modal_card("term-close-confirm-card")
+                .w(px(400.))
+                .child(mx::modal_header(
+                    mx::modal_title("关闭会话？").id("term-close-confirm-title"),
+                    mx::modal_close_btn("term-close-confirm-x", cx).on_click(move |_, _, app| {
+                        let _ = h_close.update(app, |v, cx| {
+                            v.close_confirm = false;
+                            cx.notify();
+                        });
+                    }),
+                ))
+                .child(
+                    v_flex().w_full().px(px(16.)).py(px(14.)).gap(px(8.))
+                        .child(Label::new(target).text_size(px(12.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::PROD_TEXT)))
+                        .child(
+                            Label::new("当前会话连接 PROD 环境。关闭后该会话的终端与全部分屏将终止，且不会自动重连。")
+                                .text_size(px(12.))
+                                .text_color(mx::c(mx::color::TEXT_SECONDARY)),
+                        ),
+                )
+                .child(mx::modal_footer(
+                    h_flex().gap(px(8.)).items_center()
+                        .child(mx::secondary_btn("term-close-cancel", cx).label("取消").on_click(move |_, _, app| {
+                            let _ = h_cancel.update(app, |v, cx| {
+                                v.close_confirm = false;
+                                cx.notify();
+                            });
+                        }))
+                        .child(mx::danger_btn("term-close-ok", cx).label("关闭会话").on_click(move |_, window, app| {
+                            let _ = h_ok.update(app, |v, cx| {
+                                v.close_confirm = false;
+                                cx.notify();
+                            });
+                            window.dispatch_action(Box::new(CloseActiveTerminal), app);
+                        })),
+                )),
+        )
+        .into_any_element()
+    }
+
+    pub fn has_terminal_modal(&self) -> bool {
+        self.close_confirm || self.sftp_delete_target.is_some() || self.sftp_upload_conflict.is_some()
+    }
+
+    /// 终端/文件坞弹窗统一由 Shell 根层渲染（整个窗口居中，与服务管理弹窗一致）。
+    pub fn render_terminal_modals(&self, this: gpui_kit::Entity<Self>, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let mut layers: Vec<gpui_kit::AnyElement> = Vec::new();
+        if self.close_confirm {
+            layers.push(self.render_close_confirm_modal(&this, cx));
+        }
+        if self.sftp_delete_target.is_some() {
+            layers.push(self.render_sftp_delete_modal(&this, cx));
+        }
+        if self.sftp_upload_conflict.is_some() {
+            layers.push(self.render_sftp_upload_conflict_modal(&this, cx));
+        }
+        if layers.is_empty() {
+            return div().into_any_element();
+        }
+        let mut layer = div().id("terminal-modal-layer").absolute().top_0().left_0().size_full();
+        for l in layers {
+            layer = layer.child(l);
+        }
+        layer.into_any_element()
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (state_label, state_hex) = match self.connection_state.as_str() {
-            "online" => ("已连接", 0x10b981u32),
-            "connecting" => ("连接中", 0xf59e0b),
-            _ => ("已断开", 0xf87171),
+        let (state_label, state_role) = match self.connection_state.as_str() {
+            "online" => ("已连接", mx::color::OK),
+            "connecting" => ("连接中", mx::color::WARN),
+            _ => ("已断开", mx::color::ERROR),
         };
         let snap = &self.monitor.snapshot;
         let mut metrics: Vec<gpui_kit::AnyElement> = Vec::new();
         if snap.has_values() {
             if let Some(cpu) = snap.cpu_percent {
-                metrics.push(Label::new(format!("CPU {:.0}%", cpu)).text_size(px(10.)).text_color(color(0x5fc8f5)).id("status-cpu").into_any_element());
+                metrics.push(Label::new(format!("CPU {:.0}%", cpu)).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::OK)).id("status-cpu").into_any_element());
             }
             if let (Some(used), Some(total)) = (snap.mem_used, snap.mem_total) {
-                metrics.push(Label::new(format!("RAM {}", format_bytes(used as f64).replace(' ', ""))).text_size(px(10.)).text_color(color(0xa78bfa)).id("status-mem").into_any_element());
+                metrics.push(Label::new(format!("RAM {}", format_bytes(used as f64).replace(' ', ""))).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::ACCENT)).id("status-mem").into_any_element());
                 let _ = total;
             }
             if let (Some(rx), Some(tx)) = (snap.net_rx_bps, snap.net_tx_bps) {
-                metrics.push(Label::new(format!("↓{} ↑{}", format_rate(rx).replace(' ', ""), format_rate(tx).replace(' ', ""))).text_size(px(10.)).text_color(color(0x10b981)).id("status-net").into_any_element());
+                metrics.push(Label::new(format!("↓{} ↑{}", format_rate(rx).replace(' ', ""), format_rate(tx).replace(' ', ""))).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_SECONDARY)).id("status-net").into_any_element());
             }
             if let Some(l) = snap.load {
-                metrics.push(Label::new(format!("Load {:.2}", l[0])).text_size(px(10.)).text_color(muted_c()).id("status-load").into_any_element());
+                metrics.push(Label::new(format!("Load {:.2}", l[0])).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_TERTIARY)).id("status-load").into_any_element());
             }
         }
         let close_self = !self.embedded;
         let _ = cx;
+        let has_env = !super::server_state::env_label(&self.server_environment).is_empty();
         h_flex()
             .id("terminal-status-bar")
             .w_full()
-            .h(px(22.))
+            .h(px(mx::size::STATUS_BAR))
             .flex_shrink_0()
-            .px(px(10.))
+            .px(px(8.))
             .gap(px(10.))
             .items_center()
-            .bg(gpui_kit::rgb(0x101014))
+            .bg(mx::c(mx::color::APP))
             .border_t_1()
-            .border_color(gpui_kit::rgb(0x26262c))
-            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color(state_hex)))
-            .child(Label::new(state_label).text_size(px(10.)).text_color(color(state_hex)).id("status-conn"))
-            .child(Label::new(format!("{}@{}:{}", self.server_name, self.server_host, self.server_port)).text_size(px(10.)).text_color(gpui_kit::rgb(0xbfc7d5)).id("status-host"))
-            .when(super::server_state::is_prod_env(&self.server_environment), |h| {
-                h.child(
-                    div().px(px(4.)).py(px(1.)).rounded(px(3.)).bg(color(0xe5484d))
-                        .child(Label::new(super::server_state::env_label(&self.server_environment)).text_size(px(9.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(gpui_kit::rgb(0x1b1418))),
-                )
-            })
+            .border_color(mx::c(mx::color::SEPARATOR))
+            .text_size(px(11.))
+            .when(has_env, |h| h.child(mx::env_plate(&self.server_environment, true)))
+            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(mx::c(state_role)))
+            .child(Label::new(state_label).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(state_role)).id("status-conn"))
+            .child(Label::new(format!("{}@{}:{}", self.server_name, self.server_host, self.server_port)).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_SECONDARY)).id("status-host"))
             .when(self.split_panes.len() > 0, |h| {
-                h.child(Label::new(format!("分屏 {} 窗格", self.split_panes.len() + 1)).text_size(px(10.)).text_color(gpui_kit::rgb(0x8fb3c7)).id("status-split"))
+                h.child(Label::new(format!("分屏 {} 窗格", self.split_panes.len() + 1)).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_TERTIARY)).id("status-split"))
             })
             .when(self.multi_input, |h| {
-                h.child(Label::new("多输入 ON").text_size(px(10.)).text_color(color(0xf59e0b)).id("status-multi"))
+                h.child(Label::new("多输入 ON").text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::BROADCAST)).id("status-multi"))
             })
             .children(metrics)
             .child(div().flex_1())
             .when(close_self, |h| {
-                h.child(Label::new("Ctrl+Shift+F 搜索 · D 右分屏 · E 下分屏 · I 多输入 · M 监视").text_size(px(9.)).text_color(gpui_kit::rgb(0x6f7a8a)))
+                h.child(Label::new("Ctrl+Shift+F 搜索 · D 右分屏 · E 下分屏 · I 多输入 · M 监视").text_size(px(10.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_TERTIARY)))
             })
             .into_any_element()
     }
@@ -1504,7 +1609,7 @@ impl TerminalView {
                         *origin_prepaint.lock().unwrap_or_else(|e| e.into_inner()) = bounds;
                     },
                     move |bounds, _, window, cx| {
-                        let bg = gpui_kit::rgb(0x141418);
+                        let bg = mx::c(mx::color::TERMINAL);
                         window.paint_quad(fill(bounds, bg));
 
                         let input_mode = key_mode;
@@ -1580,7 +1685,7 @@ impl TerminalView {
                                             height: line_height,
                                         },
                                     },
-                                    Rgba { r: 0.95, g: 0.8, b: 0.2, a: 0.35 },
+                                    Rgba { r: 0.91, g: 0.64, b: 0.24, a: 0.35 },
                                 ));
                             }
                         }
@@ -1591,19 +1696,14 @@ impl TerminalView {
                                     Bounds {
                                         origin: GpuiPoint::new(
                                             bounds.origin.x + cell_width * col as f32,
-                                            origin_y + px(2.),
+                                            origin_y,
                                         ),
                                         size: Size {
                                             width: cell_width,
-                                            height: line_height - px(4.),
+                                            height: line_height,
                                         },
                                     },
-                                    Rgba {
-                                        r: 0.8,
-                                        g: 0.8,
-                                        b: 0.9,
-                                        a: if focused { 0.55 } else { 0.22 },
-                                    },
+                                    mx::c(mx::color::ACCENT).opacity(if focused { 0.85 } else { 0.30 }),
                                 ),
                             );
                         }
@@ -1718,9 +1818,10 @@ impl TerminalView {
                         }),
                     );
                 } else {
+                    let h_close = h.clone();
                     m = m.separator().item(
                         PopupMenuItem::new("关闭会话").danger().on_click(move |_, window, app| {
-                            window.dispatch_action(Box::new(CloseActiveTerminal), app);
+                            let _ = h_close.update(app, |v, cx| v.request_close_active(window, cx));
                         }),
                     );
                 }
@@ -1824,142 +1925,121 @@ impl Render for TerminalView {
                 .size_full()
                 .min_w(px(0.))
                 .min_h(px(0.))
-                .bg(gpui_kit::rgb(0x141418))
+                .bg(mx::c(mx::color::TERMINAL))
                 .child(self.render_grid(cx))
                 .into_any_element();
         }
 
         let disconnected = self.disconnected;
         let status = self.status.clone();
-        let host_info = format!("{}:{} · {}", self.server_host, self.server_port, self.server_name);
         let rename_open = self.rename_open;
         let monitor_on = self.monitor_open;
         let sftp_open = self.sftp_open;
         let multi = self.multi_input;
         let split_area = self.render_split_area(cx);
-        let sftp_delete_modal = if self.sftp_delete_target.is_some() {
-            Some(self.render_sftp_delete_modal(cx))
-        } else {
-            None
-        };
-        let sftp_upload_modal = if self.sftp_upload_conflict.is_some() {
-            Some(self.render_sftp_upload_conflict_modal(cx))
-        } else {
-            None
-        };
 
-        let multi_button = if multi {
-            Button::new("term-multi-input").xsmall().primary().label("多输入").tooltip("多输入模式：键盘输入广播到所有分屏窗格 (Ctrl+Shift+I)")
-        } else {
-            Button::new("term-multi-input").xsmall().label("多输入").tooltip("多输入模式：键盘输入广播到所有分屏窗格 (Ctrl+Shift+I)")
-        };
-        let monitor_button = if monitor_on {
-            Button::new("term-monitor").xsmall().primary().label("监视").tooltip("主机监视面板：CPU/内存/磁盘/网络/进程 (Ctrl+Shift+M)")
-        } else {
-            Button::new("term-monitor").xsmall().label("监视").tooltip("主机监视面板：CPU/内存/磁盘/网络/进程 (Ctrl+Shift+M)")
-        };
-
+        let search_open = self.search_open;
+        let snippets_open = self.snippets_open;
+        let h_close_session = cx.entity();
         let toolbar = div()
             .id("terminal-toolbar-row")
-            .px_2()
-            .py_1()
+            .h(px(mx::size::COMMAND_BAR))
+            .px(px(8.))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.))
+            .bg(mx::c(mx::color::APP))
             .border_b_1()
-            .border_color(gpui_kit::rgb(0x26262c))
+            .border_color(mx::c(mx::color::SEPARATOR))
             .child(
-                h_flex().gap(px(6.)).items_center().min_w(px(0.))
-                    .child(Label::new(format!("SSH {} · {}", host_info, status)).text_size(px(12.)).text_color(gpui_kit::rgb(0xaaaaaa)).overflow_hidden().whitespace_nowrap().text_ellipsis().id("term-status-label"))
-                    .when(super::server_state::is_prod_env(&self.server_environment), |h| {
-                        h.child(
-                            div().px(px(4.)).py(px(1.)).rounded(px(3.)).bg(color(0xe5484d))
-                                .child(Label::new(super::server_state::env_label(&self.server_environment)).text_size(px(9.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(gpui_kit::rgb(0x1b1418))),
-                        )
-                    })
+                h_flex().flex_1().min_w(px(0.)).gap(px(8.)).items_center().overflow_hidden()
+                    .child(
+                        Label::new(if status.starts_with("已连接") {
+                            "SSH · 已连接".to_string()
+                        } else {
+                            format!("SSH · {}", status)
+                        })
+                            .text_size(px(12.))
+                            .font_family(mx::MONO_FONT)
+                            .text_color(mx::c(mx::color::TEXT_SECONDARY))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .id("term-status-label"),
+                    )
                     .when(multi, |h| {
-                        h.child(
-                            div().px(px(5.)).py(px(1.)).rounded(px(3.)).bg(tinted(0xf59e0b, 0.25))
-                                .child(Label::new("多输入").text_size(px(9.)).text_color(color(0xf59e0b))),
-                        )
+                        h.child(mx::plate("多输入", mx::color::BROADCAST, false))
                     }),
             )
             .child(
                 h_flex()
                     .id("term-toolbar")
-                    .gap_1()
+                    .flex_shrink_0()
+                    .gap(px(2.))
                     .items_center()
-                    .flex_wrap()
                     .when(disconnected, |this| {
                         this.child(
-                            Button::new("term-reconnect")
-                                .xsmall()
-                                .primary()
-                                .label("重连")
+                            mx::bar_button("term-reconnect", "重连", false,cx)
+                                .bg(mx::c(mx::color::ACCENT_FILL))
+                                .text_color(mx::c(mx::color::ON_ACCENT))
                                 .on_click(cx.listener(|view, _, _, cx| view.reconnect(cx))),
                         )
                     })
                     .child(
-                        Button::new("term-sftp")
-                            .xsmall()
-                            .label("SFTP")
+                        mx::bar_button("term-sftp", "SFTP", sftp_open,cx)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_sftp(cx))),
                     )
                     .child(
-                        Button::new("term-search")
-                            .xsmall()
-                            .label("搜索")
+                        mx::bar_button("term-search", "搜索", search_open,cx)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_search(cx))),
                     )
                     .child(
-                        Button::new("term-snippets")
-                            .xsmall()
-                            .label("片段")
+                        mx::bar_button("term-snippets", "片段", snippets_open,cx)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_snippets(cx))),
                     )
                     .child(
-                        monitor_button.on_click(cx.listener(|view, _, _, cx| view.toggle_monitor(cx))),
+                        mx::bar_button("term-monitor", "监视", monitor_on,cx)
+                            .tooltip("主机监视面板：CPU/内存/磁盘/网络/进程 (Ctrl+Shift+M)")
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_monitor(cx))),
                     )
+                    .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(mx::c(mx::color::SEPARATOR)))
                     .child(
-                        Button::new("term-split-h")
-                            .xsmall()
-                            .label("右分屏")
+                        mx::bar_button("term-split-h", "右分屏", false,cx)
                             .tooltip("向右分屏 (Ctrl+Shift+D)")
                             .on_click(cx.listener(|view, _, _, cx| view.split(SplitDir::Horizontal, cx))),
                     )
                     .child(
-                        Button::new("term-split-v")
-                            .xsmall()
-                            .label("下分屏")
+                        mx::bar_button("term-split-v", "下分屏", false,cx)
                             .tooltip("向下分屏 (Ctrl+Shift+E)")
                             .on_click(cx.listener(|view, _, _, cx| view.split(SplitDir::Vertical, cx))),
                     )
                     .child(
-                        multi_button.on_click(cx.listener(|view, _, _, cx| view.toggle_multi_input(cx))),
+                        mx::bar_button("term-multi-input", "多输入", multi,cx)
+                            .tooltip("多输入模式：键盘输入广播到所有分屏窗格 (Ctrl+Shift+I)")
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_multi_input(cx))),
                     )
                     .child(
-                        Button::new("term-rename")
-                            .xsmall()
-                            .label("重命名")
+                        mx::bar_button("term-rename", "重命名", false,cx)
                             .on_click(cx.listener(|view, _, window, cx| view.toggle_rename(window, cx))),
                     )
                     .child(
-                        Button::new("terminal-close-session")
-                            .xsmall()
-                            .label("关闭会话")
-                            .on_click(|_, window, app| {
-                                window.dispatch_action(Box::new(CloseActiveTerminal), app);
+                        mx::bar_button("terminal-close-session", "关闭会话", false, cx)
+                            .on_click(move |_, window, app| {
+                                let _ = h_close_session.update(app, |v, cx| v.request_close_active(window, cx));
                             }),
                     ),
             );
 
         div()
             .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
             .relative()
             .flex()
             .flex_col()
-            .bg(gpui_kit::rgb(0x141418))
+            .overflow_hidden()
+            .bg(mx::c(mx::color::TERMINAL))
             .child(toolbar)
             .when(rename_open, |this| {
                 this.child(
@@ -1968,10 +2048,18 @@ impl Render for TerminalView {
                         .gap_2()
                         .px_2()
                         .py_1()
-                        .bg(gpui_kit::rgb(0x1c1c22))
-                        .child(Input::new(self.rename_input.as_ref().expect("init in render")))
+                        .bg(mx::c(mx::color::RAISED))
+                        .border_b_1()
+                        .border_color(mx::c(mx::color::SEPARATOR))
+                        .child(mx::styled_input(Input::new(self.rename_input.as_ref().expect("init in render"))))
                         .child(
                             Button::new("term-rename-ok")
+                                .custom(mx::outline_variant(cx, mx::c(mx::color::TEXT)))
+                                .bg(mx::c(mx::color::RAISED))
+                                .border_1()
+                                .border_color(mx::c(mx::color::BORDER))
+                                .text_color(mx::c(mx::color::TEXT))
+                                .rounded(px(mx::size::R_MD))
                                 .xsmall()
                                 .label("保存标签名")
                                 .on_click(cx.listener(|view, _, window, cx| view.submit_rename(window, cx))),
@@ -1999,8 +2087,6 @@ impl Render for TerminalView {
                     .when(sftp_open, |h| h.child(self.render_sftp_panel(cx))),
             )
             .child(self.render_status_bar(cx))
-            .when_some(sftp_delete_modal, |d, modal| d.child(modal))
-            .when_some(sftp_upload_modal, |d, modal| d.child(modal))
             .into_any_element()
     }
 }

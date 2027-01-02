@@ -349,25 +349,53 @@ pub struct TerminalSnapshot {
     pub display_offset: usize,
 }
 
-/// ANSI 16 色调色板（经典 xterm 配色，与 xterm-256color 对齐）。
+/// ANSI 16 色调色板：MyXterm Night（原版 MyXterm 默认深色终端方案）。
 pub const ANSI_PALETTE: [Rgb; 16] = [
-    Rgb { r: 0, g: 0, b: 0 },
-    Rgb { r: 205, g: 0, b: 0 },
-    Rgb { r: 0, g: 205, b: 0 },
-    Rgb { r: 205, g: 205, b: 0 },
-    Rgb { r: 0, g: 0, b: 238 },
-    Rgb { r: 205, g: 0, b: 205 },
-    Rgb { r: 0, g: 205, b: 205 },
-    Rgb { r: 229, g: 229, b: 229 },
-    Rgb { r: 127, g: 127, b: 127 },
-    Rgb { r: 255, g: 0, b: 0 },
-    Rgb { r: 0, g: 255, b: 0 },
-    Rgb { r: 255, g: 255, b: 0 },
-    Rgb { r: 92, g: 92, b: 255 },
-    Rgb { r: 255, g: 0, b: 255 },
-    Rgb { r: 0, g: 255, b: 255 },
-    Rgb { r: 255, g: 255, b: 255 },
+    Rgb { r: 0x23, g: 0x2A, b: 0x35 }, // black
+    Rgb { r: 0xEF, g: 0x7B, b: 0x72 }, // red
+    Rgb { r: 0x7F, g: 0xCB, b: 0x8A }, // green
+    Rgb { r: 0xE3, g: 0xBE, b: 0x6C }, // yellow
+    Rgb { r: 0x6F, g: 0xA8, b: 0xF5 }, // blue
+    Rgb { r: 0xC7, g: 0x92, b: 0xE0 }, // magenta
+    Rgb { r: 0x55, g: 0xC4, b: 0xC8 }, // cyan
+    Rgb { r: 0xBA, g: 0xC3, b: 0xCF }, // white
+    Rgb { r: 0x6E, g: 0x7A, b: 0x8C }, // bright black
+    Rgb { r: 0xFF, g: 0x9C, b: 0x91 }, // bright red
+    Rgb { r: 0xA2, g: 0xE3, b: 0xAA }, // bright green
+    Rgb { r: 0xF6, g: 0xD5, b: 0x8E }, // bright yellow
+    Rgb { r: 0x98, g: 0xC3, b: 0xFF }, // bright blue
+    Rgb { r: 0xDD, g: 0xB3, b: 0xF2 }, // bright magenta
+    Rgb { r: 0x86, g: 0xDE, b: 0xE0 }, // bright cyan
+    Rgb { r: 0xF3, g: 0xF6, b: 0xFA }, // bright white
 ];
+
+/// MyXterm Day（浅色主题）ANSI 16 色。
+pub const ANSI_PALETTE_DAY: [Rgb; 16] = [
+    Rgb { r: 0x1E, g: 0x24, b: 0x2D },
+    Rgb { r: 0xB3, g: 0x26, b: 0x2E },
+    Rgb { r: 0x1D, g: 0x7A, b: 0x3A },
+    Rgb { r: 0x8A, g: 0x5A, b: 0x00 },
+    Rgb { r: 0x24, g: 0x57, b: 0xB8 },
+    Rgb { r: 0x8B, g: 0x3C, b: 0xA8 },
+    Rgb { r: 0x0F, g: 0x6E, b: 0x76 },
+    Rgb { r: 0x5C, g: 0x65, b: 0x73 },
+    Rgb { r: 0x64, g: 0x6D, b: 0x7B },
+    Rgb { r: 0xC4, g: 0x34, b: 0x3A },
+    Rgb { r: 0x1A, g: 0x74, b: 0x39 },
+    Rgb { r: 0x8F, g: 0x5D, b: 0x00 },
+    Rgb { r: 0x2F, g: 0x5F, b: 0xC0 },
+    Rgb { r: 0x94, g: 0x44, b: 0xB2 },
+    Rgb { r: 0x0F, g: 0x70, b: 0x78 },
+    Rgb { r: 0x3A, g: 0x41, b: 0x4C },
+];
+
+fn ansi_palette() -> &'static [Rgb; 16] {
+    if super::mx_style::is_light() {
+        &ANSI_PALETTE_DAY
+    } else {
+        &ANSI_PALETTE
+    }
+}
 
 pub fn rgb_to_hsla(rgb: Rgb) -> Hsla {
     Rgba {
@@ -381,20 +409,29 @@ pub fn rgb_to_hsla(rgb: Rgb) -> Hsla {
 
 /// 把 alacritty 的 Color 解析成屏幕 RGB，供每行 TextRun 着色使用。
 pub fn color_to_rgb(color: Color, is_fg: bool) -> Rgb {
-    let default_rgb = if is_fg {
-        Rgb { r: 220, g: 220, b: 220 }
+    // MyXterm Night / Day 默认前景与背景。
+    let (fg, bg) = if super::mx_style::is_light() {
+        (
+            Rgb { r: 0x1E, g: 0x24, b: 0x2D },
+            Rgb { r: 0xF0, g: 0xEF, b: 0xEB },
+        )
     } else {
-        Rgb { r: 20, g: 20, b: 24 }
+        (
+            Rgb { r: 0xDC, g: 0xE2, b: 0xEA },
+            Rgb { r: 0x0E, g: 0x0F, b: 0x12 },
+        )
     };
+    let default_rgb = if is_fg { fg } else { bg };
     match color {
         Color::Spec(rgb) => rgb,
         Color::Named(name) => {
             let idx = name as usize;
-            ANSI_PALETTE.get(idx).copied().unwrap_or(default_rgb)
+            ansi_palette().get(idx).copied().unwrap_or(default_rgb)
         }
         Color::Indexed(idx) => {
+            let palette = ansi_palette();
             if idx < 16 {
-                ANSI_PALETTE[idx as usize]
+                palette[idx as usize]
             } else if idx < 232 {
                 // xterm 6x6x6 色立方
                 let n = (idx - 16) as u8;
@@ -432,7 +469,7 @@ fn brighten_if_ansi(color: Color, rgb: Rgb) -> Rgb {
     if let Color::Named(n) = color
         && (n as usize) < 8
     {
-        return ANSI_PALETTE[n as usize + 8];
+        return ansi_palette()[n as usize + 8];
     }
     rgb
 }
@@ -480,7 +517,7 @@ mod tests {
         em.feed(b"\x1b[31;42mRedOnGreen\x1b[0m\x1b[2J\x1b[HSimple");
         let c0 = cell_at(&em, 0, 0);
         assert_eq!(c0.c, 'S');
-        assert_eq!(resolve_cell_colors(&c0).0, Rgb { r: 220, g: 220, b: 220 });
+        assert_eq!(resolve_cell_colors(&c0).0, Rgb { r: 0xDC, g: 0xE2, b: 0xEA });
         assert_eq!(em.cursor_display_position(), (6, 0));
 
         em.feed(b"\x1b[31;42mX");

@@ -4,7 +4,7 @@
 //! + 右侧主机页（标题与搜索、卡片/列表视图切换、收藏/最近连接/分组区块、新建/批量执行）。
 //! 组件细节使用 Fluent 2 / IBM Carbon 控件（Input / Select / ToggleGroup / Switch / Checkbox / 居中弹窗）。
 
-use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleGroup};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -13,6 +13,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, Sizable, h_flex, label::Label, scroll::ScrollableElement, v_flex};
 use gpui_kit::component::Disableable;
 use gpui_kit::prelude::*;
+use gpui_kit::FontWeight;
 use gpui_kit::{
     App, AppContext, ClickEvent, ClipboardItem, Context, ElementId, Entity, IntoElement, Render,
     Window, div, px,
@@ -29,16 +30,16 @@ use super::server_state::{
     parse_servers, parse_tags_input, search_hosts, server_matches_search, validate_group_parent,
 };
 use super::ui_icons::icon as ui_icon;
-use super::ui_style::{
-    border_c, card_bg, color, danger_btn, is_light_mode, modal_card, modal_close_btn, modal_footer,
-    modal_header, modal_overlay, modal_title, muted_c, page_bg, primary_btn, primary_c, secondary_btn,
-    text_c, tinted,
+use super::mx_style::{
+    self as mx, border_c, card_bg, color, danger_btn, is_light_mode, modal_card, modal_close_btn,
+    modal_footer, modal_header, modal_overlay, modal_title, muted_c, page_bg, primary_btn, primary_c,
+    secondary_btn, text_c, tinted,
 };
 
 const LOCK_SVG: &[u8] = include_bytes!("../assets/icons/lock.svg");
 const SHIELD_SVG: &[u8] = include_bytes!("../assets/icons/shield-lock.svg");
-const GROUP_COLORS: [&str; 6] = ["#6c63ff", "#5fc8f5", "#10b981", "#f59e0b", "#ec4899", "#94a3b8"];
-const DEFAULT_GROUP_COLOR: &str = "#6c63ff";
+const GROUP_COLORS: [&str; 1] = ["#8793AE"];
+const DEFAULT_GROUP_COLOR: &str = "#8793AE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerViewMode {
@@ -127,7 +128,7 @@ impl ServerView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, bridge: CoreBridge) -> Self {
         let tree_query_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选此树…"));
         let host_query_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索主机 / 地址 / 用户（如 env:prod is:favorite）")
+            InputState::new(window, cx).placeholder("搜索主机（如 env:prod）")
         });
         let batch_command_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入要在选中主机上执行的命令，如 hostname"));
         let new_group_input = cx.new(|cx| InputState::new(window, cx).placeholder("分组名称"));
@@ -1039,7 +1040,7 @@ impl ServerView {
             layers.push(self.render_batch_modal(&this, cx));
         }
         if let Some(target) = &self.delete_target {
-            layers.push(self.render_delete_confirm(&this, target.clone()));
+            layers.push(self.render_delete_confirm(&this, target.clone(), cx));
         }
         if layers.is_empty() {
             return div().into_any_element();
@@ -1053,60 +1054,33 @@ impl ServerView {
 
     // ============ 视觉辅助 ============
 
-    fn env_plate(env: &str, small: bool) -> gpui_kit::AnyElement {
-        let label = env_label(env);
-        if label.is_empty() {
-            return div().into_any_element();
-        }
-        let hex = env_color_hex(env);
-        let prod = is_prod_env(env);
-        let fg = if prod {
-            color(0x1b1418)
-        } else if is_light_mode() {
-            match normalize_env(env).as_str() {
-                "stg" => color(0x8a5a00),
-                "lab" => color(0x0c6b5e),
-                _ => text_c(),
-            }
-        } else {
-            color(hex)
-        };
-        let bg = if prod { color(hex) } else { tinted(hex, 0.16) };
-        let border = if prod { color(hex) } else { tinted(hex, 0.42) };
-        div()
-            .px(px(if small { 5. } else { 6. }))
-            .py(px(if small { 1. } else { 2. }))
-            .rounded(px(4.))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .child(
-                Label::new(label)
-                    .text_size(px(if small { 10. } else { 11. }))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(fg),
-            )
-            .into_any_element()
+    fn env_marker(env: &str) -> gpui_kit::AnyElement {
+        mx::env_marker(env)
+            .map(|d| d.into_any_element())
+            .unwrap_or_else(|| div().into_any_element())
     }
 
     fn env_summary(rows: &[ServerRow], scope: &str) -> gpui_kit::AnyElement {
         let counts = env_counts(rows);
         let items = [
-            (counts[0], "prod", "PROD"),
-            (counts[1], "stg", "STG"),
-            (counts[2], "lab", "LAB"),
+            (counts[0], mx::color::PROD_MARK, "prod"),
+            (counts[1], mx::color::STG_MARK, "staging"),
+            (counts[2], mx::color::LAB_MARK, "lab"),
         ];
         h_flex()
             .gap(px(10.))
             .items_center()
-            .children(items.into_iter().filter(|(n, _, _)| *n > 0).map(|(n, env, label)| {
-                let hex = env_color_hex(env);
+            .children(items.into_iter().filter(|(n, _, _)| *n > 0).map(|(n, role, label)| {
                 h_flex()
-                    .id(ElementId::Name(format!("env-summary-{}-{}", scope, env).into()))
-                    .gap(px(4.))
+                    .id(ElementId::Name(format!("env-summary-{}-{}", scope, label).into()))
+                    .gap(px(5.))
                     .items_center()
-                    .child(div().w(px(6.)).h(px(6.)).rounded(px(1.)).bg(color(hex)))
-                    .child(Label::new(format!("{} {}", n, label)).text_size(px(10.)).text_color(muted_c()))
+                    .child(div().w(px(6.)).h(px(6.)).rounded(px(1.)).bg(mx::c(role)))
+                    .child(
+                        Label::new(format!("{} {}", n, label))
+                            .text_size(px(mx::size::UI_SECONDARY))
+                            .text_color(mx::c(mx::color::TEXT_SECONDARY)),
+                    )
                     .into_any_element()
             }))
             .into_any_element()
@@ -1114,11 +1088,11 @@ impl ServerView {
 
     fn status_label(state: Option<&str>) -> (&'static str, u32) {
         match state {
-            Some("online") => ("已连接", 0x10b981),
-            Some("connecting") => ("连接中", 0xf59e0b),
-            Some("disconnected") => ("已断开", 0xf87171),
-            Some("heartbeat_failed") => ("已断开", 0xf87171),
-            _ => ("未连接", 0x8b99ad),
+            Some("online") => ("已连接", mx::color::OK),
+            Some("connecting") => ("连接中", mx::color::WARN),
+            Some("disconnected") => ("已断开", mx::color::ERROR),
+            Some("heartbeat_failed") => ("已断开", mx::color::ERROR),
+            _ => ("未连接", mx::color::TEXT_TERTIARY),
         }
     }
 
@@ -1128,7 +1102,8 @@ impl ServerView {
         let name_label = row.name.clone();
         let name_click = row.name.clone();
         let selected = self.selected_server.as_deref() == Some(row.id.as_str());
-        let (st_label, st_hex) = Self::status_label(self.connection_status.get(&row.id).map(String::as_str));
+        let (st_label, st_role) = Self::status_label(self.connection_status.get(&row.id).map(String::as_str));
+        let has_conn = self.connection_status.get(&row.id).is_some();
         let h_click = this.clone();
         let id_click = row.id.clone();
         let el_id = ElementId::Name(format!("tree-srv-{}-{}", location, row.id).into());
@@ -1136,29 +1111,37 @@ impl ServerView {
         h_flex()
             .id(el_id.clone())
             .w_full()
+            .h(px(24.))
             .gap(px(6.))
             .items_center()
-            .pl(px(12. + depth as f32 * 12.))
-            .pr(px(8.))
-            .py(px(5.))
-            .rounded(px(6.))
+            .pl(px(8. + depth as f32 * 12.))
+            .pr(px(6.))
+            .rounded(px(mx::size::R_SM))
             .cursor_pointer()
-            .when(selected, |s| s.bg(tinted(0x5fc8f5, 0.14)).border_1().border_color(tinted(0x5fc8f5, 0.45)))
-            .hover(|s| s.bg(tinted(0xffffff, 0.05)))
-            .child(ui_icon("terminal", 13.).text_color(if selected { primary_c() } else { muted_c() }))
+            .when(selected, |s| s.bg(mx::c(mx::color::SELECTED)))
+            .hover(|s| s.bg(mx::c(mx::color::HOVER)))
+            .child(ui_icon("terminal", 14.).text_color(if selected { mx::c(mx::color::TEXT_SECONDARY) } else { muted_c() }))
             .child(
                 Label::new(name_label)
-                    .text_size(px(12.))
+                    .text_size(px(mx::size::UI_SECONDARY))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(text_c())
                     .flex_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis(),
             )
-            .when(selected || self.connection_status.get(&row.id).is_some(), |s| {
-                s.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color(st_hex)))
+            .when(has_conn, |s| {
+                s.child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(mx::c(st_role)),
+                )
             })
-            .child(Self::env_plate(&row.environment, true))
+            .child(Self::env_marker(&row.environment))
             .on_click(move |event: &ClickEvent, _, app| {
                 let dbl = matches!(event, ClickEvent::Mouse(e) if e.down.click_count >= 2);
                 let _ = h_click.update(app, |v, cx| {
@@ -1175,7 +1158,7 @@ impl ServerView {
             .into_any_element()
     }
 
-    fn render_tree(&self, this: &Entity<Self>) -> gpui_kit::AnyElement {
+    fn render_tree(&self, this: &Entity<Self>, cx: &App) -> gpui_kit::AnyElement {
         let tree_q = self.tree_query.trim();
         let total = self.rows.len();
         let favs: Vec<ServerRow> = favorite_servers(&self.rows)
@@ -1225,17 +1208,17 @@ impl ServerView {
                 .w_full()
                 .gap(px(4.))
                 .items_center()
+                .h(px(24.))
                 .pl(px(4. + *depth as f32 * 12.))
                 .pr(px(6.))
-                .py(px(5.))
-                .rounded(px(6.))
+                .rounded(px(mx::size::R_SM))
                 .cursor_pointer()
-                .when(active, |s| s.bg(tinted(0x5fc8f5, 0.14)).border_1().border_color(tinted(0x5fc8f5, 0.4)))
-                .hover(|s| s.bg(tinted(0xffffff, 0.05)));
+                .when(active, |s| s.bg(mx::c(mx::color::SELECTED)))
+                .hover(|s| s.bg(mx::c(mx::color::HOVER)));
             if has_children {
                 row = row.child(
                     Button::new(ElementId::Name(format!("tree-group-toggle-{}", g.id).into()))
-                        .ghost()
+                        .custom(mx::ghost_variant(cx))
                         .xsmall()
                         .w(px(18.))
                         .h(px(18.))
@@ -1255,17 +1238,22 @@ impl ServerView {
                 row = row.child(div().w(px(18.)));
             }
             let row = row
-                .child(ui_icon("folder", 14.).text_color(color(parse_hex_color(&g.color))))
+                .child(ui_icon("folder", 14.).text_color(mx::c(mx::color::FOLDER)))
                 .child(
                     Label::new(gname)
-                        .text_size(px(12.))
-                        .text_color(if active { text_c() } else { muted_c() })
+                        .text_size(px(mx::size::UI_SECONDARY))
+                        .text_color(if active { text_c() } else { mx::c(mx::color::TEXT_SECONDARY) })
                         .flex_1()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis(),
                 )
-                .child(Label::new(format!("{}", count)).text_size(px(10.)).text_color(muted_c()))
+                .child(
+                    Label::new(format!("{}", count))
+                        .text_size(px(mx::size::TAG))
+                        .font_family(mx::MONO_FONT)
+                        .text_color(muted_c()),
+                )
                 .on_click(move |_, _, app| {
                     let gid = gid_c.clone();
                     let _ = h_click.update(app, |v, cx| {
@@ -1316,25 +1304,26 @@ impl ServerView {
                     .gap(px(4.))
                     .px(px(12.))
                     .py(px(10.))
+                    .bg(mx::c(mx::color::RAISED))
                     .border_t_1()
-                    .border_color(border_c())
+                    .border_color(mx::c(mx::color::SEPARATOR))
                     .child(
                         h_flex().gap(px(6.)).items_center()
                             .child(Label::new(r.name.clone()).text_size(px(12.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()).flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis())
-                            .child(Self::env_plate(&r.environment, true)),
+                            .child(Self::env_marker(&r.environment)),
                     )
-                    .child(Label::new(format!("{}@{}:{}", r.username, r.host, r.port)).text_size(px(11.)).text_color(muted_c()).id("tree-server-address"))
+                    .child(Label::new(format!("{}@{}:{}", r.username, r.host, r.port)).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_TERTIARY)).id("tree-server-address"))
                     .when(!r.description.trim().is_empty(), |d| d.child(Label::new(r.description.clone()).text_size(px(10.)).text_color(muted_c()).max_h(px(30.)).overflow_hidden()))
                     .child(
                         h_flex().gap(px(6.)).items_center().mt(px(2.))
-                            .child(primary_btn(ElementId::Name(format!("tree-detail-connect-{}", rid).into())).xsmall().label("连接")
+                            .child(primary_btn(ElementId::Name(format!("tree-detail-connect-{}", rid).into()),cx).xsmall().label("连接")
                                 .on_click(move |_, _, app| { let (id, name) = (rid.clone(), rname.clone()); let _ = h_term.update(app, |v, cx| v.connect_terminal(id, name, cx)); }))
-                            .child(secondary_btn(ElementId::Name(format!("tree-detail-files-{}", r.id).into())).xsmall().label("文件")
+                            .child(secondary_btn(ElementId::Name(format!("tree-detail-files-{}", r.id).into()),cx).xsmall().label("文件")
                                 .on_click({
                                     let h = h_sftp.clone(); let id = r.id.clone(); let name = r.name.clone();
                                     move |_, _, app| { let (id, name) = (id.clone(), name.clone()); let _ = h.update(app, |v, cx| v.open_sftp(id, name, cx)); }
                                 }))
-                            .child(Button::new(ElementId::Name(format!("tree-detail-edit-{}", r.id).into())).ghost().xsmall().label("编辑")
+                            .child(Button::new(ElementId::Name(format!("tree-detail-edit-{}", r.id).into())).custom(mx::ghost_variant(cx)).xsmall().label("编辑")
                                 .on_click({
                                     let h = h_edit.clone(); let id = r.id.clone();
                                     move |_, _, app| { let id = id.clone(); let _ = h.update(app, |v, cx| v.open_edit(id, cx)); }
@@ -1352,36 +1341,36 @@ impl ServerView {
             .w(px(236.))
             .h_full()
             .flex_shrink_0()
-            .bg(card_bg())
+            .bg(mx::c(mx::color::SURFACE))
             .border_r_1()
-            .border_color(border_c())
+            .border_color(mx::c(mx::color::SEPARATOR))
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(44.))
+                    .h(px(mx::size::TAB_BAR))
                     .px(px(12.))
                     .gap(px(6.))
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(border_c())
+                    .border_color(mx::c(mx::color::SEPARATOR))
                     .child(
-                        h_flex().gap(px(6.)).items_center()
-                            .child(Label::new("服务器").text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()))
-                            .child(Label::new(format!("{}", total)).text_size(px(11.)).text_color(muted_c())),
+                        h_flex().gap(px(6.)).items_baseline()
+                            .child(Label::new("服务器").text_size(px(mx::size::UI_TEXT)).font_weight(FontWeight::SEMIBOLD).text_color(text_c()))
+                            .child(Label::new(format!("{}", total)).text_size(px(mx::size::UI_SECONDARY)).font_family(mx::MONO_FONT).text_color(muted_c())),
                     )
                     .child(
                         h_flex().gap(px(2.)).items_center()
-                            .child(Button::new("manage-groups-btn").ghost().xsmall().w(px(26.)).h(px(26.)).p_0().icon(ui_icon("folder-plus", 14.)).tooltip("管理 / 新建分组")
+                            .child(Button::new("manage-groups-btn").custom(mx::ghost_variant(cx)).xsmall().w(px(24.)).h(px(24.)).p_0().rounded(px(mx::size::R_SM)).icon(ui_icon("folder-plus", 16.).text_color(mx::c(mx::color::TEXT_SECONDARY))).tooltip("管理 / 新建分组")
                                 .on_click(move |_, _, app| { let _ = h_manage.update(app, |v, cx| v.open_group_modal(cx)); }))
-                            .child(Button::new("server-add-tree").ghost().xsmall().w(px(26.)).h(px(26.)).p_0().icon(ui_icon("plus", 14.)).tooltip("新建服务器")
+                            .child(Button::new("server-add-tree").custom(mx::ghost_variant(cx)).xsmall().w(px(24.)).h(px(24.)).p_0().rounded(px(mx::size::R_SM)).icon(ui_icon("plus", 16.).text_color(mx::c(mx::color::TEXT_SECONDARY))).tooltip("新建服务器")
                                 .on_click(move |_, _, app| { let _ = h_add.update(app, |v, cx| v.open_add(cx)); })),
                     ),
             )
             .child(
-                div().w_full().px(px(10.)).py(px(8.)).child(
-                    Input::new(&self.tree_query_input).id("tree-filter-input").w_full()
-                        .prefix(ui_icon("search", 13.).text_color(muted_c())),
+                div().w_full().px(px(12.)).pt(px(10.)).pb(px(8.)).child(
+                    mx::styled_input(Input::new(&self.tree_query_input)).id("tree-filter-input").w_full().h(px(28.))
+                        .prefix(ui_icon("search", 14.).text_color(muted_c())),
                 ),
             )
             .child(
@@ -1390,7 +1379,7 @@ impl ServerView {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scrollbar()
-                    .px(px(6.))
+                    .px(px(4.))
                     .pb(px(8.))
                     .flex()
                     .flex_col()
@@ -1399,17 +1388,17 @@ impl ServerView {
                         h_flex()
                             .id("tree-all")
                             .w_full()
+                            .h(px(24.))
                             .gap(px(6.))
                             .items_center()
                             .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(6.))
+                            .rounded(px(mx::size::R_SM))
                             .cursor_pointer()
-                            .when(self.selected_group.is_empty() && self.selected_server.is_none(), |s| s.bg(tinted(0x5fc8f5, 0.14)))
-                            .hover(|s| s.bg(tinted(0xffffff, 0.05)))
+                            .when(self.selected_group.is_empty() && self.selected_server.is_none(), |s| s.bg(mx::c(mx::color::SELECTED)))
+                            .hover(|s| s.bg(mx::c(mx::color::HOVER)))
                             .child(ui_icon("server", 14.).text_color(muted_c()))
                             .child(Label::new("全部服务器").text_size(px(12.)).text_color(text_c()).flex_1())
-                            .child(Label::new(format!("{}", total)).text_size(px(10.)).text_color(muted_c()))
+                            .child(Label::new(format!("{}", total)).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c()))
                             .on_click(move |_, _, app| {
                                 let _ = h_all.update(app, |v, cx| {
                                     v.selected_group.clear();
@@ -1422,20 +1411,20 @@ impl ServerView {
                         c.child(
                             v_flex().w_full().mt(px(6.)).gap(px(1.))
                                 .child(
-                                    h_flex().px(px(8.)).py(px(3.)).items_center().justify_between()
-                                        .child(Label::new("收藏").text_size(px(10.)).text_color(muted_c()))
-                                        .child(Label::new(format!("{}", favs.len())).text_size(px(10.)).text_color(muted_c())),
+                                    h_flex().px(px(8.)).py(px(4.)).items_center().justify_between()
+                                        .child(Label::new("收藏").text_size(px(mx::size::TAG)).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()))
+                                        .child(Label::new(format!("{}", favs.len())).text_size(px(mx::size::TAG)).font_family(mx::MONO_FONT).text_color(muted_c())),
                                 )
                                 .children(favs.iter().map(|r| self.render_tree_row_server(r, "fav", this, 0))),
                         )
                     })
                     .when(!self.groups_full.is_empty() || !self.rows.is_empty(), |c| {
                         c.child(
-                            h_flex().w_full().mt(px(8.)).px(px(8.)).py(px(3.)).items_center().justify_between()
-                                .child(Label::new("已保存").text_size(px(10.)).text_color(muted_c()))
+                            h_flex().w_full().mt(px(8.)).px(px(8.)).py(px(4.)).items_center().justify_between()
+                                .child(Label::new("已保存").text_size(px(mx::size::TAG)).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()))
                                 .when(self.selected_group.is_empty(), |h| h)
                                 .when(!self.selected_group.is_empty(), |h| {
-                                    h.child(Button::new("tree-clear-group-filter").ghost().xsmall().px(px(4.)).label("全部").on_click(move |_, _, app| {
+                                    h.child(Button::new("tree-clear-group-filter").custom(mx::ghost_variant(cx)).xsmall().px(px(4.)).label("全部").on_click(move |_, _, app| {
                                         let _ = h_fav_clear.update(app, |v, cx| { v.selected_group.clear(); cx.notify(); });
                                     }))
                                 }),
@@ -1445,7 +1434,7 @@ impl ServerView {
                     .when(!ungrouped_view.is_empty(), |c| {
                         c.child(
                             v_flex().w_full().mt(px(4.)).gap(px(1.))
-                                .child(Label::new("未分组").text_size(px(10.)).text_color(muted_c()).px(px(8.)).py(px(3.)))
+                                .child(Label::new("未分组").text_size(px(mx::size::TAG)).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).px(px(8.)).py(px(4.)))
                                 .children(ungrouped_view),
                         )
                     })
@@ -1470,13 +1459,13 @@ impl ServerView {
         idx: usize,
         idx_global: usize,
         this: &Entity<Self>,
+        cx: &App,
     ) -> gpui_kit::AnyElement {
         let state = self.connection_status.get(&s.id).map(String::as_str);
-        let (st_label, st_hex) = Self::status_label(state);
+        let (st_label, st_role) = Self::status_label(state);
         let selected = self.selected_server.as_deref() == Some(s.id.as_str());
-        let env_hex = env_color_hex(&s.environment);
-        let has_env = !env_label(&s.environment).is_empty();
-        let band = if has_env { color(env_hex) } else { tinted(0x8b99ad, 0.35) };
+        let edge = mx::card_edge(&s.environment);
+        let light = mx::is_light_mode();
 
         let h_term = this.clone();
         let h_sftp = this.clone();
@@ -1490,55 +1479,69 @@ impl ServerView {
         let cid = s.id.clone();
         let cname = s.name.clone();
         let menu = server_context_menu(this.clone(), s.clone());
-
-        let status_area = h_flex()
-            .gap(px(5.))
-            .items_center()
-            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color(st_hex)))
-            .child(Label::new(st_label).text_size(px(10.)).text_color(color(st_hex)));
+        let action_btn = |id: ElementId, icon_name: &str, tip: &'static str| {
+            Button::new(id)
+                .custom(mx::ghost_variant(cx))
+                .xsmall()
+                .w(px(20.))
+                .h(px(20.))
+                .p_0()
+                .rounded(px(mx::size::R_SM))
+                .icon(ui_icon(icon_name, 12.).text_color(mx::c(mx::color::TEXT_TERTIARY)))
+                .tooltip(tip)
+        };
 
         let actions = h_flex()
-            .gap(px(2.))
+            .gap(px(0.))
             .items_center()
             .child(
-                Button::new(ElementId::Name(format!("srv-term-{}", prefix).into()))
-                    .ghost().xsmall().w(px(28.)).h(px(26.)).p_0()
-                    .icon(ui_icon("terminal", 13.)).tooltip("打开终端")
+                action_btn(ElementId::Name(format!("srv-term-{}", prefix).into()), "terminal", "打开终端")
                     .on_click(move |_, _, app| { let (id, name) = (tid.clone(), tname.clone()); let _ = h_term.update(app, |v, cx| v.connect_terminal(id, name, cx)); }),
             )
             .child(
-                Button::new(ElementId::Name(format!("srv-sftp-{}", prefix).into()))
-                    .ghost().xsmall().w(px(28.)).h(px(26.)).p_0()
-                    .icon(ui_icon("folder", 13.)).tooltip("打开文件 (SFTP)")
+                action_btn(ElementId::Name(format!("srv-sftp-{}", prefix).into()), "folder", "打开文件 (SFTP)")
                     .on_click(move |_, _, app| { let (id, name) = (sid.clone(), sname.clone()); let _ = h_sftp.update(app, |v, cx| v.open_sftp(id, name, cx)); }),
             )
-            .child(div().w(px(1.)).h(px(14.)).bg(border_c()).mx(px(2.)))
             .child(
-                Button::new(ElementId::Name(format!("srv-edit-{}", prefix).into()))
-                    .ghost().xsmall().w(px(28.)).h(px(26.)).p_0()
-                    .icon(ui_icon("edit", 13.)).tooltip("编辑配置")
+                action_btn(ElementId::Name(format!("srv-edit-{}", prefix).into()), "edit", "编辑配置")
                     .on_click(move |_, _, app| { let id = eid.clone(); let _ = h_edit.update(app, |v, cx| v.open_edit(id, cx)); }),
             )
             .child(
-                Button::new(ElementId::Name(format!("srv-del-{}", prefix).into()))
-                    .ghost().xsmall().w(px(28.)).h(px(26.)).p_0()
-                    .icon(ui_icon("trash", 13.)).tooltip("删除…")
+                action_btn(ElementId::Name(format!("srv-del-{}", prefix).into()), "trash", "删除…")
                     .on_click(move |_, _, app| { let (id, name) = (did.clone(), dname.clone()); let _ = h_del.update(app, |v, cx| v.request_delete_server(id, name, cx)); }),
             );
 
+        let border_col = if selected {
+            mx::c(mx::color::ACCENT)
+        } else if light {
+            let mut h = mx::c(mx::color::BORDER);
+            h.a = 0.0;
+            h
+        } else {
+            mx::c(mx::color::BORDER)
+        };
+        let base_bg = if selected {
+            mx::c(mx::color::SELECTED)
+        } else if light {
+            mx::c(mx::color::RAISED)
+        } else {
+            mx::c(mx::color::SURFACE)
+        };
         let mut card = h_flex()
             .id(ElementId::Name(format!("server-card-{}", prefix).into()))
-            .w(px(304.))
-            .min_h(px(96.))
-            .items_stretch()
-            .rounded(px(8.))
+            .w(px(344.))
+            .h(px(68.))
+            .items_center()
+            .rounded(px(mx::size::R_LG))
             .border_1()
-            .border_color(if selected { tinted(0x5fc8f5, 0.65) } else { border_c() })
-            .when(selected, |c| c.bg(tinted(0x5fc8f5, 0.06)))
-            .bg(card_bg())
+            .border_color(border_col)
+            .bg(base_bg)
+            .when(selected, |c| c.bg(mx::c(mx::color::SELECTED)))
+            .when(!selected && light, |c| c.shadow(mx::card_shadow()))
+            .when(!selected && !light, |c| c.hover(|h| h.bg(mx::c(mx::color::RAISED))))
+            .when(!selected && light, |c| c.hover(|h| h.bg(mx::c(mx::color::RAISED)).shadow(mx::card_hover_shadow())))
             .overflow_hidden()
             .cursor_pointer()
-            .hover(|c| c.border_color(tinted(0x5fc8f5, 0.45)))
             .on_click(move |event: &ClickEvent, _, app| {
                 let dbl = matches!(event, ClickEvent::Mouse(e) if e.down.click_count >= 2);
                 let _ = h_click.update(app, |v, cx| {
@@ -1551,56 +1554,51 @@ impl ServerView {
                     }
                 });
             })
-            .child(div().w(px(3.)).flex_shrink_0().bg(band))
+            .child(div().w(px(mx::size::BAND)).h_full().flex_shrink_0().when_some(edge, |d, role| d.bg(mx::c(role))))
             .context_menu(menu);
         card = card.child(
             v_flex()
                 .flex_1()
                 .min_w(px(0.))
-                .gap(px(5.))
-                .px(px(12.))
-                .py(px(10.))
+                .gap(px(4.))
+                .px(px(9.))
+                .py(px(8.))
                 .child(
                     h_flex().gap(px(8.)).items_center()
                         .child(
-                            div()
-                                .flex().items_center().justify_center()
-                                .w(px(28.)).h(px(28.)).rounded(px(7.))
-                                .bg(tinted(0x5fc8f5, 0.12))
-                                .child(ui_icon("server", 15.).text_color(primary_c())),
-                        )
-                        .child(
                             Label::new(s.name.clone())
-                                .text_size(px(13.))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_size(px(mx::size::UI_TEXT))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(text_c())
                                 .flex_1()
                                 .overflow_hidden().whitespace_nowrap().text_ellipsis(),
                         )
                         .when(s.requires_approval, |r| {
-                            r.child(Icon::default().data(LOCK_SVG).size(px(12.)).text_color(color(0xf59e0b)))
+                            r.child(Icon::default().data(LOCK_SVG).size(px(12.)).text_color(mx::c(mx::color::WARN)))
                         })
-                        .child(Self::env_plate(&s.environment, true)),
+                        .child(Self::env_marker(&s.environment)),
                 )
                 .child(
-                    Label::new(format!("{}@{}:{}", s.username, s.host, s.port))
-                        .text_size(px(11.))
-                        .text_color(muted_c())
-                        .overflow_hidden().whitespace_nowrap().text_ellipsis()
-                        .id(ElementId::Name(format!("server-card-addr-{}", prefix).into())),
-                )
-                .when(!s.description.trim().is_empty(), |c| {
-                    c.child(
-                        Label::new(s.description.clone())
-                            .text_size(px(10.))
-                            .text_color(muted_c())
-                            .max_h(px(15.))
-                            .overflow_hidden(),
-                    )
-                })
-                .child(
-                    h_flex().gap(px(8.)).items_center().justify_between()
-                        .child(status_area)
+                    h_flex().gap(px(4.)).items_center().min_w(px(0.))
+                        .child(
+                            Label::new(format!("{}@{}:{}", s.username, s.host, s.port))
+                                .text_size(px(mx::size::UI_SECONDARY))
+                                .font_family(mx::MONO_FONT)
+                                .text_color(mx::c(mx::color::TEXT_TERTIARY))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                .id(ElementId::Name(format!("server-card-addr-{}", prefix).into())),
+                        )
+                        .child(
+                            h_flex().flex_shrink_0().gap(px(3.)).items_center()
+                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(mx::c(st_role)))
+                                .child(
+                                    Label::new(st_label)
+                                        .text_size(px(10.))
+                                        .text_color(mx::c(st_role)),
+                                ),
+                        )
                         .child(actions),
                 ),
         );
@@ -1613,11 +1611,13 @@ impl ServerView {
         s: &ServerRow,
         prefix: &str,
         this: &Entity<Self>,
+        cx: &App,
     ) -> gpui_kit::AnyElement {
         let state = self.connection_status.get(&s.id).map(String::as_str);
-        let (st_label, st_hex) = Self::status_label(state);
+        let (st_label, st_role) = Self::status_label(state);
         let selected = self.selected_server.as_deref() == Some(s.id.as_str());
         let gpath = group_path(&self.groups_full, &s.group_id);
+        let edge = mx::card_edge(&s.environment);
         let h_term = this.clone();
         let h_sftp = this.clone();
         let h_edit = this.clone();
@@ -1630,17 +1630,28 @@ impl ServerView {
         let cid = s.id.clone();
         let cname = s.name.clone();
         let menu = server_context_menu(this.clone(), s.clone());
+        let action_btn = |id: ElementId, icon_name: &str, tip: &'static str| {
+            Button::new(id)
+                .custom(mx::ghost_variant(cx))
+                .xsmall()
+                .w(px(24.))
+                .h(px(24.))
+                .p_0()
+                .rounded(px(mx::size::R_SM))
+                .icon(ui_icon(icon_name, 14.).text_color(mx::c(mx::color::TEXT_TERTIARY)))
+                .tooltip(tip)
+        };
         h_flex()
             .id(ElementId::Name(format!("server-row-{}", prefix).into()))
             .w_full()
-            .px(px(12.))
-            .py(px(7.))
+            .h(px(32.))
+            .px(px(10.))
             .gap(px(10.))
             .items_center()
             .border_t_1()
-            .border_color(tinted(0xffffff, 0.04))
-            .when(selected, |r| r.bg(tinted(0x5fc8f5, 0.08)))
-            .hover(|r| r.bg(tinted(0xffffff, 0.04)))
+            .border_color(mx::c(mx::color::SEPARATOR))
+            .when(selected, |r| r.bg(mx::c(mx::color::SELECTED)))
+            .when(!selected, |r| r.hover(|s| s.bg(mx::c(mx::color::HOVER))))
             .cursor_pointer()
             .on_click(move |event: &ClickEvent, _, app| {
                 let dbl = matches!(event, ClickEvent::Mouse(e) if e.down.click_count >= 2);
@@ -1655,30 +1666,31 @@ impl ServerView {
                 });
             })
             .context_menu(menu)
+            .child(div().w(px(mx::size::BAND)).h(px(20.)).flex_none().rounded(px(1.)).when_some(edge, |d, role| d.bg(mx::c(role))))
             .child(
                 h_flex().w(px(210.)).gap(px(6.)).items_center().min_w(px(0.))
-                    .child(ui_icon("server", 14.).text_color(muted_c()))
-                    .when(s.requires_approval, |r| r.child(Icon::default().data(LOCK_SVG).size(px(11.)).text_color(color(0xf59e0b))))
-                    .child(Label::new(s.name.clone()).text_size(px(12.)).text_color(text_c()).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+                    .child(ui_icon("terminal", 14.).text_color(muted_c()))
+                    .when(s.requires_approval, |r| r.child(Icon::default().data(LOCK_SVG).size(px(11.)).text_color(mx::c(mx::color::WARN))))
+                    .child(Label::new(s.name.clone()).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(text_c()).overflow_hidden().whitespace_nowrap().text_ellipsis()),
             )
-            .child(div().w(px(54.)).child(Self::env_plate(&s.environment, true)))
-            .child(Label::new(format!("{}:{}", s.host, s.port)).text_size(px(11.)).text_color(muted_c()).w(px(170.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
-            .child(Label::new(s.username.clone()).text_size(px(11.)).text_color(muted_c()).w(px(90.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
+            .child(div().w(px(64.)).child(Self::env_marker(&s.environment)))
+            .child(Label::new(format!("{}:{}", s.host, s.port)).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(mx::c(mx::color::TEXT_SECONDARY)).w(px(170.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
+            .child(Label::new(s.username.clone()).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c()).w(px(90.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
             .child(Label::new(gpath).text_size(px(11.)).text_color(muted_c()).flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis())
             .child(
-                h_flex().w(px(68.)).gap(px(4.)).items_center()
-                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color(st_hex)))
-                    .child(Label::new(st_label).text_size(px(10.)).text_color(color(st_hex))),
+                h_flex().w(px(76.)).gap(px(4.)).items_center()
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(mx::c(st_role)))
+                    .child(Label::new(st_label).text_size(px(10.)).text_color(mx::c(st_role))),
             )
             .child(
-                h_flex().gap(px(2.)).items_center()
-                    .child(Button::new(ElementId::Name(format!("srv-term-{}", prefix).into())).ghost().xsmall().w(px(28.)).h(px(26.)).p_0().icon(ui_icon("terminal", 13.)).tooltip("打开终端")
+                h_flex().gap(px(1.)).items_center()
+                    .child(action_btn(ElementId::Name(format!("srv-term-{}", prefix).into()), "terminal", "打开终端")
                         .on_click(move |_, _, app| { let (id, name) = (tid.clone(), tname.clone()); let _ = h_term.update(app, |v, cx| v.connect_terminal(id, name, cx)); }))
-                    .child(Button::new(ElementId::Name(format!("srv-sftp-{}", prefix).into())).ghost().xsmall().w(px(28.)).h(px(26.)).p_0().icon(ui_icon("folder", 13.)).tooltip("打开文件 (SFTP)")
+                    .child(action_btn(ElementId::Name(format!("srv-sftp-{}", prefix).into()), "folder", "打开文件 (SFTP)")
                         .on_click(move |_, _, app| { let (id, name) = (sid.clone(), sname.clone()); let _ = h_sftp.update(app, |v, cx| v.open_sftp(id, name, cx)); }))
-                    .child(Button::new(ElementId::Name(format!("srv-edit-{}", prefix).into())).ghost().xsmall().w(px(28.)).h(px(26.)).p_0().icon(ui_icon("edit", 13.)).tooltip("编辑配置")
+                    .child(action_btn(ElementId::Name(format!("srv-edit-{}", prefix).into()), "edit", "编辑配置")
                         .on_click(move |_, _, app| { let id = eid.clone(); let _ = h_edit.update(app, |v, cx| v.open_edit(id, cx)); }))
-                    .child(Button::new(ElementId::Name(format!("srv-del-{}", prefix).into())).ghost().xsmall().w(px(28.)).h(px(26.)).p_0().icon(ui_icon("trash", 13.)).tooltip("删除…")
+                    .child(action_btn(ElementId::Name(format!("srv-del-{}", prefix).into()), "trash", "删除…")
                         .on_click(move |_, _, app| { let (id, name) = (did.clone(), dname.clone()); let _ = h_del.update(app, |v, cx| v.request_delete_server(id, name, cx)); })),
             )
             .into_any_element()
@@ -1689,6 +1701,7 @@ impl ServerView {
         sec: &HostSection,
         this: &Entity<Self>,
         idx_counter: &mut usize,
+        cx: &App,
     ) -> gpui_kit::AnyElement {
         let mut cards: Vec<gpui_kit::AnyElement> = Vec::new();
         let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
@@ -1697,38 +1710,48 @@ impl ServerView {
             let idx = *idx_counter;
             *idx_counter += 1;
             if self.view_mode == ServerViewMode::List {
-                rows.push(self.render_list_row(s, &prefix, this));
+                rows.push(self.render_list_row(s, &prefix, this, cx));
             } else {
-                cards.push(self.render_card(s, &prefix, i, idx, this));
+                cards.push(self.render_card(s, &prefix, i, idx, this, cx));
             }
         }
         let body = if self.view_mode == ServerViewMode::List {
             v_flex()
                 .w_full().gap(px(0.))
-                .border_1().border_color(border_c()).rounded(px(8.)).bg(card_bg()).overflow_hidden()
+                .border_1()
+                .border_color({
+                    let mut b = mx::c(mx::color::BORDER);
+                    if mx::is_light_mode() { b.a = 0.0; }
+                    b
+                })
+                .rounded(px(mx::size::R_LG))
+                .bg(mx::c(if mx::is_light_mode() { mx::color::RAISED } else { mx::color::SURFACE }))
+                .when(mx::is_light_mode(), |d| d.shadow(mx::card_shadow()))
+                .overflow_hidden()
                 .child(
-                    h_flex().w_full().px(px(12.)).py(px(6.)).gap(px(10.)).items_center().bg(tinted(0xffffff, 0.04))
-                        .child(Label::new("名称").text_size(px(10.)).text_color(muted_c()).w(px(210.)))
-                        .child(Label::new("环境").text_size(px(10.)).text_color(muted_c()).w(px(54.)))
-                        .child(Label::new("主机").text_size(px(10.)).text_color(muted_c()).w(px(170.)))
-                        .child(Label::new("用户").text_size(px(10.)).text_color(muted_c()).w(px(90.)))
-                        .child(Label::new("分组").text_size(px(10.)).text_color(muted_c()).flex_1())
-                        .child(Label::new("状态").text_size(px(10.)).text_color(muted_c()).w(px(68.)))
-                        .child(Label::new("操作").text_size(px(10.)).text_color(muted_c()).w(px(124.))),
+                    h_flex().w_full().h(px(28.)).px(px(10.)).gap(px(10.)).items_center().bg(mx::c(mx::color::APP)).border_b_1().border_color(mx::c(mx::color::SEPARATOR))
+                        .child(div().w(px(3.)))
+                        .child(Label::new("名称").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).w(px(210.)))
+                        .child(Label::new("环境").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).w(px(64.)))
+                        .child(Label::new("主机").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).w(px(170.)))
+                        .child(Label::new("用户").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).w(px(90.)))
+                        .child(Label::new("分组").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).flex_1())
+                        .child(Label::new("状态").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).w(px(76.)))
+                        .child(Label::new("操作").text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).w(px(100.))),
                 )
                 .children(rows)
                 .into_any_element()
         } else {
-            h_flex().w_full().flex_wrap().gap(px(10.)).items_start().children(cards).into_any_element()
+            h_flex().w_full().flex_wrap().gap(px(16.)).items_start().children(cards).into_any_element()
         };
         v_flex()
             .id(ElementId::Name(format!("server-section-{}", sec.key).into()))
             .w_full()
-            .gap(px(7.))
+            .gap(px(10.))
             .child(
                 h_flex().w_full().gap(px(8.)).items_center()
-                    .child(Label::new(sec.title.clone()).text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()))
-                    .child(Label::new(format!("{}", sec.servers.len())).text_size(px(11.)).text_color(muted_c()))
+                    .child(Label::new(sec.title.clone()).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(text_c()))
+                    .child(Label::new(format!("{}", sec.servers.len())).text_size(px(12.)).font_family(mx::MONO_FONT).text_color(muted_c()))
                     .child(div().flex_1())
                     .child(Self::env_summary(&sec.servers, &sec.key)),
             )
@@ -1736,34 +1759,43 @@ impl ServerView {
             .into_any_element()
     }
 
-    fn render_hosts(&self, this: &Entity<Self>) -> gpui_kit::AnyElement {
+    fn render_hosts(&self, this: &Entity<Self>, cx: &App) -> gpui_kit::AnyElement {
         let sections = host_sections(&self.rows, &self.groups_full, &self.host_query, &self.selected_group);
         let visible_count: usize = sections.iter().map(|s| s.servers.len()).sum();
         let h_add = this.clone();
         let h_refresh = this.clone();
         let h_batch = this.clone();
-        let h_view = this.clone();
+        let h_view_card = this.clone();
+        let h_view_list = this.clone();
         let h_clear_group = this.clone();
         let h_clear_query = this.clone();
 
-        let view_toggle = ToggleGroup::new("server-view-toggle")
-            .segmented()
-            .single()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(border_c())
-            .child(Toggle::new("server-view-card").label("卡片").checked(self.view_mode == ServerViewMode::Card).w(px(54.)))
-            .child(Toggle::new("server-view-list").label("列表").checked(self.view_mode == ServerViewMode::List).w(px(54.)))
-            .on_click(move |states: &Vec<bool>, _, app| {
-                let mode = if states.first().copied().unwrap_or(false) {
-                    ServerViewMode::Card
-                } else if states.get(1).copied().unwrap_or(false) {
-                    ServerViewMode::List
-                } else {
-                    return;
-                };
-                let _ = h_view.update(app, |v, cx| v.set_view_mode(mode, cx));
-            });
+        let seg_btn = |id: &'static str, icon_name: &'static str, on: bool, h: Entity<Self>, to_list: bool| {
+            div()
+                .id(id)
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(mx::size::R_MD))
+                .cursor_pointer()
+                .when(on, |d| d.bg(mx::c(mx::color::RAISED)))
+                .when(!on, |d| d.hover(|s| s.bg(mx::c(mx::color::HOVER))))
+                .child(ui_icon(icon_name, 16.).text_color(if on { mx::c(mx::color::ACCENT) } else { mx::c(mx::color::TEXT_SECONDARY) }))
+                .on_click(move |_, _, app| {
+                    let mode = if to_list { ServerViewMode::List } else { ServerViewMode::Card };
+                    let _ = h.update(app, |v, cx| v.set_view_mode(mode, cx));
+                })
+        };
+        let view_toggle = div()
+            .id("server-view-toggle")
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(mx::size::R_LG))
+            .bg(mx::c(mx::color::APP))
+            .child(seg_btn("server-view-card", "grid", self.view_mode == ServerViewMode::Card, h_view_card, false))
+            .child(seg_btn("server-view-list", "list", self.view_mode == ServerViewMode::List, h_view_list, true));
 
         let selected_group_title = if self.selected_group.is_empty() {
             None
@@ -1786,7 +1818,7 @@ impl ServerView {
                             .child(ui_icon("server", 32.).text_color(muted_c()))
                             .child(Label::new(msg).text_size(px(14.)).text_color(text_c()))
                             .child(Label::new(hint).text_size(px(12.)).text_color(muted_c()))
-                            .when(truly_empty, |c| c.child(primary_btn("server-empty-add").label("+ 新建服务器")
+                            .when(truly_empty, |c| c.child(primary_btn("server-empty-add",cx).label("+ 新建服务器")
                                 .on_click({
                                     let h = h_add.clone();
                                     move |_, _, app| { let _ = h.update(app, |v, cx| v.open_add(cx)); }
@@ -1796,7 +1828,7 @@ impl ServerView {
             );
         } else {
             for sec in &sections {
-                content_children.push(self.render_section(sec, this, &mut idx_counter));
+                content_children.push(self.render_section(sec, this, &mut idx_counter, cx));
             }
         }
 
@@ -1810,60 +1842,63 @@ impl ServerView {
                 h_flex()
                     .id("server-hosts-header")
                     .w_full()
+                    .min_h(px(56.))
                     .flex_shrink_0()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .gap(px(10.))
+                    .px(px(24.))
+                    .py(px(10.))
+                    .gap(px(12.))
                     .items_center()
                     .flex_wrap()
                     .child(
-                        h_flex().gap(px(8.)).items_center()
-                            .child(Label::new("主机").text_size(px(20.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()).id("server-title"))
-                            .child(Label::new(format!("{}", self.rows.len())).text_size(px(12.)).text_color(muted_c()).id("server-count")),
+                        h_flex().gap(px(8.)).items_baseline()
+                            .child(Label::new("主机").text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(text_c()).id("server-title"))
+                            .child(Label::new(format!("{}", self.rows.len())).text_size(px(mx::size::UI_TEXT)).font_family(mx::MONO_FONT).text_color(muted_c()).id("server-count")),
                     )
                     .child(
-                        div().min_w(px(220.)).flex_1().child(
-                            Input::new(&self.host_query_input).id("server-search-input").w_full()
-                                .prefix(ui_icon("search", 14.).text_color(muted_c())),
+                        div().min_w(px(232.)).max_w(px(420.)).flex_1().child(
+                            mx::styled_input(Input::new(&self.host_query_input)).id("server-search-input").w_full().h(px(32.))
+                                .prefix(ui_icon("search", 16.).text_color(muted_c())),
                         ),
                     )
+                    .child(div().flex_1())
                     .child(view_toggle)
                     .child(
-                        Button::new("server-refresh").ghost().xsmall().w(px(30.)).h(px(30.)).p_0().icon(ui_icon("refresh", 14.)).tooltip("刷新列表")
+                        Button::new("server-refresh").custom(mx::ghost_variant(cx)).xsmall().w(px(28.)).h(px(28.)).p_0().rounded(px(mx::size::R_MD)).icon(ui_icon("refresh", 16.).text_color(mx::c(mx::color::TEXT_SECONDARY))).tooltip("刷新列表")
                             .on_click(move |_, _, app| { let _ = h_refresh.update(app, |v, cx| v.reload(cx)); }),
                     )
                     .child(
-                        Button::new("server-batch-run").secondary().small().label("批量执行").icon(ui_icon("layers", 13.)).tooltip("在选中的多台主机上运行命令")
+                        Button::new("server-batch-run").custom(mx::ghost_variant(cx)).small().h(px(28.)).px(px(8.)).rounded(px(mx::size::R_MD))
+                            .label("批量执行").icon(ui_icon("layers", 16.).text_color(mx::c(mx::color::TEXT_SECONDARY)))
+                            .text_color(mx::c(mx::color::TEXT_SECONDARY)).tooltip("在选中的多台主机上运行命令")
                             .on_click(move |_, _, app| { let _ = h_batch.update(app, |v, cx| v.open_batch_modal(None, cx)); }),
                     )
                     .child(
-                        primary_btn("server-add").small().label("+ 新建服务器")
+                        primary_btn("server-add",cx).small().h(px(28.)).px(px(12.)).label("+ 新建服务器")
                             .on_click(move |_, _, app| { let _ = h_add.update(app, |v, cx| v.open_add(cx)); }),
                     ),
             )
             .when(!self.status.is_empty() || selected_group_title.is_some() || !self.host_query.trim().is_empty(), |p| {
                 p.child(
-                    h_flex().w_full().px(px(16.)).pb(px(6.)).gap(px(8.)).items_center().flex_wrap()
+                    h_flex().w_full().px(px(24.)).pb(px(8.)).gap(px(8.)).items_center().flex_wrap()
                         .when_some(selected_group_title, |r, title| {
                             r.child(Label::new(format!("分组：{}", title)).text_size(px(11.)).text_color(primary_c()).id("server-group-filter-label"))
                         })
                         .when(!self.host_query.trim().is_empty(), |r| {
                             let h = h_clear_query.clone();
-                            r.child(Button::new("server-clear-search").ghost().xsmall().label("清除搜索").on_click(move |_, _, app| {
+                            r.child(Button::new("server-clear-search").custom(mx::ghost_variant(cx)).xsmall().label("清除搜索").on_click(move |_, _, app| {
                                 let _ = h.update(app, |v, cx| { v.set_input(&v.host_query_input.clone(), "", cx); v.host_query.clear(); cx.notify(); });
                             }))
                         })
                         .when(!self.selected_group.is_empty(), |r| {
                             let h = h_clear_group.clone();
-                            r.child(Button::new("server-clear-group").ghost().xsmall().label("显示全部").on_click(move |_, _, app| {
+                            r.child(Button::new("server-clear-group").custom(mx::ghost_variant(cx)).xsmall().label("显示全部").on_click(move |_, _, app| {
                                 let _ = h.update(app, |v, cx| { v.selected_group.clear(); cx.notify(); });
                             }))
                         })
                         .when(visible_count > 0 && (!sections.is_empty()), |r| {
                             r.child(Label::new(format!("显示 {} 台", visible_count)).text_size(px(11.)).text_color(muted_c()))
                         })
-                        .child(Label::new(self.status.clone()).text_size(px(10.)).text_color(muted_c()).id("server-status")),
+                        .child(Label::new(self.status.clone()).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c()).id("server-status")),
                 )
             })
             .child(
@@ -1872,16 +1907,14 @@ impl ServerView {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scrollbar()
-                    .px(px(16.))
-                    .pb(px(16.))
-                    .child(v_flex().w_full().gap(px(14.)).children(content_children)),
+                    .px(px(24.))
+                    .pb(px(24.))
+                    .child(v_flex().w_full().gap(px(18.)).children(content_children)),
             )
             .into_any_element()
     }
 
-    // ============ 表单弹窗 ============
-
-    fn render_form_modal(&self, this: &Entity<Self>, _cx: &App) -> gpui_kit::AnyElement {
+    fn render_form_modal(&self, this: &Entity<Self>, cx: &App) -> gpui_kit::AnyElement {
         let is_edit = !self.form_state.id.is_empty();
         let title = if is_edit { "编辑服务器" } else { "新建服务器" };
         let h_close = this.clone();
@@ -1898,7 +1931,7 @@ impl ServerView {
 
         let header = modal_header(
             modal_title(title).id("server-form-title"),
-            modal_close_btn("server-form-x").on_click(move |_, _, app| {
+            modal_close_btn("server-form-x",cx).on_click(move |_, _, app| {
                 let _ = h_close.update(app, |v, cx| {
                     v.form_open = false;
                     v.form_test_status.clear();
@@ -1911,19 +1944,48 @@ impl ServerView {
             .child(
                 v_flex().flex_1().min_w(px(240.)).gap(px(5.))
                     .child(Label::new("主机地址 *").text_size(px(11.)).text_color(muted_c()))
-                    .child(Input::new(&self.form_host).id("server-form-host").w_full()),
+                    .child(mx::styled_input(Input::new(&self.form_host)).id("server-form-host").w_full()),
             )
             .child(
                 v_flex().w(px(150.)).gap(px(5.))
                     .child(Label::new("用户名").text_size(px(11.)).text_color(muted_c()))
-                    .child(Input::new(&self.form_user).id("server-form-user").w_full()),
+                    .child(mx::styled_input(Input::new(&self.form_user)).id("server-form-user").w_full()),
             )
             .child(
                 v_flex().w(px(84.)).gap(px(5.))
                     .child(Label::new("端口").text_size(px(11.)).text_color(muted_c()))
-                    .child(Input::new(&self.form_port).id("server-form-port").w_full()),
+                    .child(mx::styled_input(Input::new(&self.form_port)).id("server-form-port").w_full()),
             );
 
+        let segment_toggle = |id: &'static str, label: &'static str, checked: bool, width: f32, tint: Option<u32>| -> gpui_kit::Stateful<gpui_kit::Div> {
+            let selected_text = match tint {
+                Some(role) if role == mx::color::PROD => mx::c(mx::color::PROD_TEXT),
+                Some(role) => mx::c(role),
+                None => primary_c(),
+            };
+            div()
+                .id(id)
+                .h(px(24.))
+                .w(px(width))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(mx::size::R_SM))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(checked, |d| {
+                    d.bg(mx::c(mx::color::RAISED))
+                        .border_1()
+                        .border_color(mx::c(mx::color::BORDER))
+                        .text_color(selected_text)
+                })
+                .when(!checked, |d| {
+                    d.text_color(mx::c(mx::color::TEXT_SECONDARY))
+                        .hover(|s| s.bg(mx::c(mx::color::HOVER)).text_color(mx::c(mx::color::TEXT)))
+                })
+                .child(label)
+        };
         let is_password = self.form_state.auth_type != "key";
         let auth_body = if is_password {
             v_flex().gap(px(5.))
@@ -1933,7 +1995,7 @@ impl ServerView {
                     "密码 *"
                 }).text_size(px(11.)).text_color(muted_c()))
                 .child(
-                    Input::new(&self.form_password)
+                    mx::styled_input(Input::new(&self.form_password))
                         .id("server-form-password")
                         .w_full()
                         .content_type(InputContentType::Password)
@@ -1943,55 +2005,64 @@ impl ServerView {
         } else {
             v_flex().gap(px(5.))
                 .child(Label::new("私钥路径 *").text_size(px(11.)).text_color(muted_c()))
-                .child(Input::new(&self.form_key).id("server-form-key").w_full())
+                .child(mx::styled_input(Input::new(&self.form_key)).id("server-form-key").w_full())
                 .child(Label::new("支持 ~/.ssh/id_ed25519、id_rsa 等 OpenSSH 私钥路径").text_size(px(10.)).text_color(muted_c()))
         };
 
         let auth_card = v_flex()
             .w_full().gap(px(10.)).p(px(12.))
-            .rounded(px(8.)).border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+            .rounded(px(8.)).border_1().border_color(border_c()).bg(mx::c(mx::color::APP))
             .child(
                 h_flex().w_full().justify_between().items_center().gap(px(8.))
                     .child(Label::new("登录方式").text_size(px(12.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()))
                     .child(
-                        ToggleGroup::new("server-form-auth")
-                            .segmented().single()
-                            .rounded(px(6.)).border_1().border_color(border_c())
-                            .child(Toggle::new("server-auth-password").label("密码").checked(is_password).w(px(88.)))
-                            .child(Toggle::new("server-auth-key").label("SSH 密钥").checked(!is_password).w(px(100.)))
-                            .on_click(move |states: &Vec<bool>, _, app| {
-                                let next = if states.first().copied().unwrap_or(false) {
-                                    "password"
-                                } else if states.get(1).copied().unwrap_or(false) {
-                                    "key"
-                                } else {
-                                    return;
-                                };
-                                let _ = h_auth.update(app, |v, cx| v.set_auth_type(next, cx));
-                            }),
+                        h_flex()
+                            .id("server-form-auth")
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(mx::size::R_MD))
+                            .bg(mx::c(mx::color::APP))
+                            .border_1()
+                            .border_color(mx::c(mx::color::SEPARATOR))
+                            .child(segment_toggle("server-auth-password", "密码", is_password, 84., None)
+                                .on_click({
+                                    let h = h_auth.clone();
+                                    move |_, _, app| { let _ = h.update(app, |v, cx| v.set_auth_type("password", cx)); }
+                                }))
+                            .child(segment_toggle("server-auth-key", "SSH 密钥", !is_password, 96., None)
+                                .on_click({
+                                    let h = h_auth.clone();
+                                    move |_, _, app| { let _ = h.update(app, |v, cx| v.set_auth_type("key", cx)); }
+                                })),
                     ),
             )
             .child(auth_body);
 
-        let env_toggle = ToggleGroup::new("server-form-env")
-            .segmented().single()
-            .rounded(px(6.)).border_1().border_color(border_c())
-            .child(Toggle::new("server-env-none").label("无").checked(env.is_empty()).w(px(54.)))
-            .child(Toggle::new("server-env-prod").label("PROD").checked(env == "prod").w(px(68.)))
-            .child(Toggle::new("server-env-stg").label("STG").checked(env == "stg").w(px(60.)))
-            .child(Toggle::new("server-env-lab").label("LAB").checked(env == "lab").w(px(60.)))
-            .on_click(move |states: &Vec<bool>, _, app| {
-                let vals = ["", "prod", "stg", "lab"];
-                let Some(idx) = states.iter().position(|checked| *checked) else { return };
-                let Some(v) = vals.get(idx) else { return };
-                let _ = h_env.update(app, |view, cx| view.set_form_env(v, cx));
-            });
+        let seg_env = |id: &'static str, label: &'static str, checked: bool, width: f32, val: &'static str| {
+            let h = h_env.clone();
+            let tint = mx::env_role(val);
+            segment_toggle(id, label, checked, width, tint).on_click(move |_, _, app| {
+                let _ = h.update(app, |view, cx| view.set_form_env(val, cx));
+            })
+        };
+        let env_toggle = h_flex()
+            .id("server-form-env")
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(mx::size::R_MD))
+            .bg(mx::c(mx::color::APP))
+            .border_1()
+            .border_color(mx::c(mx::color::SEPARATOR))
+            .child(seg_env("server-env-none", "无", env.is_empty(), 54., ""))
+            .child(seg_env("server-env-prod", "PROD", env == "prod", 68., "prod"))
+            .child(seg_env("server-env-stg", "STG", env == "stg", 60., "stg"))
+            .child(seg_env("server-env-lab", "LAB", env == "lab", 60., "lab"));
 
         let row_name_env = h_flex().w_full().gap(px(12.)).items_end()
             .child(
                 v_flex().flex_1().min_w(px(200.)).gap(px(5.))
                     .child(Label::new("会话名称").text_size(px(11.)).text_color(muted_c()))
-                    .child(Input::new(&self.form_name).id("server-form-name").w_full()),
+                    .child(mx::styled_input(Input::new(&self.form_name)).id("server-form-name").w_full()),
             )
             .child(
                 v_flex().gap(px(5.))
@@ -2023,7 +2094,7 @@ impl ServerView {
                 .child(
                     v_flex().w_full().gap(px(5.))
                         .child(Label::new("标签（逗号分隔）").text_size(px(11.)).text_color(muted_c()))
-                        .child(Input::new(&self.form_tags).id("server-form-tags").w_full()),
+                        .child(mx::styled_input(Input::new(&self.form_tags)).id("server-form-tags").w_full()),
                 )
                 .child(
                     h_flex().w_full().gap(px(8.)).items_center()
@@ -2038,7 +2109,7 @@ impl ServerView {
                 )
                 .child(
                     v_flex().w_full().gap(px(8.)).p(px(12.)).rounded(px(8.))
-                        .border_1().border_color(tinted(0xf59e0b, 0.35)).bg(tinted(0xf59e0b, 0.05))
+                        .border_1().border_color(mx::c(mx::color::WARN).opacity(0.45)).bg(mx::c(mx::color::APP))
                         .child(
                             h_flex().gap(px(8.)).items_center()
                                 .child(Icon::default().data(SHIELD_SVG).size(px(15.)).text_color(text_c()))
@@ -2050,7 +2121,7 @@ impl ServerView {
                                     v_flex().flex_1().gap(px(2.))
                                         .child(
                                             h_flex().gap(px(6.)).items_center()
-                                                .child(Icon::default().data(LOCK_SVG).size(px(12.)).text_color(color(0xf59e0b)))
+                                                .child(Icon::default().data(LOCK_SVG).size(px(12.)).text_color(mx::c(mx::color::WARN)))
                                                 .child(Label::new("执行审核").text_size(px(12.)).text_color(text_c())),
                                         )
                                         .child(Label::new("开启后，CLI 无法在此服务器执行命令；GUI 操作需人工确认").text_size(px(10.)).text_color(muted_c())),
@@ -2078,7 +2149,7 @@ impl ServerView {
         let body = div()
             .id("server-form-body")
             .flex().flex_col().gap(px(12.))
-            .px(px(24.)).py(px(16.))
+            .px(px(16.)).py(px(14.))
             .max_h(px(660.)).overflow_y_scrollbar()
             .child(row_host)
             .child(auth_card)
@@ -2093,9 +2164,9 @@ impl ServerView {
         let test_color = if self.form_test_status == "测试中…" || self.form_test_status == "保存中…" {
             primary_c()
         } else if self.form_test_ok {
-            color(0x10b981)
+            mx::c(mx::color::OK)
         } else {
-            color(0xf87171)
+            mx::c(mx::color::ERROR)
         };
         let result_label = if self.form_test_status.is_empty() {
             div().into_any_element()
@@ -2110,13 +2181,13 @@ impl ServerView {
 
         let footer_left = h_flex().gap(px(8.)).items_center().flex_1().min_w(px(0.))
             .child(
-                Button::new("server-form-test").ghost().small().label("测试连接")
+                Button::new("server-form-test").custom(mx::ghost_variant(cx)).small().label("测试连接")
                     .on_click(move |_, _, app| { let _ = h_test.update(app, |v, cx| v.test_form_connection(cx)); }),
             )
             .child(result_label);
         let footer_buttons = h_flex().gap(px(8.)).items_center()
             .child(
-                Button::new("server-form-cancel").ghost().label("取消")
+                Button::new("server-form-cancel").custom(mx::ghost_variant(cx)).label("取消").text_color(mx::c(mx::color::TEXT_SECONDARY))
                     .on_click(move |_, _, app| {
                         let _ = h_cancel.update(app, |v, cx| {
                             v.form_open = false;
@@ -2126,11 +2197,11 @@ impl ServerView {
                     }),
             )
             .child(
-                secondary_btn("server-form-save").label("保存")
+                secondary_btn("server-form-save",cx).label("保存")
                     .on_click(move |_, _, app| { let _ = h_save.update(app, |v, cx| v.save_server(cx)); }),
             )
             .child(
-                primary_btn("server-form-save-connect").label(if is_edit { "保存并连接" } else { "保存并连接" })
+                primary_btn("server-form-save-connect",cx).label(if is_edit { "保存并连接" } else { "保存并连接" })
                     .on_click(move |_, _, app| { let _ = h_save_connect.update(app, |v, cx| v.save_server_and_connect(cx)); }),
             );
         let footer = h_flex()
@@ -2138,7 +2209,7 @@ impl ServerView {
             .items_center()
             .justify_between()
             .gap(px(12.))
-            .px(px(24.)).py(px(14.))
+            .px(px(16.)).py(px(14.))
             .border_t_1().border_color(border_c())
             .child(footer_left)
             .child(footer_buttons);
@@ -2156,12 +2227,11 @@ impl ServerView {
 
     // ============ 分组管理弹窗 ============
 
-    fn render_group_modal(&self, this: &Entity<Self>, _cx: &App) -> gpui_kit::AnyElement {
+    fn render_group_modal(&self, this: &Entity<Self>, cx: &App) -> gpui_kit::AnyElement {
         let tree = build_group_tree(&self.groups_full);
         let h_close = this.clone();
         let h_save = this.clone();
         let h_cancel = this.clone();
-        let h_color = this.clone();
         let h_add_child = this.clone();
         let h_edit = this.clone();
 
@@ -2179,16 +2249,15 @@ impl ServerView {
                 .id(ElementId::Name(format!("group-row-{}", g.id).into()))
                 .w_full().gap(px(8.)).items_center().py(px(8.)).pr(px(8.))
                 .pl(px(8. + *depth as f32 * 18.))
-                .rounded(px(6.)).bg(tinted(0xffffff, 0.04))
-                .child(div().w(px(10.)).h(px(10.)).rounded(px(3.)).bg(color(parse_hex_color(&g.color))))
+                .rounded(px(6.)).bg(mx::c(mx::color::RAISED))
                 .child(ui_icon("folder", 13.).text_color(muted_c()))
                 .child(Label::new(g.name.clone()).text_size(px(12.)).text_color(text_c()).flex_1())
                 .child(Label::new(format!("{} 台", count)).text_size(px(10.)).text_color(muted_c()))
-                .child(Button::new(ElementId::Name(format!("group-add-child-{}", g.id).into())).ghost().xsmall().w(px(26.)).h(px(24.)).p_0().icon(ui_icon("plus", 12.)).tooltip("添加子分组")
+                .child(Button::new(ElementId::Name(format!("group-add-child-{}", g.id).into())).custom(mx::ghost_variant(cx)).xsmall().w(px(26.)).h(px(24.)).p_0().icon(ui_icon("plus", 12.)).tooltip("添加子分组")
                     .on_click(move |_, _, app| { let id = gid_add.clone(); let _ = h_addc.update(app, |v, cx| v.open_add_child_group(id.clone(), cx)); }))
-                .child(Button::new(ElementId::Name(format!("group-edit-{}", g.id).into())).ghost().xsmall().w(px(26.)).h(px(24.)).p_0().icon(ui_icon("edit", 12.)).tooltip("编辑分组")
+                .child(Button::new(ElementId::Name(format!("group-edit-{}", g.id).into())).custom(mx::ghost_variant(cx)).xsmall().w(px(26.)).h(px(24.)).p_0().icon(ui_icon("edit", 12.)).tooltip("编辑分组")
                     .on_click(move |_, _, app| { let id = gid_edit.clone(); let _ = h_ed.update(app, |v, cx| v.open_edit_group(id.clone(), cx)); }))
-                .child(danger_btn(ElementId::Name(format!("group-del-{}", g.id).into())).xsmall().w(px(26.)).h(px(24.)).p_0().icon(ui_icon("trash", 12.)).tooltip("删除分组")
+                .child(danger_btn(ElementId::Name(format!("group-del-{}", g.id).into()),cx).xsmall().w(px(26.)).h(px(24.)).p_0().icon(ui_icon("trash", 12.)).tooltip("删除分组")
                     .on_click(move |_, _, app| { let (id, name) = (gid_del.clone(), gname_del.clone()); let _ = h_del.update(app, |v, cx| v.request_delete_group(id, name, cx)); }));
             group_rows.push(row.into_any_element());
         }
@@ -2207,7 +2276,7 @@ impl ServerView {
         } else {
             "添加新分组"
         };
-        let name_empty = self.new_group_input.read(_cx).value().trim().is_empty();
+        let name_empty = self.new_group_input.read(cx).value().trim().is_empty();
         let save_label = if self.editing_group_id.is_some() { "保存" } else { "添加" };
 
         let mut form_panel = v_flex()
@@ -2216,15 +2285,7 @@ impl ServerView {
             .child(Label::new(heading).text_size(px(12.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()))
             .child(
                 h_flex().gap(px(10.)).items_center()
-                    .child(div().flex_1().child(Input::new(&self.new_group_input).id("group-name-input").w_full()))
-                    .child(
-                        div()
-                            .id("group-color-swatch")
-                            .w(px(36.)).h(px(32.)).rounded(px(6.)).border_1().border_color(border_c())
-                            .bg(color(parse_hex_color(&self.new_group_color)))
-                            .cursor_pointer()
-                            .on_click(move |_, _, app| { let _ = h_color.update(app, |v, cx| v.cycle_group_color(cx)); }),
-                    ),
+                    .child(div().flex_1().child(mx::styled_input(Input::new(&self.new_group_input)).id("group-name-input").w_full())),
             );
         if self.editing_group_id.is_none() {
             form_panel = form_panel.child(
@@ -2234,21 +2295,32 @@ impl ServerView {
             );
         }
         let save_btn = if name_empty {
-            Button::new("group-save-btn").secondary().label(save_label).disabled(true)
+            Button::new("group-save-btn")
+                .custom(mx::outline_variant(cx, mx::c(mx::color::TEXT)))
+                .outline()
+                .bg(mx::c(mx::color::RAISED))
+                .text_color(mx::c(mx::color::TEXT))
+                .border_color(mx::c(mx::color::BORDER))
+                .label(save_label)
+                .disabled(true)
         } else {
-            Button::new("group-save-btn").primary().label(save_label)
+            Button::new("group-save-btn")
+                .custom(mx::primary_variant(cx))
+                .bg(mx::c(mx::color::ACCENT_FILL))
+                .text_color(mx::c(mx::color::ON_ACCENT))
+                .label(save_label)
         };
         let mut footer = h_flex().w_full().gap(px(8.)).items_center().justify_end();
         if self.editing_group_id.is_some() || self.adding_child_to.is_some() {
             footer = footer.child(
-                Button::new("group-cancel-btn").ghost().label("取消")
+                Button::new("group-cancel-btn").custom(mx::ghost_variant(cx)).label("取消")
                     .on_click(move |_, _, app| { let _ = h_cancel.update(app, |v, cx| v.cancel_group_edit(cx)); }),
             );
         }
         footer = footer.child(save_btn.on_click(move |_, _, app| { let _ = h_save.update(app, |v, cx| v.save_group(cx)); }));
         form_panel = form_panel.child(footer);
         if !self.group_status.is_empty() {
-            let fg = if self.group_status_err { color(0xf87171) } else { primary_c() };
+            let fg = if self.group_status_err { mx::c(mx::color::ERROR) } else { primary_c() };
             form_panel = form_panel.child(Label::new(self.group_status.clone()).text_size(px(11.)).text_color(fg).id("group-status-text"));
         }
 
@@ -2259,7 +2331,7 @@ impl ServerView {
             .child(
                 h_flex().w_full().justify_between().items_center()
                     .child(modal_title("管理分组").id("group-modal-title"))
-                    .child(modal_close_btn("group-modal-close").on_click(move |_, _, app| { let _ = h_close.update(app, |v, cx| v.close_group_modal(cx)); })),
+                    .child(modal_close_btn("group-modal-close",cx).on_click(move |_, _, app| { let _ = h_close.update(app, |v, cx| v.close_group_modal(cx)); })),
             )
             .child(
                 v_flex().w_full().gap(px(6.)).max_h(px(220.)).overflow_y_scrollbar()
@@ -2272,7 +2344,7 @@ impl ServerView {
 
     // ============ 删除确认弹窗 ============
 
-    fn render_delete_confirm(&self, this: &Entity<Self>, target: DeleteTarget) -> gpui_kit::AnyElement {
+    fn render_delete_confirm(&self, this: &Entity<Self>, target: DeleteTarget, cx: &App) -> gpui_kit::AnyElement {
         let (title, detail) = match &target {
             DeleteTarget::Server { name, .. } => (
                 "删除服务器？".to_string(),
@@ -2287,15 +2359,15 @@ impl ServerView {
         let h_ok = this.clone();
         let dialog = modal_card("server-delete-confirm")
             .w(px(420.)).max_w(gpui_kit::relative(0.90))
-            .p(px(20.))
+            .p(px(16.))
             .gap(px(12.))
             .child(modal_title(title).id("server-delete-confirm-title"))
             .child(Label::new(detail).text_size(px(12.)).text_color(muted_c()))
             .child(
                 h_flex().w_full().justify_end().gap(px(8.))
-                    .child(Button::new("server-delete-cancel").ghost().label("取消")
+                    .child(Button::new("server-delete-cancel").custom(mx::ghost_variant(cx)).label("取消").text_color(mx::c(mx::color::TEXT_SECONDARY))
                         .on_click(move |_, _, app| { let _ = h_cancel.update(app, |v, cx| v.cancel_delete(cx)); }))
-                    .child(danger_btn("server-delete-ok").label("删除")
+                    .child(danger_btn("server-delete-ok",cx).label("删除")
                         .on_click(move |_, _, app| { let _ = h_ok.update(app, |v, cx| v.confirm_delete(cx)); })),
             );
         modal_overlay("server-delete-overlay", dialog).into_any_element()
@@ -2327,11 +2399,11 @@ impl ServerView {
                 h_flex()
                     .id(ElementId::Name(format!("batch-target-row-{}", s.id).into()))
                     .w_full().gap(px(8.)).items_center().px(px(6.)).py(px(4.))
-                    .rounded(px(4.)).hover(|r| r.bg(tinted(0xffffff, 0.04)))
+                    .rounded(px(4.)).hover(|r| r.bg(mx::c(mx::color::RAISED)))
                     .child(Checkbox::new(ElementId::Name(format!("batch-target-{}", s.id).into()))
                         .checked(checked)
                         .on_click(move |_, _, app| { let id = sid.clone(); let _ = h.update(app, |v, cx| v.toggle_batch_target(id, cx)); }))
-                    .child(Self::env_plate(&s.environment, true))
+                    .child(Self::env_marker(&s.environment))
                     .child(Label::new(s.name.clone()).text_size(px(12.)).text_color(text_c()))
                     .child(Label::new(format!("{}@{}", s.username, s.host)).text_size(px(10.)).text_color(muted_c()))
                     .into_any_element(),
@@ -2347,12 +2419,12 @@ impl ServerView {
                 .child(
                     h_flex().gap(px(8.)).items_center()
                         .child(Label::new("执行结果").text_size(px(12.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()))
-                        .child(Label::new(format!("{} 成功 / {} 失败", ok, fail)).text_size(px(11.)).text_color(if fail == 0 { color(0x10b981) } else { color(0xf87171) })),
+                        .child(Label::new(format!("{} 成功 / {} 失败", ok, fail)).text_size(px(11.)).text_color(if fail == 0 { mx::c(mx::color::OK) } else { mx::c(mx::color::ERROR) })),
                 )
                 .child(
                     v_flex().w_full().gap(px(6.)).max_h(px(180.)).overflow_y_scrollbar()
                         .children(self.batch_results.iter().map(|r| {
-                            let fg = if r.success { color(0x10b981) } else { color(0xf87171) };
+                            let fg = if r.success { mx::c(mx::color::OK) } else { mx::c(mx::color::ERROR) };
                             let body = if !r.output.trim().is_empty() {
                                 r.output.trim().to_string()
                             } else if !r.error.trim().is_empty() {
@@ -2363,13 +2435,13 @@ impl ServerView {
                             v_flex()
                                 .id(ElementId::Name(format!("batch-result-{}", r.server_id).into()))
                                 .w_full().gap(px(3.)).p(px(8.)).rounded(px(6.))
-                                .border_1().border_color(border_c()).bg(tinted(0xffffff, 0.03))
+                                .border_1().border_color(border_c()).bg(mx::c(mx::color::APP))
                                 .child(
                                     h_flex().gap(px(6.)).items_center()
-                                        .child(Self::env_plate(&r.environment, true))
+                                        .child(Self::env_marker(&r.environment))
                                         .child(Label::new(r.name.clone()).text_size(px(12.)).text_color(text_c()))
                                         .child(Label::new(if r.success { "成功" } else { "失败" }).text_size(px(11.)).text_color(fg))
-                                        .when(r.truncated, |h| h.child(Label::new("输出已截断").text_size(px(10.)).text_color(color(0xf59e0b)))),
+                                        .when(r.truncated, |h| h.child(Label::new("输出已截断").text_size(px(10.)).text_color(mx::c(mx::color::WARN)))),
                                 )
                                 .child(
                                     Label::new(body)
@@ -2391,25 +2463,25 @@ impl ServerView {
                     v_flex().gap(px(2.))
                         .child(modal_title("在主机上运行命令").id("batch-modal-title"))
                         .child(Label::new("先在预览中确认目标与命令；点击执行前不会向任何主机下发内容").text_size(px(11.)).text_color(muted_c())),
-                    modal_close_btn("batch-close-x").on_click(move |_, _, app| {
+                    modal_close_btn("batch-close-x",cx).on_click(move |_, _, app| {
                         let _ = h_close.update(app, |v, cx| { v.batch_open = false; cx.notify(); });
                     }),
                 ),
             )
             .child(
-                v_flex().px(px(24.)).py(px(16.)).gap(px(12.)).max_h(px(520.)).overflow_y_scrollbar()
+                v_flex().px(px(16.)).py(px(14.)).gap(px(12.)).max_h(px(520.)).overflow_y_scrollbar()
                     .child(
                         v_flex().w_full().gap(px(5.))
                             .child(Label::new("命令 *").text_size(px(11.)).text_color(muted_c()))
-                            .child(Input::new(&self.batch_command_input).id("batch-command-input").w_full()),
+                            .child(mx::styled_input(Input::new(&self.batch_command_input)).id("batch-command-input").w_full()),
                     )
                     .child(
                         h_flex().w_full().gap(px(8.)).items_center()
                             .child(Label::new(format!("目标主机 · 已选 {} / {}", selected_count, self.rows.len())).text_size(px(12.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(text_c()))
                             .child(div().flex_1())
-                            .child(Button::new("batch-select-all").ghost().xsmall().label("全选")
+                            .child(Button::new("batch-select-all").custom(mx::ghost_variant(cx)).xsmall().label("全选")
                                 .on_click(move |_, _, app| { let _ = h_all.update(app, |v, cx| v.batch_select_all(cx)); }))
-                            .child(Button::new("batch-clear-targets").ghost().xsmall().label("清空")
+                            .child(Button::new("batch-clear-targets").custom(mx::ghost_variant(cx)).xsmall().label("清空")
                                 .on_click(move |_, _, app| { let _ = h_clear.update(app, |v, cx| v.batch_clear_targets(cx)); })),
                     )
                     .child(
@@ -2418,10 +2490,10 @@ impl ServerView {
                     )
                     .child(
                         v_flex().w_full().gap(px(4.)).p(px(10.)).rounded(px(8.))
-                            .border_1().border_color(if any_prod { tinted(0xe5484d, 0.5) } else { border_c() })
-                            .bg(if any_prod { tinted(0xe5484d, 0.06) } else { tinted(0xffffff, 0.03) })
+                            .border_1().border_color(if any_prod { mx::c(mx::color::PROD).opacity(0.5) } else { border_c() })
+                            .bg(if any_prod { mx::tint(mx::color::PROD) } else { mx::c(mx::color::APP) })
                             .child(Label::new(format!("预览：将在 {} 台主机上执行命令：{}", selected_count, if command.is_empty() { "（尚未输入）" } else { command.as_str() })).text_size(px(11.)).text_color(text_c()).id("batch-preview"))
-                            .when(any_prod, |p| p.child(Label::new("包含 PROD 生产主机，请确认后再执行").text_size(px(11.)).text_color(color(0xe5484d)))),
+                            .when(any_prod, |p| p.child(Label::new("包含 PROD 生产主机，请确认后再执行").text_size(px(11.)).text_color(mx::c(mx::color::PROD)))),
                     )
                     .child(results_view),
             )
@@ -2431,12 +2503,12 @@ impl ServerView {
                         .child(Label::new(self.batch_status.clone()).text_size(px(11.)).text_color(muted_c()).id("batch-status"))
                         .child(
                             h_flex().gap(px(8.)).items_center()
-                                .child(Button::new("batch-close").ghost().label("关闭")
+                                .child(Button::new("batch-close").custom(mx::ghost_variant(cx)).label("关闭")
                                     .on_click({
                                         let h = this.clone();
                                         move |_, _, app| { let _ = h.update(app, |v, cx| { v.batch_open = false; cx.notify(); }); }
                                     }))
-                                .child(primary_btn("batch-run").label(run_label).disabled(!can_run)
+                                .child(primary_btn("batch-run",cx).label(run_label).disabled(!can_run)
                                     .on_click(move |_, _, app| { let _ = h_run.update(app, |v, cx| v.run_batch(cx)); })),
                         ),
                 ),
@@ -2572,8 +2644,8 @@ impl Render for ServerView {
             .flex_row()
             .min_h(px(0.))
             .bg(page_bg())
-            .child(self.render_tree(&this))
-            .child(self.render_hosts(&this))
+            .child(self.render_tree(&this, cx))
+            .child(self.render_hosts(&this, cx))
             .into_any_element()
     }
 }

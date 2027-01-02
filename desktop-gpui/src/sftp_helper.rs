@@ -222,21 +222,24 @@ pub fn format_modified(iso: &str, now_secs: i64) -> String {
     let diff = now_secs - ts;
     if diff >= 0 {
         if diff < 60 {
-            return "刚刚".to_string();
+            return "now".to_string();
         }
         if diff < 3600 {
-            return format!("{} 分钟前", diff / 60);
+            return format!("{} min", diff / 60);
         }
         if diff < 86_400 {
-            return format!("{} 小时前", diff / 3600);
+            return format!("{} h", diff / 3600);
+        }
+        if diff < 604_800 {
+            return format!("{} d", diff / 86_400);
         }
     }
     let local = dt.with_timezone(&chrono::Local);
     let same_year = local.format("%Y").to_string() == chrono::Local::now().format("%Y").to_string();
     if same_year {
-        local.format("%m-%d %H:%M").to_string()
+        local.format("%b %d").to_string()
     } else {
-        local.format("%Y-%m-%d").to_string()
+        local.format("%b %Y").to_string()
     }
 }
 
@@ -364,9 +367,9 @@ mod tests {
         assert_eq!(perms_short("100644"), "rw-r--r--");
         assert_eq!(format_permissions("bad"), "bad");
         let now = 1_767_225_600i64; // 2026-01-01T00:00:00Z
-        assert_eq!(format_modified("2025-12-31T23:59:50+00:00", now), "刚刚");
-        assert_eq!(format_modified("2025-12-31T23:55:00+00:00", now), "5 分钟前");
-        assert_eq!(format_modified("2025-12-31T20:00:00+00:00", now), "4 小时前");
+        assert_eq!(format_modified("2025-12-31T23:59:50+00:00", now), "now");
+        assert_eq!(format_modified("2025-12-31T23:55:00+00:00", now), "5 min");
+        assert_eq!(format_modified("2025-12-31T20:00:00+00:00", now), "4 h");
         assert_eq!(format_modified("bad", now), "—");
         assert_eq!(format_modified("", now), "—");
     }

@@ -14,8 +14,8 @@ use super::sftp_helper::{
 };
 use super::terminal_view::TerminalView;
 use super::ui_icons::icon as ui_icon;
-use super::ui_style::{
-    border_c, card_bg, color, danger_btn, is_light_mode, modal_card, modal_overlay, modal_title,
+use super::mx_style::{
+    self as mx, border_c, card_bg, color, danger_btn, is_light_mode, modal_card, modal_overlay, modal_title,
     muted_c, primary_c, secondary_c, text_c, tinted,
 };
 use serde_json::json;
@@ -35,25 +35,25 @@ const SNIPPETS: [(&str, &str); 6] = [
 ];
 
 fn hover_bg() -> gpui_kit::Hsla {
-    if is_light_mode() { tinted(0x000000, 0.05) } else { tinted(0xffffff, 0.05) }
+    mx::c(mx::color::HOVER)
 }
 
 fn subtle_bg() -> gpui_kit::Hsla {
-    if is_light_mode() { tinted(0x000000, 0.035) } else { tinted(0xffffff, 0.03) }
+    mx::c(mx::color::APP)
 }
 
 fn primary_tint(alpha: f32) -> gpui_kit::Hsla {
-    let mut c = primary_c();
+    let mut c = mx::c(mx::color::ACCENT);
     c.a = alpha;
     c
 }
 
 fn error_fg() -> gpui_kit::Hsla {
-    if is_light_mode() { color(0xb91c1c) } else { color(0xf87171) }
+    mx::c(mx::color::ERROR)
 }
 
 fn error_text() -> gpui_kit::Hsla {
-    if is_light_mode() { color(0xb91c1c) } else { color(0xfc8b8b) }
+    mx::c(mx::color::PROD_TEXT)
 }
 
 impl TerminalView {
@@ -936,23 +936,26 @@ impl TerminalView {
                         .items_center()
                         .px_2()
                         .py_1()
-                        .bg(cx.theme().background)
+                        .bg(mx::c(mx::color::APP))
                         .child(Label::new("搜索:").text_xs())
-                        .child(Input::new(self.search_input.as_ref().expect("init in render")).w(px(300.)))
+                        .child(mx::styled_input(Input::new(self.search_input.as_ref().expect("init in render"))).w(px(300.)))
                         .child(
                             Button::new("search-go")
+                                .custom(mx::ghost_variant(cx))
                                 .xsmall()
                                 .label("查找")
                                 .on_click(cx.listener(|view, _, _, cx| view.update_search(cx))),
                         )
                         .child(
                             Button::new("search-prev")
+                                .custom(mx::ghost_variant(cx))
                                 .xsmall()
                                 .label("上一个")
                                 .on_click(cx.listener(|view, _, _, cx| view.search_step(-1, cx))),
                         )
                         .child(
                             Button::new("search-next")
+                                .custom(mx::ghost_variant(cx))
                                 .xsmall()
                                 .label("下一个")
                                 .on_click(cx.listener(|view, _, _, cx| view.search_step(1, cx))),
@@ -985,9 +988,9 @@ impl TerminalView {
                         .gap_1()
                         .px_2()
                         .py_1()
-                        .bg(cx.theme().background)
+                        .bg(mx::c(mx::color::APP))
                         .border_b_1()
-                        .border_color(cx.theme().border)
+                        .border_color(mx::c(mx::color::SEPARATOR))
                         .child(
                             h_flex()
                                 .id("terminal-snippets-bar")
@@ -995,11 +998,12 @@ impl TerminalView {
                                 .items_center()
                                 .flex_wrap()
                                 .child(Label::new("命令片段").text_xs())
-                                .child(Input::new(self.snippet_search_input.as_ref().expect("init in render")).w(px(150.)))
-                                .child(Input::new(self.snippet_name_input.as_ref().expect("init in render")).w(px(120.)))
-                                .child(Input::new(self.snippet_input.as_ref().expect("init in render")).w(px(230.)))
+                                .child(mx::styled_input(Input::new(self.snippet_search_input.as_ref().expect("init in render"))).w(px(150.)))
+                                .child(mx::styled_input(Input::new(self.snippet_name_input.as_ref().expect("init in render"))).w(px(120.)))
+                                .child(mx::styled_input(Input::new(self.snippet_input.as_ref().expect("init in render"))).w(px(230.)))
                                 .child(
                                     Button::new("snippet-add")
+                                        .custom(mx::ghost_variant(cx))
                                         .xsmall()
                                         .label("添加")
                                         .on_click(cx.listener(|view, _, _, cx| view.add_snippet(cx))),
@@ -1025,11 +1029,11 @@ impl TerminalView {
                                         .items_center()
                                         .rounded(px(4.))
                                         .border_1()
-                                        .border_color(cx.theme().border)
+                                        .border_color(mx::c(mx::color::SEPARATOR))
                                         .child(
                                             Button::new(ElementId::Name(format!("snippet-{}", i).into()))
                                                 .xsmall()
-                                                .ghost()
+                                                .custom(mx::ghost_variant(cx))
                                                 .label(s.name.clone())
                                                 .on_click(move |_, _, app| {
                                                     let _ = handle.update(app, |view, cx| {
@@ -1040,7 +1044,7 @@ impl TerminalView {
                                         .child(
                                             Button::new(ElementId::Name(format!("snippet-del-{}", i).into()))
                                                 .xsmall()
-                                                .ghost()
+                                                .custom(mx::ghost_variant(cx))
                                                 .label("×")
                                                 .on_click(move |_, _, app| {
                                                     let id = snippet_id.clone();
@@ -1055,21 +1059,22 @@ impl TerminalView {
                         .child(
                             Label::new("点击片段仅填入命令，按回车执行；命令片段保存在 Lite 数据目录（可增删）")
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(muted_c())
                                 .id("snippet-hint"),
                         ),
                 )
             })
     }
 
-    fn sftp_tool_button(id: &'static str, icon_name: &'static str, tip: &'static str, enabled: bool) -> Button {
+    fn sftp_tool_button(id: &'static str, icon_name: &'static str, tip: &'static str, enabled: bool, cx: &gpui_kit::App) -> Button {
         let mut btn = Button::new(id)
-            .ghost()
+            .custom(mx::ghost_variant(cx))
             .xsmall()
-            .w(px(26.))
-            .h(px(26.))
+            .w(px(24.))
+            .h(px(24.))
             .p_0()
-            .icon(ui_icon(icon_name, 14.).text_color(if enabled { text_c() } else { muted_c() }))
+            .rounded(px(mx::size::R_SM))
+            .icon(ui_icon(icon_name, 16.).text_color(if enabled { secondary_c() } else { muted_c() }))
             .tooltip(tip);
         if !enabled {
             btn = btn.disabled(true);
@@ -1098,46 +1103,42 @@ impl TerminalView {
         } else {
             format!("{}@{}", self.sftp_user, self.server_host)
         };
+        let env_label = super::server_state::env_label(&self.server_environment);
         let header = h_flex()
             .id("sftp-header")
             .w_full()
-            .h(px(34.))
+            .h(px(36.))
             .flex_shrink_0()
             .px(px(10.))
-            .gap(px(6.))
+            .gap(px(8.))
             .items_center()
             .border_b_1()
-            .border_color(border_c())
-            .bg(subtle_bg())
-            .child(ui_icon("folder", 15.).text_color(primary_c()))
+            .border_color(mx::c(mx::color::SEPARATOR))
+            .bg(mx::c(mx::color::SURFACE))
+            .child(ui_icon("server", 16.).text_color(mx::c(mx::color::TEXT_SECONDARY)))
             .child(
-                Label::new(format!("SFTP · {}", host_label))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                Label::new(host_label.clone())
+                    .text_size(px(mx::size::UI_TEXT))
+                    .font_family(mx::MONO_FONT)
                     .text_color(text_c())
-                    .flex_1()
+                    .min_w(px(0.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .id("sftp-title"),
             )
-            .child(
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(border_c())
-                    .child(Label::new("SFTP").text_size(px(9.)).text_color(muted_c())),
-            )
+            .when(!env_label.is_empty(), |h| h.child(mx::env_plate(&self.server_environment, true)))
+            .child(div().flex_1())
+            .child(mx::plate("SFTP", mx::color::LOCAL, false))
             .child(
                 Button::new("sftp-close")
-                    .ghost()
+                    .custom(mx::ghost_variant(cx))
                     .xsmall()
-                    .w(px(22.))
-                    .h(px(22.))
+                    .w(px(24.))
+                    .h(px(24.))
                     .p_0()
-                    .icon(ui_icon("x", 12.).text_color(muted_c()))
+                    .rounded(px(mx::size::R_SM))
+                    .icon(ui_icon("x", 15.).text_color(muted_c()))
                     .tooltip("关闭文件管理")
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_sftp(cx))),
             );
@@ -1145,44 +1146,48 @@ impl TerminalView {
         // 工具栏图标按钮（对齐 MyXterm files toolbar）
         let hidden_btn = if self.sftp_show_hidden {
             Button::new("sftp-hidden")
+                .custom(mx::ghost_variant(cx))
                 .xsmall()
-                .primary()
-                .w(px(26.))
-                .h(px(26.))
+                .w(px(24.))
+                .h(px(24.))
                 .p_0()
-                .icon(ui_icon("eye", 14.))
+                .rounded(px(mx::size::R_SM))
+                .bg(mx::c(mx::color::HOVER))
+                .icon(ui_icon("eye", 16.).text_color(text_c()))
                 .tooltip("隐藏以 . 开头的文件")
         } else {
             Button::new("sftp-hidden")
-                .ghost()
+                .custom(mx::ghost_variant(cx))
                 .xsmall()
-                .w(px(26.))
-                .h(px(26.))
+                .w(px(24.))
+                .h(px(24.))
                 .p_0()
-                .icon(ui_icon("eye", 14.).text_color(text_c()))
+                .rounded(px(mx::size::R_SM))
+                .icon(ui_icon("eye", 16.).text_color(mx::c(mx::color::TEXT_SECONDARY)))
                 .tooltip("显示以 . 开头的隐藏文件")
         };
         let toolbar = h_flex()
             .id("sftp-toolbar")
             .w_full()
-            .h(px(34.))
+            .h(px(28.))
             .flex_shrink_0()
-            .px(px(8.))
-            .gap(px(2.))
+            .px(px(6.))
+            .gap(px(1.))
             .items_center()
+            .bg(mx::c(mx::color::SURFACE))
             .border_b_1()
-            .border_color(border_c())
+            .border_color(mx::c(mx::color::SEPARATOR))
             .child(
-                Self::sftp_tool_button("sftp-up", "arrow-up", "上一级", can_up)
+                Self::sftp_tool_button("sftp-up", "arrow-up", "上一级", can_up,cx)
                     .on_click(cx.listener(|view, _, _, cx| view.sftp_up(cx))),
             )
             .child(
-                Self::sftp_tool_button("sftp-refresh", "refresh", "刷新 (F5)", !self.sftp_loading)
+                Self::sftp_tool_button("sftp-refresh", "refresh", "刷新 (F5)", !self.sftp_loading,cx)
                     .on_click(cx.listener(|view, _, _, cx| view.sftp_list(cx))),
             )
-            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(border_c()))
+            .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(mx::c(mx::color::SEPARATOR)))
             .child(
-                Self::sftp_tool_button("sftp-new-folder", "folder-plus", "新建文件夹", !self.sftp_loading)
+                Self::sftp_tool_button("sftp-new-folder", "folder-plus", "新建文件夹", !self.sftp_loading,cx)
                     .on_click(cx.listener(|view, _, window, cx| view.sftp_begin_new_folder(window, cx))),
             )
             .child(
@@ -1191,7 +1196,7 @@ impl TerminalView {
                     "upload",
                     if self.sftp_uploading { "正在上传…" } else { "上传文件…（原生选择器，可多选）" },
                     !self.sftp_uploading,
-                )
+                cx)
                 .on_click(cx.listener(|view, _, _, cx| view.sftp_choose_upload_files(cx))),
             )
             .child(
@@ -1200,7 +1205,7 @@ impl TerminalView {
                     "folder",
                     if self.sftp_uploading { "正在上传…" } else { "上传文件夹…（原生选择器）" },
                     !self.sftp_uploading,
-                )
+                cx)
                 .on_click(cx.listener(|view, _, _, cx| view.sftp_choose_upload_dir(cx))),
             )
             .child(
@@ -1215,7 +1220,7 @@ impl TerminalView {
                         "下载选中的文件"
                     },
                     has_sel && !sel_is_symlink,
-                )
+                cx)
                 .on_click(cx.listener(|view, _, _, cx| {
                     if let Some(e) = view.sftp_selected_entry() {
                         view.sftp_download(e.path, e.name, cx);
@@ -1223,7 +1228,7 @@ impl TerminalView {
                 })),
             )
             .child(
-                Self::sftp_tool_button("sftp-rename-selected", "edit", "重命名选中项", has_sel)
+                Self::sftp_tool_button("sftp-rename-selected", "edit", "重命名选中项", has_sel,cx)
                     .on_click(cx.listener(|view, _, window, cx| {
                         if let Some(e) = view.sftp_selected_entry() {
                             view.sftp_begin_rename(e, window, cx);
@@ -1231,7 +1236,7 @@ impl TerminalView {
                     })),
             )
             .child(
-                Self::sftp_tool_button("sftp-delete-selected", "trash", "删除选中项…", has_sel)
+                Self::sftp_tool_button("sftp-delete-selected", "trash", "删除选中项…", has_sel,cx)
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(e) = view.sftp_selected_entry() {
                             view.sftp_begin_delete(e, cx);
@@ -1239,10 +1244,10 @@ impl TerminalView {
                     })),
             )
             .child(
-                Self::sftp_tool_button("sftp-copy-path", "copy", "复制选中项路径", has_sel)
+                Self::sftp_tool_button("sftp-copy-path", "copy", "复制选中项路径", has_sel,cx)
                     .on_click(cx.listener(|view, _, _, cx| view.sftp_copy_path(cx))),
             )
-            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(border_c()))
+            .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(mx::c(mx::color::SEPARATOR)))
             .child(
                 hidden_btn.on_click(cx.listener(|view, _, _, cx| view.sftp_toggle_hidden(cx))),
             );
@@ -1252,25 +1257,25 @@ impl TerminalView {
             h_flex()
                 .id("sftp-path-row")
                 .w_full()
-                .h(px(32.))
+                .h(px(28.))
                 .flex_shrink_0()
                 .px(px(8.))
                 .gap(px(4.))
                 .items_center()
                 .border_b_1()
-                .border_color(border_c())
-                .child(Input::new(self.sftp_path_input.as_ref().expect("init in render")).flex_1())
+                .border_color(mx::c(mx::color::SEPARATOR))
+                .child(mx::styled_input(Input::new(self.sftp_path_input.as_ref().expect("init in render"))).flex_1())
                 .child(
                     Button::new("sftp-path-goto")
                         .xsmall()
-                        .primary()
+                        .custom(mx::primary_variant(cx)).bg(mx::c(mx::color::ACCENT_FILL)).text_color(mx::c(mx::color::ON_ACCENT))
                         .label("进入")
                         .on_click(cx.listener(|view, _, _, cx| view.sftp_goto(cx))),
                 )
                 .child(
                     Button::new("sftp-path-cancel")
                         .xsmall()
-                        .ghost()
+                        .custom(mx::ghost_variant(cx))
                         .label("取消")
                         .on_click(cx.listener(|view, _, window, cx| view.sftp_cancel_path_edit(window, cx))),
                 )
@@ -1281,14 +1286,15 @@ impl TerminalView {
             let mut row = h_flex()
                 .id("sftp-path-row")
                 .w_full()
-                .h(px(32.))
+                .h(px(28.))
                 .flex_shrink_0()
                 .px(px(8.))
                 .gap(px(2.))
                 .items_center()
+                .font_family(mx::MONO_FONT)
                 .border_b_1()
-                .border_color(border_c())
-                .child(ui_icon("folder", 12.).text_color(muted_c()));
+                .border_color(mx::c(mx::color::SEPARATOR))
+                .child(ui_icon("folder", 14.).text_color(muted_c()));
             for (i, (label, target)) in all.into_iter().enumerate() {
                 if i > 0 {
                     row = row.child(ui_icon("chevron-right", 10.).text_color(muted_c()));
@@ -1301,13 +1307,13 @@ impl TerminalView {
                         .id(ElementId::Name(format!("sftp-crumb-{}", i).into()))
                         .px(px(4.))
                         .py(px(2.))
-                        .rounded(px(4.))
+                        .rounded(px(mx::size::R_SM))
                         .cursor_pointer()
                         .hover(|s| s.bg(hover_bg()))
-                        .when(is_last, |s| s.bg(primary_tint(0.12)))
                         .child(
                             Label::new(label)
-                                .text_size(px(11.))
+                                .text_size(px(12.))
+                                .font_family(mx::MONO_FONT)
                                 .font_weight(if is_last { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .text_color(if is_last { text_c() } else { muted_c() })
                                 .whitespace_nowrap(),
@@ -1321,7 +1327,7 @@ impl TerminalView {
             row.child(div().flex_1())
                 .child(
                     Button::new("sftp-edit-path")
-                        .ghost()
+                        .custom(mx::ghost_variant(cx))
                         .xsmall()
                         .w(px(22.))
                         .h(px(22.))
@@ -1347,18 +1353,18 @@ impl TerminalView {
                     .border_b_1()
                     .border_color(border_c())
                     .child(Label::new("新建文件夹").text_size(px(11.)).text_color(text_c()))
-                    .child(Input::new(self.sftp_new_folder_input.as_ref().expect("init in render")).flex_1())
+                    .child(mx::styled_input(Input::new(self.sftp_new_folder_input.as_ref().expect("init in render"))).flex_1())
                     .child(
                         Button::new("sftp-new-folder-ok")
                             .xsmall()
-                            .primary()
+                            .custom(mx::primary_variant(cx)).bg(mx::c(mx::color::ACCENT_FILL)).text_color(mx::c(mx::color::ON_ACCENT))
                             .label("创建")
                             .on_click(cx.listener(|view, _, _, cx| view.sftp_submit_new_folder(cx))),
                     )
                     .child(
                         Button::new("sftp-new-folder-cancel")
                             .xsmall()
-                            .ghost()
+                            .custom(mx::ghost_variant(cx))
                             .label("取消")
                             .on_click(cx.listener(|view, _, _, cx| view.sftp_cancel_new_folder(cx))),
                     )
@@ -1381,18 +1387,18 @@ impl TerminalView {
                     .border_b_1()
                     .border_color(border_c())
                     .child(Label::new(format!("重命名 {}", target_name)).text_size(px(11.)).text_color(text_c()).max_w(px(110.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
-                    .child(Input::new(self.sftp_rename_input.as_ref().expect("init in render")).flex_1())
+                    .child(mx::styled_input(Input::new(self.sftp_rename_input.as_ref().expect("init in render"))).flex_1())
                     .child(
                         Button::new("sftp-rename-ok")
                             .xsmall()
-                            .primary()
+                            .custom(mx::primary_variant(cx)).bg(mx::c(mx::color::ACCENT_FILL)).text_color(mx::c(mx::color::ON_ACCENT))
                             .label("保存")
                             .on_click(cx.listener(|view, _, _, cx| view.sftp_submit_rename(cx))),
                     )
                     .child(
                         Button::new("sftp-rename-cancel")
                             .xsmall()
-                            .ghost()
+                            .custom(mx::ghost_variant(cx))
                             .label("取消")
                             .on_click(cx.listener(|view, _, _, cx| view.sftp_cancel_rename(cx))),
                     )
@@ -1439,8 +1445,8 @@ impl TerminalView {
             .gap(px(8.))
             .items_center()
             .border_b_1()
-            .border_color(border_c())
-            .bg(subtle_bg())
+            .border_color(mx::c(mx::color::SEPARATOR))
+            .bg(mx::c(mx::color::SURFACE))
             .child({
                 let h = entity.clone();
                 div()
@@ -1451,7 +1457,7 @@ impl TerminalView {
                     .gap(px(2.))
                     .cursor_pointer()
                     .hover(|s| s.bg(hover_bg()))
-                    .child(Label::new(format!("名称{}", name_arrow)).text_size(px(10.)).text_color(muted_c()))
+                    .child(Label::new(format!("名称{}", name_arrow)).text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()))
                     .on_click(move |_, _, app| {
                         let _ = h.update(app, |view, cx| view.sftp_sort_by(0, cx));
                     })
@@ -1461,12 +1467,12 @@ impl TerminalView {
                 div()
                     .id("sftp-sort-size")
                     .flex()
-                    .w(px(68.))
+                    .w(px(56.))
                     .justify_end()
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(hover_bg()))
-                    .child(Label::new(format!("大小{}", size_arrow)).text_size(px(10.)).text_color(muted_c()).whitespace_nowrap())
+                    .child(Label::new(format!("大小{}", size_arrow)).text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).whitespace_nowrap())
                     .on_click(move |_, _, app| {
                         let _ = h.update(app, |view, cx| view.sftp_sort_by(1, cx));
                     })
@@ -1476,11 +1482,11 @@ impl TerminalView {
                 div()
                     .id("sftp-sort-modified")
                     .flex()
-                    .w(px(104.))
+                    .w(px(88.))
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(hover_bg()))
-                    .child(Label::new(format!("修改时间{}", mod_arrow)).text_size(px(10.)).text_color(muted_c()).whitespace_nowrap())
+                    .child(Label::new(format!("修改时间{}", mod_arrow)).text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).whitespace_nowrap())
                     .on_click(move |_, _, app| {
                         let _ = h.update(app, |view, cx| view.sftp_sort_by(2, cx));
                     })
@@ -1490,12 +1496,12 @@ impl TerminalView {
                 div()
                     .id("sftp-sort-perms")
                     .flex()
-                    .w(px(84.))
+                    .w(px(68.))
                     .justify_end()
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(hover_bg()))
-                    .child(Label::new(format!("权限{}", perms_arrow)).text_size(px(10.)).text_color(muted_c()).whitespace_nowrap())
+                    .child(Label::new(format!("权限{}", perms_arrow)).text_size(px(11.)).font_family(mx::MONO_FONT).font_weight(FontWeight::SEMIBOLD).text_color(muted_c()).whitespace_nowrap())
                     .on_click(move |_, _, app| {
                         let _ = h.update(app, |view, cx| view.sftp_sort_by(3, cx));
                     })
@@ -1509,7 +1515,7 @@ impl TerminalView {
                 h_flex()
                     .id("sftp-parent-row")
                     .w_full()
-                    .h(px(26.))
+                    .h(px(24.))
                     .px(px(8.))
                     .gap(px(8.))
                     .items_center()
@@ -1517,9 +1523,9 @@ impl TerminalView {
                     .hover(|s| s.bg(hover_bg()))
                     .child(ui_icon("arrow-up", 14.).text_color(muted_c()))
                     .child(Label::new("..").text_size(px(12.)).text_color(text_c()).flex_1())
-                    .child(div().w(px(68.)).flex().justify_end().child(Label::new("—").text_size(px(11.)).text_color(muted_c())))
-                    .child(div().w(px(104.)).child(Label::new("—").text_size(px(11.)).text_color(muted_c())))
-                    .child(div().w(px(84.)).flex().justify_end().child(Label::new("—").text_size(px(10.)).text_color(muted_c())))
+                    .child(div().w(px(56.)).flex().justify_end().child(Label::new("—").text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c())))
+                    .child(div().w(px(88.)).child(Label::new("—").text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c())))
+                    .child(div().w(px(68.)).flex().justify_end().child(Label::new("—").text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c())))
                     .on_click(move |_, _, app| {
                         let _ = h.update(app, |view, cx| view.sftp_up(cx));
                     })
@@ -1542,9 +1548,9 @@ impl TerminalView {
             let e_del = entry.clone();
 
             let icon = if entry.is_symlink {
-                ui_icon("file", 15.).text_color(secondary_c())
+                ui_icon("file", 15.).text_color(muted_c())
             } else if entry.is_dir() {
-                ui_icon("folder", 15.).text_color(primary_c())
+                ui_icon("folder", 15.).text_color(secondary_c())
             } else {
                 ui_icon("file", 15.).text_color(muted_c())
             };
@@ -1556,6 +1562,7 @@ impl TerminalView {
                     .unwrap_or_default();
                 Label::new(format!("{}{}", entry.name, suffix))
                     .text_size(px(12.))
+                    .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .text_color(text_c())
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -1563,6 +1570,7 @@ impl TerminalView {
             } else {
                 Label::new(entry.name.clone())
                     .text_size(px(12.))
+                    .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .text_color(text_c())
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -1573,29 +1581,33 @@ impl TerminalView {
             let perms = if entry.permissions.trim().is_empty() { "—".to_string() } else { perms_short(&entry.permissions) };
             let row = h_flex()
                 .id(ElementId::Name(format!("sftp-row-{}", i).into()))
+                .relative()
                 .w_full()
-                .h(px(26.))
+                .h(px(24.))
                 .px(px(8.))
                 .gap(px(8.))
                 .items_center()
                 .cursor_pointer()
-                .when(is_sel, |r| r.bg(primary_tint(0.16)))
-                .hover(|r| r.bg(hover_bg()))
+                .when(is_sel, |r| r.bg(mx::c(mx::color::SELECTED)))
+                .when(!is_sel, |r| r.hover(|r| r.bg(hover_bg())))
+                .when(is_sel, |r| r.child(
+                    div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(mx::c(mx::color::ACCENT))
+                ))
                 .child(div().w(px(15.)).flex().justify_center().child(icon))
                 .child(div().flex_1().min_w(px(0.)).child(name_label))
                 .child(
+                    div().w(px(56.)).flex().justify_end().child(
+                        Label::new(size_text).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c()).whitespace_nowrap(),
+                    ),
+                )
+                .child(
+                    div().w(px(88.)).child(
+                        Label::new(modified).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c()).whitespace_nowrap(),
+                    ),
+                )
+                .child(
                     div().w(px(68.)).flex().justify_end().child(
-                        Label::new(size_text).text_size(px(11.)).text_color(muted_c()).whitespace_nowrap(),
-                    ),
-                )
-                .child(
-                    div().w(px(104.)).child(
-                        Label::new(modified).text_size(px(11.)).text_color(muted_c()).whitespace_nowrap(),
-                    ),
-                )
-                .child(
-                    div().w(px(84.)).flex().justify_end().child(
-                        Label::new(perms).text_size(px(10.)).text_color(muted_c()).whitespace_nowrap(),
+                        Label::new(perms).text_size(px(11.)).font_family(mx::MONO_FONT).text_color(muted_c()).whitespace_nowrap(),
                     ),
                 )
                 .on_click(move |event: &ClickEvent, _, app| {
@@ -1747,13 +1759,14 @@ impl TerminalView {
         let footer = h_flex()
             .id("sftp-footer")
             .w_full()
-            .h(px(26.))
+            .h(px(24.))
             .flex_shrink_0()
             .px(px(8.))
             .gap(px(8.))
             .items_center()
+            .bg(mx::c(mx::color::APP))
             .border_t_1()
-            .border_color(border_c())
+            .border_color(mx::c(mx::color::SEPARATOR))
             .child(
                 Label::new(format!("{} 项", entries.len()))
                     .text_size(px(10.))
@@ -1795,12 +1808,14 @@ impl TerminalView {
 
         v_flex()
             .id("terminal-sftp-dock")
-            .w(px(460.))
+            .w(px(400.))
             .h_full()
+            .min_h(px(0.))
             .flex_shrink_0()
-            .bg(card_bg())
+            .overflow_hidden()
+            .bg(mx::c(mx::color::SURFACE))
             .border_l_1()
-            .border_color(border_c())
+            .border_color(mx::c(mx::color::SEPARATOR))
             .child(header)
             .child(toolbar)
             .child(path_row)
@@ -1813,7 +1828,7 @@ impl TerminalView {
             .into_any_element()
     }
 
-    pub fn render_sftp_delete_modal(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    pub fn render_sftp_delete_modal(&self, this: &gpui_kit::Entity<Self>, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let Some(target) = &self.sftp_delete_target else {
             return div().into_any_element();
         };
@@ -1827,11 +1842,11 @@ impl TerminalView {
             format!("{}@{}", self.sftp_user, self.server_host)
         };
         let detail = if is_symlink {
-            format!("将删除符号链接「{}」（仅删除链接本身，不会触碰链接目标）。", target_name)
+            format!("将删除符号链接「{}」，仅删除链接本身，不会触碰链接目标。", target_name)
         } else if is_dir {
-            format!("将递归删除远端文件夹「{}」及其全部内容（不可撤销）。", target_name)
+            format!("将递归删除远端文件夹「{}」及其全部内容，此操作不可撤销。", target_name)
         } else {
-            format!("将删除远端文件「{}」（不可撤销）。", target_name)
+            format!("将删除远端文件「{}」，此操作不可撤销。", target_name)
         };
         let count_line = if is_dir {
             Some(if self.sftp_delete_count_loading {
@@ -1851,11 +1866,11 @@ impl TerminalView {
         } else {
             "删除"
         };
-        let h_cancel = cx.entity().clone();
-        let h_ok = cx.entity().clone();
+        let h_cancel = this.clone();
+        let h_ok = this.clone();
         let dialog = modal_card("sftp-delete-modal")
             .w(px(440.))
-            .p(px(20.))
+            .p(px(16.))
             .gap(px(10.))
             .child(modal_title("删除远端项目？").id("sftp-delete-title"))
             .child(Label::new(detail).text_size(px(12.)).text_color(text_c()).w_full())
@@ -1867,8 +1882,8 @@ impl TerminalView {
                     .py(px(8.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(border_c())
-                    .bg(subtle_bg())
+                    .border_color(mx::c(mx::color::SEPARATOR))
+                    .bg(mx::c(mx::color::APP))
                     .child(Label::new(format!("主机：{}", host_label)).text_size(px(11.)).text_color(muted_c()))
                     .child(Label::new(format!("路径：{}", target_path)).text_size(px(11.)).text_color(text_c()).w_full())
                     .when_some(count_line, |f, line| {
@@ -1882,14 +1897,15 @@ impl TerminalView {
                     .gap(px(8.))
                     .child(
                         Button::new("sftp-delete-cancel")
-                            .ghost()
+                            .custom(mx::ghost_variant(cx))
                             .label("取消")
+                            .text_color(mx::c(mx::color::TEXT_SECONDARY))
                             .on_click(move |_, _, app| {
                                 let _ = h_cancel.update(app, |view, cx| view.sftp_cancel_delete(cx));
                             }),
                     )
                     .child(
-                        danger_btn("sftp-delete-ok").label(delete_label).on_click(move |_, _, app| {
+                        danger_btn("sftp-delete-ok", cx).label(delete_label).on_click(move |_, _, app| {
                             let _ = h_ok.update(app, |view, cx| view.sftp_confirm_delete(cx));
                         }),
                     ),
@@ -1897,7 +1913,7 @@ impl TerminalView {
         modal_overlay("sftp-delete-overlay", dialog).into_any_element()
     }
 
-    pub fn render_sftp_upload_conflict_modal(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    pub fn render_sftp_upload_conflict_modal(&self, this: &gpui_kit::Entity<Self>, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let Some((local, name, remote)) = &self.sftp_upload_conflict else {
             return div().into_any_element();
         };
@@ -1912,9 +1928,9 @@ impl TerminalView {
         let existing = self.sftp_files.iter().find(|e| e.name == name).cloned();
         let existing_is_dir = existing.as_ref().is_some_and(|e| e.is_real_dir());
         let detail = if existing_is_dir {
-            format!("同名文件夹「{}」已存在，继续将合并并覆盖其中同名文件（不可撤销）。", name)
+            format!("同名文件夹「{}」已存在，继续将合并并覆盖其中同名文件，此操作不可撤销。", name)
         } else {
-            format!("同名文件「{}」已存在，继续上传将覆盖远端原文件（不可撤销）。", name)
+            format!("同名文件「{}」已存在，继续上传将覆盖远端原文件，此操作不可撤销。", name)
         };
         let existing_meta = existing.as_ref().map(|e| {
             if e.is_dir() {
@@ -1927,11 +1943,11 @@ impl TerminalView {
                 )
             }
         });
-        let h_cancel = cx.entity().clone();
-        let h_ok = cx.entity().clone();
+        let h_cancel = this.clone();
+        let h_ok = this.clone();
         let dialog = modal_card("sftp-upload-conflict-modal")
             .w(px(460.))
-            .p(px(20.))
+            .p(px(16.))
             .gap(px(10.))
             .child(modal_title("覆盖远端项目？").id("sftp-upload-conflict-title"))
             .child(Label::new(detail).text_size(px(12.)).text_color(text_c()).w_full())
@@ -1943,8 +1959,8 @@ impl TerminalView {
                     .py(px(8.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(border_c())
-                    .bg(subtle_bg())
+                    .border_color(mx::c(mx::color::SEPARATOR))
+                    .bg(mx::c(mx::color::APP))
                     .child(Label::new(format!("主机：{}", host_label)).text_size(px(11.)).text_color(muted_c()))
                     .child(Label::new(format!("远端路径：{}", remote)).text_size(px(11.)).text_color(text_c()).w_full())
                     .child(Label::new(format!("本地来源：{}", local)).text_size(px(11.)).text_color(muted_c()).w_full())
@@ -1959,14 +1975,15 @@ impl TerminalView {
                     .gap(px(8.))
                     .child(
                         Button::new("sftp-upload-conflict-cancel")
-                            .ghost()
+                            .custom(mx::ghost_variant(cx))
                             .label("取消")
+                            .text_color(mx::c(mx::color::TEXT_SECONDARY))
                             .on_click(move |_, _, app| {
                                 let _ = h_cancel.update(app, |view, cx| view.sftp_cancel_upload_conflict(cx));
                             }),
                     )
                     .child(
-                        danger_btn("sftp-upload-conflict-ok")
+                        danger_btn("sftp-upload-conflict-ok", cx)
                             .label(if existing_is_dir { "继续上传" } else { "覆盖上传" })
                             .on_click(move |_, _, app| {
                                 let _ = h_ok.update(app, |view, cx| view.sftp_confirm_upload_conflict(cx));

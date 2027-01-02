@@ -177,8 +177,8 @@ pub fn env_label(env: &str) -> &'static str {
 pub fn env_color_hex(env: &str) -> u32 {
     match normalize_env(env).as_str() {
         "prod" => 0xe5484d,
-        "stg" => 0xe6a700,
-        "lab" => 0x2bb5a0,
+        "stg" => 0xe9a23b,
+        "lab" => 0x35bfaa,
         _ => 0x8b99ad,
     }
 }

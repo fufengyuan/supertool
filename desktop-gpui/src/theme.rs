@@ -50,7 +50,7 @@ pub struct UiPrefs {
 
 fn default_theme() -> String { "supertool".into() }
 fn default_language() -> String { "zh-CN".into() }
-fn default_terminal_font_size() -> f32 { 14.0 }
+fn default_terminal_font_size() -> f32 { 13.0 }
 fn default_ai_prompt() -> String { "你是 SuperTool 运维助手，回答简洁专业。".into() }
 fn default_ai_temperature() -> String { "0.7".into() }
 fn default_ai_max_tokens() -> String { "2048".into() }

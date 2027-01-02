@@ -41,6 +41,7 @@ mod disk_cleaner_view;
 mod devtools_view;
 mod notes_view;
 mod monitor;
+mod mx_style;
 mod ui_icons;
 mod snippets;
 mod mfa_view;
@@ -117,6 +118,12 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            // 内嵌 MyXterm 同款 JetBrains Mono 字体（终端与等宽界面文本）。
+            let _ = cx.text_system().add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf")),
+            ]);
             gpui_kit::init(cx);
             let prefs = theme::load_prefs(bridge.core().app_dir());
             theme::apply_theme_with_prefs(cx, &prefs);
